@@ -54,6 +54,70 @@ def test_finish_reasons_aligned_across_all_artifacts():
     assert sysml_reasons == tla_reasons == resp_reasons == chunk_reasons
 
 
+def _extract_brace_blocks(text: str, header_pattern: str) -> list[tuple[re.Match[str], str]]:
+    results: list[tuple[re.Match[str], str]] = []
+    for match in re.finditer(header_pattern, text):
+        open_idx = text.find("{", match.end() - 1)
+        depth = 0
+        in_string = False
+        i = open_idx
+        while i < len(text):
+            ch = text[i]
+            if ch == '"' and (i == 0 or text[i - 1] != "\\"):
+                in_string = not in_string
+            elif not in_string:
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        results.append((match, text[open_idx + 1 : i]))
+                        break
+            i += 1
+    return results
+
+
+def test_all_requirements_linked_to_normative_standards():
+    std_path = SYSML_DIR / "HeraldStandards.sysml"
+    assert std_path.exists(), "HeraldStandards.sysml catalog is required"
+    std_text = std_path.read_text(encoding="utf-8")
+    req_text = (SYSML_DIR / "HeraldRequirements.sysml").read_text(encoding="utf-8")
+
+    catalog = set(
+        re.findall(r"\bitem\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*NormativeSpecification\s*\{", std_text)
+    )
+    assert catalog, "Expected at least one NormativeSpecification item"
+
+    dep_map: dict[str, set[str]] = {}
+    for src, targets_raw in re.findall(
+        r"\bdependency\s+[A-Za-z_][A-Za-z0-9_]*\s+from\s+([A-Za-z_][A-Za-z0-9_]*)\s+to\s+([^;]+);",
+        req_text,
+    ):
+        dep_map.setdefault(src, set()).update(t.strip() for t in targets_raw.split(",") if t.strip())
+
+    req_blocks = _extract_brace_blocks(
+        req_text, r"\brequirement\s+def\s+<'([^']+)'>\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{"
+    )
+    assert len(req_blocks) >= 6
+
+    used_standards: set[str] = set()
+    for match, body in req_blocks:
+        req_id, req_name = match.group(1), match.group(2)
+        citations = _extract_brace_blocks(body, r"@NormativeRef\s*\{")
+        assert citations, f"{req_id} ({req_name}) must declare at least one @NormativeRef"
+        for _, cbody in citations:
+            assert re.search(r'\bstandard\s*=\s*"[^"]+"', cbody)
+            assert re.search(r'\bclause\s*=\s*"[^"]+"', cbody)
+            assert re.search(r'\buri\s*=\s*"https://[^"]+"', cbody)
+
+        targets = dep_map.get(req_name, set())
+        assert targets, f"{req_id} ({req_name}) must link to HeraldStandards via dependency"
+        assert targets <= catalog, f"{req_id} ({req_name}) references unknown standard(s): {targets - catalog}"
+        used_standards |= targets
+
+    assert used_standards == catalog, f"Unreferenced standard(s) in catalog: {catalog - used_standards}"
+
+
 def test_all_requirements_traced_in_sysml_and_tla():
     req_text = (SYSML_DIR / "HeraldRequirements.sysml").read_text(encoding="utf-8")
     blocks_text = (SYSML_DIR / "HeraldBlocks.sysml").read_text(encoding="utf-8")

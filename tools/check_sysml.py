@@ -17,10 +17,41 @@ FORBIDDEN_PATTERNS = [
 ]
 
 
+TOKEN_PATTERN = re.compile(r'"(?:\\.|[^"\\])*"|/\*.*?\*/|//[^\n]*', flags=re.DOTALL)
+
+
 def strip_comments(text: str) -> str:
-    text = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
-    text = re.sub(r"//.*", "", text)
-    return text
+    def _replace(match: re.Match[str]) -> str:
+        token = match.group(0)
+        return token if token.startswith('"') else ""
+
+    return TOKEN_PATTERN.sub(_replace, text)
+
+
+def extract_brace_blocks(text: str, header_pattern: str) -> list[tuple[re.Match[str], str]]:
+    """Extract (match, body) pairs for blocks delimited by balanced braces."""
+    results: list[tuple[re.Match[str], str]] = []
+    for match in re.finditer(header_pattern, text):
+        open_idx = text.find("{", match.end() - 1)
+        if open_idx == -1:
+            continue
+        depth = 0
+        in_string = False
+        i = open_idx
+        while i < len(text):
+            ch = text[i]
+            if ch == '"' and (i == 0 or text[i - 1] != "\\"):
+                in_string = not in_string
+            elif not in_string:
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        results.append((match, text[open_idx + 1 : i]))
+                        break
+            i += 1
+    return results
 
 
 def check_delimiters(path: Path, text: str) -> list[str]:
@@ -141,6 +172,82 @@ def check_state_machine(packages: dict[str, str]) -> tuple[list[str], list[str],
     return errors, states, parsed_transitions
 
 
+def check_standards_linkage(packages: dict[str, str]) -> tuple[list[str], int, int]:
+    errors: list[str] = []
+    std_body = packages.get("HeraldStandards", "")
+    req_body = packages.get("HeraldRequirements", "")
+
+    if not std_body:
+        return ["HeraldStandards: package missing"], 0, 0
+
+    catalog: set[str] = set()
+    for match, body in extract_brace_blocks(
+        std_body, r"\bitem\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*NormativeSpecification\s*\{"
+    ):
+        name = match.group(1)
+        catalog.add(name)
+        for field in ("identifier", "title", "version", "uri"):
+            fmatch = re.search(rf':>>\s*{field}\s*=\s*"([^"]+)"\s*;', body)
+            if not fmatch or not fmatch.group(1).strip():
+                errors.append(f"HeraldStandards: '{name}' missing non-empty '{field}'")
+            elif field == "uri" and not fmatch.group(1).startswith("https://"):
+                errors.append(f"HeraldStandards: '{name}' uri must start with 'https://'")
+
+    if not catalog:
+        errors.append("HeraldStandards: no NormativeSpecification items declared")
+
+    dep_map: dict[str, list[str]] = {}
+    for dep_name, src, targets_raw in re.findall(
+        r"\bdependency\s+([A-Za-z_][A-Za-z0-9_]*)\s+from\s+([A-Za-z_][A-Za-z0-9_]*)\s+to\s+([^;]+);",
+        req_body,
+    ):
+        targets = [t.strip() for t in targets_raw.split(",") if t.strip()]
+        if not targets:
+            errors.append(f"HeraldRequirements: dependency '{dep_name}' has no targets")
+        for target in targets:
+            if target not in catalog:
+                errors.append(
+                    f"HeraldRequirements: dependency '{dep_name}' targets unknown standard '{target}'"
+                )
+        dep_map.setdefault(src, []).extend(targets)
+
+    req_blocks = extract_brace_blocks(
+        req_body, r"\brequirement\s+def\s+<'([^']+)'>\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{"
+    )
+    referenced_standards: set[str] = set()
+    for match, body in req_blocks:
+        req_id, req_name = match.group(1), match.group(2)
+        citations = extract_brace_blocks(body, r"@NormativeRef\s*\{")
+        if not citations:
+            errors.append(
+                f"HeraldRequirements: {req_id} ({req_name}) missing @NormativeRef annotation"
+            )
+        for _, cbody in citations:
+            for field in ("standard", "clause", "uri"):
+                fmatch = re.search(rf'\b{field}\s*=\s*"([^"]+)"\s*;', cbody)
+                if not fmatch or not fmatch.group(1).strip():
+                    errors.append(
+                        f"HeraldRequirements: {req_id} ({req_name}) @NormativeRef missing '{field}'"
+                    )
+                elif field == "uri" and not fmatch.group(1).startswith("https://"):
+                    errors.append(
+                        f"HeraldRequirements: {req_id} ({req_name}) @NormativeRef uri must start with 'https://'"
+                    )
+
+        targets = dep_map.get(req_name, [])
+        if not targets:
+            errors.append(
+                f"HeraldRequirements: {req_id} ({req_name}) missing dependency link to HeraldStandards"
+            )
+        referenced_standards.update(targets)
+
+    unused = sorted(catalog - referenced_standards)
+    if unused:
+        errors.append(f"HeraldStandards: unreferenced catalog item(s): {unused}")
+
+    return errors, len(catalog), len(req_blocks)
+
+
 def main() -> int:
     files = sorted(SYSML_DIR.glob("*.sysml"))
     if not files:
@@ -150,6 +257,8 @@ def main() -> int:
     packages, errors = parse_packages(files)
     errors.extend(check_imports(packages))
     errors.extend(check_requirements_traceability(packages))
+    std_errors, num_standards, num_linked_reqs = check_standards_linkage(packages)
+    errors.extend(std_errors)
     sm_errors, states, transitions = check_state_machine(packages)
     errors.extend(sm_errors)
 
@@ -161,7 +270,8 @@ def main() -> int:
 
     print(
         f"SysML v2 validation PASSED: {len(files)} files, {len(packages)} packages, "
-        f"{len(EXPECTED_REQS)} requirements traced, {len(states)} states, {len(transitions)} transitions."
+        f"{len(EXPECTED_REQS)} requirements traced, {num_linked_reqs} linked to "
+        f"{num_standards} standards, {len(states)} states, {len(transitions)} transitions."
     )
     return 0
 

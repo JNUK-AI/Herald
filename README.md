@@ -13,7 +13,8 @@ Herald/
 ├── model/
 │   ├── sysml/
 │   │   ├── HeraldTypes.sysml          # Enums, value attributes, and message/SSE items
-│   │   ├── HeraldRequirements.sysml   # REQ-001..REQ-006 with evaluable constraints
+│   │   ├── HeraldStandards.sysml      # Normative specifications catalog & citation metadata
+│   │   ├── HeraldRequirements.sysml   # REQ-001..REQ-006 with constraints & standard links
 │   │   ├── HeraldBlocks.sysml         # Ports, parts, flows, and satisfy bindings
 │   │   ├── HeraldBehavior.sysml       # HandleChatCompletion state machine (13 states)
 │   │   └── HeraldVerification.sysml   # verification def objectives for REQ-001..REQ-006
@@ -41,14 +42,14 @@ Herald/
 
 ## Requirements Traceability
 
-| ID | Summary | SysML v2 | TLA+ / Model Checker | JSON Schema / Tests |
-|---|---|---|---|---|
-| REQ-001 | Accept `POST /v1/chat/completions` | `AcceptPostRequirement` | Reachability: `POST /v1/chat/completions` → `Dispatch` | `test_model_traceability.py` |
-| REQ-002 | Non-streaming 200 matches schema | `ResponseSchemaRequirement` | `REQ002_ResponseSchemaInv` | `chat_completion_response.schema.json` |
-| REQ-003 | SSE frames `data: {json}\n\n` + `[DONE]` | `StreamSSERequirement` | `REQ003_SSESyntaxInv`, `NoErrorAfterSSECommitInv`, `REQ003_StreamCommitLiveness` | `chat_completion_chunk.schema.json`, `parse_and_verify_sse` |
-| REQ-004 | OpenAI error envelope + HTTP status | `ErrorSchemaRequirement` | `REQ004_ErrorSchemaInv` (statuses `400/401/404/405/429/500`) | `api_error.schema.json` |
-| REQ-005 | `total_tokens = prompt + completion` | `UsageAccountingRequirement` | `REQ005_UsageAccountingInv` | `test_response_schema_and_req005_req006` |
-| REQ-006 | `finish_reason` enum constraint | `FinishReasonsRequirement` | `REQ006_FinishReasonInv` | `test_finish_reasons_aligned_across_all_artifacts` |
+| ID | Summary | Normative Standard(s) | SysML v2 | TLA+ / Model Checker | JSON Schema / Tests |
+|---|---|---|---|---|---|
+| REQ-001 | Accept `POST /v1/chat/completions` | OpenAI API, RFC 9110 §9.3.3, RFC 9112 §3, RFC 8259 §2 | `AcceptPostRequirement` | Reachability: `POST /v1/chat/completions` → `Dispatch` | `test_model_traceability.py` |
+| REQ-002 | Non-streaming 200 matches schema | OpenAI API, RFC 9110 §15.3.1, RFC 8259 §4, JSON Schema Draft-07 | `ResponseSchemaRequirement` | `REQ002_ResponseSchemaInv` | `chat_completion_response.schema.json` |
+| REQ-003 | SSE frames `data: {json}\n\n` + `[DONE]` | WHATWG HTML §9.2.6, OpenAI API, RFC 9112 §6, JSON Schema Draft-07 | `StreamSSERequirement` | `REQ003_SSESyntaxInv`, `NoErrorAfterSSECommitInv`, `REQ003_StreamCommitLiveness` | `chat_completion_chunk.schema.json`, `parse_and_verify_sse` |
+| REQ-004 | OpenAI error envelope + HTTP status | OpenAI API, RFC 9110 §15, RFC 6750 §2.1/§3.1, RFC 6585 §4, JSON Schema Draft-07 | `ErrorSchemaRequirement` | `REQ004_ErrorSchemaInv` (statuses `400/401/404/405/429/500`) | `api_error.schema.json` |
+| REQ-005 | `total_tokens = prompt + completion` | OpenAI API, JSON Schema Draft-07 | `UsageAccountingRequirement` | `REQ005_UsageAccountingInv` | `test_response_schema_and_req005_req006` |
+| REQ-006 | `finish_reason` enum constraint | OpenAI API, JSON Schema Draft-07 | `FinishReasonsRequirement` | `REQ006_FinishReasonInv` | `test_finish_reasons_aligned_across_all_artifacts` |
 
 ## Key Refinements Over the Initial Sketch
 

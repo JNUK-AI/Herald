@@ -14,12 +14,19 @@ The formal artifacts under `model/` are the **normative source of truth**:
 
 **Workflow rule:** Never change HTTP routing, status codes, payload schemas, SSE framing, token accounting, or state transitions in implementation code without first updating the corresponding SysML v2, JSON Schema, and TLA+ artifacts and passing `python3 tools/verify_all.py`.
 
+**Normative Grounding Rule:** Every SysML v2 requirement (`requirement def <'REQ-XXX'>`) in `model/sysml/HeraldRequirements.sysml` **must** link to at least one `NormativeSpecification` item in `model/sysml/HeraldStandards.sysml` via **both**:
+
+1. At least one `@NormativeRef { standard = "..."; clause = "..."; uri = "https://..."; }` annotation inside the requirement body.
+2. A SysML v2 `dependency <name> from <RequirementDef> to <StandardItem>, ...;` statement linking it to the catalog.
+
+`tools/check_sysml.py` and `tools/tests/test_model_traceability.py` enforce this rule automatically and reject unlinked requirements or unreferenced catalog entries.
+
 ---
 
 ## 2. Repository Map & Verification Gate
 
 ```text
-model/sysml/      # OMG SysML v2.0 model (5 files, 5 packages)
+model/sysml/      # OMG SysML v2.0 model (6 files, 6 packages, incl. HeraldStandards.sysml)
 model/schemas/    # JSON Schema Draft-07 contracts (4 files)
 model/tla/        # TLA+ specification & TLC config (2 files)
 tools/            # check_sysml.py, check_tla.py, verify_all.py, pytest tests
@@ -240,7 +247,7 @@ Cite exact specifications, clauses, and model identifiers inline wherever a rule
 
 Before concluding any task or creating a commit:
 
-1. Model changes (if any) are reflected across `model/sysml/`, `model/schemas/`, and `model/tla/`.
+1. Model changes (if any) are reflected across `model/sysml/`, `model/schemas/`, and `model/tla/`, and every requirement links to `model/sysml/HeraldStandards.sysml` via `@NormativeRef` and `dependency`.
 2. `python3 tools/verify_all.py` passes (SysML v2, Python BFS/SCC, TLC, `pytest`).
 3. Any C++ code passes `clang-format --dry-run --Werror` (WebKit style) and `doxygen Doxyfile` with zero warnings.
 4. Public types, constants, and method implementations have complete Doxygen blocks (`@brief`, `@details`, `@param`, `@tparam`, `@return`, `@throws`) and high-value inline spec citations.

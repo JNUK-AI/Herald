@@ -28,7 +28,7 @@ flowchart LR
 
 The model artifacts are the **single source of truth**:
 
-- **Requirements & Structural Contracts**: `model/sysml/` defines types, requirements (`REQ-001`..`REQ-006`), ports, part composition, internal flows, `satisfy` bindings, the `HandleChatCompletion` state machine, and verification objectives.
+- **Requirements, Standards & Structural Contracts**: `model/sysml/` defines types, normative standard catalog items (`HeraldStandards.sysml`), requirements (`REQ-001`..`REQ-006`) linked to those standards via `@NormativeRef` and `dependency`, ports, part composition, internal flows, `satisfy` bindings, the `HandleChatCompletion` state machine, and verification objectives.
 - **Wire-Level Payload Contracts**: `model/schemas/` encodes the exact OpenAI JSON shapes using JSON Schema Draft-07 (`draft-handrews-json-schema-01`), compatible with `fastjsonschema` 2.21.2.
 - **Behavioral Proofs**: `model/tla/HeraldServer.tla` exhaustively checks safety invariants, deadlock freedom, and temporal liveness properties under both the Python BFS/SCC checker and official TLA+ TLC (`tla2tools.jar`).
 - **Implementation**: Future C++23 code in `include/` and `src/` derives its types, exhaustive state transitions, and boundary checks directly from the verified model, formatted with `.clang-format` (WebKit) and documented with `Doxyfile`.
@@ -53,6 +53,19 @@ The model artifacts are the **single source of truth**:
 | GGUF v3 Binary Format Specification (`ggml-org/ggml`) | Model header, metadata KV pairs, tensor layout, and quantized weights | `ModelRunner` runtime boundary |
 | WebKit Code Style Guidelines | https://webkit.org/code-style-guidelines/ | `.clang-format`, `AGENTS.md` |
 | Conventional Commits 1.0.0 | https://www.conventionalcommits.org/en/v1.0.0/ | Git history and `AGENTS.md` |
+
+### Requirement-to-Standard Linkage Matrix (`HeraldStandards.sysml` ↔ `HeraldRequirements.sysml`)
+
+Every requirement in `model/sysml/HeraldRequirements.sysml` carries clause-level `@NormativeRef` metadata and explicit SysML v2 `dependency` links to `model/sysml/HeraldStandards.sysml` (enforced by `tools/check_sysml.py` and `tools/tests/test_model_traceability.py`):
+
+| Requirement | `HeraldStandards.sysml` Items | Governing Clauses |
+|---|---|---|
+| `REQ-001` (`AcceptPostRequirement`) | `OpenAIChatCompletionsSpec`, `RFC9110_HTTPSemantics`, `RFC9112_HTTP11`, `RFC8259_JSON` | `POST /v1/chat/completions`; RFC 9110 §9.3.3; RFC 9112 §3; RFC 8259 §2 |
+| `REQ-002` (`ResponseSchemaRequirement`) | `OpenAIChatCompletionsSpec`, `RFC9110_HTTPSemantics`, `RFC8259_JSON`, `JSONSchemaDraft07` | ChatCompletion object; RFC 9110 §15.3.1; RFC 8259 §4; `chat_completion_response.schema.json` |
+| `REQ-003` (`StreamSSERequirement`) | `WHATWG_HTML_SSE`, `OpenAIChatCompletionsSpec`, `RFC9112_HTTP11`, `JSONSchemaDraft07` | WHATWG HTML §9.2.6; ChatCompletionChunk & `[DONE]`; RFC 9112 §6; `chat_completion_chunk.schema.json` |
+| `REQ-004` (`ErrorSchemaRequirement`) | `OpenAIChatCompletionsSpec`, `RFC9110_HTTPSemantics`, `RFC6750_BearerToken`, `RFC6585_HTTPStatusCodes`, `JSONSchemaDraft07` | Error envelope; RFC 9110 §15.5.1/§15.5.2/§15.5.5/§15.5.6/§15.6.1; RFC 6750 §2.1/§3.1; RFC 6585 §4; `api_error.schema.json` |
+| `REQ-005` (`UsageAccountingRequirement`) | `OpenAIChatCompletionsSpec`, `JSONSchemaDraft07` | `usage.{prompt,completion,total}_tokens`; `chat_completion_response.schema.json` |
+| `REQ-006` (`FinishReasonsRequirement`) | `OpenAIChatCompletionsSpec`, `JSONSchemaDraft07` | `choices[].finish_reason` enum; `chat_completion_response.schema.json`, `chat_completion_chunk.schema.json` |
 
 ---
 
@@ -199,7 +212,7 @@ When deriving the C++23 server from the formal model:
 
 | Layer | Tool / Script | What It Proves |
 |---|---|---|
-| SysML v2 static check | `tools/check_sysml.py` | Balanced delimiters, no sketch keywords (`block`, `struct`, `state machine`), resolved imports, full `REQ-001`..`REQ-006` definition/`satisfy`/`verify` traceability, valid 13-state / 24-transition graph |
+| SysML v2 static check | `tools/check_sysml.py` | Balanced delimiters, no sketch keywords (`block`, `struct`, `state machine`), resolved imports, full `REQ-001`..`REQ-006` definition/`satisfy`/`verify` traceability, `@NormativeRef` + `dependency` linkage to all 8 standards in `HeraldStandards.sysml`, valid 13-state / 24-transition graph |
 | Exhaustive model checker (offline) | `tools/check_tla.py` (Python BFS + Tarjan SCC) | 1,386 distinct states, 1,782 transitions, 8/8 safety invariants, 3/3 liveness properties, 13/13 states and 7/7 HTTP statuses (`200/400/401/404/405/429/500`) reachable |
 | Official TLC model checker | `tools/check_tla.py` + `.tools/tla2tools.jar` | Independent formal proof of `HeraldServer.tla` / `HeraldServer.cfg`: 0 errors, 0 deadlocks |
 | Wire & cross-artifact tests | `tools/tests/` (`pytest` + `fastjsonschema`) | Draft-07 request/response/chunk/error validation, SSE `[DONE]` wire framing, `REQ-005` usage sum, and exact alignment of states and `FinishReason` across SysML v2, TLA+, and JSON Schemas |
