@@ -13,7 +13,7 @@ flowchart LR
     Schemas["model/schemas/*.json\n(JSON Schema Draft-07)"]
     TLA["model/tla/HeraldServer.tla\n(TLA+ / TLC)"]
     Verify["tools/verify_all.py\n(Static + BFS/SCC + TLC + pytest)"]
-    Cpp["Target C++23 Server\n(WebKit style + Doxygen)"]
+    Cpp["Target C++23 Server\n(stdlib only, x86-64 + gfx1200,\nQwen3.5-4B-Q4_K_M.gguf)"]
 
     Specs --> SysML
     Specs --> Schemas
@@ -31,7 +31,7 @@ The model artifacts are the **single source of truth**:
 - **Requirements, Standards & Structural Contracts**: `model/sysml/` defines types, normative standard catalog items (`HeraldStandards.sysml`), requirements (`REQ-001`..`REQ-006`) linked to those standards via `@NormativeRef` and `dependency`, ports, part composition, internal flows, `satisfy` bindings, the `HandleChatCompletion` state machine, and verification objectives.
 - **Wire-Level Payload Contracts**: `model/schemas/` encodes the exact OpenAI JSON shapes using JSON Schema Draft-07 (`draft-handrews-json-schema-01`), compatible with `fastjsonschema` 2.21.2.
 - **Behavioral Proofs**: `model/tla/HeraldServer.tla` exhaustively checks safety invariants, deadlock freedom, and temporal liveness properties under both the Python BFS/SCC checker and official TLA+ TLC (`tla2tools.jar`).
-- **Implementation**: Future C++23 code in `include/` and `src/` derives its types, exhaustive state transitions, and boundary checks directly from the verified model, formatted with `.clang-format` (WebKit) and documented with `Doxyfile`.
+- **Implementation**: Future C++23 code in `include/` and `src/` uses **exclusively C++23 + the C++ standard library** (zero third-party C/C++ libraries), targeting `x86-64` (Linux) and **AMD `gfx1200` (RDNA 4)** with `/models/unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-Q4_K_M.gguf` as the reference/pioneer model. It derives its types, exhaustive state transitions, and boundary checks directly from the verified model, formatted with `.clang-format` (WebKit) and documented with `Doxyfile`.
 
 ---
 
@@ -49,8 +49,10 @@ The model artifacts are the **single source of truth**:
 | RFC 8259 (JSON Data Interchange Format) | Complete JSON value syntax and UTF-8 encoding | `ParseJSON` state (`400 Bad Request` on failure) |
 | JSON Schema Draft-07 (`draft-handrews-json-schema-01`) | `type`, `required`, `additionalProperties`, `const`, `enum`, `anyOf`, `minimum`, `maximum` | `model/schemas/*.schema.json`, `tools/tests/test_schemas.py` |
 | WHATWG HTML Living Standard | §9.2 (Server-Sent Events: `text/event-stream`, `data: <payload>\n\n` framing) | `SSEEncoder`, `REQ-003`, `REQ003_SSESyntaxInv`, `parse_and_verify_sse` |
-| ISO/IEC 14882:2024 (C++23) | `std::expected`, `enum class`, `std::variant`, `std::span`, `constexpr`, `noexcept`, concepts | Target C++23 implementation (`include/`, `src/`) |
-| GGUF v3 Binary Format Specification (`ggml-org/ggml`) | Model header, metadata KV pairs, tensor layout, and quantized weights | `ModelRunner` runtime boundary |
+| ISO/IEC 14882:2024 (C++23) | `std::expected`, `enum class`, `std::variant`, `std::span`, `constexpr`, `noexcept`, concepts (sole language/library dependency) | Target C++23 implementation (`include/`, `src/`) |
+| AMD "RDNA4" Instruction Set Architecture Reference Guide | `gfx1200` Wave32 execution, 16×16×16 WMMA column-distributed fragment layout | `ModelRunner` GPU compute kernels |
+| System V AMD64 ABI & POSIX.1-2017 / Linux Syscall ABI | `x86-64` host ABI, socket I/O, `mmap` zero-copy GGUF weight loading | HTTP transport & `ModelRunner` host layer |
+| GGUF v3 Binary Format Specification (`ggml-org/ggml`) | Model header, metadata KV pairs, `Q4_K`/`Q6_K` super-blocks, Qwen3.5-4B hybrid Gated DeltaNet + GQA + MTP weights | `ModelRunner` (`/models/unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-Q4_K_M.gguf`) |
 | WebKit Code Style Guidelines | https://webkit.org/code-style-guidelines/ | `.clang-format`, `AGENTS.md` |
 | Conventional Commits 1.0.0 | https://www.conventionalcommits.org/en/v1.0.0/ | Git history and `AGENTS.md` |
 
@@ -204,7 +206,25 @@ When deriving the C++23 server from the formal model:
 4. **Invariants → Checked Boundaries**:
    - `REQ-005` (`total_tokens == prompt_tokens + completion_tokens`) is computed inside a single factory helper returning `TokenUsage`, never assembled ad-hoc by callers.
    - `NoErrorAfterSSECommitInv` is enforced structurally by transitioning ownership from a pre-commit response builder to a post-commit `SSEStreamWriter` that exposes no error-status API.
-5. **GGUF & Syscall Isolation**: `ModelRunner` isolates GGUF v3 loading, KV-cache management, and micro-kernel syscalls behind a narrow boundary so HTTP/JSON/SSE logic remains unit-testable without model weights.
+5. **GGUF & Syscall Isolation**: `ModelRunner` isolates GGUF v3 loading, hybrid state/KV-cache management, and micro-kernel syscalls behind a narrow boundary so HTTP/JSON/SSE logic remains unit-testable without model weights.
+
+### 6.1 Exclusive C++23 & Standard Library Policy
+
+The implementation uses **C++23 (`ISO/IEC 14882:2024`) and the C++ standard library exclusively**—no third-party C/C++ libraries (`llama.cpp`, `nlohmann/json`, `Boost`, `cpp-httplib`, `fmt`, `Eigen`, etc.). All HTTP/1.1 framing, JSON parsing/serialization (RFC 8259), Draft-07 schema checks, SSE encoding, GGUF v3 parsing, tokenization, `Q4_K_M` dequantization, and tensor execution are implemented in-tree over standard C++23 plus direct OS/hardware ABIs.
+
+### 6.2 Target Hardware Platform (`x86-64` + AMD `gfx1200`)
+
+- **Host (`x86-64` Linux, System V AMD64 ABI):** Network I/O, request lifecycle orchestration, JSON/SSE handling, and `mmap`-backed GGUF weight ingestion.
+- **Accelerator (AMD `gfx1200`, RDNA 4):** Native **Wave32** compute dispatch with 16×16×16 **WMMA** matrix instructions (`v_wmma_f32_16x16x16_*`). Kernels must respect the `gfx12` column-distributed output fragment mapping: `Row = (lane / 16) * 8 + j` and `Col = lane % 16` for accumulator element index `j` in `0..7` (fast-varying lane dimension is column `N`, not row `M`).
+
+### 6.3 Reference / Pioneer Model (`Qwen3.5-4B-Q4_K_M.gguf`)
+
+- **Path:** `/models/unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-Q4_K_M.gguf`
+- **Format & Quantization:** GGUF v3, `Q4_K_M` (~2.8 GB weights; `Q4_K`/`Q6_K` 256-element super-blocks).
+- **Architecture Implications for `ModelRunner`:** Qwen3.5-4B uses a **hybrid 3:1 Gated DeltaNet + full GQA attention** architecture alongside **MTP (Multi-Token Prediction)** auxiliary heads. Consequently, `ModelRunner` must manage both:
+  1. Fixed-size recurrent state matrices for Gated DeltaNet linear-attention layers.
+  2. Standard KV caches for interleaved full-attention layers.
+  3. Optional MTP speculative draft/verify heads for multi-token generation throughput.
 
 ---
 

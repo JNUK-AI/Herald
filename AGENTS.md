@@ -78,7 +78,7 @@ Herald follows **Conventional Commits 1.0.0** (<https://www.conventionalcommits.
   - `build` — CMake/Ninja/Doxygen/toolchain build configuration
   - `chore` — Repository maintenance, `.gitignore`, dependencies
   - `ci` — Continuous integration workflows
-- **Allowed scopes:** `sysml`, `tla`, `schema`, `http`, `auth`, `runner`, `gguf`, `serializer`, `sse`, `tools`, `docs`, `repo`.
+- **Allowed scopes:** `sysml`, `tla`, `schema`, `http`, `auth`, `runner`, `gguf`, `serializer`, `sse`, `tools`, `docs`, `repo` (`runner` and `gguf` cover AMD `gfx1200` kernels and `Qwen3.5-4B-Q4_K_M.gguf` support).
 - **Trailers:**
   - `Refs: REQ-00X` is **mandatory** whenever a commit touches requirements, models, schemas, or protocol behavior.
   - `Verified-By:` is optional (e.g., `Verified-By: tools/verify_all.py`).
@@ -104,6 +104,12 @@ Verified-By: tools/verify_all.py
 ---
 
 ## 4. C++23 Development & WebKit Code Style
+
+### Implementation & Platform Constraints
+
+- **C++23 & Standard Library Exclusively (`ISO/IEC 14882:2024`):** Zero third-party C/C++ libraries are permitted (no `llama.cpp`, `nlohmann/json`, `Boost`, `cpp-httplib`, `fmt`, `Eigen`, etc.). All HTTP/1.1 handling, JSON parsing (RFC 8259), Draft-07 validation, SSE framing, GGUF v3 loading, tokenization, `Q4_K_M` dequantization, and inference execution must be implemented in-tree using only C++23, the C++ standard library, and direct OS/hardware interfaces (Linux/POSIX syscalls, `x86-64` ISA, AMD `gfx1200` compute dispatch).
+- **Target Platform:** `x86-64` host (Linux, System V AMD64 ABI) and **AMD `gfx1200` (RDNA 4)** GPU (native Wave32 execution, 16×16×16 WMMA instructions).
+- **Reference / Pioneer Model:** `/models/unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-Q4_K_M.gguf` (GGUF v3, `Q4_K_M` quantization, Qwen3.5-4B hybrid Gated DeltaNet + full GQA attention + MTP auxiliary heads).
 
 All C++ code targets **ISO/IEC 14882:2024 (C++23)** and follows the **WebKit Code Style Guidelines** (<https://webkit.org/code-style-guidelines/>), enforced by [.clang-format](file:///home/jon/Documents/Code/JNUKAi/Herald/.clang-format).
 
@@ -230,7 +236,9 @@ Cite exact specifications, clauses, and model identifiers inline wherever a rule
 | SSE streaming wire format | `WHATWG HTML §9.2` (`text/event-stream`, `data: [DONE]\n\n`) |
 | Model / invariants | `HeraldBehavior.sysml`, `HeraldServer.tla` (`NoErrorAfterSSECommitInv`, etc.) |
 | C++ language guarantees | `ISO/IEC 14882:2024` (with clause when relevant, e.g., `[basic.fundamental]`) |
-| GGUF weights / metadata | `GGUF v3 specification` |
+| AMD `gfx1200` / RDNA 4 | `AMD "RDNA4" ISA Reference Guide` (Wave32, 16×16×16 WMMA fragment lane mapping) |
+| Host ABI & OS syscalls | `System V AMD64 ABI`, `POSIX.1-2017` / Linux syscalls (`mmap`, sockets) |
+| GGUF weights / metadata | `GGUF v3 specification`, `Q4_K`/`Q6_K` super-blocks, `Qwen3.5-4B` hybrid Gated DeltaNet + GQA + MTP |
 
 ### Good vs. Bad Inline Comments
 
@@ -249,6 +257,6 @@ Before concluding any task or creating a commit:
 
 1. Model changes (if any) are reflected across `model/sysml/`, `model/schemas/`, and `model/tla/`, and every requirement links to `model/sysml/HeraldStandards.sysml` via `@NormativeRef` and `dependency`.
 2. `python3 tools/verify_all.py` passes (SysML v2 + `syster` with 0 parse errors / 0 errors / 0 warnings, Python BFS/SCC, TLC, `pytest`).
-3. Any C++ code passes `clang-format --dry-run --Werror` (WebKit style) and `doxygen Doxyfile` with zero warnings.
+3. Any C++ code uses **exclusively C++23 + the C++ standard library** (plus direct OS/hardware ABIs for `x86-64` and AMD `gfx1200`; zero third-party C/C++ libraries), passes `clang-format --dry-run --Werror` (WebKit style), and passes `doxygen Doxyfile` with zero warnings.
 4. Public types, constants, and method implementations have complete Doxygen blocks (`@brief`, `@details`, `@param`, `@tparam`, `@return`, `@throws`) and high-value inline spec citations.
 5. Git commit follows Conventional Commits 1.0.0 with `Refs: REQ-00X` trailers where applicable, and `git status` shows no untracked build/tool artifacts.

@@ -37,8 +37,14 @@ Herald/
 
 ## Documentation & Conventions
 
-- **[ARCHITECTURE.md](file:///home/jon/Documents/Code/JNUKAi/Herald/ARCHITECTURE.md)** — Structural/behavioral diagrams, normative standards table (RFC 9110/9112/6750/6585/8259, WHATWG HTML §9.2, OpenAI API, OMG SysML v2.0, GGUF v3, ISO/IEC 14882:2024), formal invariants, and C++23 derivation rules.
+- **[ARCHITECTURE.md](file:///home/jon/Documents/Code/JNUKAi/Herald/ARCHITECTURE.md)** — Structural/behavioral diagrams, normative standards table (RFC 9110/9112/6750/6585/8259, WHATWG HTML §9.2, OpenAI API, OMG SysML v2.0, GGUF v3, AMD RDNA 4 ISA, ISO/IEC 14882:2024), formal invariants, and C++23 derivation rules.
 - **[AGENTS.md](file:///home/jon/Documents/Code/JNUKAi/Herald/AGENTS.md)** — Model-first workflow, Conventional Commits 1.0.0 rules, WebKit C++23 style, mandatory Doxygen tag rules (`@brief`, `@details`, `@param`, `@tparam`, `@return`, `@throws`), and inline specification citation standards.
+
+## Target Implementation & Platform
+
+- **Language & Dependencies:** C++23 (`ISO/IEC 14882:2024`) and the C++ standard library **exclusively** — zero third-party C/C++ libraries.
+- **Target Hardware:** `x86-64` (Linux, System V AMD64 ABI) + **AMD `gfx1200` (RDNA 4)** (Wave32, 16×16×16 WMMA).
+- **Reference / Pioneer Model:** `/models/unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-Q4_K_M.gguf` (GGUF v3, `Q4_K_M`, hybrid Gated DeltaNet + full GQA attention + MTP).
 
 ## Requirements Traceability
 
