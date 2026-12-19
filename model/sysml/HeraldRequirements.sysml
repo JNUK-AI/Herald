@@ -235,6 +235,24 @@ package HeraldRequirements {
         }
     }
 
+    requirement def <'REQ-010'> ReusableLibraryIsolationRequirement {
+        doc /* Reusable, project-agnostic C++23 components (e.g., JSON parser, HTTP/1.1 framing, SSE encoder, GGUF reader) shall reside in self-contained sub-libraries under lib/ with zero dependencies on Herald-specific headers or sources. */
+        @NormativeRef {
+            spec_name = "ISO/IEC 25010:2023";
+            clause = "Maintainability: Modularity & Reusability";
+            uri = "https://www.iso.org/standard/78176.html";
+        }
+        @NormativeRef {
+            spec_name = "ISO/IEC 14882:2024";
+            clause = "Translation unit, header, and namespace isolation";
+            uri = "https://www.iso.org/standard/83626.html";
+        }
+        subject libs : LibraryIsolationProfile;
+        require constraint {
+            libs.library_root == "lib/" and not libs.allows_herald_back_dependencies
+        }
+    }
+
     requirement def HeraldServerContract {
         doc /* Composite OpenAI Chat Completions, platform, and implementation contract for the Herald GGUF inference server. */
         requirement req001 : AcceptPostRequirement;
@@ -246,6 +264,7 @@ package HeraldRequirements {
         requirement req007 : StdlibOnlyCpp23Requirement;
         requirement req008 : TargetPlatformGfx1200Requirement;
         requirement req009 : PioneerModelQwen35GGUFRequirement;
+        requirement req010 : ReusableLibraryIsolationRequirement;
     }
 
     dependency req001_standards from AcceptPostRequirement to OpenAIChatCompletionsSpec, RFC9110_HTTPSemantics, RFC9112_HTTP11, RFC8259_JSON;
@@ -257,4 +276,5 @@ package HeraldRequirements {
     dependency req007_standards from StdlibOnlyCpp23Requirement to ISO_IEC_14882_2024_Cpp23, POSIX_2017_LinuxABI, SysV_AMD64_ABI;
     dependency req008_standards from TargetPlatformGfx1200Requirement to AMD_RDNA4_ISA, SysV_AMD64_ABI, POSIX_2017_LinuxABI;
     dependency req009_standards from PioneerModelQwen35GGUFRequirement to GGUF_v3_Spec, Qwen35_ModelSpec;
+    dependency req010_standards from ReusableLibraryIsolationRequirement to ISO_IEC_25010_2023_SQuaRE, ISO_IEC_14882_2024_Cpp23;
 }

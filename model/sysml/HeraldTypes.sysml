@@ -137,4 +137,10 @@ package HeraldTypes {
         attribute supports_full_gqa : Boolean;
         attribute supports_mtp : Boolean;
     }
+
+    attribute def LibraryIsolationProfile {
+        doc /* Modularity and dependency-direction boundary for reusable sub-libraries. */
+        attribute library_root : String;
+        attribute allows_herald_back_dependencies : Boolean;
+    }
 }

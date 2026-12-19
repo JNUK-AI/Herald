@@ -73,4 +73,12 @@ package HeraldVerification {
             verify req009 : PioneerModelQwen35GGUFRequirement;
         }
     }
+
+    verification def VerifyREQ010_ReusableLibraryIsolation {
+        doc /* Discharged by check_library_isolation() in tools/check_sysml.py ensuring lib/ sub-libraries have zero back-dependencies on Herald-specific headers or sources. */
+        subject server : InferenceServer;
+        objective {
+            verify req010 : ReusableLibraryIsolationRequirement;
+        }
+    }
 }

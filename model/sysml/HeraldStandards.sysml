@@ -127,4 +127,12 @@ package HeraldStandards {
         :>> version = "Qwen3.5-4B-Q4_K_M";
         :>> uri = "https://huggingface.co/unsloth/Qwen3.5-4B-MTP-GGUF";
     }
+
+    item ISO_IEC_25010_2023_SQuaRE : NormativeSpecification {
+        doc /* ISO/IEC 25010:2023 SQuaRE product quality model (Maintainability: Modularity and Reusability). */
+        :>> identifier = "ISO/IEC 25010:2023";
+        :>> title = "Systems and software Quality Requirements and Evaluation (SQuaRE) — Product quality model";
+        :>> version = "2023";
+        :>> uri = "https://www.iso.org/standard/78176.html";
+    }
 }

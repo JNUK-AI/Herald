@@ -12,7 +12,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SYSML_DIR = ROOT / "model" / "sysml"
-EXPECTED_REQS = {f"REQ-{i:03d}" for i in range(1, 10)}
+EXPECTED_REQS = {f"REQ-{i:03d}" for i in range(1, 11)}
 CPP_EXTENSIONS = {".h", ".hpp", ".cpp", ".cc"}
 FORBIDDEN_PATTERNS = [
     (re.compile(r"\bblock\s+\w+"), "sketch/SysML v1 keyword 'block' (use 'part def')"),
@@ -310,7 +310,11 @@ def check_cpp_feature_traceability(
     declared_reqs: set[str], search_dirs: list[Path] | None = None
 ) -> tuple[list[str], int]:
     """Ensure every C++ implementation file cites at least one declared REQ-XXX ID."""
-    dirs = search_dirs if search_dirs is not None else [ROOT / "include", ROOT / "src"]
+    dirs = (
+        search_dirs
+        if search_dirs is not None
+        else [ROOT / "lib", ROOT / "include", ROOT / "src"]
+    )
     errors: list[str] = []
     checked = 0
     for base in dirs:
@@ -335,6 +339,38 @@ def check_cpp_feature_traceability(
     return errors, checked
 
 
+INCLUDE_PATTERN = re.compile(r'^\s*#\s*include\s*[<"]([^>"]+)[>"]', flags=re.MULTILINE)
+FORBIDDEN_LIB_INCLUDE_PREFIXES = ("herald/", "include/", "src/", "../include/", "../src/", "../../include/", "../../src/")
+
+
+def check_library_isolation(lib_dir: Path | None = None) -> tuple[list[str], int]:
+    """Enforce REQ-010: reusable sub-libraries under lib/ must not include Herald app headers."""
+    base = lib_dir if lib_dir is not None else ROOT / "lib"
+    if not base.exists():
+        return [], 0
+
+    errors: list[str] = []
+    checked = 0
+    for path in sorted(base.rglob("*")):
+        if not path.is_file() or path.suffix not in CPP_EXTENSIONS:
+            continue
+        checked += 1
+        text = path.read_text(encoding="utf-8")
+        for inc in INCLUDE_PATTERN.findall(text):
+            normalized = inc.replace("\\", "/")
+            if (
+                normalized.startswith(FORBIDDEN_LIB_INCLUDE_PREFIXES)
+                or "/include/" in normalized
+                or "/src/" in normalized
+                or "/herald/" in normalized.lower()
+                or Path(normalized).name.startswith("Herald")
+            ):
+                errors.append(
+                    f"{path}: REQ-010 violation — reusable library includes Herald-specific header '{inc}'"
+                )
+    return errors, checked
+
+
 def main() -> int:
     files = sorted(SYSML_DIR.glob("*.sysml"))
     if not files:
@@ -351,6 +387,8 @@ def main() -> int:
     errors.extend(sm_errors)
     cpp_errors, cpp_checked = check_cpp_feature_traceability(declared_reqs)
     errors.extend(cpp_errors)
+    lib_errors, lib_checked = check_library_isolation()
+    errors.extend(lib_errors)
     syster_errors, symbol_count = check_with_syster()
     errors.extend(syster_errors)
 
@@ -366,11 +404,12 @@ def main() -> int:
         else ""
     )
     cpp_note = f", {cpp_checked} C++ files traced" if cpp_checked else ""
+    lib_note = f", {lib_checked} lib files isolated" if lib_checked else ""
     print(
         f"SysML v2 validation PASSED: {len(files)} files, {len(packages)} packages, "
         f"{len(declared_reqs)} requirements traced, {num_linked_reqs} linked to "
         f"{num_standards} standards, {len(states)} states, {len(transitions)} transitions"
-        f"{cpp_note}{syster_note}."
+        f"{cpp_note}{lib_note}{syster_note}."
     )
     return 0
 

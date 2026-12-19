@@ -45,6 +45,7 @@ Herald/
 - **Language & Dependencies:** C++23 (`ISO/IEC 14882:2024`) and the C++ standard library **exclusively** — zero third-party C/C++ libraries.
 - **Target Hardware:** `x86-64` (Linux, System V AMD64 ABI) + **AMD `gfx1200` (RDNA 4)** (Wave32, 16×16×16 WMMA).
 - **Reference / Pioneer Model:** `/models/unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-Q4_K_M.gguf` (GGUF v3, `Q4_K_M`, hybrid Gated DeltaNet + full GQA attention + MTP).
+- **Reusable Libraries (`REQ-010`):** Project-agnostic components (e.g., `lib/json/`, `lib/http/`, `lib/sse/`, `lib/gguf/`) live in self-contained sub-libraries under `lib/` with zero back-dependencies on Herald-specific code.
 
 ## Requirements Traceability
 
@@ -59,6 +60,7 @@ Herald/
 | REQ-007 | C++23 + stdlib exclusively (0 third-party C/C++ deps) | ISO/IEC 14882:2024, POSIX.1-2017, System V AMD64 ABI | `StdlibOnlyCpp23Requirement` | Build/link audit | `check_cpp_feature_traceability` |
 | REQ-008 | Target `x86-64` host + AMD `gfx1200` (Wave32/WMMA) | AMD RDNA 4 ISA, System V AMD64 ABI, POSIX.1-2017 | `TargetPlatformGfx1200Requirement` | Target build & kernel tests | `VerifyREQ008_TargetPlatformGfx1200` |
 | REQ-009 | Pioneer model `Qwen3.5-4B-Q4_K_M.gguf` (GGUF v3, hybrid + MTP) | GGUF v3, Qwen3.5-4B | `PioneerModelQwen35GGUFRequirement` | Loader & smoke tests | `VerifyREQ009_PioneerModelQwen35GGUF` |
+| REQ-010 | Reusable components isolated under `lib/` (zero Herald back-deps) | ISO/IEC 25010:2023, ISO/IEC 14882:2024 | `ReusableLibraryIsolationRequirement` | Include boundary audit | `check_library_isolation` |
 
 ## Key Refinements Over the Initial Sketch
 

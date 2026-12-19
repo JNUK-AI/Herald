@@ -103,8 +103,8 @@ def test_all_requirements_linked_to_normative_standards():
     req_blocks = _extract_brace_blocks(
         req_text, r"\brequirement\s+def\s+<'([^']+)'>\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{"
     )
-    assert len(req_blocks) >= 9
-    assert len(catalog) == 14
+    assert len(req_blocks) >= 10
+    assert len(catalog) == 15
 
     used_standards: set[str] = set()
     for match, body in req_blocks:
@@ -130,7 +130,7 @@ def test_all_requirements_traced_in_sysml_and_tla():
     verif_text = (SYSML_DIR / "HeraldVerification.sysml").read_text(encoding="utf-8")
     cfg_text = CFG_FILE.read_text(encoding="utf-8")
 
-    for i in range(1, 10):
+    for i in range(1, 11):
         req_id = f"REQ-{i:03d}"
         req_usage = f"req{i:03d}"
         assert f"<'{req_id}'>" in req_text
@@ -194,3 +194,33 @@ def test_cpp_feature_traceability_gate(tmp_path: Path):
     errs, count = check_sysml.check_cpp_feature_traceability(declared, [inc])
     assert count == 2
     assert any("REQ-999" in e for e in errs)
+
+
+def test_library_isolation_gate(tmp_path: Path):
+    lib = tmp_path / "lib"
+    json_dir = lib / "json"
+    http_dir = lib / "http"
+    json_dir.mkdir(parents=True)
+    http_dir.mkdir(parents=True)
+
+    clean = json_dir / "json.hpp"
+    clean.write_text(
+        '#pragma once\n#include <string_view>\n// REQ-010, REQ-002\n',
+        encoding="utf-8",
+    )
+    errs, count = check_sysml.check_library_isolation(lib)
+    assert count == 1
+    assert errs == []
+
+    bad = json_dir / "bad.cpp"
+    bad.write_text('#include "herald/server.hpp"\n', encoding="utf-8")
+    errs, count = check_sysml.check_library_isolation(lib)
+    assert count == 2
+    assert any("REQ-010 violation" in e for e in errs)
+
+    bad.unlink()
+    escape = http_dir / "escape.cpp"
+    escape.write_text('#include "../../include/herald/types.hpp"\n', encoding="utf-8")
+    errs, count = check_sysml.check_library_isolation(lib)
+    assert count == 2
+    assert any("REQ-010 violation" in e for e in errs)
