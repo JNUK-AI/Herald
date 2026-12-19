@@ -1,7 +1,5 @@
 package HeraldBehavior {
     private import ScalarValues::*;
-    private import HeraldTypes::*;
-    private import HeraldBlocks::*;
 
     state def HandleChatCompletion {
         doc /* Request lifecycle state machine for /v1/chat/completions, covering both non-streaming and SSE streaming paths. */

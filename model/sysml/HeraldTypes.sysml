@@ -27,7 +27,7 @@ package HeraldTypes {
     enum def SSEFrameKind {
         enum chunk;
         enum final_chunk;
-        enum done;
+        enum done_marker;
     }
 
     attribute def TokenUsage {
@@ -43,7 +43,8 @@ package HeraldTypes {
 
     item def Choice {
         attribute index : Natural;
-        item message : ChatMessage;
+        doc /* Maps to JSON field "message". */
+        item chat_message : ChatMessage;
         attribute finish_reason : FinishReason;
     }
 
@@ -93,7 +94,8 @@ package HeraldTypes {
     }
 
     item def APIError {
-        attribute message : String;
+        doc /* Maps to JSON field "error.message". */
+        attribute error_message : String;
         attribute error_type : String;
         attribute code : String[0..1];
         attribute http_status : Natural;

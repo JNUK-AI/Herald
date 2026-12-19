@@ -3,7 +3,10 @@
 
 from __future__ import annotations
 
+import json
 import re
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -123,13 +126,20 @@ def check_requirements_traceability(packages: dict[str, str]) -> list[str]:
     if missing_decl:
         errors.append(f"HeraldRequirements: missing requirement defs for {missing_decl}")
 
-    satisfied = set(re.findall(r"satisfy\s+requirement\s+(req\d{3})\s+by\s+[A-Za-z_][A-Za-z0-9_]*\s*;", blocks_body))
+    satisfied = set(
+        re.findall(
+            r"satisfy\s+requirement\s+(req\d{3})\s*:\s*[A-Za-z_][A-Za-z0-9_]*\s+by\s+[^;]+;",
+            blocks_body,
+        )
+    )
     expected_usages = {f"req{i:03d}" for i in range(1, 7)}
     missing_sat = sorted(expected_usages - satisfied)
     if missing_sat:
         errors.append(f"HeraldBlocks: missing satisfy bindings for {missing_sat}")
 
-    verified = set(re.findall(r"verify\s+server\.(req\d{3})\s*;", verif_body))
+    verified = set(
+        re.findall(r"verify\s+(req\d{3})\s*:\s*[A-Za-z_][A-Za-z0-9_]*\s*;", verif_body)
+    )
     missing_ver = sorted(expected_usages - verified)
     if missing_ver:
         errors.append(f"HeraldVerification: missing verification objectives for {missing_ver}")
@@ -223,7 +233,7 @@ def check_standards_linkage(packages: dict[str, str]) -> tuple[list[str], int, i
                 f"HeraldRequirements: {req_id} ({req_name}) missing @NormativeRef annotation"
             )
         for _, cbody in citations:
-            for field in ("standard", "clause", "uri"):
+            for field in ("spec_name", "clause", "uri"):
                 fmatch = re.search(rf'\b{field}\s*=\s*"([^"]+)"\s*;', cbody)
                 if not fmatch or not fmatch.group(1).strip():
                     errors.append(
@@ -248,6 +258,48 @@ def check_standards_linkage(packages: dict[str, str]) -> tuple[list[str], int, i
     return errors, len(catalog), len(req_blocks)
 
 
+def check_with_syster() -> tuple[list[str], int | None]:
+    syster = shutil.which("syster")
+    if not syster:
+        return [], None
+
+    proc = subprocess.run(
+        [syster, "--json", str(SYSML_DIR)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    errors: list[str] = []
+    combined = proc.stdout + "\n" + proc.stderr
+    for line in combined.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("parse error:") or stripped.startswith("error:"):
+            errors.append(f"syster: {stripped}")
+
+    json_start = proc.stdout.find("{")
+    symbol_count: int | None = None
+    if json_start == -1:
+        errors.append("syster: missing JSON summary output")
+    else:
+        try:
+            payload = json.loads(proc.stdout[json_start:])
+        except json.JSONDecodeError as exc:
+            errors.append(f"syster: invalid JSON output: {exc}")
+        else:
+            symbol_count = payload.get("symbol_count")
+            err_count = payload.get("error_count", 0)
+            warn_count = payload.get("warning_count", 0)
+            if err_count or warn_count:
+                errors.append(
+                    f"syster: reported {err_count} error(s), {warn_count} warning(s)"
+                )
+
+    if proc.returncode != 0 and not errors:
+        errors.append(f"syster: exited with status {proc.returncode}")
+
+    return errors, symbol_count
+
+
 def main() -> int:
     files = sorted(SYSML_DIR.glob("*.sysml"))
     if not files:
@@ -261,6 +313,8 @@ def main() -> int:
     errors.extend(std_errors)
     sm_errors, states, transitions = check_state_machine(packages)
     errors.extend(sm_errors)
+    syster_errors, symbol_count = check_with_syster()
+    errors.extend(syster_errors)
 
     if errors:
         print("SysML v2 validation FAILED:")
@@ -268,10 +322,16 @@ def main() -> int:
             print(f"  - {err}")
         return 1
 
+    syster_note = (
+        f", syster: {symbol_count} symbols, 0 errors, 0 warnings"
+        if symbol_count is not None
+        else ""
+    )
     print(
         f"SysML v2 validation PASSED: {len(files)} files, {len(packages)} packages, "
         f"{len(EXPECTED_REQS)} requirements traced, {num_linked_reqs} linked to "
-        f"{num_standards} standards, {len(states)} states, {len(transitions)} transitions."
+        f"{num_standards} standards, {len(states)} states, {len(transitions)} transitions"
+        f"{syster_note}."
     )
     return 0
 

@@ -11,7 +11,7 @@ package HeraldStandards {
 
     metadata def NormativeRef {
         doc /* Clause-level citation annotation applied directly to requirement definitions. */
-        attribute standard : String;
+        attribute spec_name : String;
         attribute clause : String;
         attribute uri : String;
     }

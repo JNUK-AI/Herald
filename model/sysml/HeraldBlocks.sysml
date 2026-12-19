@@ -1,5 +1,4 @@
 package HeraldBlocks {
-    private import ScalarValues::*;
     private import HeraldTypes::*;
     private import HeraldRequirements::*;
 
@@ -17,7 +16,7 @@ package HeraldBlocks {
     }
 
     port def TokenUsagePort {
-        out item usage : TokenUsage;
+        out attribute usage : TokenUsage;
     }
 
     port def ResponsePort {
@@ -76,18 +75,11 @@ package HeraldBlocks {
         flow of TokenUsage from model_runner.usage_out.usage to serializer.usage_in.usage;
         flow of TokenEvent from model_runner.tokens_out.token_event to sse_encoder.tokens_in.token_event;
 
-        requirement req001 : AcceptPostRequirement;
-        requirement req002 : ResponseSchemaRequirement;
-        requirement req003 : StreamSSERequirement;
-        requirement req004 : ErrorSchemaRequirement;
-        requirement req005 : UsageAccountingRequirement;
-        requirement req006 : FinishReasonsRequirement;
-
-        satisfy requirement req001 by req_handler;
-        satisfy requirement req002 by serializer;
-        satisfy requirement req003 by sse_encoder;
-        satisfy requirement req004 by req_handler;
-        satisfy requirement req005 by serializer;
-        satisfy requirement req006 by model_runner;
+        satisfy requirement req001 : AcceptPostRequirement by req_handler.http_in.request;
+        satisfy requirement req002 : ResponseSchemaRequirement by http.response;
+        satisfy requirement req003 : StreamSSERequirement by http.response;
+        satisfy requirement req004 : ErrorSchemaRequirement by req_handler.error_out.error;
+        satisfy requirement req005 : UsageAccountingRequirement by model_runner.usage_out.usage;
+        satisfy requirement req006 : FinishReasonsRequirement by serializer.response_out.chat_response.choices;
     }
 }

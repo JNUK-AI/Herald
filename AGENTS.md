@@ -16,7 +16,7 @@ The formal artifacts under `model/` are the **normative source of truth**:
 
 **Normative Grounding Rule:** Every SysML v2 requirement (`requirement def <'REQ-XXX'>`) in `model/sysml/HeraldRequirements.sysml` **must** link to at least one `NormativeSpecification` item in `model/sysml/HeraldStandards.sysml` via **both**:
 
-1. At least one `@NormativeRef { standard = "..."; clause = "..."; uri = "https://..."; }` annotation inside the requirement body.
+1. At least one `@NormativeRef { spec_name = "..."; clause = "..."; uri = "https://..."; }` annotation inside the requirement body (`spec_name` avoids the SysML v2 reserved keyword `standard`).
 2. A SysML v2 `dependency <name> from <RequirementDef> to <StandardItem>, ...;` statement linking it to the catalog.
 
 `tools/check_sysml.py` and `tools/tests/test_model_traceability.py` enforce this rule automatically and reject unlinked requirements or unreferenced catalog entries.
@@ -248,7 +248,7 @@ Cite exact specifications, clauses, and model identifiers inline wherever a rule
 Before concluding any task or creating a commit:
 
 1. Model changes (if any) are reflected across `model/sysml/`, `model/schemas/`, and `model/tla/`, and every requirement links to `model/sysml/HeraldStandards.sysml` via `@NormativeRef` and `dependency`.
-2. `python3 tools/verify_all.py` passes (SysML v2, Python BFS/SCC, TLC, `pytest`).
+2. `python3 tools/verify_all.py` passes (SysML v2 + `syster` with 0 parse errors / 0 errors / 0 warnings, Python BFS/SCC, TLC, `pytest`).
 3. Any C++ code passes `clang-format --dry-run --Werror` (WebKit style) and `doxygen Doxyfile` with zero warnings.
 4. Public types, constants, and method implementations have complete Doxygen blocks (`@brief`, `@details`, `@param`, `@tparam`, `@return`, `@throws`) and high-value inline spec citations.
 5. Git commit follows Conventional Commits 1.0.0 with `Refs: REQ-00X` trailers where applicable, and `git status` shows no untracked build/tool artifacts.

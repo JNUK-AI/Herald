@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
+import subprocess
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -106,7 +108,7 @@ def test_all_requirements_linked_to_normative_standards():
         citations = _extract_brace_blocks(body, r"@NormativeRef\s*\{")
         assert citations, f"{req_id} ({req_name}) must declare at least one @NormativeRef"
         for _, cbody in citations:
-            assert re.search(r'\bstandard\s*=\s*"[^"]+"', cbody)
+            assert re.search(r'\bspec_name\s*=\s*"[^"]+"', cbody)
             assert re.search(r'\bclause\s*=\s*"[^"]+"', cbody)
             assert re.search(r'\buri\s*=\s*"https://[^"]+"', cbody)
 
@@ -128,8 +130,8 @@ def test_all_requirements_traced_in_sysml_and_tla():
         req_id = f"REQ-{i:03d}"
         req_usage = f"req{i:03d}"
         assert f"<'{req_id}'>" in req_text
-        assert f"satisfy requirement {req_usage} by" in blocks_text
-        assert f"verify server.{req_usage};" in verif_text
+        assert f"satisfy requirement {req_usage} :" in blocks_text
+        assert f"verify {req_usage} :" in verif_text
 
     for expected_cfg_entry in (
         "INVARIANT REQ002_ResponseSchemaInv",
@@ -144,3 +146,22 @@ def test_all_requirements_traced_in_sysml_and_tla():
         "PROPERTY REQ003_DispatchedStreamLiveness",
     ):
         assert expected_cfg_entry in cfg_text
+
+
+def test_syster_reports_zero_problems():
+    syster = shutil.which("syster")
+    if not syster:
+        return
+    proc = subprocess.run(
+        [syster, "--json", str(SYSML_DIR)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    combined = proc.stdout + "\n" + proc.stderr
+    assert proc.returncode == 0, combined
+    assert "parse error:" not in combined, combined
+    assert "error:" not in combined, combined
+    payload = json.loads(proc.stdout[proc.stdout.find("{") :])
+    assert payload["error_count"] == 0
+    assert payload["warning_count"] == 0
