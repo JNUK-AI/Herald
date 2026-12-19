@@ -1,0 +1,70 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://herald.local/schemas/chat_completion_chunk.schema.json",
+  "title": "ChatCompletionChunk",
+  "description": "OpenAI-compatible SSE streaming chunk payload for POST /v1/chat/completions with stream=true.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["id", "object", "created", "model", "choices"],
+  "properties": {
+    "id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "object": {
+      "type": "string",
+      "const": "chat.completion.chunk"
+    },
+    "created": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "model": {
+      "type": "string",
+      "minLength": 1
+    },
+    "choices": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["index", "delta", "finish_reason"],
+        "properties": {
+          "index": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "delta": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "role": {
+                "type": "string",
+                "const": "assistant"
+              },
+              "content": {
+                "type": "string"
+              }
+            }
+          },
+          "finish_reason": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "stop",
+                  "length",
+                  "content_filter",
+                  "tool_calls",
+                  "function_call"
+                ]
+              },
+              { "type": "null" }
+            ]
+          }
+        }
+      }
+    }
+  }
+}

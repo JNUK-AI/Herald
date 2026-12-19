@@ -1,0 +1,247 @@
+# Herald Agent & Contributor Guidelines
+
+This document defines the mandatory engineering, modeling, documentation, style, and Git conventions for AI agents and human contributors working on **Herald**.
+
+---
+
+## 1. Model-First Law
+
+The formal artifacts under `model/` are the **normative source of truth**:
+
+1. `model/sysml/` — OMG SysML v2.0 types, requirements (`REQ-001`..`REQ-006`), ports, composition, state machine, and verification objectives.
+2. `model/schemas/` — OpenAI Chat Completions JSON Schemas (Draft-07, `draft-handrews-json-schema-01`).
+3. `model/tla/` — TLA+ formal specification (`HeraldServer.tla`, `HeraldServer.cfg`) verified by both Python BFS/SCC and official TLC.
+
+**Workflow rule:** Never change HTTP routing, status codes, payload schemas, SSE framing, token accounting, or state transitions in implementation code without first updating the corresponding SysML v2, JSON Schema, and TLA+ artifacts and passing `python3 tools/verify_all.py`.
+
+---
+
+## 2. Repository Map & Verification Gate
+
+```text
+model/sysml/      # OMG SysML v2.0 model (5 files, 5 packages)
+model/schemas/    # JSON Schema Draft-07 contracts (4 files)
+model/tla/        # TLA+ specification & TLC config (2 files)
+tools/            # check_sysml.py, check_tla.py, verify_all.py, pytest tests
+.clang-format     # WebKit C++23 formatting configuration
+Doxyfile          # Strict Doxygen configuration (WARN_AS_ERROR = FAIL_ON_WARNINGS)
+ARCHITECTURE.md   # System, behavioral, invariant, and citation architecture
+AGENTS.md         # This file
+```
+
+Required verification commands (run inside the repository root):
+
+```bash
+# Formal model, TLC, JSON Schema, and traceability gate (must pass on every change)
+python3 tools/verify_all.py
+
+# C++23 formatting gate (once include/ and src/ exist)
+clang-format --dry-run --Werror $(find include src -type f \( -name '*.h' -o -name '*.hpp' -o -name '*.cpp' \))
+
+# Doxygen gate (must exit 0 with zero warnings)
+doxygen Doxyfile
+```
+
+---
+
+## 3. Git & Commit Conventions
+
+Herald follows **Conventional Commits 1.0.0** (<https://www.conventionalcommits.org/en/v1.0.0/>).
+
+### Commit Message Format
+
+```text
+<type>(<scope>): <imperative summary>
+
+[optional body explaining why, trade-offs, and normative citations]
+
+[optional trailers: Refs: REQ-00X, Verified-By: ...]
+```
+
+- **Header length:** ≤ 72 characters, lowercase `<type>` and `<scope>`, imperative mood, no trailing period.
+- **Allowed types:**
+  - `feat` — New user-facing or server capability
+  - `fix` — Bug fix or contract conformance fix
+  - `model` — Changes to SysML v2 or TLA+ formal models
+  - `verify` — Changes to model checkers, invariants, or verification gates
+  - `docs` — Documentation, `ARCHITECTURE.md`, `AGENTS.md`, `README.md`, Doxygen fixes
+  - `refactor` — Behavior-preserving structural change
+  - `style` — Formatting only (e.g., `clang-format` WebKit compliance)
+  - `test` — Unit, schema, SSE, or traceability tests
+  - `build` — CMake/Ninja/Doxygen/toolchain build configuration
+  - `chore` — Repository maintenance, `.gitignore`, dependencies
+  - `ci` — Continuous integration workflows
+- **Allowed scopes:** `sysml`, `tla`, `schema`, `http`, `auth`, `runner`, `gguf`, `serializer`, `sse`, `tools`, `docs`, `repo`.
+- **Trailers:**
+  - `Refs: REQ-00X` is **mandatory** whenever a commit touches requirements, models, schemas, or protocol behavior.
+  - `Verified-By:` is optional (e.g., `Verified-By: tools/verify_all.py`).
+
+### Examples
+
+```text
+model(tla): forbid SendError after SSE headers are committed
+
+Enforce NoErrorAfterSSECommitInv per RFC 9112 §6 and WHATWG HTML §9.2 so
+committed text/event-stream responses cannot revert to HTTP 500.
+
+Refs: REQ-003, REQ-004
+Verified-By: tools/verify_all.py
+```
+
+### Branching & Repository Hygiene
+
+- Make atomic, single-concern commits. Do not mix formatting-only sweeps with behavioral changes.
+- Never force-push or rewrite history on `main`.
+- Never commit generated or downloaded artifacts: `.tools/`, `build/`, `states/`, `__pycache__/`, `.pytest_cache/`, `*.pyc`, `*.out`.
+
+---
+
+## 4. C++23 Development & WebKit Code Style
+
+All C++ code targets **ISO/IEC 14882:2024 (C++23)** and follows the **WebKit Code Style Guidelines** (<https://webkit.org/code-style-guidelines/>), enforced by [.clang-format](file:///home/jon/Documents/Code/JNUKAi/Herald/.clang-format).
+
+| Rule | Herald / WebKit Standard |
+|---|---|
+| Indentation | 4 spaces, never tabs (`IndentWidth: 4`, `UseTab: Never`) |
+| Line length | No hard column limit (`ColumnLimit: 0`), wrap for readability |
+| Braces | New line for functions, classes, structs, enums, and namespaces; same line for `if`/`else`/`for`/`while`/`switch` (`BreakBeforeBraces: WebKit`) |
+| `switch` / `case` | `case` labels align with `switch` (`IndentCaseLabels: false`); omit `default:` on exhaustive `enum class` switches |
+| Pointers & references | Left-aligned with type (`const char*`, `const ChatMessage&`; `PointerAlignment: Left`) |
+| Namespaces | Indented inner body (`NamespaceIndentation: Inner`) |
+| Types & enums | `PascalCase` (`ChatCompletionResponse`, `FinishReason`, `RequestState`) |
+| Functions, methods, locals | `camelCase` (`parseRequest`, `promptTokens`, `serializeResponse`) |
+| Public constants | `camelCase` `inline constexpr` / `static constexpr` (e.g., `maxTemperature`) |
+| Data members | `m_` prefix (`m_modelRunner`, `m_headersSent`); static members `s_` prefix |
+| Headers & includes | `#pragma once`; order: own header → project headers → C++ stdlib (`SortIncludes: CaseSensitive`) |
+| Error handling | Return `std::expected<T, APIError>` for recoverable protocol/validation errors; reserve exceptions for truly exceptional unrecoverable failures and document them with `@throws` |
+| `noexcept` | Mark non-throwing functions and move operations `noexcept` |
+
+---
+
+## 5. Mandatory Doxygen Documentation Standard
+
+Every C++ header and source file **must** provide Doxygen comments conforming to `Doxyfile` (`WARN_IF_UNDOCUMENTED = YES`, `WARN_NO_PARAMDOC = YES`, `WARN_AS_ERROR = FAIL_ON_WARNINGS`) on **all**:
+
+1. **Data types:** `class`, `struct`, `enum class`, `using` type aliases, and `concept` definitions (plus each enumerator and field).
+2. **Public constants:** `inline constexpr`, `static constexpr`, and `extern const` constants (including units and normative source).
+3. **Method and function implementations** (and public declarations): Every tag below is required where applicable:
+   - `@brief` — One-sentence imperative summary.
+   - `@details` — Behavior, invariants, edge cases, and normative specification citations.
+   - `@tparam` — Every template parameter and its concept/semantic requirement.
+   - `@param[in]`, `@param[out]`, `@param[in,out]` — Every function parameter with directionality.
+   - `@return` — Return value semantics (omit only for `void` functions).
+   - `@throws` — Every exception that may propagate, or explicitly `@throws None (noexcept).`.
+
+### Reference C++23 Example (WebKit Style + Doxygen + Inline Citations)
+
+```cpp
+#pragma once
+
+#include <concepts>
+#include <cstdint>
+#include <expected>
+#include <string_view>
+
+namespace Herald {
+
+/// @brief Minimum permitted sampling temperature per the OpenAI Chat Completions API.
+/// @details Lower bound of the closed interval `[0.0, 2.0]` enforced by `REQ-004` and
+///          `model/schemas/chat_completion_request.schema.json`.
+inline constexpr double minTemperature = 0.0;
+
+/// @brief Maximum permitted sampling temperature per the OpenAI Chat Completions API.
+/// @details Upper bound of the closed interval `[0.0, 2.0]` enforced by `REQ-004` and
+///          `model/schemas/chat_completion_request.schema.json`.
+inline constexpr double maxTemperature = 2.0;
+
+/// @brief Token accounting summary attached to non-streaming responses (`REQ-005`).
+/// @details Satisfies the invariant `totalTokens == promptTokens + completionTokens`
+///          formalized in `HeraldRequirements.sysml` (`UsageAccountingRequirement`) and
+///          `HeraldServer.tla` (`REQ005_UsageAccountingInv`).
+struct TokenUsage {
+    std::uint64_t promptTokens { 0 };     ///< Number of tokens in the formatted prompt.
+    std::uint64_t completionTokens { 0 }; ///< Number of tokens generated by the model.
+    std::uint64_t totalTokens { 0 };      ///< Sum of promptTokens and completionTokens.
+};
+
+/// @brief Error categories returned on non-2xx HTTP responses (`REQ-004`).
+/// @details Maps directly to HTTP status codes specified in RFC 9110 §15 and RFC 6585 §4.
+enum class ErrorCode : std::uint16_t {
+    BadRequest = 400,         ///< RFC 9110 §15.5.1: malformed HTTP, JSON, schema, or params.
+    Unauthorized = 401,       ///< RFC 6750 §3.1: missing or invalid Bearer token.
+    NotFound = 404,           ///< RFC 9110 §15.5.5: unknown request target path.
+    MethodNotAllowed = 405,   ///< RFC 9110 §15.5.6: non-POST verb on /v1/chat/completions.
+    TooManyRequests = 429,    ///< RFC 6585 §4: server capacity or rate limit exhausted.
+    InternalServerError = 500 ///< RFC 9110 §15.6.1: pre-commit model execution failure.
+};
+
+/// @brief Constructs a validated TokenUsage record satisfying `REQ-005`.
+/// @details Computes `totalTokens` directly from the inputs so callers cannot produce an
+///          inconsistent sum. Uses unsigned checked arithmetic to guard against overflow
+///          (ISO/IEC 14882:2024 [basic.fundamental]).
+/// @tparam Count Unsigned integral type representing token counts.
+/// @param[in] prompt Count of input prompt tokens.
+/// @param[in] completion Count of generated completion tokens.
+/// @return Validated TokenUsage on success, or ErrorCode::InternalServerError on overflow.
+/// @throws None (noexcept).
+template<std::unsigned_integral Count>
+[[nodiscard]] inline std::expected<TokenUsage, ErrorCode> makeTokenUsage(Count prompt, Count completion) noexcept
+{
+    const auto promptVal = static_cast<std::uint64_t>(prompt);
+    const auto completionVal = static_cast<std::uint64_t>(completion);
+
+    // Reject wraparound rather than silently violating REQ005_UsageAccountingInv.
+    if (promptVal > UINT64_MAX - completionVal)
+        return std::unexpected(ErrorCode::InternalServerError);
+
+    return TokenUsage {
+        .promptTokens = promptVal,
+        .completionTokens = completionVal,
+        .totalTokens = promptVal + completionVal
+    };
+}
+
+} // namespace Herald
+```
+
+---
+
+## 6. High-Value Inline Commenting & Normative Citations
+
+Inline comments must explain **why**, **invariants**, **protocol boundaries**, and **failure semantics**—never restate what the code literally does.
+
+Cite exact specifications, clauses, and model identifiers inline wherever a rule is enforced:
+
+| Domain | Required Citation Format |
+|---|---|
+| Requirements | `REQ-001`..`REQ-006` |
+| HTTP semantics & status codes | `RFC 9110 §9.3.3`, `§15.3.1`, `§15.5.1`, `§15.5.2`, `§15.5.5`, `§15.5.6`, `§15.6.1`; `RFC 6585 §4` |
+| HTTP/1.1 framing & header commit | `RFC 9112 §6` |
+| Bearer authentication | `RFC 6750 §2.1`, `§3.1` |
+| JSON syntax | `RFC 8259` |
+| JSON Schema rules | `JSON Schema Draft-07` / `model/schemas/<name>.schema.json` |
+| SSE streaming wire format | `WHATWG HTML §9.2` (`text/event-stream`, `data: [DONE]\n\n`) |
+| Model / invariants | `HeraldBehavior.sysml`, `HeraldServer.tla` (`NoErrorAfterSSECommitInv`, etc.) |
+| C++ language guarantees | `ISO/IEC 14882:2024` (with clause when relevant, e.g., `[basic.fundamental]`) |
+| GGUF weights / metadata | `GGUF v3 specification` |
+
+### Good vs. Bad Inline Comments
+
+- **Good:** `// RFC 9112 §6 / NoErrorAfterSSECommitInv: status 200 is already flushed; abort stream rather than emitting HTTP 500.`
+- **Bad:** `// Check if headersSent is true.`
+- **Good:** `// RFC 6585 §4 / Dispatch_RateLimit: reject before model allocation so KV cache stays bounded.`
+- **Bad:** `// Return 429.`
+- **Good:** `// WHATWG HTML §9.2 / REQ-003: double LF terminates the event block; trailing space after 'data:' is canonical for OpenAI SSE clients.`
+- **Bad:** `// Append newlines.`
+
+---
+
+## 7. Definition of Done
+
+Before concluding any task or creating a commit:
+
+1. Model changes (if any) are reflected across `model/sysml/`, `model/schemas/`, and `model/tla/`.
+2. `python3 tools/verify_all.py` passes (SysML v2, Python BFS/SCC, TLC, `pytest`).
+3. Any C++ code passes `clang-format --dry-run --Werror` (WebKit style) and `doxygen Doxyfile` with zero warnings.
+4. Public types, constants, and method implementations have complete Doxygen blocks (`@brief`, `@details`, `@param`, `@tparam`, `@return`, `@throws`) and high-value inline spec citations.
+5. Git commit follows Conventional Commits 1.0.0 with `Refs: REQ-00X` trailers where applicable, and `git status` shows no untracked build/tool artifacts.

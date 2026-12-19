@@ -1,0 +1,67 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://herald.local/schemas/chat_completion_request.schema.json",
+  "title": "ChatCompletionRequest",
+  "description": "OpenAI-compatible request payload for POST /v1/chat/completions.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["model", "messages"],
+  "properties": {
+    "model": {
+      "type": "string",
+      "minLength": 1
+    },
+    "messages": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["role", "content"],
+        "properties": {
+          "role": {
+            "type": "string",
+            "enum": ["system", "user", "assistant", "tool"]
+          },
+          "content": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "stream": {
+      "type": "boolean",
+      "default": false
+    },
+    "max_tokens": {
+      "anyOf": [
+        { "type": "integer", "minimum": 1 },
+        { "type": "null" }
+      ]
+    },
+    "temperature": {
+      "anyOf": [
+        { "type": "number", "minimum": 0, "maximum": 2 },
+        { "type": "null" }
+      ]
+    },
+    "top_p": {
+      "anyOf": [
+        { "type": "number", "minimum": 0, "maximum": 1 },
+        { "type": "null" }
+      ]
+    },
+    "stop": {
+      "anyOf": [
+        { "type": "string" },
+        {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 4,
+          "items": { "type": "string" }
+        },
+        { "type": "null" }
+      ]
+    }
+  }
+}

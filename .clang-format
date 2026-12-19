@@ -1,0 +1,16 @@
+---
+Language: Cpp
+BasedOnStyle: WebKit
+Standard: c++20 # Highest discrete clang-format 22 enum before Latest (covers C++23 syntax via Latest if needed).
+IndentWidth: 4
+TabWidth: 8
+UseTab: Never
+AccessModifierOffset: -4
+BreakBeforeBraces: WebKit
+IndentCaseLabels: false
+NamespaceIndentation: Inner
+PointerAlignment: Left
+ColumnLimit: 0
+SortIncludes: CaseSensitive
+IncludeBlocks: Preserve
+...

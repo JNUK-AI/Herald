@@ -1,0 +1,206 @@
+# Herald Architecture
+
+Herald is a model-driven, formally verified OpenAI-compatible `POST /v1/chat/completions` inference server over GGUF models. Its normative contracts live in OMG SysML v2.0, TLA+, and JSON Schema Draft-07 artifacts; the target C++23 server (ISO/IEC 14882:2024) is derived from and verified against those models.
+
+---
+
+## 1. System Overview & Model-Driven Assurance Pipeline
+
+```mermaid
+flowchart LR
+    Specs["Normative Specs\n(OpenAI, RFC 9110/9112/6750/6585/8259,\nWHATWG SSE, GGUF v3)"]
+    SysML["model/sysml/*.sysml\n(OMG SysML v2.0)"]
+    Schemas["model/schemas/*.json\n(JSON Schema Draft-07)"]
+    TLA["model/tla/HeraldServer.tla\n(TLA+ / TLC)"]
+    Verify["tools/verify_all.py\n(Static + BFS/SCC + TLC + pytest)"]
+    Cpp["Target C++23 Server\n(WebKit style + Doxygen)"]
+
+    Specs --> SysML
+    Specs --> Schemas
+    SysML --> TLA
+    SysML --> Verify
+    Schemas --> Verify
+    TLA --> Verify
+    SysML --> Cpp
+    Schemas --> Cpp
+    TLA -. "invariants & transitions" .-> Cpp
+```
+
+The model artifacts are the **single source of truth**:
+
+- **Requirements & Structural Contracts**: `model/sysml/` defines types, requirements (`REQ-001`..`REQ-006`), ports, part composition, internal flows, `satisfy` bindings, the `HandleChatCompletion` state machine, and verification objectives.
+- **Wire-Level Payload Contracts**: `model/schemas/` encodes the exact OpenAI JSON shapes using JSON Schema Draft-07 (`draft-handrews-json-schema-01`), compatible with `fastjsonschema` 2.21.2.
+- **Behavioral Proofs**: `model/tla/HeraldServer.tla` exhaustively checks safety invariants, deadlock freedom, and temporal liveness properties under both the Python BFS/SCC checker and official TLA+ TLC (`tla2tools.jar`).
+- **Implementation**: Future C++23 code in `include/` and `src/` derives its types, exhaustive state transitions, and boundary checks directly from the verified model, formatted with `.clang-format` (WebKit) and documented with `Doxyfile`.
+
+---
+
+## 2. Normative Specifications & Standards Reference
+
+| Standard / Specification | Clauses / Sections Cited | Where Applied in Herald |
+|---|---|---|
+| OMG SysML v2.0 Specification (2025) & KerML `ScalarValues` | `package`, `enum def`, `attribute def`, `item def`, `port def`, `part def`, `flow of`, `requirement def`, `satisfy`, `state def`, `verification def` | `model/sysml/*.sysml`, `tools/check_sysml.py` |
+| Leslie Lamport, *Specifying Systems* (TLA+ & TLC) | Safety invariants (`[]I`), weak fairness (`WF_vars(Next)`), liveness (`[](P => <>Q)`), deadlock freedom | `model/tla/HeraldServer.tla`, `model/tla/HeraldServer.cfg` |
+| OpenAI Chat Completions API Specification | `POST /v1/chat/completions`, request/response/chunk/error payloads, `finish_reason` enum, `usage` accounting | `REQ-001`..`REQ-006`, `model/schemas/*.json` |
+| RFC 9110 (HTTP Semantics) | §9.3.3 (`POST`), §15.3.1 (`200`), §15.5.1 (`400`), §15.5.2 (`401`), §15.5.5 (`404`), §15.5.6 (`405`), §15.6.1 (`500`) | `ParseHTTP`, `ValidateAuth`, `SendResponse`, `SendError`, `REQ-004` |
+| RFC 6585 (Additional HTTP Status Codes) | §4 (`429 Too Many Requests`) | `Dispatch` capacity rejection (`Dispatch_RateLimit`) |
+| RFC 9112 (HTTP/1.1 Message Syntax and Routing) | §6 (Message Body Length / irreversible response header commitment) | `headers_sent` boundary and `NoErrorAfterSSECommitInv` |
+| RFC 6750 (OAuth 2.0 Bearer Token Usage) | §2.1 (`Authorization: Bearer <token>`), §3.1 (error codes / `401 Unauthorized`) | `ValidateAuth` state and `RequestHandler` |
+| RFC 8259 (JSON Data Interchange Format) | Complete JSON value syntax and UTF-8 encoding | `ParseJSON` state (`400 Bad Request` on failure) |
+| JSON Schema Draft-07 (`draft-handrews-json-schema-01`) | `type`, `required`, `additionalProperties`, `const`, `enum`, `anyOf`, `minimum`, `maximum` | `model/schemas/*.schema.json`, `tools/tests/test_schemas.py` |
+| WHATWG HTML Living Standard | §9.2 (Server-Sent Events: `text/event-stream`, `data: <payload>\n\n` framing) | `SSEEncoder`, `REQ-003`, `REQ003_SSESyntaxInv`, `parse_and_verify_sse` |
+| ISO/IEC 14882:2024 (C++23) | `std::expected`, `enum class`, `std::variant`, `std::span`, `constexpr`, `noexcept`, concepts | Target C++23 implementation (`include/`, `src/`) |
+| GGUF v3 Binary Format Specification (`ggml-org/ggml`) | Model header, metadata KV pairs, tensor layout, and quantized weights | `ModelRunner` runtime boundary |
+| WebKit Code Style Guidelines | https://webkit.org/code-style-guidelines/ | `.clang-format`, `AGENTS.md` |
+| Conventional Commits 1.0.0 | https://www.conventionalcommits.org/en/v1.0.0/ | Git history and `AGENTS.md` |
+
+---
+
+## 3. Structural Architecture (`HeraldBlocks.sysml`)
+
+```mermaid
+flowchart LR
+    Client["HTTP Client"]
+    Server["InferenceServer\n(part def)"]
+
+    subgraph Server
+        RH["RequestHandler\n(http_in, request_out, error_out)"]
+        MR["ModelRunner\n(request_in, tokens_out, usage_out, error_out)"]
+        SER["ResponseSerializer\n(result_in, usage_in, response_out, error_out)"]
+        SSE["SSEEncoder\n(tokens_in, events_out)"]
+    end
+
+    Client -- "HttpPort\n(HttpRequest)" --> RH
+    RH -- "RequestPort\n(ChatCompletionRequest)" --> MR
+    MR -- "TokenStreamPort\n(TokenEvent)" --> SER
+    MR -- "TokenUsagePort\n(TokenUsage)" --> SER
+    MR -- "TokenStreamPort\n(TokenEvent)" --> SSE
+    SER -. "ResponsePort\n(ChatCompletionResponse)" .-> Client
+    SSE -. "EventStreamPort\n(SSEFrame)" .-> Client
+    RH -. "ErrorPort\n(APIError)" .-> Client
+    MR -. "ErrorPort\n(APIError)" .-> Client
+```
+
+### Component Responsibilities & Requirement Satisfaction
+
+| Part (`part def`) | Ports | Core Responsibilities | Satisfied Requirements |
+|---|---|---|---|
+| `RequestHandler` | `http_in : HttpPort`, `request_out : RequestPort`, `error_out : ErrorPort` | HTTP/1.1 routing (RFC 9110 §9.3.3), Bearer auth (RFC 6750 §2.1), JSON parsing (RFC 8259), Draft-07 schema validation, parameter bounds (`temperature ∈ [0, 2]`, `top_p ∈ [0, 1]`, `max_tokens ≥ 1`, `|stop| ≤ 4`) | `REQ-001`, `REQ-004` |
+| `ModelRunner` | `request_in : ~RequestPort`, `tokens_out : TokenStreamPort`, `usage_out : TokenUsagePort`, `error_out : ErrorPort` | Owns GGUF v3 model execution via verified C++23 runtime / micro-kernel syscalls, token sampling, stop-sequence matching, `finish_reason` selection, and `TokenUsage` emission | `REQ-006` |
+| `ResponseSerializer` | `result_in : ~TokenStreamPort`, `usage_in : ~TokenUsagePort`, `response_out : ResponsePort`, `error_out : ErrorPort` | Non-streaming path (`stream == false`): assembles `ChatCompletionResponse`, enforces `total_tokens == prompt_tokens + completion_tokens`, validates schema conformance before returning HTTP `200` | `REQ-002`, `REQ-005` |
+| `SSEEncoder` | `tokens_in : ~TokenStreamPort`, `events_out : EventStreamPort` | Streaming path (`stream == true`): emits `data: {json}\n\n` chunk frames (WHATWG HTML §9.2), final chunk carrying `finish_reason`, and terminal `data: [DONE]\n\n` marker | `REQ-003` |
+
+> **Design Note — Closed `TokenUsage` Dataflow:** The initial sketch declared `ResponseSerializer.usage_in` with no producer. Herald explicitly exposes `ModelRunner.usage_out : TokenUsagePort` and connects it via `flow of TokenUsage from model_runner.usage_out.usage to serializer.usage_in.usage;`.
+
+---
+
+## 4. Behavioral Architecture (`HandleChatCompletion`)
+
+The request lifecycle state machine in `model/sysml/HeraldBehavior.sysml` and `model/tla/HeraldServer.tla` comprises exactly **13 states** and **24 transitions** (verified for 1:1 state-set equality by `tools/tests/test_model_traceability.py`).
+
+```mermaid
+stateDiagram-v2
+    [*] --> Init
+    Init --> ParseHTTP
+    ParseHTTP --> ValidateAuth : "POST /v1/chat/completions"
+    ParseHTTP --> SendError : "400 / 404 / 405"
+    ValidateAuth --> ParseJSON : "auth_valid"
+    ValidateAuth --> SendError : "401"
+    ParseJSON --> ValidateSchema : "json_valid"
+    ParseJSON --> SendError : "400"
+    ValidateSchema --> ValidateParams : "schema_valid"
+    ValidateSchema --> SendError : "400"
+    ValidateParams --> Dispatch : "params_valid"
+    ValidateParams --> SendError : "400"
+    Dispatch --> Generate : "capacity_ok"
+    Dispatch --> SendError : "429"
+    Generate --> SendError : "500 (not headers_sent)"
+    Generate --> Generate : "non-stream token step"
+    Generate --> Serialize : "non-stream complete"
+    Generate --> EncodeSSE : "stream=true (commits 200)"
+    EncodeSSE --> Generate : "chunk emitted"
+    EncodeSSE --> SendResponse : "final_chunk + [DONE]"
+    Serialize --> SendResponse : "200 JSON valid"
+    SendResponse --> Done
+    SendError --> Done
+    Done --> [*]
+```
+
+### Phase-by-Phase Error & Status Semantics
+
+| State | Success Transition | Error Transition & HTTP Status | Normative Citation |
+|---|---|---|---|
+| `ParseHTTP` | `ValidateAuth` (`POST /v1/chat/completions`) | `SendError`: `400` (malformed HTTP), `404` (unknown path), `405` (non-`POST`) | RFC 9110 §9.3.3, §15.5.1, §15.5.5, §15.5.6; RFC 9112 |
+| `ValidateAuth` | `ParseJSON` (`auth_valid`) | `SendError`: `401` (missing/invalid Bearer token) | RFC 6750 §2.1, §3.1; RFC 9110 §15.5.2 |
+| `ParseJSON` | `ValidateSchema` (`json_valid`) | `SendError`: `400` (syntax error) | RFC 8259; RFC 9110 §15.5.1 |
+| `ValidateSchema` | `ValidateParams` (`schema_valid`) | `SendError`: `400` (Draft-07 violation) | JSON Schema Draft-07; OpenAI API |
+| `ValidateParams` | `Dispatch` (`params_valid`) | `SendError`: `400` (out-of-range `temperature`, `top_p`, `max_tokens`, `stop`) | OpenAI Chat Completions API |
+| `Dispatch` | `Generate` (`capacity_ok`) | `SendError`: `429` (rate limit / capacity exhausted) | RFC 6585 §4 |
+| `Generate` | `Serialize` (`~stream`) or `EncodeSSE` (`stream`) | `SendError`: `500` **only while `~headers_sent`** | RFC 9110 §15.6.1; RFC 9112 §6 |
+| `EncodeSSE` | `Generate` (delta) or `SendResponse` (`final_chunk` + `[DONE]`) | None (`SendError` unreachable after `headers_sent = TRUE`) | WHATWG HTML §9.2; `NoErrorAfterSSECommitInv` |
+| `Serialize` | `SendResponse` (`200`, `total = prompt + completion`) | None | `REQ-002`, `REQ-005` |
+
+### Formal Invariants & Liveness Properties (`HeraldServer.tla`)
+
+#### Safety Invariants (8)
+1. `TypeOK`: Every state variable remains within its declared finite domain.
+2. `REQ002_ResponseSchemaInv`: Any state in `{SendResponse, Done}` with `http_status = 200` has `response_valid = TRUE`.
+3. `REQ003_SSESyntaxInv`: `done` only appears as the final frame, `final_chunk` immediately precedes `done`, `done_emitted` implies `[..., final_chunk, done]`, and no committed SSE stream reaches `{SendResponse, Done}` without `done_emitted = TRUE`.
+4. `REQ004_ErrorSchemaInv`: Reaching `SendError` (or `Done` via error) guarantees `error_valid = TRUE` and `http_status ∈ {400, 401, 404, 405, 429, 500}`.
+5. `REQ005_UsageAccountingInv`: `response_valid => total_tokens = prompt_tokens + completion_tokens`.
+6. `REQ006_FinishReasonInv`: `response_valid => finish_reason ∈ {"stop", "length", "content_filter", "tool_calls", "function_call"}`.
+7. `NoErrorAfterSSECommitInv`: `headers_sent => pc ≠ "SendError"`. Once HTTP `200 text/event-stream` headers are flushed on the wire (RFC 9112 §6), the status code cannot retroactively change to `500`.
+8. `TerminalCleanInv`: At `pc = "Done"`, the connection is closed (`response_closed = TRUE`) and exactly one of `response_valid` or `error_valid` is true (`XOR`).
+
+#### Temporal / Liveness Properties (3, under `WF_vars(Next)`)
+1. `AlwaysTerminates`: `<>(pc = "Done" /\ response_closed)`.
+2. `REQ003_StreamCommitLiveness`: `[](headers_sent => <>(done_emitted /\ response_closed))`.
+3. `REQ003_DispatchedStreamLiveness`: `[]((pc = "Generate" /\ stream) => <>((done_emitted \/ error_valid) /\ response_closed))`.
+
+---
+
+## 5. Data Model & Wire-Contract Mapping
+
+| SysML v2 (`HeraldTypes.sysml`) | JSON Schema (`model/schemas/`) | Target C++23 Type (ISO/IEC 14882:2024) |
+|---|---|---|
+| `enum def MessageRole` | `enum: ["system","user","assistant","tool"]` | `enum class MessageRole` |
+| `enum def FinishReason` | `enum: ["stop","length","content_filter","tool_calls","function_call"]` | `enum class FinishReason` |
+| `enum def HttpMethod` | HTTP request line verb | `enum class HttpMethod` |
+| `enum def SSEFrameKind` | `chunk` / `final_chunk` / `done` | `enum class SSEFrameKind` |
+| `attribute def TokenUsage` | `usage` object (`prompt_tokens`, `completion_tokens`, `total_tokens`) | `struct TokenUsage` |
+| `item def ChatMessage` | `messages[]` / `choices[].message` | `struct ChatMessage` |
+| `item def Choice` | `choices[]` in `chat_completion_response.schema.json` | `struct Choice` |
+| `item def ChoiceDelta` | `choices[].delta` in `chat_completion_chunk.schema.json` | `struct ChoiceDelta` |
+| `item def ChatCompletionRequest` | `chat_completion_request.schema.json` | `struct ChatCompletionRequest` |
+| `item def ChatCompletionResponse` | `chat_completion_response.schema.json` | `struct ChatCompletionResponse` |
+| `item def ChatCompletionChunk` | `chat_completion_chunk.schema.json` | `struct ChatCompletionChunk` |
+| `item def APIError` | `api_error.schema.json` | `struct APIError` |
+| Optional `[0..1]` field | `anyOf: [T, null]` or omitted property | `std::optional<T>` |
+| Bounded `[1..*]` / `[0..4]` field | `array` with `minItems` / `maxItems` | `std::vector<T>` (validated at boundary) |
+| `TokenEvent` / `SSEFrame` | Internal streaming pipeline items | `struct TokenEvent`, `struct SSEFrame` |
+
+---
+
+## 6. C++23 Model-to-Code Derivation Rules
+
+When deriving the C++23 server from the formal model:
+
+1. **`part def` → Cohesive Classes**: Each SysML `part def` maps to a WebKit-styled class in namespace `Herald` with explicit constructor injection for its ports.
+2. **`port def` → Concepts / Typed Interfaces**: Model ports become `concept` constraints or pure abstract interfaces returning `std::expected<T, APIError>` (ISO/IEC 14882:2024) for recoverable protocol/validation errors.
+3. **`state def HandleChatCompletion` → Exhaustive State Machine**: Encode all 13 states as `enum class RequestState` and handle every transition in an exhaustive `switch` with no catch-all `default:` so compilers flag missing states under `-Werror=switch`.
+4. **Invariants → Checked Boundaries**:
+   - `REQ-005` (`total_tokens == prompt_tokens + completion_tokens`) is computed inside a single factory helper returning `TokenUsage`, never assembled ad-hoc by callers.
+   - `NoErrorAfterSSECommitInv` is enforced structurally by transitioning ownership from a pre-commit response builder to a post-commit `SSEStreamWriter` that exposes no error-status API.
+5. **GGUF & Syscall Isolation**: `ModelRunner` isolates GGUF v3 loading, KV-cache management, and micro-kernel syscalls behind a narrow boundary so HTTP/JSON/SSE logic remains unit-testable without model weights.
+
+---
+
+## 7. Verification & Traceability Architecture
+
+| Layer | Tool / Script | What It Proves |
+|---|---|---|
+| SysML v2 static check | `tools/check_sysml.py` | Balanced delimiters, no sketch keywords (`block`, `struct`, `state machine`), resolved imports, full `REQ-001`..`REQ-006` definition/`satisfy`/`verify` traceability, valid 13-state / 24-transition graph |
+| Exhaustive model checker (offline) | `tools/check_tla.py` (Python BFS + Tarjan SCC) | 1,386 distinct states, 1,782 transitions, 8/8 safety invariants, 3/3 liveness properties, 13/13 states and 7/7 HTTP statuses (`200/400/401/404/405/429/500`) reachable |
+| Official TLC model checker | `tools/check_tla.py` + `.tools/tla2tools.jar` | Independent formal proof of `HeraldServer.tla` / `HeraldServer.cfg`: 0 errors, 0 deadlocks |
+| Wire & cross-artifact tests | `tools/tests/` (`pytest` + `fastjsonschema`) | Draft-07 request/response/chunk/error validation, SSE `[DONE]` wire framing, `REQ-005` usage sum, and exact alignment of states and `FinishReason` across SysML v2, TLA+, and JSON Schemas |
+| C++23 style & docs (ready) | `.clang-format` (WebKit), `Doxyfile` | Enforces WebKit formatting and zero-warning Doxygen documentation once `include/` and `src/` are added |

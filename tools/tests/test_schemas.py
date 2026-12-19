@@ -1,0 +1,196 @@
+"""JSON Schema, usage invariant, finish_reason, and SSE wire-format tests."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import fastjsonschema
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+SCHEMA_DIR = ROOT / "model" / "schemas"
+
+
+def load_validator(name: str):
+    schema = json.loads((SCHEMA_DIR / name).read_text(encoding="utf-8"))
+    return fastjsonschema.compile(schema)
+
+
+validate_request = load_validator("chat_completion_request.schema.json")
+validate_response = load_validator("chat_completion_response.schema.json")
+validate_chunk = load_validator("chat_completion_chunk.schema.json")
+validate_error = load_validator("api_error.schema.json")
+
+
+def parse_and_verify_sse(raw_stream: str) -> list[dict]:
+    """Verify REQ-003 SSE wire format: 'data: {json}\\n\\n' ending with 'data: [DONE]\\n\\n'."""
+    assert raw_stream.endswith("data: [DONE]\n\n"), "SSE stream must terminate with 'data: [DONE]\\n\\n'"
+    parts = raw_stream.split("\n\n")
+    assert parts[-1] == "", "SSE stream must end with blank line delimiter"
+    frames = parts[:-1]
+    assert len(frames) >= 2, "SSE stream must include at least one chunk and [DONE]"
+    assert frames[-1] == "data: [DONE]", "Final SSE frame must be [DONE]"
+
+    chunks: list[dict] = []
+    for frame in frames[:-1]:
+        assert frame.startswith("data: "), f"Malformed SSE frame prefix: {frame!r}"
+        payload = json.loads(frame[len("data: ") :])
+        validate_chunk(payload)
+        chunks.append(payload)
+    return chunks
+
+
+def test_request_schema_valid():
+    validate_request(
+        {
+            "model": "llama-3.2-3b-instruct.Q4_K_M.gguf",
+            "messages": [{"role": "user", "content": "Hello"}],
+        }
+    )
+    validate_request(
+        {
+            "model": "llama-3.2-3b-instruct.Q4_K_M.gguf",
+            "messages": [
+                {"role": "system", "content": "You are concise."},
+                {"role": "user", "content": "Say hi"},
+                {"role": "assistant", "content": "Hi!"},
+                {"role": "tool", "content": "ok"},
+            ],
+            "stream": True,
+            "max_tokens": 128,
+            "temperature": 0.7,
+            "top_p": 0.9,
+            "stop": ["</s>", "\n\n"],
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"model": "m", "messages": []},
+        {"model": "m", "messages": [{"role": "invalid", "content": "x"}]},
+        {"model": "m", "messages": [{"role": "user", "content": "x"}], "temperature": 2.1},
+        {"model": "m", "messages": [{"role": "user", "content": "x"}], "temperature": -0.1},
+        {"model": "m", "messages": [{"role": "user", "content": "x"}], "max_tokens": 0},
+        {
+            "model": "m",
+            "messages": [{"role": "user", "content": "x"}],
+            "stop": ["a", "b", "c", "d", "e"],
+        },
+        {"model": "m", "messages": [{"role": "user", "content": "x"}], "unknown": True},
+    ],
+)
+def test_request_schema_invalid(payload: dict):
+    with pytest.raises(fastjsonschema.JsonSchemaException):
+        validate_request(payload)
+
+
+def test_response_schema_and_req005_req006():
+    resp = {
+        "id": "chatcmpl-001",
+        "object": "chat.completion",
+        "created": 1734640000,
+        "model": "llama-3.2-3b-instruct.Q4_K_M.gguf",
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": "Hello!"},
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12},
+    }
+    validate_response(resp)
+    # REQ-005 usage accounting invariant
+    assert resp["usage"]["total_tokens"] == (
+        resp["usage"]["prompt_tokens"] + resp["usage"]["completion_tokens"]
+    )
+    # REQ-006 finish reason
+    assert resp["choices"][0]["finish_reason"] in {
+        "stop",
+        "length",
+        "content_filter",
+        "tool_calls",
+        "function_call",
+    }
+
+
+def test_response_schema_rejects_bad_object_and_finish_reason():
+    bad = {
+        "id": "chatcmpl-002",
+        "object": "chat.completion.chunk",
+        "created": 1734640000,
+        "model": "m",
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": "x"},
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+    }
+    with pytest.raises(fastjsonschema.JsonSchemaException):
+        validate_response(bad)
+
+    bad["object"] = "chat.completion"
+    bad["choices"][0]["finish_reason"] = "cancelled"
+    with pytest.raises(fastjsonschema.JsonSchemaException):
+        validate_response(bad)
+
+
+def test_sse_stream_wire_format_req003():
+    frames = [
+        {
+            "id": "chatcmpl-s1",
+            "object": "chat.completion.chunk",
+            "created": 1734640000,
+            "model": "m",
+            "choices": [
+                {"index": 0, "delta": {"role": "assistant", "content": "He"}, "finish_reason": None}
+            ],
+        },
+        {
+            "id": "chatcmpl-s1",
+            "object": "chat.completion.chunk",
+            "created": 1734640000,
+            "model": "m",
+            "choices": [{"index": 0, "delta": {"content": "llo"}, "finish_reason": None}],
+        },
+        {
+            "id": "chatcmpl-s1",
+            "object": "chat.completion.chunk",
+            "created": 1734640000,
+            "model": "m",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+        },
+    ]
+    wire = "".join(f"data: {json.dumps(f)}\n\n" for f in frames) + "data: [DONE]\n\n"
+    parsed = parse_and_verify_sse(wire)
+    assert len(parsed) == 3
+    assert parsed[-1]["choices"][0]["finish_reason"] == "stop"
+
+    with pytest.raises(AssertionError):
+        parse_and_verify_sse(f"data: {json.dumps(frames[0])}\n\n")
+
+
+def test_error_schema_req004():
+    validate_error({"error": {"message": "Unauthorized", "type": "auth_error"}})
+    validate_error(
+        {
+            "error": {
+                "message": "temperature must be between 0 and 2",
+                "type": "invalid_request_error",
+                "code": "invalid_temperature",
+                "param": "temperature",
+            }
+        }
+    )
+    validate_error({"error": {"message": "Bad request", "type": "invalid_request_error", "code": None}})
+
+    with pytest.raises(fastjsonschema.JsonSchemaException):
+        validate_error({"error": {"message": "missing type"}})
+    with pytest.raises(fastjsonschema.JsonSchemaException):
+        validate_error({"error": {"type": "missing_message"}})
