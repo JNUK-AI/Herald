@@ -28,7 +28,7 @@ flowchart LR
 
 The model artifacts are the **single source of truth**:
 
-- **Requirements, Standards & Structural Contracts**: `model/sysml/` defines types, normative standard catalog items (`HeraldStandards.sysml`), requirements (`REQ-001`..`REQ-006`) linked to those standards via `@NormativeRef` and `dependency`, ports, part composition, internal flows, `satisfy` bindings, the `HandleChatCompletion` state machine, and verification objectives.
+- **Requirements, Standards & Structural Contracts**: `model/sysml/` defines types, 14 normative standard catalog items (`HeraldStandards.sysml`), requirements (`REQ-001`..`REQ-009`) linked to those standards via `@NormativeRef` and `dependency`, ports, part composition, internal flows, `satisfy` bindings, the `HandleChatCompletion` state machine, and verification objectives. **Every feature in the C++23 implementation must derive from a declared `REQ-XXX` requirement** (zero unallocated features; enforced by `tools/check_sysml.py`).
 - **Wire-Level Payload Contracts**: `model/schemas/` encodes the exact OpenAI JSON shapes using JSON Schema Draft-07 (`draft-handrews-json-schema-01`), compatible with `fastjsonschema` 2.21.2.
 - **Behavioral Proofs**: `model/tla/HeraldServer.tla` exhaustively checks safety invariants, deadlock freedom, and temporal liveness properties under both the Python BFS/SCC checker and official TLA+ TLC (`tla2tools.jar`).
 - **Implementation**: Future C++23 code in `include/` and `src/` uses **exclusively C++23 + the C++ standard library** (zero third-party C/C++ libraries), targeting `x86-64` (Linux) and **AMD `gfx1200` (RDNA 4)** with `/models/unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-Q4_K_M.gguf` as the reference/pioneer model. It derives its types, exhaustive state transitions, and boundary checks directly from the verified model, formatted with `.clang-format` (WebKit) and documented with `Doxyfile`.
@@ -68,6 +68,9 @@ Every requirement in `model/sysml/HeraldRequirements.sysml` carries clause-level
 | `REQ-004` (`ErrorSchemaRequirement`) | `OpenAIChatCompletionsSpec`, `RFC9110_HTTPSemantics`, `RFC6750_BearerToken`, `RFC6585_HTTPStatusCodes`, `JSONSchemaDraft07` | Error envelope; RFC 9110 §15.5.1/§15.5.2/§15.5.5/§15.5.6/§15.6.1; RFC 6750 §2.1/§3.1; RFC 6585 §4; `api_error.schema.json` |
 | `REQ-005` (`UsageAccountingRequirement`) | `OpenAIChatCompletionsSpec`, `JSONSchemaDraft07` | `usage.{prompt,completion,total}_tokens`; `chat_completion_response.schema.json` |
 | `REQ-006` (`FinishReasonsRequirement`) | `OpenAIChatCompletionsSpec`, `JSONSchemaDraft07` | `choices[].finish_reason` enum; `chat_completion_response.schema.json`, `chat_completion_chunk.schema.json` |
+| `REQ-007` (`StdlibOnlyCpp23Requirement`) | `ISO_IEC_14882_2024_Cpp23`, `POSIX_2017_LinuxABI`, `SysV_AMD64_ABI` | C++23 + stdlib exclusively (zero third-party C/C++ deps); direct OS/ABI calls |
+| `REQ-008` (`TargetPlatformGfx1200Requirement`) | `AMD_RDNA4_ISA`, `SysV_AMD64_ABI`, `POSIX_2017_LinuxABI` | `x86-64` Linux host; AMD `gfx1200` (RDNA 4) Wave32 / 16×16×16 WMMA |
+| `REQ-009` (`PioneerModelQwen35GGUFRequirement`) | `GGUF_v3_Spec`, `Qwen35_ModelSpec` | `/models/unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-Q4_K_M.gguf` (GGUF v3, `Q4_K_M`, hybrid Gated DeltaNet + GQA + MTP) |
 
 ---
 
@@ -101,7 +104,8 @@ flowchart LR
 | Part (`part def`) | Ports | Core Responsibilities | Satisfied Requirements |
 |---|---|---|---|
 | `RequestHandler` | `http_in : HttpPort`, `request_out : RequestPort`, `error_out : ErrorPort` | HTTP/1.1 routing (RFC 9110 §9.3.3), Bearer auth (RFC 6750 §2.1), JSON parsing (RFC 8259), Draft-07 schema validation, parameter bounds (`temperature ∈ [0, 2]`, `top_p ∈ [0, 1]`, `max_tokens ≥ 1`, `|stop| ≤ 4`) | `REQ-001`, `REQ-004` |
-| `ModelRunner` | `request_in : ~RequestPort`, `tokens_out : TokenStreamPort`, `usage_out : TokenUsagePort`, `error_out : ErrorPort` | Owns GGUF v3 model execution via verified C++23 runtime / micro-kernel syscalls, token sampling, stop-sequence matching, `finish_reason` selection, and `TokenUsage` emission | `REQ-006` |
+| `ModelRunner` | `request_in : ~RequestPort`, `tokens_out : TokenStreamPort`, `usage_out : TokenUsagePort`, `error_out : ErrorPort` | Owns GGUF v3 model execution via the C++23 stdlib-only runtime / Linux & `gfx1200` interfaces, token sampling, stop-sequence matching, `finish_reason` selection, and `TokenUsage` emission | `REQ-006`, `REQ-008`, `REQ-009` |
+| `InferenceServer` | `http : HttpPort` | Top-level composition enforcing the stdlib-only C++23 implementation budget (`ImplementationProfile`) | `REQ-007` |
 | `ResponseSerializer` | `result_in : ~TokenStreamPort`, `usage_in : ~TokenUsagePort`, `response_out : ResponsePort`, `error_out : ErrorPort` | Non-streaming path (`stream == false`): assembles `ChatCompletionResponse`, enforces `total_tokens == prompt_tokens + completion_tokens`, validates schema conformance before returning HTTP `200` | `REQ-002`, `REQ-005` |
 | `SSEEncoder` | `tokens_in : ~TokenStreamPort`, `events_out : EventStreamPort` | Streaming path (`stream == true`): emits `data: {json}\n\n` chunk frames (WHATWG HTML §9.2), final chunk carrying `finish_reason`, and terminal `data: [DONE]\n\n` marker | `REQ-003` |
 
@@ -232,7 +236,7 @@ The implementation uses **C++23 (`ISO/IEC 14882:2024`) and the C++ standard libr
 
 | Layer | Tool / Script | What It Proves |
 |---|---|---|
-| SysML v2 static check | `tools/check_sysml.py` | Balanced delimiters, no sketch keywords (`block`, `struct`, `state machine`), resolved imports, full `REQ-001`..`REQ-006` definition/`satisfy`/`verify` traceability, `@NormativeRef` + `dependency` linkage to all 8 standards in `HeraldStandards.sysml`, valid 13-state / 24-transition graph |
+| SysML v2 & feature traceability check | `tools/check_sysml.py` | Balanced delimiters, no sketch keywords, resolved imports, full `REQ-001`..`REQ-009` definition/`satisfy`/`verify` traceability, `@NormativeRef` + `dependency` linkage to all 14 standards in `HeraldStandards.sysml`, valid 13-state / 24-transition graph, `syster` zero-problems gate, and `check_cpp_feature_traceability()` ensuring zero unallocated C++ files |
 | Exhaustive model checker (offline) | `tools/check_tla.py` (Python BFS + Tarjan SCC) | 1,386 distinct states, 1,782 transitions, 8/8 safety invariants, 3/3 liveness properties, 13/13 states and 7/7 HTTP statuses (`200/400/401/404/405/429/500`) reachable |
 | Official TLC model checker | `tools/check_tla.py` + `.tools/tla2tools.jar` | Independent formal proof of `HeraldServer.tla` / `HeraldServer.cfg`: 0 errors, 0 deadlocks |
 | Wire & cross-artifact tests | `tools/tests/` (`pytest` + `fastjsonschema`) | Draft-07 request/response/chunk/error validation, SSE `[DONE]` wire framing, `REQ-005` usage sum, and exact alignment of states and `FinishReason` across SysML v2, TLA+, and JSON Schemas |

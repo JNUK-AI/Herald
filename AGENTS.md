@@ -8,11 +8,21 @@ This document defines the mandatory engineering, modeling, documentation, style,
 
 The formal artifacts under `model/` are the **normative source of truth**:
 
-1. `model/sysml/` — OMG SysML v2.0 types, requirements (`REQ-001`..`REQ-006`), ports, composition, state machine, and verification objectives.
+1. `model/sysml/` — OMG SysML v2.0 types, requirements (`REQ-001`..`REQ-009`, plus any future `REQ-XXX`), standards catalog (`HeraldStandards.sysml`), ports, composition, state machine, and verification objectives.
 2. `model/schemas/` — OpenAI Chat Completions JSON Schemas (Draft-07, `draft-handrews-json-schema-01`).
 3. `model/tla/` — TLA+ formal specification (`HeraldServer.tla`, `HeraldServer.cfg`) verified by both Python BFS/SCC and official TLC.
 
 **Workflow rule:** Never change HTTP routing, status codes, payload schemas, SSE framing, token accounting, or state transitions in implementation code without first updating the corresponding SysML v2, JSON Schema, and TLA+ artifacts and passing `python3 tools/verify_all.py`.
+
+**Requirement-Derived Implementation Law (Zero Unallocated Features):** Every feature, subsystem, runtime capability, platform target, and model-support mechanism in `include/` and `src/` **must** be derived from a declared `requirement def <'REQ-XXX'>` in `model/sysml/HeraldRequirements.sysml`. No unallocated ("gold-plated") feature may be added directly to implementation code. Before writing C++23 code for any new capability:
+
+1. Add any governing standard/specification item to `model/sysml/HeraldStandards.sysml`.
+2. Add `requirement def <'REQ-XXX'>` with `@NormativeRef` and `dependency` in `model/sysml/HeraldRequirements.sysml`.
+3. Add matching `satisfy` binding in `model/sysml/HeraldBlocks.sysml` and `verify` objective in `model/sysml/HeraldVerification.sysml`.
+4. Pass `python3 tools/verify_all.py`.
+5. Implement in C++23 (`include/` / `src/`) citing `REQ-XXX` in Doxygen `@details` and inline comments.
+
+`tools/check_sysml.py` (`check_cpp_feature_traceability`) automatically rejects any C++ file lacking a `REQ-XXX` citation or citing an undeclared `REQ-XXX`.
 
 **Normative Grounding Rule:** Every SysML v2 requirement (`requirement def <'REQ-XXX'>`) in `model/sysml/HeraldRequirements.sysml` **must** link to at least one `NormativeSpecification` item in `model/sysml/HeraldStandards.sysml` via **both**:
 
@@ -139,7 +149,7 @@ Every C++ header and source file **must** provide Doxygen comments conforming to
 2. **Public constants:** `inline constexpr`, `static constexpr`, and `extern const` constants (including units and normative source).
 3. **Method and function implementations** (and public declarations): Every tag below is required where applicable:
    - `@brief` — One-sentence imperative summary.
-   - `@details` — Behavior, invariants, edge cases, and normative specification citations.
+   - `@details` — Behavior, invariants, edge cases, originating `REQ-XXX` requirement(s), and normative specification citations.
    - `@tparam` — Every template parameter and its concept/semantic requirement.
    - `@param[in]`, `@param[out]`, `@param[in,out]` — Every function parameter with directionality.
    - `@return` — Return value semantics (omit only for `void` functions).
@@ -227,7 +237,7 @@ Cite exact specifications, clauses, and model identifiers inline wherever a rule
 
 | Domain | Required Citation Format |
 |---|---|
-| Requirements | `REQ-001`..`REQ-006` |
+| Requirements | `REQ-001`..`REQ-009` (and any declared `REQ-XXX`) |
 | HTTP semantics & status codes | `RFC 9110 §9.3.3`, `§15.3.1`, `§15.5.1`, `§15.5.2`, `§15.5.5`, `§15.5.6`, `§15.6.1`; `RFC 6585 §4` |
 | HTTP/1.1 framing & header commit | `RFC 9112 §6` |
 | Bearer authentication | `RFC 6750 §2.1`, `§3.1` |
@@ -256,7 +266,8 @@ Cite exact specifications, clauses, and model identifiers inline wherever a rule
 Before concluding any task or creating a commit:
 
 1. Model changes (if any) are reflected across `model/sysml/`, `model/schemas/`, and `model/tla/`, and every requirement links to `model/sysml/HeraldStandards.sysml` via `@NormativeRef` and `dependency`.
-2. `python3 tools/verify_all.py` passes (SysML v2 + `syster` with 0 parse errors / 0 errors / 0 warnings, Python BFS/SCC, TLC, `pytest`).
-3. Any C++ code uses **exclusively C++23 + the C++ standard library** (plus direct OS/hardware ABIs for `x86-64` and AMD `gfx1200`; zero third-party C/C++ libraries), passes `clang-format --dry-run --Werror` (WebKit style), and passes `doxygen Doxyfile` with zero warnings.
-4. Public types, constants, and method implementations have complete Doxygen blocks (`@brief`, `@details`, `@param`, `@tparam`, `@return`, `@throws`) and high-value inline spec citations.
-5. Git commit follows Conventional Commits 1.0.0 with `Refs: REQ-00X` trailers where applicable, and `git status` shows no untracked build/tool artifacts.
+2. Every implemented feature in `include/` and `src/` traces to a declared `REQ-XXX` in `model/sysml/HeraldRequirements.sysml` (zero unallocated features).
+3. `python3 tools/verify_all.py` passes (SysML v2 + `syster` with 0 parse errors / 0 errors / 0 warnings, Python BFS/SCC, TLC, `pytest`).
+4. Any C++ code uses **exclusively C++23 + the C++ standard library** (plus direct OS/hardware ABIs for `x86-64` and AMD `gfx1200`; zero third-party C/C++ libraries), passes `clang-format --dry-run --Werror` (WebKit style), and passes `doxygen Doxyfile` with zero warnings.
+5. Public types, constants, and method implementations have complete Doxygen blocks (`@brief`, `@details`, `@param`, `@tparam`, `@return`, `@throws`) and high-value inline spec citations.
+6. Git commit follows Conventional Commits 1.0.0 with `Refs: REQ-00X` trailers where applicable, and `git status` shows no untracked build/tool artifacts.

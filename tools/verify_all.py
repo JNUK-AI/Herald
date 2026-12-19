@@ -3,11 +3,13 @@
 
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+REQ_FILE = ROOT / "model" / "sysml" / "HeraldRequirements.sysml"
 
 
 def run_step(label: str, cmd: list[str]) -> bool:
@@ -37,7 +39,10 @@ def main() -> int:
             all_ok = False
 
     if all_ok:
-        print("\nRequirements Covered: REQ-001, REQ-002, REQ-003, REQ-004, REQ-005, REQ-006")
+        reqs = sorted(
+            set(re.findall(r"requirement\s+def\s+<'([^']+)'>", REQ_FILE.read_text(encoding="utf-8")))
+        )
+        print(f"\nRequirements Covered: {', '.join(reqs)}")
         return 0
     return 1
 

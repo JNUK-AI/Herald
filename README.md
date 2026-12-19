@@ -38,7 +38,7 @@ Herald/
 ## Documentation & Conventions
 
 - **[ARCHITECTURE.md](file:///home/jon/Documents/Code/JNUKAi/Herald/ARCHITECTURE.md)** — Structural/behavioral diagrams, normative standards table (RFC 9110/9112/6750/6585/8259, WHATWG HTML §9.2, OpenAI API, OMG SysML v2.0, GGUF v3, AMD RDNA 4 ISA, ISO/IEC 14882:2024), formal invariants, and C++23 derivation rules.
-- **[AGENTS.md](file:///home/jon/Documents/Code/JNUKAi/Herald/AGENTS.md)** — Model-first workflow, Conventional Commits 1.0.0 rules, WebKit C++23 style, mandatory Doxygen tag rules (`@brief`, `@details`, `@param`, `@tparam`, `@return`, `@throws`), and inline specification citation standards.
+- **[AGENTS.md](file:///home/jon/Documents/Code/JNUKAi/Herald/AGENTS.md)** — Model-first & **Requirement-Derived Implementation** laws (every feature traces to a declared `REQ-XXX`), Conventional Commits 1.0.0 rules, WebKit C++23 style, mandatory Doxygen tag rules (`@brief`, `@details`, `@param`, `@tparam`, `@return`, `@throws`), and inline specification citation standards.
 
 ## Target Implementation & Platform
 
@@ -56,6 +56,9 @@ Herald/
 | REQ-004 | OpenAI error envelope + HTTP status | OpenAI API, RFC 9110 §15, RFC 6750 §2.1/§3.1, RFC 6585 §4, JSON Schema Draft-07 | `ErrorSchemaRequirement` | `REQ004_ErrorSchemaInv` (statuses `400/401/404/405/429/500`) | `api_error.schema.json` |
 | REQ-005 | `total_tokens = prompt + completion` | OpenAI API, JSON Schema Draft-07 | `UsageAccountingRequirement` | `REQ005_UsageAccountingInv` | `test_response_schema_and_req005_req006` |
 | REQ-006 | `finish_reason` enum constraint | OpenAI API, JSON Schema Draft-07 | `FinishReasonsRequirement` | `REQ006_FinishReasonInv` | `test_finish_reasons_aligned_across_all_artifacts` |
+| REQ-007 | C++23 + stdlib exclusively (0 third-party C/C++ deps) | ISO/IEC 14882:2024, POSIX.1-2017, System V AMD64 ABI | `StdlibOnlyCpp23Requirement` | Build/link audit | `check_cpp_feature_traceability` |
+| REQ-008 | Target `x86-64` host + AMD `gfx1200` (Wave32/WMMA) | AMD RDNA 4 ISA, System V AMD64 ABI, POSIX.1-2017 | `TargetPlatformGfx1200Requirement` | Target build & kernel tests | `VerifyREQ008_TargetPlatformGfx1200` |
+| REQ-009 | Pioneer model `Qwen3.5-4B-Q4_K_M.gguf` (GGUF v3, hybrid + MTP) | GGUF v3, Qwen3.5-4B | `PioneerModelQwen35GGUFRequirement` | Loader & smoke tests | `VerifyREQ009_PioneerModelQwen35GGUF` |
 
 ## Key Refinements Over the Initial Sketch
 

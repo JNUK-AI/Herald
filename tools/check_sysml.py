@@ -12,7 +12,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SYSML_DIR = ROOT / "model" / "sysml"
-EXPECTED_REQS = {f"REQ-{i:03d}" for i in range(1, 7)}
+EXPECTED_REQS = {f"REQ-{i:03d}" for i in range(1, 10)}
+CPP_EXTENSIONS = {".h", ".hpp", ".cpp", ".cc"}
 FORBIDDEN_PATTERNS = [
     (re.compile(r"\bblock\s+\w+"), "sketch/SysML v1 keyword 'block' (use 'part def')"),
     (re.compile(r"\bstate\s+machine\s+\w+"), "sketch keyword 'state machine' (use 'state def')"),
@@ -115,7 +116,7 @@ def check_imports(packages: dict[str, str]) -> list[str]:
     return errors
 
 
-def check_requirements_traceability(packages: dict[str, str]) -> list[str]:
+def check_requirements_traceability(packages: dict[str, str]) -> tuple[list[str], set[str]]:
     errors: list[str] = []
     req_body = packages.get("HeraldRequirements", "")
     blocks_body = packages.get("HeraldBlocks", "")
@@ -126,13 +127,18 @@ def check_requirements_traceability(packages: dict[str, str]) -> list[str]:
     if missing_decl:
         errors.append(f"HeraldRequirements: missing requirement defs for {missing_decl}")
 
+    expected_usages = {
+        f"req{req_id.split('-')[1]}"
+        for req_id in declared
+        if re.fullmatch(r"REQ-\d{3}", req_id)
+    }
+
     satisfied = set(
         re.findall(
             r"satisfy\s+requirement\s+(req\d{3})\s*:\s*[A-Za-z_][A-Za-z0-9_]*\s+by\s+[^;]+;",
             blocks_body,
         )
     )
-    expected_usages = {f"req{i:03d}" for i in range(1, 7)}
     missing_sat = sorted(expected_usages - satisfied)
     if missing_sat:
         errors.append(f"HeraldBlocks: missing satisfy bindings for {missing_sat}")
@@ -144,7 +150,7 @@ def check_requirements_traceability(packages: dict[str, str]) -> list[str]:
     if missing_ver:
         errors.append(f"HeraldVerification: missing verification objectives for {missing_ver}")
 
-    return errors
+    return errors, declared
 
 
 def check_state_machine(packages: dict[str, str]) -> tuple[list[str], list[str], list[tuple[str, str, str]]]:
@@ -300,6 +306,35 @@ def check_with_syster() -> tuple[list[str], int | None]:
     return errors, symbol_count
 
 
+def check_cpp_feature_traceability(
+    declared_reqs: set[str], search_dirs: list[Path] | None = None
+) -> tuple[list[str], int]:
+    """Ensure every C++ implementation file cites at least one declared REQ-XXX ID."""
+    dirs = search_dirs if search_dirs is not None else [ROOT / "include", ROOT / "src"]
+    errors: list[str] = []
+    checked = 0
+    for base in dirs:
+        if not base.exists():
+            continue
+        for path in sorted(base.rglob("*")):
+            if not path.is_file() or path.suffix not in CPP_EXTENSIONS:
+                continue
+            checked += 1
+            text = path.read_text(encoding="utf-8")
+            cited = set(re.findall(r"\bREQ-\d{3}\b", text))
+            if not cited:
+                errors.append(
+                    f"{path}: unallocated feature — missing REQ-XXX requirement citation"
+                )
+                continue
+            unknown = sorted(cited - declared_reqs)
+            if unknown:
+                errors.append(
+                    f"{path}: cites undeclared requirement(s): {unknown}"
+                )
+    return errors, checked
+
+
 def main() -> int:
     files = sorted(SYSML_DIR.glob("*.sysml"))
     if not files:
@@ -308,11 +343,14 @@ def main() -> int:
 
     packages, errors = parse_packages(files)
     errors.extend(check_imports(packages))
-    errors.extend(check_requirements_traceability(packages))
+    req_errors, declared_reqs = check_requirements_traceability(packages)
+    errors.extend(req_errors)
     std_errors, num_standards, num_linked_reqs = check_standards_linkage(packages)
     errors.extend(std_errors)
     sm_errors, states, transitions = check_state_machine(packages)
     errors.extend(sm_errors)
+    cpp_errors, cpp_checked = check_cpp_feature_traceability(declared_reqs)
+    errors.extend(cpp_errors)
     syster_errors, symbol_count = check_with_syster()
     errors.extend(syster_errors)
 
@@ -327,11 +365,12 @@ def main() -> int:
         if symbol_count is not None
         else ""
     )
+    cpp_note = f", {cpp_checked} C++ files traced" if cpp_checked else ""
     print(
         f"SysML v2 validation PASSED: {len(files)} files, {len(packages)} packages, "
-        f"{len(EXPECTED_REQS)} requirements traced, {num_linked_reqs} linked to "
+        f"{len(declared_reqs)} requirements traced, {num_linked_reqs} linked to "
         f"{num_standards} standards, {len(states)} states, {len(transitions)} transitions"
-        f"{syster_note}."
+        f"{cpp_note}{syster_note}."
     )
     return 0
 

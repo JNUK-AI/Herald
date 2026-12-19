@@ -114,4 +114,27 @@ package HeraldTypes {
         attribute raw_body : String;
         attribute schema_valid : Boolean;
     }
+
+    attribute def ImplementationProfile {
+        doc /* Language standard and external dependency budget for the Herald implementation. */
+        attribute language_standard : String;
+        attribute third_party_dep_count : Natural;
+    }
+
+    attribute def TargetPlatformProfile {
+        doc /* Host and accelerator execution target profile. */
+        attribute host_arch : String;
+        attribute gpu_target : String;
+        attribute wavefront_size : Positive;
+    }
+
+    attribute def ModelArtifactProfile {
+        doc /* Reference/pioneer GGUF model artifact characteristics. */
+        attribute gguf_version : Positive;
+        attribute quantization : String;
+        attribute reference_model_path : String;
+        attribute supports_gated_deltanet : Boolean;
+        attribute supports_full_gqa : Boolean;
+        attribute supports_mtp : Boolean;
+    }
 }

@@ -49,4 +49,28 @@ package HeraldVerification {
             verify req006 : FinishReasonsRequirement;
         }
     }
+
+    verification def VerifyREQ007_StdlibOnlyCpp23 {
+        doc /* Discharged by build/link audit confirming ISO/IEC 14882:2024 C++23 + standard library exclusively with zero third-party C/C++ dependencies. */
+        subject server : InferenceServer;
+        objective {
+            verify req007 : StdlibOnlyCpp23Requirement;
+        }
+    }
+
+    verification def VerifyREQ008_TargetPlatformGfx1200 {
+        doc /* Discharged by x86-64 host and AMD gfx1200 (RDNA 4 Wave32 / 16x16x16 WMMA) target build and kernel validation tests. */
+        subject server : InferenceServer;
+        objective {
+            verify req008 : TargetPlatformGfx1200Requirement;
+        }
+    }
+
+    verification def VerifyREQ009_PioneerModelQwen35GGUF {
+        doc /* Discharged by GGUF v3 Q4_K_M loader and inference smoke tests against /models/unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-Q4_K_M.gguf. */
+        subject server : InferenceServer;
+        objective {
+            verify req009 : PioneerModelQwen35GGUFRequirement;
+        }
+    }
 }

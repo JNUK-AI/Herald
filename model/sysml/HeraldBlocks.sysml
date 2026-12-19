@@ -39,7 +39,9 @@ package HeraldBlocks {
     }
 
     part def ModelRunner {
-        doc /* Wraps the GGUF model via the verified C++23 compiler toolchain / micro-kernel syscalls. Owns sampling and token usage accounting. */
+        doc /* Wraps the GGUF model via the C++23 stdlib-only runtime / Linux & gfx1200 interfaces. Owns sampling and token usage accounting. */
+        attribute platform : TargetPlatformProfile;
+        attribute pioneer_model : ModelArtifactProfile;
         port request_in : ~RequestPort;
         port tokens_out : TokenStreamPort;
         port usage_out : TokenUsagePort;
@@ -62,6 +64,7 @@ package HeraldBlocks {
 
     part def InferenceServer {
         doc /* Top-level Herald GGUF inference server composing request handling, generation, serialization, and SSE encoding. */
+        attribute implementation : ImplementationProfile;
         port http : HttpPort;
 
         part req_handler : RequestHandler;
@@ -81,5 +84,8 @@ package HeraldBlocks {
         satisfy requirement req004 : ErrorSchemaRequirement by req_handler.error_out.error;
         satisfy requirement req005 : UsageAccountingRequirement by model_runner.usage_out.usage;
         satisfy requirement req006 : FinishReasonsRequirement by serializer.response_out.chat_response.choices;
+        satisfy requirement req007 : StdlibOnlyCpp23Requirement by implementation;
+        satisfy requirement req008 : TargetPlatformGfx1200Requirement by model_runner.platform;
+        satisfy requirement req009 : PioneerModelQwen35GGUFRequirement by model_runner.pioneer_model;
     }
 }

@@ -167,14 +167,85 @@ package HeraldRequirements {
         }
     }
 
+    requirement def <'REQ-007'> StdlibOnlyCpp23Requirement {
+        doc /* The implementation shall use C++23 (ISO/IEC 14882:2024) and the C++ standard library exclusively, with zero third-party C/C++ libraries. */
+        @NormativeRef {
+            spec_name = "ISO/IEC 14882:2024";
+            clause = "C++23 language & standard library";
+            uri = "https://www.iso.org/standard/83626.html";
+        }
+        @NormativeRef {
+            spec_name = "POSIX.1-2017 / Linux ABI";
+            clause = "Direct OS syscalls (sockets, mmap)";
+            uri = "https://pubs.opengroup.org/onlinepubs/9699919799/";
+        }
+        @NormativeRef {
+            spec_name = "System V AMD64 ABI";
+            clause = "Host calling convention and binary interface";
+            uri = "https://gitlab.com/x86-psABIs/x86-64-ABI";
+        }
+        subject impl : ImplementationProfile;
+        require constraint {
+            impl.language_standard == "ISO/IEC 14882:2024" and impl.third_party_dep_count == 0
+        }
+    }
+
+    requirement def <'REQ-008'> TargetPlatformGfx1200Requirement {
+        doc /* The implementation shall target x86-64 Linux hosts and AMD gfx1200 (RDNA 4) GPUs using native Wave32 execution and 16x16x16 WMMA instructions. */
+        @NormativeRef {
+            spec_name = "AMD RDNA4 ISA";
+            clause = "gfx1200 Wave32 & 16x16x16 WMMA lane mapping";
+            uri = "https://gpuopen.com/amd-gpu-architecture-programming-documentation/";
+        }
+        @NormativeRef {
+            spec_name = "System V AMD64 ABI";
+            clause = "x86-64 host execution ABI";
+            uri = "https://gitlab.com/x86-psABIs/x86-64-ABI";
+        }
+        @NormativeRef {
+            spec_name = "POSIX.1-2017 / Linux ABI";
+            clause = "Linux host runtime interface";
+            uri = "https://pubs.opengroup.org/onlinepubs/9699919799/";
+        }
+        subject platform : TargetPlatformProfile;
+        require constraint {
+            platform.host_arch == "x86-64" and platform.gpu_target == "gfx1200" and platform.wavefront_size == 32
+        }
+    }
+
+    requirement def <'REQ-009'> PioneerModelQwen35GGUFRequirement {
+        doc /* The reference/pioneer model shall be /models/unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-Q4_K_M.gguf (GGUF v3, Q4_K_M, hybrid Gated DeltaNet + full GQA + MTP). */
+        @NormativeRef {
+            spec_name = "GGUF v3";
+            clause = "GGUF v3 header, KV metadata, and Q4_K_M super-blocks";
+            uri = "https://github.com/ggml-org/ggml/blob/master/docs/gguf.md";
+        }
+        @NormativeRef {
+            spec_name = "Qwen3.5-4B";
+            clause = "Hybrid 3:1 Gated DeltaNet + full GQA attention + MTP heads";
+            uri = "https://huggingface.co/unsloth/Qwen3.5-4B-MTP-GGUF";
+        }
+        subject artifact : ModelArtifactProfile;
+        require constraint {
+            artifact.gguf_version == 3
+            and artifact.quantization == "Q4_K_M"
+            and artifact.supports_gated_deltanet
+            and artifact.supports_full_gqa
+            and artifact.supports_mtp
+        }
+    }
+
     requirement def HeraldServerContract {
-        doc /* Composite OpenAI Chat Completions contract for the Herald GGUF inference server. */
+        doc /* Composite OpenAI Chat Completions, platform, and implementation contract for the Herald GGUF inference server. */
         requirement req001 : AcceptPostRequirement;
         requirement req002 : ResponseSchemaRequirement;
         requirement req003 : StreamSSERequirement;
         requirement req004 : ErrorSchemaRequirement;
         requirement req005 : UsageAccountingRequirement;
         requirement req006 : FinishReasonsRequirement;
+        requirement req007 : StdlibOnlyCpp23Requirement;
+        requirement req008 : TargetPlatformGfx1200Requirement;
+        requirement req009 : PioneerModelQwen35GGUFRequirement;
     }
 
     dependency req001_standards from AcceptPostRequirement to OpenAIChatCompletionsSpec, RFC9110_HTTPSemantics, RFC9112_HTTP11, RFC8259_JSON;
@@ -183,4 +254,7 @@ package HeraldRequirements {
     dependency req004_standards from ErrorSchemaRequirement to OpenAIChatCompletionsSpec, RFC9110_HTTPSemantics, RFC6750_BearerToken, RFC6585_HTTPStatusCodes, JSONSchemaDraft07;
     dependency req005_standards from UsageAccountingRequirement to OpenAIChatCompletionsSpec, JSONSchemaDraft07;
     dependency req006_standards from FinishReasonsRequirement to OpenAIChatCompletionsSpec, JSONSchemaDraft07;
+    dependency req007_standards from StdlibOnlyCpp23Requirement to ISO_IEC_14882_2024_Cpp23, POSIX_2017_LinuxABI, SysV_AMD64_ABI;
+    dependency req008_standards from TargetPlatformGfx1200Requirement to AMD_RDNA4_ISA, SysV_AMD64_ABI, POSIX_2017_LinuxABI;
+    dependency req009_standards from PioneerModelQwen35GGUFRequirement to GGUF_v3_Spec, Qwen35_ModelSpec;
 }

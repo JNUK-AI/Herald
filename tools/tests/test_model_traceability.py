@@ -6,9 +6,12 @@ import json
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools"))
+import check_sysml  # noqa: E402
 SYSML_DIR = ROOT / "model" / "sysml"
 TLA_FILE = ROOT / "model" / "tla" / "HeraldServer.tla"
 CFG_FILE = ROOT / "model" / "tla" / "HeraldServer.cfg"
@@ -100,7 +103,8 @@ def test_all_requirements_linked_to_normative_standards():
     req_blocks = _extract_brace_blocks(
         req_text, r"\brequirement\s+def\s+<'([^']+)'>\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{"
     )
-    assert len(req_blocks) >= 6
+    assert len(req_blocks) >= 9
+    assert len(catalog) == 14
 
     used_standards: set[str] = set()
     for match, body in req_blocks:
@@ -126,7 +130,7 @@ def test_all_requirements_traced_in_sysml_and_tla():
     verif_text = (SYSML_DIR / "HeraldVerification.sysml").read_text(encoding="utf-8")
     cfg_text = CFG_FILE.read_text(encoding="utf-8")
 
-    for i in range(1, 7):
+    for i in range(1, 10):
         req_id = f"REQ-{i:03d}"
         req_usage = f"req{i:03d}"
         assert f"<'{req_id}'>" in req_text
@@ -165,3 +169,28 @@ def test_syster_reports_zero_problems():
     payload = json.loads(proc.stdout[proc.stdout.find("{") :])
     assert payload["error_count"] == 0
     assert payload["warning_count"] == 0
+
+
+def test_cpp_feature_traceability_gate(tmp_path: Path):
+    declared = {f"REQ-{i:03d}" for i in range(1, 10)}
+    inc = tmp_path / "include"
+    inc.mkdir()
+
+    good = inc / "runtime.hpp"
+    good.write_text("// REQ-007: C++23 stdlib only.\n", encoding="utf-8")
+    errs, count = check_sysml.check_cpp_feature_traceability(declared, [inc])
+    assert count == 1
+    assert errs == []
+
+    unallocated = inc / "extra.cpp"
+    unallocated.write_text("// No requirement reference here.\n", encoding="utf-8")
+    errs, count = check_sysml.check_cpp_feature_traceability(declared, [inc])
+    assert count == 2
+    assert any("unallocated feature" in e for e in errs)
+
+    unallocated.unlink()
+    phantom = inc / "stale.cpp"
+    phantom.write_text("// REQ-999: phantom requirement.\n", encoding="utf-8")
+    errs, count = check_sysml.check_cpp_feature_traceability(declared, [inc])
+    assert count == 2
+    assert any("REQ-999" in e for e in errs)

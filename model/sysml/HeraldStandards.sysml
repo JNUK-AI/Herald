@@ -79,4 +79,52 @@ package HeraldStandards {
         :>> version = "Living Standard";
         :>> uri = "https://html.spec.whatwg.org/multipage/server-sent-events.html";
     }
+
+    item ISO_IEC_14882_2024_Cpp23 : NormativeSpecification {
+        doc /* ISO/IEC 14882:2024 C++23 language and standard library specification. */
+        :>> identifier = "ISO/IEC 14882:2024";
+        :>> title = "Programming Languages — C++ (C++23)";
+        :>> version = "2024";
+        :>> uri = "https://www.iso.org/standard/83626.html";
+    }
+
+    item POSIX_2017_LinuxABI : NormativeSpecification {
+        doc /* IEEE Std 1003.1-2017 POSIX interfaces and Linux syscall ABI. */
+        :>> identifier = "POSIX.1-2017 / Linux ABI";
+        :>> title = "IEEE Std 1003.1-2017 & Linux Syscall Interface";
+        :>> version = "2017";
+        :>> uri = "https://pubs.opengroup.org/onlinepubs/9699919799/";
+    }
+
+    item SysV_AMD64_ABI : NormativeSpecification {
+        doc /* System V Application Binary Interface for x86-64 hosts. */
+        :>> identifier = "System V AMD64 ABI";
+        :>> title = "System V Application Binary Interface — AMD64 Architecture Processor Supplement";
+        :>> version = "1.0";
+        :>> uri = "https://gitlab.com/x86-psABIs/x86-64-ABI";
+    }
+
+    item AMD_RDNA4_ISA : NormativeSpecification {
+        doc /* AMD RDNA 4 (gfx1200) Instruction Set Architecture Reference Guide (Wave32, 16x16x16 WMMA). */
+        :>> identifier = "AMD RDNA4 ISA";
+        :>> title = "AMD RDNA 4 Instruction Set Architecture Reference Guide (gfx1200)";
+        :>> version = "RDNA 4 (gfx1200)";
+        :>> uri = "https://gpuopen.com/amd-gpu-architecture-programming-documentation/";
+    }
+
+    item GGUF_v3_Spec : NormativeSpecification {
+        doc /* GGML Universal File Format v3 binary specification and Q4_K_M quantization layout. */
+        :>> identifier = "GGUF v3";
+        :>> title = "GGML Universal File Format Specification (v3, Q4_K_M)";
+        :>> version = "v3";
+        :>> uri = "https://github.com/ggml-org/ggml/blob/master/docs/gguf.md";
+    }
+
+    item Qwen35_ModelSpec : NormativeSpecification {
+        doc /* Qwen3.5-4B hybrid Gated DeltaNet + full GQA + MTP architecture reference artifact. */
+        :>> identifier = "Qwen3.5-4B";
+        :>> title = "Qwen3.5-4B Hybrid Gated DeltaNet + GQA + MTP Model Architecture";
+        :>> version = "Qwen3.5-4B-Q4_K_M";
+        :>> uri = "https://huggingface.co/unsloth/Qwen3.5-4B-MTP-GGUF";
+    }
 }
