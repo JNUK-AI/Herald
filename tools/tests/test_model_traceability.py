@@ -103,8 +103,8 @@ def test_all_requirements_linked_to_normative_standards():
     req_blocks = _extract_brace_blocks(
         req_text, r"\brequirement\s+def\s+<'([^']+)'>\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{"
     )
-    assert len(req_blocks) >= 10
-    assert len(catalog) == 15
+    assert len(req_blocks) >= 11
+    assert len(catalog) == 18
 
     used_standards: set[str] = set()
     for match, body in req_blocks:
@@ -130,7 +130,7 @@ def test_all_requirements_traced_in_sysml_and_tla():
     verif_text = (SYSML_DIR / "HeraldVerification.sysml").read_text(encoding="utf-8")
     cfg_text = CFG_FILE.read_text(encoding="utf-8")
 
-    for i in range(1, 11):
+    for i in range(1, 12):
         req_id = f"REQ-{i:03d}"
         req_usage = f"req{i:03d}"
         assert f"<'{req_id}'>" in req_text
@@ -224,3 +224,32 @@ def test_library_isolation_gate(tmp_path: Path):
     errs, count = check_sysml.check_library_isolation(lib)
     assert count == 2
     assert any("REQ-010 violation" in e for e in errs)
+
+
+def test_library_formal_verification_gate(tmp_path: Path):
+    declared = {f"REQ-{i:03d}" for i in range(1, 12)}
+    lib = tmp_path / "lib"
+
+    json_dir = lib / "json"
+    (json_dir / "model").mkdir(parents=True)
+    (json_dir / "json.hpp").write_text("// REQ-002, REQ-010, REQ-011\n", encoding="utf-8")
+    (json_dir / "model" / "JsonParser.tla").write_text(
+        "(* Scoped to REQ-002, REQ-011 *)\n", encoding="utf-8"
+    )
+    (json_dir / "model" / "JsonParser.cfg").write_text("SPECIFICATION Spec\n", encoding="utf-8")
+    errs, count = check_sysml.check_library_formal_verification(declared, lib)
+    assert count == 1
+    assert errs == []
+
+    sse_dir = lib / "sse"
+    sse_dir.mkdir()
+    (sse_dir / "sse.hpp").write_text("// REQ-003\n", encoding="utf-8")
+    errs, count = check_sysml.check_library_formal_verification(declared, lib)
+    assert count == 2
+    assert any("REQ-011 violation" in e and "model/" in e for e in errs)
+
+    (sse_dir / "model").mkdir()
+    (sse_dir / "model" / "SSE.tla").write_text("(* No REQ cited *)\n", encoding="utf-8")
+    errs, count = check_sysml.check_library_formal_verification(declared, lib)
+    assert any("missing sibling TLC config" in e for e in errs)
+    assert any("governing Herald REQ-XXX scope" in e for e in errs)

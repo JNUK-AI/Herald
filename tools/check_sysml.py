@@ -12,7 +12,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SYSML_DIR = ROOT / "model" / "sysml"
-EXPECTED_REQS = {f"REQ-{i:03d}" for i in range(1, 11)}
+EXPECTED_REQS = {f"REQ-{i:03d}" for i in range(1, 12)}
 CPP_EXTENSIONS = {".h", ".hpp", ".cpp", ".cc"}
 FORBIDDEN_PATTERNS = [
     (re.compile(r"\bblock\s+\w+"), "sketch/SysML v1 keyword 'block' (use 'part def')"),
@@ -371,6 +371,58 @@ def check_library_isolation(lib_dir: Path | None = None) -> tuple[list[str], int
     return errors, checked
 
 
+def check_library_formal_verification(
+    declared_reqs: set[str], lib_dir: Path | None = None
+) -> tuple[list[str], int]:
+    """Enforce REQ-011: each lib/<name>/ has its own formal model scoped to Herald REQs."""
+    base = lib_dir if lib_dir is not None else ROOT / "lib"
+    if not base.exists():
+        return [], 0
+
+    errors: list[str] = []
+    checked = 0
+    for sublib in sorted(p for p in base.iterdir() if p.is_dir()):
+        has_cpp = any(
+            f.is_file() and f.suffix in CPP_EXTENSIONS for f in sublib.rglob("*")
+        )
+        if not has_cpp:
+            continue
+        checked += 1
+        model_dir = sublib / "model"
+        if not model_dir.is_dir():
+            errors.append(
+                f"{sublib}: REQ-011 violation — missing standalone formal model directory 'model/'"
+            )
+            continue
+        tla_files = sorted(model_dir.rglob("*.tla"))
+        sysml_files = sorted(model_dir.rglob("*.sysml"))
+        model_files = tla_files + sysml_files
+        if not model_files:
+            errors.append(
+                f"{model_dir}: REQ-011 violation — no .tla or .sysml formal model found"
+            )
+            continue
+        for tla in tla_files:
+            if not tla.with_suffix(".cfg").exists():
+                errors.append(
+                    f"{tla}: REQ-011 violation — missing sibling TLC config '{tla.with_suffix('.cfg').name}'"
+                )
+        for mfile in model_files:
+            text = mfile.read_text(encoding="utf-8")
+            cited = set(re.findall(r"\bREQ-\d{3}\b", text))
+            if not cited:
+                errors.append(
+                    f"{mfile}: REQ-011 violation — formal model must cite governing Herald REQ-XXX scope"
+                )
+                continue
+            unknown = sorted(cited - declared_reqs)
+            if unknown:
+                errors.append(
+                    f"{mfile}: REQ-011 violation — cites undeclared requirement(s): {unknown}"
+                )
+    return errors, checked
+
+
 def main() -> int:
     files = sorted(SYSML_DIR.glob("*.sysml"))
     if not files:
@@ -389,6 +441,8 @@ def main() -> int:
     errors.extend(cpp_errors)
     lib_errors, lib_checked = check_library_isolation()
     errors.extend(lib_errors)
+    libv_errors, libv_checked = check_library_formal_verification(declared_reqs)
+    errors.extend(libv_errors)
     syster_errors, symbol_count = check_with_syster()
     errors.extend(syster_errors)
 
@@ -405,11 +459,12 @@ def main() -> int:
     )
     cpp_note = f", {cpp_checked} C++ files traced" if cpp_checked else ""
     lib_note = f", {lib_checked} lib files isolated" if lib_checked else ""
+    libv_note = f", {libv_checked} lib models verified" if libv_checked else ""
     print(
         f"SysML v2 validation PASSED: {len(files)} files, {len(packages)} packages, "
         f"{len(declared_reqs)} requirements traced, {num_linked_reqs} linked to "
         f"{num_standards} standards, {len(states)} states, {len(transitions)} transitions"
-        f"{cpp_note}{lib_note}{syster_note}."
+        f"{cpp_note}{lib_note}{libv_note}{syster_note}."
     )
     return 0
 

@@ -66,6 +66,7 @@ package HeraldBlocks {
         doc /* Top-level Herald GGUF inference server composing request handling, generation, serialization, and SSE encoding. */
         attribute implementation : ImplementationProfile;
         attribute reusable_libraries : LibraryIsolationProfile;
+        attribute library_verification : LibraryVerificationProfile;
         port http : HttpPort;
 
         part req_handler : RequestHandler;
@@ -89,5 +90,6 @@ package HeraldBlocks {
         satisfy requirement req008 : TargetPlatformGfx1200Requirement by model_runner.platform;
         satisfy requirement req009 : PioneerModelQwen35GGUFRequirement by model_runner.pioneer_model;
         satisfy requirement req010 : ReusableLibraryIsolationRequirement by reusable_libraries;
+        satisfy requirement req011 : ScopedLibraryFormalVerificationRequirement by library_verification;
     }
 }

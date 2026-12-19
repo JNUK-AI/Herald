@@ -143,4 +143,11 @@ package HeraldTypes {
         attribute library_root : String;
         attribute allows_herald_back_dependencies : Boolean;
     }
+
+    attribute def LibraryVerificationProfile {
+        doc /* Per-library formal verification scope bounded strictly to Herald requirements. */
+        attribute individually_formally_verified : Boolean;
+        attribute scoped_strictly_to_herald_reqs : Boolean;
+        attribute allows_unrequired_spec_surface : Boolean;
+    }
 }

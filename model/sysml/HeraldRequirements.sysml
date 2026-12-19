@@ -253,6 +253,31 @@ package HeraldRequirements {
         }
     }
 
+    requirement def <'REQ-011'> ScopedLibraryFormalVerificationRequirement {
+        doc /* Every reusable sub-library under lib/<name>/ shall be individually formally verified via its own formal model and test suite, scoped strictly to the properties and protocol subsets required by Herald's declared requirements. */
+        @NormativeRef {
+            spec_name = "IEEE Std 1012-2016";
+            clause = "Scoped component verification and validation";
+            uri = "https://standards.ieee.org/ieee/1012/5609/";
+        }
+        @NormativeRef {
+            spec_name = "OMG SysML v2.0";
+            clause = "Per-library structural and requirement models";
+            uri = "https://www.omg.org/spec/SysML/2.0/";
+        }
+        @NormativeRef {
+            spec_name = "TLA+ / TLC";
+            clause = "Per-library formal specification and model checking";
+            uri = "https://lamport.azurewebsites.net/tla/book.html";
+        }
+        subject lib_verif : LibraryVerificationProfile;
+        require constraint {
+            lib_verif.individually_formally_verified
+            and lib_verif.scoped_strictly_to_herald_reqs
+            and not lib_verif.allows_unrequired_spec_surface
+        }
+    }
+
     requirement def HeraldServerContract {
         doc /* Composite OpenAI Chat Completions, platform, and implementation contract for the Herald GGUF inference server. */
         requirement req001 : AcceptPostRequirement;
@@ -265,6 +290,7 @@ package HeraldRequirements {
         requirement req008 : TargetPlatformGfx1200Requirement;
         requirement req009 : PioneerModelQwen35GGUFRequirement;
         requirement req010 : ReusableLibraryIsolationRequirement;
+        requirement req011 : ScopedLibraryFormalVerificationRequirement;
     }
 
     dependency req001_standards from AcceptPostRequirement to OpenAIChatCompletionsSpec, RFC9110_HTTPSemantics, RFC9112_HTTP11, RFC8259_JSON;
@@ -277,4 +303,5 @@ package HeraldRequirements {
     dependency req008_standards from TargetPlatformGfx1200Requirement to AMD_RDNA4_ISA, SysV_AMD64_ABI, POSIX_2017_LinuxABI;
     dependency req009_standards from PioneerModelQwen35GGUFRequirement to GGUF_v3_Spec, Qwen35_ModelSpec;
     dependency req010_standards from ReusableLibraryIsolationRequirement to ISO_IEC_25010_2023_SQuaRE, ISO_IEC_14882_2024_Cpp23;
+    dependency req011_standards from ScopedLibraryFormalVerificationRequirement to IEEE_1012_2016_VV, OMG_SysML_v2_0, TLAPlus_SpecifyingSystems;
 }

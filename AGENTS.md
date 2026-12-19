@@ -8,7 +8,7 @@ This document defines the mandatory engineering, modeling, documentation, style,
 
 The formal artifacts under `model/` are the **normative source of truth**:
 
-1. `model/sysml/` — OMG SysML v2.0 types, requirements (`REQ-001`..`REQ-010`, plus any future `REQ-XXX`), standards catalog (`HeraldStandards.sysml`), ports, composition, state machine, and verification objectives.
+1. `model/sysml/` — OMG SysML v2.0 types, requirements (`REQ-001`..`REQ-011`, plus any future `REQ-XXX`), standards catalog (`HeraldStandards.sysml`), ports, composition, state machine, and verification objectives.
 2. `model/schemas/` — OpenAI Chat Completions JSON Schemas (Draft-07, `draft-handrews-json-schema-01`).
 3. `model/tla/` — TLA+ formal specification (`HeraldServer.tla`, `HeraldServer.cfg`) verified by both Python BFS/SCC and official TLC.
 
@@ -121,6 +121,7 @@ Verified-By: tools/verify_all.py
 - **Target Platform:** `x86-64` host (Linux, System V AMD64 ABI) and **AMD `gfx1200` (RDNA 4)** GPU (native Wave32 execution, 16×16×16 WMMA instructions).
 - **Reference / Pioneer Model:** `/models/unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-Q4_K_M.gguf` (GGUF v3, `Q4_K_M` quantization, Qwen3.5-4B hybrid Gated DeltaNet + full GQA attention + MTP auxiliary heads).
 - **Reusable Library Isolation (`lib/`, `REQ-010`):** Any code that could be reused in other projects (e.g., `lib/json/`, `lib/http/`, `lib/sse/`, `lib/gguf/`) **must** live in a self-contained sub-library under `lib/<name>/`. Dependencies are strictly one-way: `include/` and `src/` may depend on `lib/*`; `lib/*` may depend only on the C++23 standard library, direct OS/hardware ABIs, or other `lib/*` sub-libraries — **never** on Herald-specific headers or sources (`include/`, `src/`). Enforced automatically by `check_library_isolation()` in `tools/check_sysml.py`.
+- **Scoped Per-Library Formal Verification (`lib/<name>/model/`, `REQ-011`):** Every sub-library under `lib/<name>/` **must** be individually formally verified via its own formal model (`lib/<name>/model/*.tla` + sibling `.cfg` and/or `*.sysml`) and standalone tests — **scoped strictly to the subset required by Herald's declared `REQ-XXX` requirements** (no unrequired spec surface or gold-plated verification). Each library formal model must cite its governing Herald `REQ-XXX` IDs. Enforced automatically by `check_library_formal_verification()` in `tools/check_sysml.py`.
 
 All C++ code targets **ISO/IEC 14882:2024 (C++23)** and follows the **WebKit Code Style Guidelines** (<https://webkit.org/code-style-guidelines/>), enforced by [.clang-format](file:///home/jon/Documents/Code/JNUKAi/Herald/.clang-format).
 
@@ -238,7 +239,7 @@ Cite exact specifications, clauses, and model identifiers inline wherever a rule
 
 | Domain | Required Citation Format |
 |---|---|
-| Requirements | `REQ-001`..`REQ-010` (and any declared `REQ-XXX`) |
+| Requirements | `REQ-001`..`REQ-011` (and any declared `REQ-XXX`) |
 | HTTP semantics & status codes | `RFC 9110 §9.3.3`, `§15.3.1`, `§15.5.1`, `§15.5.2`, `§15.5.5`, `§15.5.6`, `§15.6.1`; `RFC 6585 §4` |
 | HTTP/1.1 framing & header commit | `RFC 9112 §6` |
 | Bearer authentication | `RFC 6750 §2.1`, `§3.1` |
@@ -267,7 +268,7 @@ Cite exact specifications, clauses, and model identifiers inline wherever a rule
 Before concluding any task or creating a commit:
 
 1. Model changes (if any) are reflected across `model/sysml/`, `model/schemas/`, and `model/tla/`, and every requirement links to `model/sysml/HeraldStandards.sysml` via `@NormativeRef` and `dependency`.
-2. Every implemented feature in `lib/`, `include/`, and `src/` traces to a declared `REQ-XXX` in `model/sysml/HeraldRequirements.sysml` (zero unallocated features), and reusable sub-libraries under `lib/` have zero back-dependencies on Herald-specific headers (`REQ-010`).
+2. Every implemented feature in `lib/`, `include/`, and `src/` traces to a declared `REQ-XXX` in `model/sysml/HeraldRequirements.sysml` (zero unallocated features); reusable sub-libraries under `lib/<name>/` have zero back-dependencies on Herald-specific headers (`REQ-010`) and carry their own formal model under `lib/<name>/model/` scoped strictly to Herald's requirements (`REQ-011`).
 3. `python3 tools/verify_all.py` passes (SysML v2 + `syster` with 0 parse errors / 0 errors / 0 warnings, Python BFS/SCC, TLC, `pytest`).
 4. Any C++ code uses **exclusively C++23 + the C++ standard library** (plus direct OS/hardware ABIs for `x86-64` and AMD `gfx1200`; zero third-party C/C++ libraries), passes `clang-format --dry-run --Werror` (WebKit style), and passes `doxygen Doxyfile` with zero warnings.
 5. Public types, constants, and method implementations have complete Doxygen blocks (`@brief`, `@details`, `@param`, `@tparam`, `@return`, `@throws`) and high-value inline spec citations.

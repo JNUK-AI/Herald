@@ -81,4 +81,12 @@ package HeraldVerification {
             verify req010 : ReusableLibraryIsolationRequirement;
         }
     }
+
+    verification def VerifyREQ011_ScopedLibraryFormalVerification {
+        doc /* Discharged by check_library_formal_verification() in tools/check_sysml.py ensuring each lib/<name>/ has its own formal model scoped strictly to declared Herald REQ-XXX requirements. */
+        subject server : InferenceServer;
+        objective {
+            verify req011 : ScopedLibraryFormalVerificationRequirement;
+        }
+    }
 }

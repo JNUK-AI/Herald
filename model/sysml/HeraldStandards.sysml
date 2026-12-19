@@ -135,4 +135,28 @@ package HeraldStandards {
         :>> version = "2023";
         :>> uri = "https://www.iso.org/standard/78176.html";
     }
+
+    item IEEE_1012_2016_VV : NormativeSpecification {
+        doc /* IEEE Std 1012-2016 System, Software, and Hardware Verification and Validation. */
+        :>> identifier = "IEEE Std 1012-2016";
+        :>> title = "IEEE Standard for System, Software, and Hardware Verification and Validation";
+        :>> version = "2016";
+        :>> uri = "https://standards.ieee.org/ieee/1012/5609/";
+    }
+
+    item OMG_SysML_v2_0 : NormativeSpecification {
+        doc /* OMG Systems Modeling Language (SysML) Version 2.0 specification. */
+        :>> identifier = "OMG SysML v2.0";
+        :>> title = "OMG Systems Modeling Language (SysML) Version 2.0";
+        :>> version = "2.0";
+        :>> uri = "https://www.omg.org/spec/SysML/2.0/";
+    }
+
+    item TLAPlus_SpecifyingSystems : NormativeSpecification {
+        doc /* TLA+ formal specification language and TLC model checker reference. */
+        :>> identifier = "TLA+ / TLC";
+        :>> title = "Specifying Systems: The TLA+ Language and Tools for Hardware and Software Engineers";
+        :>> version = "2002";
+        :>> uri = "https://lamport.azurewebsites.net/tla/book.html";
+    }
 }
