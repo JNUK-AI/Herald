@@ -219,7 +219,32 @@ void testLiveOracleParityIfAvailable()
         "gqaAttention ok");
     checkParity(downloadFloats(gpu, gd, 4), downloadFloats(cpu, cd, 4), "gqaAttention parity");
 
-    for (auto id : { ga, gb, gw, gd, gp, gpDst, gm, go2, gq4, gq5, gv, go1, gq6, gs, gq, gk, gv2, gdec, gbet, ggq, gkc, gvc })
+    // Qwen3.5-scale GQA parity: 16 Q heads, 4 KV heads, headDim = 256, seqLen = 128.
+    constexpr std::size_t qwenQHeads = 16;
+    constexpr std::size_t qwenKVHeads = 4;
+    constexpr std::size_t qwenHeadDim = 256;
+    constexpr std::size_t qwenSeqLen = 128;
+    const float qwenScale = 1.0F / std::sqrt(static_cast<float>(qwenHeadDim));
+    std::vector<float> bigQ(qwenQHeads * qwenHeadDim);
+    std::vector<float> bigK(qwenSeqLen * qwenKVHeads * qwenHeadDim);
+    std::vector<float> bigV(qwenSeqLen * qwenKVHeads * qwenHeadDim);
+    for (std::size_t i = 0; i < bigQ.size(); ++i)
+        bigQ[i] = std::sin(static_cast<float>(i) * 0.13F);
+    for (std::size_t i = 0; i < bigK.size(); ++i)
+        bigK[i] = std::cos(static_cast<float>(i) * 0.07F);
+    for (std::size_t i = 0; i < bigV.size(); ++i)
+        bigV[i] = std::sin(static_cast<float>(i) * 0.03F + 0.5F);
+    auto cbq = uploadFloats(cpu, bigQ), cbk = uploadFloats(cpu, bigK), cbv = uploadFloats(cpu, bigV);
+    auto cbo = *cpu.allocate(bigQ.size() * sizeof(float));
+    auto gbq = uploadFloats(gpu, bigQ), gbk = uploadFloats(gpu, bigK), gbv = uploadFloats(gpu, bigV);
+    auto gbo = *gpu.allocate(bigQ.size() * sizeof(float));
+    expect(cpu.gqaAttention(cbo, cbq, cbk, cbv, qwenQHeads, qwenKVHeads, qwenHeadDim, qwenSeqLen, qwenScale).has_value()
+            && gpu.gqaAttention(gbo, gbq, gbk, gbv, qwenQHeads, qwenKVHeads, qwenHeadDim, qwenSeqLen, qwenScale).has_value(),
+        "qwen3.5-scale gqaAttention ok");
+    checkParity(downloadFloats(gpu, gbo, bigQ.size()), downloadFloats(cpu, cbo, bigQ.size()),
+        "qwen3.5-scale gqaAttention parity");
+
+    for (auto id : { ga, gb, gw, gd, gp, gpDst, gm, go2, gq4, gq5, gv, go1, gq6, gs, gq, gk, gv2, gdec, gbet, ggq, gkc, gvc, gbq, gbk, gbv, gbo })
         expect(gpu.free(id).has_value(), "free gpu buffer");
     expect(gpu.liveBufferCount() == 0, "no leaked OpenCL buffers");
 }

@@ -364,48 +364,112 @@ __kernel void herald_gqa_attention(
     uint seq_len,
     float scale)
 {
-    uint qh = (uint)get_global_id(0);
+    uint qh = (uint)get_group_id(0);
     if (qh >= num_q_heads) {
         return;
     }
+    uint lid = (uint)get_local_id(0);
     uint group_size = num_q_heads / num_kv_heads;
     uint kvh = qh / group_size;
     uint q_base = qh * head_dim;
 
-    float max_score = -FLT_MAX;
-    for (uint t = 0u; t < seq_len; ++t) {
-        uint kv_base = (t * num_kv_heads + kvh) * head_dim;
-        float dot = 0.0f;
-        for (uint d = 0u; d < head_dim; ++d) {
-            dot += q[q_base + d] * k_cache[kv_base + d];
+    __local float shared_dot[64];
+
+    if (head_dim <= 512u) {
+        float q_reg[8];
+        float acc_reg[8];
+        for (uint k = 0u; k < 8u; ++k) {
+            uint d = lid + k * 64u;
+            q_reg[k] = (d < head_dim) ? q[q_base + d] : 0.0f;
+            acc_reg[k] = 0.0f;
         }
-        float s = dot * scale;
-        if (s > max_score) {
-            max_score = s;
-        }
-    }
-    float denom = 0.0f;
-    for (uint t = 0u; t < seq_len; ++t) {
-        uint kv_base = (t * num_kv_heads + kvh) * head_dim;
-        float dot = 0.0f;
-        for (uint d = 0u; d < head_dim; ++d) {
-            dot += q[q_base + d] * k_cache[kv_base + d];
-        }
-        denom += exp(dot * scale - max_score);
-    }
-    float inv_denom = 1.0f / denom;
-    for (uint d = 0u; d < head_dim; ++d) {
-        float acc = 0.0f;
+
+        float running_max = -FLT_MAX;
+        float running_denom = 0.0f;
+
         for (uint t = 0u; t < seq_len; ++t) {
             uint kv_base = (t * num_kv_heads + kvh) * head_dim;
-            float dot = 0.0f;
-            for (uint dd = 0u; dd < head_dim; ++dd) {
-                dot += q[q_base + dd] * k_cache[kv_base + dd];
+            float partial = 0.0f;
+            for (uint k = 0u; k < 8u; ++k) {
+                uint d = lid + k * 64u;
+                if (d < head_dim) {
+                    partial += q_reg[k] * k_cache[kv_base + d];
+                }
             }
-            float w = exp(dot * scale - max_score) * inv_denom;
-            acc += w * v_cache[kv_base + d];
+            shared_dot[lid] = partial;
+            barrier(CLK_LOCAL_MEM_FENCE);
+
+            for (uint offset = 32u; offset > 0u; offset >>= 1) {
+                if (lid < offset) {
+                    shared_dot[lid] += shared_dot[lid + offset];
+                }
+                barrier(CLK_LOCAL_MEM_FENCE);
+            }
+
+            float score = shared_dot[0] * scale;
+            float new_max = (t == 0u) ? score : fmax(running_max, score);
+            float rescale = (t == 0u) ? 0.0f : exp(running_max - new_max);
+            float w = exp(score - new_max);
+            running_denom = running_denom * rescale + w;
+            running_max = new_max;
+
+            for (uint k = 0u; k < 8u; ++k) {
+                uint d = lid + k * 64u;
+                if (d < head_dim) {
+                    acc_reg[k] = acc_reg[k] * rescale + w * v_cache[kv_base + d];
+                }
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
         }
-        out[q_base + d] = acc;
+
+        float inv_denom = 1.0f / running_denom;
+        for (uint k = 0u; k < 8u; ++k) {
+            uint d = lid + k * 64u;
+            if (d < head_dim) {
+                out[q_base + d] = acc_reg[k] * inv_denom;
+            }
+        }
+        return;
+    }
+
+    // Fallback for head_dim > 512 using workgroup-parallel reduction over global output buffer.
+    for (uint d = lid; d < head_dim; d += 64u) {
+        out[q_base + d] = 0.0f;
+    }
+    float running_max = -FLT_MAX;
+    float running_denom = 0.0f;
+    for (uint t = 0u; t < seq_len; ++t) {
+        uint kv_base = (t * num_kv_heads + kvh) * head_dim;
+        float partial = 0.0f;
+        for (uint d = lid; d < head_dim; d += 64u) {
+            partial += q[q_base + d] * k_cache[kv_base + d];
+        }
+        shared_dot[lid] = partial;
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        for (uint offset = 32u; offset > 0u; offset >>= 1) {
+            if (lid < offset) {
+                shared_dot[lid] += shared_dot[lid + offset];
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+
+        float score = shared_dot[0] * scale;
+        float new_max = (t == 0u) ? score : fmax(running_max, score);
+        float rescale = (t == 0u) ? 0.0f : exp(running_max - new_max);
+        float w = exp(score - new_max);
+        running_denom = running_denom * rescale + w;
+        running_max = new_max;
+
+        for (uint d = lid; d < head_dim; d += 64u) {
+            out[q_base + d] = out[q_base + d] * rescale + w * v_cache[kv_base + d];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    float inv_denom = 1.0f / running_denom;
+    for (uint d = lid; d < head_dim; d += 64u) {
+        out[q_base + d] *= inv_denom;
     }
 }
 )CL";

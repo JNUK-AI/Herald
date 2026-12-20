@@ -242,6 +242,21 @@ std::expected<void, Compute::ErrorCode> OpenCLBackend::launch1D(
     return { };
 }
 
+std::expected<void, Compute::ErrorCode> OpenCLBackend::launch1DWithLocal(
+    ClKernel kernel,
+    std::size_t globalWorkSize,
+    std::size_t localWorkSize) const noexcept
+{
+    const auto& api = m_lib.api();
+    const std::size_t global = globalWorkSize;
+    const std::size_t local = localWorkSize;
+    if (api.enqueueNDRangeKernel(m_queue, kernel, 1, nullptr, &global, &local, 0, nullptr, nullptr) != clSuccess)
+        return std::unexpected(Compute::ErrorCode::BackendFailure);
+    if (api.finish(m_queue) != clSuccess)
+        return std::unexpected(Compute::ErrorCode::BackendFailure);
+    return { };
+}
+
 std::expected<Compute::BufferId, Compute::ErrorCode> OpenCLBackend::allocate(std::size_t byteSize)
 {
     if (byteSize == 0)
@@ -703,7 +718,8 @@ std::expected<void, Compute::ErrorCode> OpenCLBackend::gqaAttention(
         || !setArg(api, m_kGqaAttention, 8, scale)) {
         return std::unexpected(Compute::ErrorCode::BackendFailure);
     }
-    return launch1D(m_kGqaAttention, numQHeads);
+    constexpr std::size_t localWorkSize = 64;
+    return launch1DWithLocal(m_kGqaAttention, numQHeads * localWorkSize, localWorkSize);
 }
 
 } // namespace OpenCL

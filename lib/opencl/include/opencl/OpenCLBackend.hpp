@@ -204,6 +204,17 @@ private:
         ClKernel kernel,
         std::size_t globalWorkSize) const noexcept;
 
+    /// @brief Enqueues a 1D kernel with explicit local workgroup size and waits for completion.
+    /// @param[in] kernel Compiled `cl_kernel` handle.
+    /// @param[in] globalWorkSize Global 1D work-item count (must be multiple of `localWorkSize`).
+    /// @param[in] localWorkSize Local 1D workgroup size (`>= 1`).
+    /// @return Empty expected on success, or `Compute::ErrorCode::BackendFailure`.
+    /// @throws None (noexcept).
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> launch1DWithLocal(
+        ClKernel kernel,
+        std::size_t globalWorkSize,
+        std::size_t localWorkSize) const noexcept;
+
     Library m_lib; ///< Owned `dlopen` handle (`OCL-001`).
     ClDeviceId m_device { nullptr }; ///< Selected OpenCL device.
     ClContext m_context { nullptr }; ///< Active OpenCL context.
