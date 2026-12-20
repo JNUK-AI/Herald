@@ -8,7 +8,9 @@
 #include "herald/Schemas.hpp"
 #include "herald/TcpServer.hpp"
 #include "herald/Types.hpp"
+#if !defined(HERALD_DISABLE_OPENCL_TEST)
 #include "opencl/OpenCLBackend.hpp"
+#endif
 #include "json/Parser.hpp"
 #include "json/Schema.hpp"
 
@@ -556,6 +558,9 @@ void testSyntheticQwen35MtpEquivalence()
 /// @throws None (aborts via `expect` only when both model and OpenCL device are available).
 void testLiveQwen35PioneerIfAvailable()
 {
+#if defined(HERALD_DISABLE_OPENCL_TEST)
+    return;
+#else
     constexpr std::string_view pioneerPath { "/models/unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-Q4_K_M.gguf" };
     if (::access(std::string(pioneerPath).c_str(), R_OK) != 0)
         return;
@@ -615,6 +620,7 @@ void testLiveQwen35PioneerIfAvailable()
         : 0.0;
     std::cout << "Live MTP stats: " << lcomp << " tok in " << lms << " ms, drafts="
               << stats.draftsAccepted << "/" << stats.draftsProposed << " (" << rate << "%)\n";
+#endif
 }
 
 } // namespace

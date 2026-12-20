@@ -117,6 +117,7 @@ include_dirs = [
     "lib/gguf/include",
     "lib/tokenizer/include",
     "lib/compute/include",
+    "lib/compute/kernels",
     "lib/opencl/include",
 ]
 
@@ -124,6 +125,21 @@ include_dirs = [
 name = "fuzz_sse"
 source = "verification/fuzz/fuzz_sse.cpp"
 run_args = ["-runs=5000", "-max_len=512", "-close_fd_mask=3"]
+
+[[sanitizers.fuzz_targets]]
+name = "fuzz_http"
+source = "verification/fuzz/fuzz_http.cpp"
+run_args = ["-runs=5000", "-max_len=1024", "-close_fd_mask=3"]
+
+[[sanitizers.fuzz_targets]]
+name = "fuzz_json"
+source = "verification/fuzz/fuzz_json.cpp"
+run_args = ["-runs=5000", "-max_len=1024", "-close_fd_mask=3"]
+
+[[sanitizers.fuzz_targets]]
+name = "fuzz_gguf"
+source = "verification/fuzz/fuzz_gguf.cpp"
+run_args = ["-runs=5000", "-max_len=1024", "-close_fd_mask=3"]
 
 [[sanitizers.test_suites]]
 name = "sse_asan_tests"
@@ -171,3 +187,57 @@ sources = [
     "lib/tokenizer/tests/TokenizerTest.cpp",
 ]
 libs = []
+
+[[sanitizers.test_suites]]
+name = "compute_asan_tests"
+sources = [
+    "lib/gguf/src/Quant.cpp",
+    "lib/compute/src/CpuBackend.cpp",
+    "lib/compute/kernels/generic/CoreKernels.cpp",
+    "lib/compute/kernels/generic/QuantKernels.cpp",
+    "lib/compute/kernels/generic/qwen/qwen35/Qwen35Kernels.cpp",
+    "lib/compute/kernels/x86_64/generic/ThreadPool.cpp",
+    "lib/compute/kernels/x86_64/generic/X8664Kernels.cpp",
+    "lib/compute/kernels/x86_64/generic/qwen/qwen35/X8664Qwen35Kernels.cpp",
+    "lib/compute/kernels/amd/zen3/Zen3Kernels.cpp",
+    "lib/compute/kernels/amd/zen3/qwen/qwen35/Zen3Qwen35Kernels.cpp",
+    "lib/compute/tests/ComputeTest.cpp",
+]
+libs = ["-lpthread"]
+
+[[sanitizers.test_suites]]
+name = "herald_asan_tests"
+flags = ["-std=c++23", "-O1", "-g", "-fsanitize=address,undefined", "-DHERALD_DISABLE_OPENCL_TEST"]
+sources = [
+    "lib/sse/src/SSEEncoder.cpp",
+    "lib/json/src/Value.cpp",
+    "lib/json/src/Parser.cpp",
+    "lib/json/src/Serializer.cpp",
+    "lib/json/src/Schema.cpp",
+    "lib/http/src/Types.cpp",
+    "lib/http/src/Parser.cpp",
+    "lib/http/src/ResponseWriter.cpp",
+    "lib/gguf/src/Reader.cpp",
+    "lib/gguf/src/MappedFile.cpp",
+    "lib/gguf/src/Quant.cpp",
+    "lib/tokenizer/src/BpeTokenizer.cpp",
+    "lib/compute/src/CpuBackend.cpp",
+    "lib/compute/kernels/generic/CoreKernels.cpp",
+    "lib/compute/kernels/generic/QuantKernels.cpp",
+    "lib/compute/kernels/generic/qwen/qwen35/Qwen35Kernels.cpp",
+    "lib/compute/kernels/x86_64/generic/ThreadPool.cpp",
+    "lib/compute/kernels/x86_64/generic/X8664Kernels.cpp",
+    "lib/compute/kernels/x86_64/generic/qwen/qwen35/X8664Qwen35Kernels.cpp",
+    "lib/compute/kernels/amd/zen3/Zen3Kernels.cpp",
+    "lib/compute/kernels/amd/zen3/qwen/qwen35/Zen3Qwen35Kernels.cpp",
+    "src/Types.cpp",
+    "src/Schemas.cpp",
+    "src/RequestHandler.cpp",
+    "src/ResponseSerializer.cpp",
+    "src/ModelRunner.cpp",
+    "src/Qwen35Runner.cpp",
+    "src/InferenceServer.cpp",
+    "src/TcpServer.cpp",
+    "src/tests/HeraldServerTest.cpp",
+]
+libs = ["-lpthread"]

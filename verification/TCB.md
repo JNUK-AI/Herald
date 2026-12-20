@@ -17,7 +17,7 @@ Herald trusts these external tools during verification runs:
 
 This file forms the thin executable bootstrap boundary outside the library and protocol core:
 
-- TCB_FILE: `src/main.cpp` — `CLI` argument parser and `POSIX` socket accept loop entry point.
+- TCB_FILE: `src/main.cpp` — `CLI` argument parser and signal bootstrap entry point that starts `TcpServer`.
 
 ## Known Soundness Limits
 
