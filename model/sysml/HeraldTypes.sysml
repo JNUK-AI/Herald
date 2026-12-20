@@ -35,6 +35,43 @@ package HeraldTypes {
         enum done_marker;
     }
 
+    enum def ToolChoiceMode {
+        doc /* Policy controlling whether the model may or must emit tool calls (REQ-013). */
+        enum none;
+        enum auto;
+        enum required;
+        enum specific_function;
+    }
+
+    item def ToolFunctionSpec {
+        doc /* Function metadata declared inside an OpenAI tool definition (REQ-013). */
+        attribute name : String;
+        attribute description : String[0..1];
+        attribute parameters_json : String[0..1];
+    }
+
+    item def ToolDefinition {
+        doc /* OpenAI tool definition passed on POST /v1/chat/completions (REQ-013). */
+        attribute kind : String = "function";
+        item function_spec : ToolFunctionSpec;
+    }
+
+    item def ToolCall {
+        doc /* Structured tool invocation emitted by the assistant or replayed in history (REQ-013). */
+        attribute id : String;
+        attribute kind : String = "function";
+        attribute name : String;
+        attribute arguments : String;
+    }
+
+    item def ToolCallDelta {
+        doc /* Incremental streaming tool call delta carried in SSE chunks (REQ-003, REQ-013). */
+        attribute index : Natural;
+        attribute id : String[0..1];
+        attribute name : String[0..1];
+        attribute arguments : String[0..1];
+    }
+
     attribute def TokenUsage {
         doc /* Token accounting record for non-streaming responses (REQ-005). */
         attribute prompt_tokens : Natural;
@@ -46,6 +83,8 @@ package HeraldTypes {
         doc /* Single role-attributed message entry in a chat conversation. */
         attribute role : MessageRole;
         attribute content : String;
+        attribute tool_call_id : String[0..1];
+        item tool_calls : ToolCall[0..*];
     }
 
     item def Choice {
@@ -62,6 +101,7 @@ package HeraldTypes {
         attribute index : Natural;
         attribute role : MessageRole[0..1];
         attribute content : String[0..1];
+        item tool_calls : ToolCallDelta[0..*];
         attribute finish_reason : FinishReason[0..1];
     }
 
@@ -81,6 +121,8 @@ package HeraldTypes {
         attribute top_k : Positive[0..1];
         attribute presence_penalty : Real[0..1];
         attribute enable_thinking : Boolean[0..1];
+        item tools : ToolDefinition[0..*];
+        attribute tool_choice_mode : ToolChoiceMode[0..1];
         attribute stop : String[0..4];
     }
 
@@ -207,6 +249,14 @@ package HeraldTypes {
         attribute supports_health_endpoint : Boolean;
         attribute supports_stream_include_usage : Boolean;
         attribute supports_standard_request_fields : Boolean;
+    }
+
+    attribute def ToolCallingProfile {
+        doc /* Native OpenAI tool calling and Qwen3.5 XML parsing profile (REQ-013). */
+        attribute supports_tool_definitions : Boolean;
+        attribute supports_tool_choice : Boolean;
+        attribute supports_qwen35_xml_tool_calls : Boolean;
+        attribute supports_streaming_tool_calls : Boolean;
     }
 
     attribute def VerificationRecord {

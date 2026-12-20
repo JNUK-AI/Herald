@@ -1,5 +1,6 @@
 // REQ-005, REQ-006, REQ-007, REQ-008, REQ-009.
 #include "herald/ModelRunner.hpp"
+#include "herald/ToolCalling.hpp"
 
 #include <sstream>
 #include <utility>
@@ -118,6 +119,11 @@ std::expected<ModelRunner::GenerationOutput, APIError> DeterministicModelRunner:
     FinishReason reason = FinishReason::Stop;
     std::uint64_t completionTokens = 0;
 
+    const bool toolsActive = !request.tools.empty() && request.toolChoiceMode != ToolChoiceMode::None;
+    std::optional<StreamingToolCallParser> toolParser;
+    if (toolsActive)
+        toolParser.emplace(request.tools, "det");
+
     for (const auto& tok : fullTokens) {
         if (completionTokens >= limit) {
             reason = FinishReason::Length;
@@ -141,12 +147,25 @@ std::expected<ModelRunner::GenerationOutput, APIError> DeterministicModelRunner:
         }
 
         ++completionTokens;
-        if (!piece.empty())
-            output.events.push_back(TokenEvent { .text = std::move(piece), .isFinal = false, .finishReason = std::nullopt });
+        if (!piece.empty()) {
+            if (toolParser) {
+                for (auto& ev : toolParser->feed(piece))
+                    output.events.push_back(std::move(ev));
+            } else {
+                output.events.push_back(TokenEvent { .text = std::move(piece), .isFinal = false, .finishReason = std::nullopt });
+            }
+        }
         if (hitStop) {
             reason = FinishReason::Stop;
             break;
         }
+    }
+
+    if (toolParser) {
+        for (auto& ev : toolParser->flush())
+            output.events.push_back(std::move(ev));
+        if (toolParser->emittedToolCalls() > 0 && reason == FinishReason::Stop)
+            reason = FinishReason::ToolCalls;
     }
 
     output.events.push_back(TokenEvent { .text = "", .isFinal = true, .finishReason = reason });

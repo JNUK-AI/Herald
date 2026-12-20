@@ -5,6 +5,7 @@
 #include "http/Parser.hpp"
 #include "json/Parser.hpp"
 #include "json/Schema.hpp"
+#include "json/Serializer.hpp"
 
 #include <cmath>
 #include <string>
@@ -210,17 +211,72 @@ std::expected<ChatCompletionRequest, APIError> RequestHandler::validateParams(co
     }
     for (const auto& item : messagesNode->asArray()) {
         const auto* roleNode = item.find("role");
-        const auto* contentNode = item.find("content");
         const auto role = roleNode && roleNode->isString() ? parseRole(roleNode->asString()) : std::nullopt;
-        if (!role || !contentNode || !contentNode->isString()) {
+        if (!role) {
             return std::unexpected(makeApiError(
                 Http::StatusCode::BadRequest,
-                "Each message must contain valid 'role' and 'content'",
+                "Each message must contain a valid 'role'",
                 "invalid_request_error",
                 "invalid_value",
                 "messages"));
         }
-        req.messages.push_back(ChatMessage { .role = *role, .content = contentNode->asString() });
+
+        ChatMessage msg;
+        msg.role = *role;
+
+        if (const auto* nameNode = item.find("name"); nameNode && !nameNode->isNull())
+            msg.name = nameNode->asString();
+        if (const auto* tcIdNode = item.find("tool_call_id"); tcIdNode && !tcIdNode->isNull())
+            msg.toolCallId = tcIdNode->asString();
+
+        if (const auto* tcsNode = item.find("tool_calls"); tcsNode && !tcsNode->isNull()) {
+            for (const auto& tcVal : tcsNode->asArray()) {
+                const auto* idNode = tcVal.find("id");
+                const auto* fnNode = tcVal.find("function");
+                const auto* fnName = fnNode ? fnNode->find("name") : nullptr;
+                const auto* fnArgs = fnNode ? fnNode->find("arguments") : nullptr;
+                if (!idNode || !idNode->isString() || !fnName || !fnName->isString() || !fnArgs || !fnArgs->isString()) {
+                    return std::unexpected(makeApiError(
+                        Http::StatusCode::BadRequest,
+                        "Each tool_call must contain id, type='function', and function.{name,arguments}",
+                        "invalid_request_error",
+                        "invalid_value",
+                        "messages"));
+                }
+                msg.toolCalls.push_back(ToolCall {
+                    .id = idNode->asString(),
+                    .type = "function",
+                    .function = ToolCallFunction {
+                        .name = fnName->asString(),
+                        .arguments = fnArgs->asString() } });
+            }
+        }
+
+        const auto* contentNode = item.find("content");
+        if (!contentNode || contentNode->isNull()) {
+            // OpenAI permits null/omitted content only on assistant messages carrying tool_calls (REQ-013).
+            if (msg.role == MessageRole::Assistant && !msg.toolCalls.empty()) {
+                msg.contentIsNull = true;
+            } else {
+                return std::unexpected(makeApiError(
+                    Http::StatusCode::BadRequest,
+                    "Each message must contain string 'content' unless it is an assistant message with 'tool_calls'",
+                    "invalid_request_error",
+                    "invalid_value",
+                    "messages"));
+            }
+        } else if (contentNode->isString()) {
+            msg.content = contentNode->asString();
+        } else {
+            return std::unexpected(makeApiError(
+                Http::StatusCode::BadRequest,
+                "Message 'content' must be a string or null",
+                "invalid_request_error",
+                "invalid_type",
+                "messages"));
+        }
+
+        req.messages.push_back(std::move(msg));
     }
 
     if (const auto* streamNode = root.find("stream")) {
@@ -380,6 +436,98 @@ std::expected<ChatCompletionRequest, APIError> RequestHandler::validateParams(co
                 "enable_thinking"));
         }
         req.enableThinking = thinkNode->asBool();
+    }
+
+    if (const auto* toolsNode = root.find("tools"); toolsNode && !toolsNode->isNull()) {
+        for (const auto& toolVal : toolsNode->asArray()) {
+            const auto* fnNode = toolVal.find("function");
+            const auto* nameNode = fnNode ? fnNode->find("name") : nullptr;
+            if (!fnNode || !nameNode || !nameNode->isString() || nameNode->asString().empty()) {
+                return std::unexpected(makeApiError(
+                    Http::StatusCode::BadRequest,
+                    "Each tool must define function.name",
+                    "invalid_request_error",
+                    "invalid_value",
+                    "tools"));
+            }
+            ToolDefinition def;
+            def.type = "function";
+            def.function.name = nameNode->asString();
+            if (const auto* descNode = fnNode->find("description"); descNode && descNode->isString())
+                def.function.description = descNode->asString();
+            if (const auto* paramsNode = fnNode->find("parameters"); paramsNode && paramsNode->isObject()) {
+                if (auto serParams = Json::serialize(*paramsNode); serParams)
+                    def.function.parametersJson = *serParams;
+                if (const auto* propsNode = paramsNode->find("properties"); propsNode && propsNode->isObject()) {
+                    for (const auto& [propKey, propSchema] : propsNode->asObject()) {
+                        if (propSchema.isObject()) {
+                            if (const auto* tNode = propSchema.find("type"); tNode && tNode->isString())
+                                def.function.parameterTypes.emplace(propKey, tNode->asString());
+                        }
+                    }
+                }
+            }
+            if (auto raw = Json::serialize(toolVal); raw)
+                def.rawJson = std::move(*raw);
+            req.tools.push_back(std::move(def));
+        }
+    }
+
+    if (const auto* tcNode = root.find("tool_choice"); tcNode && !tcNode->isNull()) {
+        if (tcNode->isString()) {
+            const std::string_view mode = tcNode->asString();
+            if (mode == "auto") {
+                req.toolChoiceMode = ToolChoiceMode::Auto;
+            } else if (mode == "none") {
+                req.toolChoiceMode = ToolChoiceMode::None;
+            } else if (mode == "required") {
+                if (req.tools.empty()) {
+                    return std::unexpected(makeApiError(
+                        Http::StatusCode::BadRequest,
+                        "Parameter 'tool_choice' cannot be 'required' when 'tools' is empty",
+                        "invalid_request_error",
+                        "invalid_value",
+                        "tool_choice"));
+                }
+                req.toolChoiceMode = ToolChoiceMode::Required;
+            } else {
+                return std::unexpected(makeApiError(
+                    Http::StatusCode::BadRequest,
+                    "Parameter 'tool_choice' must be 'none', 'auto', 'required', or a function object",
+                    "invalid_request_error",
+                    "invalid_value",
+                    "tool_choice"));
+            }
+        } else if (tcNode->isObject()) {
+            const auto* fnNode = tcNode->find("function");
+            const auto* nameNode = fnNode ? fnNode->find("name") : nullptr;
+            if (!nameNode || !nameNode->isString()) {
+                return std::unexpected(makeApiError(
+                    Http::StatusCode::BadRequest,
+                    "Parameter 'tool_choice.function.name' must be a non-empty string",
+                    "invalid_request_error",
+                    "invalid_value",
+                    "tool_choice"));
+            }
+            const std::string& wanted = nameNode->asString();
+            bool found = false;
+            for (const auto& t : req.tools) {
+                if (t.function.name == wanted) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                return std::unexpected(makeApiError(
+                    Http::StatusCode::BadRequest,
+                    "Parameter 'tool_choice' references undeclared tool '" + wanted + "'",
+                    "invalid_request_error",
+                    "invalid_value",
+                    "tool_choice"));
+            }
+            req.toolChoiceMode = ToolChoiceMode::Function;
+            req.forcedToolName = wanted;
+        }
     }
 
     if (const auto* stopNode = root.find("stop"); stopNode && !stopNode->isNull()) {

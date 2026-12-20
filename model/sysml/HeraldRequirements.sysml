@@ -321,6 +321,37 @@ package HeraldRequirements {
         }
     }
 
+    requirement def <'REQ-013'> ToolCallingRequirement {
+        doc /* The server shall accept OpenAI tool definitions and tool_choice policies, inject Qwen3.5 XML tool schemas into the ChatML prompt, parse streaming and non-streaming <tool_call> blocks into structured tool_calls with finish_reason="tool_calls", and support multi-turn role="tool" responses. */
+        @NormativeRef {
+            spec_name = "OpenAI Chat Completions API";
+            clause = "tools, tool_choice, choices[].message.tool_calls, finish_reason=tool_calls";
+            uri = "https://platform.openai.com/docs/api-reference/chat";
+        }
+        @NormativeRef {
+            spec_name = "Qwen3.5-4B";
+            clause = "<tools> system injection, <tool_call><function=...><parameter=...> XML format, <tool_response>";
+            uri = "https://huggingface.co/unsloth/Qwen3.5-4B-MTP-GGUF";
+        }
+        @NormativeRef {
+            spec_name = "JSON Schema Draft-07";
+            clause = "draft-handrews-json-schema-01 (request/response/chunk tool_calls schemas)";
+            uri = "https://json-schema.org/draft-07/json-schema-release-notes";
+        }
+        @NormativeRef {
+            spec_name = "RFC 8259";
+            clause = "§4 Objects (tool function arguments JSON serialization)";
+            uri = "https://www.rfc-editor.org/rfc/rfc8259#section-4";
+        }
+        subject tc : ToolCallingProfile;
+        require constraint {
+            tc.supports_tool_definitions
+            and tc.supports_tool_choice
+            and tc.supports_qwen35_xml_tool_calls
+            and tc.supports_streaming_tool_calls
+        }
+    }
+
     dependency req001_standards from AcceptPostRequirement to OpenAIChatCompletionsSpec, RFC9110_HTTPSemantics, RFC9112_HTTP11, RFC8259_JSON;
     dependency req002_standards from ResponseSchemaRequirement to OpenAIChatCompletionsSpec, RFC9110_HTTPSemantics, RFC8259_JSON, JSONSchemaDraft07;
     dependency req003_standards from StreamSSERequirement to WHATWG_HTML_SSE, OpenAIChatCompletionsSpec, RFC9112_HTTP11, JSONSchemaDraft07;
@@ -333,4 +364,5 @@ package HeraldRequirements {
     dependency req010_standards from ReusableLibraryIsolationRequirement to ISO_IEC_25010_2023_SQuaRE, ISO_IEC_14882_2024_Cpp23;
     dependency req011_standards from ScopedLibraryFormalVerificationRequirement to IEEE_1012_2016_VV, OMG_SysML_v2_0, TLAPlus_SpecifyingSystems;
     dependency req012_standards from ClientCompatibilityEndpointsRequirement to OpenAIChatCompletionsSpec, RFC9110_HTTPSemantics, RFC6750_BearerToken, RFC8259_JSON, JSONSchemaDraft07;
+    dependency req013_standards from ToolCallingRequirement to OpenAIChatCompletionsSpec, Qwen35_ModelSpec, JSONSchemaDraft07, RFC8259_JSON;
 }

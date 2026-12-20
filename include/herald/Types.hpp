@@ -8,6 +8,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 /// @brief Herald OpenAI-compatible GGUF inference server (`REQ-001`..`REQ-011`).
@@ -102,10 +103,59 @@ struct TokenUsage {
     std::uint64_t totalTokens { 0 }; ///< Checked sum of `promptTokens` and `completionTokens`.
 };
 
+/// @brief Policy controlling whether the model may or must emit tool calls (`REQ-013`).
+enum class ToolChoiceMode : std::uint8_t {
+    Auto, ///< Model decides whether to invoke a tool (`"auto"`).
+    None, ///< Suppress tool injection and tool call parsing (`"none"`).
+    Required, ///< Encourage calling at least one declared tool (`"required"`).
+    Function ///< Encourage calling a specific named tool (`forcedToolName`).
+};
+
+/// @brief Function specification declared inside an OpenAI tool definition (`REQ-013`).
+struct ToolFunctionSpec {
+    std::string name; ///< Function identifier (`minLength: 1`).
+    std::optional<std::string> description { }; ///< Optional human-readable description.
+    std::optional<std::string> parametersJson { }; ///< Optional compact JSON Schema string.
+    std::unordered_map<std::string, std::string> parameterTypes; ///< Top-level `parameters.properties[k].type` hints.
+};
+
+/// @brief OpenAI tool definition passed on `POST /v1/chat/completions` (`REQ-013`).
+struct ToolDefinition {
+    std::string type { "function" }; ///< Constant tool kind (`"function"`).
+    ToolFunctionSpec function; ///< Declared function specification.
+    std::string rawJson; ///< Compact RFC 8259 JSON injected into Qwen3.5 `<tools>`.
+};
+
+/// @brief Function name and JSON-encoded arguments inside a `ToolCall` (`REQ-013`).
+struct ToolCallFunction {
+    std::string name; ///< Target function name.
+    std::string arguments; ///< Compact RFC 8259 JSON object string.
+};
+
+/// @brief Structured tool invocation emitted by the assistant or replayed in history (`REQ-013`).
+struct ToolCall {
+    std::string id; ///< Unique tool call identifier (`minLength: 1`).
+    std::string type { "function" }; ///< Constant tool kind (`"function"`).
+    ToolCallFunction function; ///< Function name and serialized arguments.
+};
+
+/// @brief Incremental tool call delta carried in an SSE streaming chunk (`REQ-003`, `REQ-013`).
+struct ToolCallDelta {
+    std::uint64_t index { 0 }; ///< Zero-based tool call index within the completion.
+    std::optional<std::string> id { }; ///< Tool call ID (emitted on first delta for this call).
+    std::optional<std::string> type { }; ///< Optional tool kind (`"function"`).
+    std::optional<std::string> functionName { }; ///< Function name fragment.
+    std::optional<std::string> functionArguments { }; ///< JSON arguments fragment.
+};
+
 /// @brief Single role-attributed message (`HeraldTypes::ChatMessage`).
 struct ChatMessage {
     MessageRole role { MessageRole::User }; ///< Author role of the message.
-    std::string content; ///< UTF-8 text content.
+    std::string content; ///< UTF-8 text content (empty when `contentIsNull` is `true`).
+    bool contentIsNull { false }; ///< Emits JSON `"content": null` when `true` (`REQ-013`).
+    std::optional<std::string> name { }; ///< Optional participant name.
+    std::optional<std::string> toolCallId { }; ///< Matching `ToolCall::id` for `role: "tool"` messages (`REQ-013`).
+    std::vector<ToolCall> toolCalls { }; ///< Assistant-issued tool calls (`REQ-013`).
 };
 
 /// @brief Single completion choice in a non-streaming response (`HeraldTypes::Choice`, `REQ-006`).
@@ -120,6 +170,7 @@ struct ChoiceDelta {
     std::uint64_t index { 0 }; ///< Zero-based choice index.
     std::optional<MessageRole> role { }; ///< Optional role (`assistant` on first delta).
     std::optional<std::string> content { }; ///< Optional incremental text delta.
+    std::vector<ToolCallDelta> toolCalls { }; ///< Optional incremental tool call deltas (`REQ-013`).
     std::optional<FinishReason> finishReason { }; ///< Terminal reason on the final chunk only.
 };
 
@@ -138,6 +189,9 @@ struct ChatCompletionRequest {
     std::optional<std::uint64_t> topK { }; ///< Optional top-K candidate cap (`>= 1`, `REQ-009`).
     std::optional<double> presencePenalty { }; ///< Optional presence penalty in `[-2.0, 2.0]` (`REQ-009`).
     std::optional<bool> enableThinking { }; ///< Optional per-request Qwen3.5 thinking toggle (`REQ-009`).
+    std::vector<ToolDefinition> tools { }; ///< Optional OpenAI function tool definitions (`REQ-013`).
+    ToolChoiceMode toolChoiceMode { ToolChoiceMode::Auto }; ///< Tool selection policy (`REQ-013`).
+    std::optional<std::string> forcedToolName { }; ///< Function name when `toolChoiceMode == Function` (`REQ-013`).
     std::vector<std::string> stop; ///< Up to `maxStopSequences` (`4`) stop strings.
 };
 
@@ -183,6 +237,7 @@ struct HealthResponse {
 /// @brief Internal token event emitted by `ModelRunner` (`HeraldTypes::TokenEvent`).
 struct TokenEvent {
     std::string text; ///< Generated text fragment.
+    std::optional<ToolCall> toolCall { }; ///< Parsed tool call emitted when a `<tool_call>` completes (`REQ-013`).
     bool isFinal { false }; ///< `true` on the final event carrying `finishReason`.
     std::optional<FinishReason> finishReason { }; ///< Present when `isFinal` is `true` (`REQ-006`).
 };

@@ -1,5 +1,6 @@
 // REQ-005, REQ-006, REQ-007, REQ-008, REQ-009.
 #include "herald/Qwen35Runner.hpp"
+#include "herald/ToolCalling.hpp"
 
 #include "gguf/Quant.hpp"
 
@@ -1758,13 +1759,9 @@ std::expected<TokenUsage, APIError> Qwen35ModelRunner::generateStreaming(
 {
     std::lock_guard<std::mutex> lock(m_execMutex);
 
-    std::vector<Tokenizer::ChatTurn> turns;
-    turns.reserve(request.messages.size());
-    for (const auto& msg : request.messages)
-        turns.push_back(Tokenizer::ChatTurn { .role = roleToString(msg.role), .content = msg.content });
-
     const bool effectiveThinking = request.enableThinking.value_or(m_options.enableThinking);
-    const std::string prompt = Tokenizer::BpeTokenizer::formatQwen35Chat(turns, effectiveThinking);
+    const FormattedChatPrompt formatted = formatQwen35ChatPrompt(request, effectiveThinking);
+    const std::string& prompt = formatted.fullPrompt;
     const std::vector<std::uint32_t> promptIds = m_tokenizer->encode(prompt);
     if (promptIds.empty() || promptIds.size() >= m_options.maxContextTokens) {
         return std::unexpected(makeApiError(
@@ -1777,28 +1774,18 @@ std::expected<TokenUsage, APIError> Qwen35ModelRunner::generateStreaming(
     // Build sorted unique prefix cache checkpoint boundaries strictly < promptIds.size().
     std::vector<std::size_t> checkpoints;
     if (m_options.prefixCacheSlots > 0 && promptIds.size() >= 2) {
-        if (turns.front().role == "system") {
-            std::string sysText;
-            sysText.append("<|im_start|>system\n");
-            sysText.append(turns.front().content);
-            sysText.append("<|im_end|>\n");
-            const auto sysIds = m_tokenizer->encode(sysText);
+        if (formatted.systemPrefixChars > 0) {
+            const auto sysIds = m_tokenizer->encode(std::string_view(prompt).substr(0, formatted.systemPrefixChars));
             if (isStrictPrefix(sysIds, promptIds))
                 checkpoints.push_back(sysIds.size());
         }
-        std::string historyText;
-        for (const auto& turn : turns) {
-            historyText.append("<|im_start|>");
-            historyText.append(turn.role);
-            historyText.push_back('\n');
-            historyText.append(turn.content);
-            historyText.append("<|im_end|>\n");
-        }
-        const auto historyIds = m_tokenizer->encode(historyText);
         std::size_t historyPrefixLen = 0;
-        if (isStrictPrefix(historyIds, promptIds)) {
-            historyPrefixLen = historyIds.size();
-            checkpoints.push_back(historyPrefixLen);
+        if (formatted.historyPrefixChars > 0) {
+            const auto historyIds = m_tokenizer->encode(std::string_view(prompt).substr(0, formatted.historyPrefixChars));
+            if (isStrictPrefix(historyIds, promptIds)) {
+                historyPrefixLen = historyIds.size();
+                checkpoints.push_back(historyPrefixLen);
+            }
         }
         const std::size_t endCkpt = promptIds.size() - 1;
         // Skip near-duplicate final checkpoint when turn boundary is already within 16 tokens.
@@ -1931,6 +1918,10 @@ std::expected<TokenUsage, APIError> Qwen35ModelRunner::generateStreaming(
     FinishReason reason = FinishReason::Length;
     bool cancelled = false;
     bool stopLoop = false;
+    const bool toolsActive = !request.tools.empty() && request.toolChoiceMode != ToolChoiceMode::None;
+    std::optional<StreamingToolCallParser> toolParser;
+    if (toolsActive)
+        toolParser.emplace(request.tools, std::to_string(effectiveSeed));
 
     auto emitToken = [&](std::uint32_t nextId) -> std::expected<bool, APIError> {
         ++completionTokens;
@@ -1961,11 +1952,21 @@ std::expected<TokenUsage, APIError> Qwen35ModelRunner::generateStreaming(
         }
 
         if (!emit.empty() && onToken) {
-            // Emit delta immediately before launching the next forward pass (REQ-003).
-            if (!onToken(TokenEvent { .text = std::move(emit), .isFinal = false, .finishReason = std::nullopt })) {
-                cancelled = true;
-                stopLoop = true;
-                return true;
+            if (toolParser) {
+                for (auto& ev : toolParser->feed(emit)) {
+                    if (!onToken(ev)) {
+                        cancelled = true;
+                        stopLoop = true;
+                        return true;
+                    }
+                }
+            } else {
+                // Emit delta immediately before launching the next forward pass (REQ-003).
+                if (!onToken(TokenEvent { .text = std::move(emit), .isFinal = false, .finishReason = std::nullopt })) {
+                    cancelled = true;
+                    stopLoop = true;
+                    return true;
+                }
             }
         }
         if (hitStop) {
@@ -2173,6 +2174,19 @@ std::expected<TokenUsage, APIError> Qwen35ModelRunner::generateStreaming(
                     return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
             }
         }
+    }
+
+    if (toolParser && !cancelled) {
+        if (onToken) {
+            for (auto& ev : toolParser->flush()) {
+                if (!onToken(ev)) {
+                    cancelled = true;
+                    break;
+                }
+            }
+        }
+        if (toolParser->emittedToolCalls() > 0 && reason == FinishReason::Stop)
+            reason = FinishReason::ToolCalls;
     }
 
     if (!cancelled && onToken)

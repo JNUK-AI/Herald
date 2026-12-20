@@ -7,6 +7,7 @@
 #include "herald/Qwen35Runner.hpp"
 #include "herald/Schemas.hpp"
 #include "herald/TcpServer.hpp"
+#include "herald/ToolCalling.hpp"
 #include "herald/Types.hpp"
 #if !defined(HERALD_DISABLE_OPENCL_TEST)
 #include "opencl/OpenCLBackend.hpp"
@@ -510,7 +511,7 @@ void testSyntheticQwen35MtpEquivalence()
 
     const Herald::ChatCompletionRequest req {
         .model = "qwen3.5-tiny",
-        .messages = { Herald::ChatMessage { .role = Herald::MessageRole::User, .content = "hi" } },
+        .messages = { Herald::ChatMessage { .role = Herald::MessageRole::User, .content = "hi", .toolCalls = { } } },
         .stream = false,
         .maxTokens = 6,
         .temperature = 0.0,
@@ -1252,7 +1253,145 @@ void testClientCompatibilityEndpoints()
     }
 }
 
-/// @brief Entry point for Herald core server end-to-end tests (`REQ-001`..`REQ-012`).
+/// @brief Verifies native OpenAI tool calling (`tools`, `tool_choice`, `tool_calls`, `role: "tool"`) (`REQ-013`).
+/// @details Covers Qwen3.5 XML ChatML prompt formatting, split-token streaming tool-call parsing,
+///          typed argument coercion, JSON fallback, non-streaming and SSE streaming `tool_calls`
+///          responses with `finish_reason == "tool_calls"`, `tool_choice == "none"`, and `400` errors.
+/// @throws None (aborts via `expect` on failure).
+void testToolCallingEndToEnd()
+{
+    // 1. Prompt formatting: <tools>, assistant <tool_call>, grouped <tool_response>, tool_choice hints.
+    {
+        Herald::ToolDefinition def;
+        def.type = "function";
+        def.function.name = "get_weather";
+        def.function.parameterTypes.emplace("location", "string");
+        def.function.parameterTypes.emplace("days", "integer");
+        def.function.parameterTypes.emplace("metric", "boolean");
+        def.rawJson = R"({"type":"function","function":{"name":"get_weather"}})";
+
+        Herald::ChatCompletionRequest req;
+        req.model = "qwen3.5";
+        req.tools.push_back(def);
+        req.toolChoiceMode = Herald::ToolChoiceMode::Required;
+        req.messages.push_back(Herald::ChatMessage { .role = Herald::MessageRole::System, .content = "Be concise." });
+        req.messages.push_back(Herald::ChatMessage { .role = Herald::MessageRole::User, .content = "Weather?" });
+        Herald::ChatMessage assistantTc;
+        assistantTc.role = Herald::MessageRole::Assistant;
+        assistantTc.contentIsNull = true;
+        assistantTc.toolCalls.push_back(Herald::ToolCall {
+            .id = "call_0",
+            .type = "function",
+            .function = Herald::ToolCallFunction {
+                .name = "get_weather",
+                .arguments = R"({"location":"Tokyo","days":2,"metric":true})" } });
+        req.messages.push_back(assistantTc);
+        req.messages.push_back(Herald::ChatMessage {
+            .role = Herald::MessageRole::Tool,
+            .content = R"({"temp_c":18})",
+            .toolCallId = "call_0" });
+
+        const auto formatted = Herald::formatQwen35ChatPrompt(req, false);
+        expect(formatted.fullPrompt.find("<tools>") != std::string::npos
+                && formatted.fullPrompt.find("MUST call one of the provided functions") != std::string::npos
+                && formatted.fullPrompt.find("<function=get_weather>") != std::string::npos
+                && formatted.fullPrompt.find("<tool_response>\n{\"temp_c\":18}\n</tool_response>") != std::string::npos
+                && formatted.systemPrefixChars > 0
+                && formatted.historyPrefixChars > formatted.systemPrefixChars,
+            "formatQwen35ChatPrompt renders tools, tool_calls, and tool_response");
+
+        // 2. Split-token streaming parser + typed coercion (string, int, bool) + JSON fallback.
+        Herald::StreamingToolCallParser parser(req.tools, "req1");
+        std::vector<Herald::TokenEvent> all;
+        for (const std::string_view chunk : {
+                 "Thinking... <",
+                 "tool_call>\n<function=get_weather>\n<parameter=location>\nTokyo\n</parameter>\n",
+                 "<parameter=days>\n3\n</parameter>\n<parameter=metric>\ntrue\n</parameter>\n</function>\n</tool_call>",
+                 "<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"location\":\"Paris\"}}</tool_call>" }) {
+            for (auto& ev : parser.feed(chunk))
+                all.push_back(std::move(ev));
+        }
+        for (auto& ev : parser.flush())
+            all.push_back(std::move(ev));
+
+        expect(parser.emittedToolCalls() == 2, "StreamingToolCallParser parses XML and JSON fallback tool calls");
+        std::vector<Herald::ToolCall> parsedCalls;
+        for (const auto& ev : all) {
+            if (ev.toolCall)
+                parsedCalls.push_back(*ev.toolCall);
+        }
+        expect(parsedCalls.size() == 2, "two ToolCall events emitted");
+        const auto args0 = Json::parse(parsedCalls[0].function.arguments);
+        expect(args0.has_value()
+                && args0->find("location")->asString() == "Tokyo"
+                && args0->find("days")->isInteger() && static_cast<int>(args0->find("days")->asNumber()) == 3
+                && args0->find("metric")->isBool() && args0->find("metric")->asBool(),
+            "XML parameter values coerced using schema parameterTypes");
+        const auto args1 = Json::parse(parsedCalls[1].function.arguments);
+        expect(args1.has_value() && args1->find("location")->asString() == "Paris",
+            "JSON fallback tool call parsed");
+    }
+
+    // 3. Full HTTP non-streaming & streaming tool_calls + tool_choice validation.
+    {
+        const std::string tcReply = "<tool_call>\n<function=get_weather>\n<parameter=location>\nLondon\n</parameter>\n</function>\n</tool_call>";
+        Herald::DeterministicModelRunner runner(4, tcReply);
+        Herald::InferenceServer server(runner);
+
+        const std::string toolJson = R"([{"type":"function","function":{"name":"get_weather","description":"Get weather","parameters":{"type":"object","properties":{"location":{"type":"string"}},"required":["location"]}}}])";
+
+        // Non-streaming tool call.
+        const std::string nonStreamReq = R"({"model":"qwen3.5","messages":[{"role":"user","content":"weather"}],"tools":)"
+            + toolJson + R"(,"tool_choice":"auto"})";
+        const auto nsResp = server.handleRawRequest(makePostRequest(nonStreamReq));
+        expect(nsResp.status == Http::StatusCode::Ok, "non-streaming tool_calls returns 200 OK");
+        const auto nsJson = Json::parse(extractBody(nsResp.wireBytes));
+        expect(nsJson.has_value(), "non-streaming tool_calls JSON valid");
+        const auto& c0 = nsJson->find("choices")->asArray()[0];
+        expect(c0.find("finish_reason")->asString() == "tool_calls"
+                && c0.find("message")->find("content")->isNull()
+                && c0.find("message")->find("tool_calls")->asArray().size() == 1
+                && c0.find("message")->find("tool_calls")->asArray()[0].find("function")->find("name")->asString() == "get_weather",
+            "non-streaming response carries null content, tool_calls, and finish_reason=tool_calls");
+
+        // Streaming tool call with include_usage.
+        const std::string streamReq = R"({"model":"qwen3.5","messages":[{"role":"user","content":"weather"}],"tools":)"
+            + toolJson + R"(,"stream":true,"stream_options":{"include_usage":true}})";
+        const auto sResp = server.handleRawRequest(makePostRequest(streamReq));
+        expect(sResp.status == Http::StatusCode::Ok && sResp.doneEmitted, "streaming tool_calls completes with [DONE]");
+        const std::string sBody(extractBody(sResp.wireBytes));
+        expect(sBody.find(R"("tool_calls":[)") != std::string::npos
+                && sBody.find(R"("finish_reason":"tool_calls")") != std::string::npos
+                && sBody.find(R"("usage":{)") != std::string::npos,
+            "streaming tool_calls emits delta.tool_calls, finish_reason=tool_calls, and trailing usage");
+
+        // tool_choice: "none" suppresses tool call parsing.
+        const std::string noneReq = R"({"model":"qwen3.5","messages":[{"role":"user","content":"weather"}],"tools":)"
+            + toolJson + R"(,"tool_choice":"none"})";
+        const auto noneResp = server.handleRawRequest(makePostRequest(noneReq));
+        expect(noneResp.status == Http::StatusCode::Ok, "tool_choice=none returns 200 OK");
+        const auto noneJson = Json::parse(extractBody(noneResp.wireBytes));
+        expect(noneJson.has_value()
+                && noneJson->find("choices")->asArray()[0].find("finish_reason")->asString() == "stop"
+                && noneJson->find("choices")->asArray()[0].find("message")->find("tool_calls") == nullptr,
+            "tool_choice=none suppresses tool_calls");
+
+        // Invalid tool_choice returns 400.
+        expectApiError(
+            server.handleRawRequest(makePostRequest(
+                R"({"model":"qwen3.5","messages":[{"role":"user","content":"hi"}],"tool_choice":"required"})")),
+            Http::StatusCode::BadRequest,
+            "tool_choice=required without tools returns 400");
+        expectApiError(
+            server.handleRawRequest(makePostRequest(
+                R"({"model":"qwen3.5","messages":[{"role":"user","content":"hi"}],"tools":)" + toolJson
+                + R"(,"tool_choice":{"type":"function","function":{"name":"missing_fn"}}})")),
+            Http::StatusCode::BadRequest,
+            "tool_choice naming undeclared function returns 400");
+    }
+}
+
+/// @brief Entry point for Herald core server end-to-end tests (`REQ-001`..`REQ-013`).
 /// @return `EXIT_SUCCESS` when all assertions pass.
 /// @throws None (aborts via `expect` on assertion failure).
 int main()
@@ -1267,6 +1406,7 @@ int main()
     testModelCardSamplingAndThinking();
     testPrefixStateCaching();
     testClientCompatibilityEndpoints();
+    testToolCallingEndToEnd();
     testLiveQwen35PioneerIfAvailable();
     std::cout << "herald_tests PASSED\n";
     return EXIT_SUCCESS;

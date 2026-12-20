@@ -207,8 +207,10 @@ HandledResponse InferenceServer::handleRawRequestWithSink(std::string_view rawHt
                 break;
             }
 
-            // True incremental SSE streaming (REQ-003): commit headers on first token event and flush immediately.
+            // True incremental SSE streaming (REQ-003, REQ-013): commit headers on first token or tool_call event.
             bool firstDelta = true;
+            std::uint64_t nextToolIdx = 0;
+            bool emittedToolCall = false;
             FinishReason finalReason = FinishReason::Stop;
             auto res = m_modelRunner.generateStreaming(chatReq, [&](const TokenEvent& ev) {
                 if (!headersSent) {
@@ -233,17 +235,26 @@ HandledResponse InferenceServer::handleRawRequestWithSink(std::string_view rawHt
                     return true;
                 }
 
+                ChoiceDelta delta;
+                delta.index = 0;
+                delta.role = firstDelta ? std::optional<MessageRole>(MessageRole::Assistant) : std::nullopt;
+                if (ev.toolCall) {
+                    emittedToolCall = true;
+                    delta.toolCalls.push_back(ToolCallDelta {
+                        .index = nextToolIdx++,
+                        .id = ev.toolCall->id,
+                        .type = ev.toolCall->type,
+                        .functionName = ev.toolCall->function.name,
+                        .functionArguments = ev.toolCall->function.arguments });
+                } else {
+                    delta.content = ev.text;
+                }
                 const ChatCompletionChunk chunk {
                     .id = completionId,
                     .object = "chat.completion.chunk",
                     .created = created,
                     .model = chatReq.model,
-                    .choices = {
-                        ChoiceDelta {
-                            .index = 0,
-                            .role = firstDelta ? std::optional<MessageRole>(MessageRole::Assistant) : std::nullopt,
-                            .content = ev.text,
-                            .finishReason = std::nullopt } }
+                    .choices = { std::move(delta) }
                 };
                 firstDelta = false;
                 if (auto json = m_serializer.serializeChunk(chunk)) {
@@ -281,6 +292,8 @@ HandledResponse InferenceServer::handleRawRequestWithSink(std::string_view rawHt
             }
 
             if (streamedIncrementally) {
+                if (emittedToolCall && finalReason == FinishReason::Stop)
+                    finalReason = FinishReason::ToolCalls;
                 const ChatCompletionChunk finalChunk {
                     .id = completionId,
                     .object = "chat.completion.chunk",
@@ -291,6 +304,7 @@ HandledResponse InferenceServer::handleRawRequestWithSink(std::string_view rawHt
                             .index = 0,
                             .role = firstDelta ? std::optional<MessageRole>(MessageRole::Assistant) : std::nullopt,
                             .content = std::nullopt,
+                            .toolCalls = { },
                             .finishReason = finalReason } }
                 };
                 const std::string fallbackFinal = R"({"id":")" + completionId + R"(","object":"chat.completion.chunk","created":)"
@@ -333,12 +347,30 @@ HandledResponse InferenceServer::handleRawRequestWithSink(std::string_view rawHt
 
         case RequestState::Serialize: {
             std::string fullContent;
+            std::vector<ToolCall> toolCalls;
             FinishReason finishReason = FinishReason::Stop;
             for (const auto& ev : genOut.events) {
-                fullContent.append(ev.text);
+                if (ev.toolCall)
+                    toolCalls.push_back(*ev.toolCall);
+                else
+                    fullContent.append(ev.text);
                 if (ev.isFinal && ev.finishReason)
                     finishReason = *ev.finishReason;
             }
+
+            ChatMessage assistantMsg;
+            assistantMsg.role = MessageRole::Assistant;
+            if (!toolCalls.empty()) {
+                if (finishReason == FinishReason::Stop)
+                    finishReason = FinishReason::ToolCalls;
+                const auto firstNonWs = fullContent.find_first_not_of(" \t\r\n");
+                if (firstNonWs == std::string::npos) {
+                    assistantMsg.contentIsNull = true;
+                    fullContent.clear();
+                }
+                assistantMsg.toolCalls = std::move(toolCalls);
+            }
+            assistantMsg.content = std::move(fullContent);
 
             const ChatCompletionResponse resp {
                 .id = completionId,
@@ -348,7 +380,7 @@ HandledResponse InferenceServer::handleRawRequestWithSink(std::string_view rawHt
                 .choices = {
                     Choice {
                         .index = 0,
-                        .message = ChatMessage { .role = MessageRole::Assistant, .content = std::move(fullContent) },
+                        .message = std::move(assistantMsg),
                         .finishReason = finishReason } },
                 .usage = genOut.usage
             };
@@ -368,6 +400,8 @@ HandledResponse InferenceServer::handleRawRequestWithSink(std::string_view rawHt
         case RequestState::EncodeSSE: {
             // Once headersSent == true, SendError is unreachable (NoErrorAfterSSECommitInv).
             bool firstDelta = true;
+            std::uint64_t nextToolIdx = 0;
+            bool emittedToolCall = false;
             FinishReason finalReason = FinishReason::Stop;
             for (const auto& ev : genOut.events) {
                 if (ev.isFinal) {
@@ -375,17 +409,26 @@ HandledResponse InferenceServer::handleRawRequestWithSink(std::string_view rawHt
                         finalReason = *ev.finishReason;
                     continue;
                 }
+                ChoiceDelta delta;
+                delta.index = 0;
+                delta.role = firstDelta ? std::optional<MessageRole>(MessageRole::Assistant) : std::nullopt;
+                if (ev.toolCall) {
+                    emittedToolCall = true;
+                    delta.toolCalls.push_back(ToolCallDelta {
+                        .index = nextToolIdx++,
+                        .id = ev.toolCall->id,
+                        .type = ev.toolCall->type,
+                        .functionName = ev.toolCall->function.name,
+                        .functionArguments = ev.toolCall->function.arguments });
+                } else {
+                    delta.content = ev.text;
+                }
                 const ChatCompletionChunk chunk {
                     .id = completionId,
                     .object = "chat.completion.chunk",
                     .created = created,
                     .model = chatReq.model,
-                    .choices = {
-                        ChoiceDelta {
-                            .index = 0,
-                            .role = firstDelta ? std::optional<MessageRole>(MessageRole::Assistant) : std::nullopt,
-                            .content = ev.text,
-                            .finishReason = std::nullopt } }
+                    .choices = { std::move(delta) }
                 };
                 firstDelta = false;
                 if (auto json = m_serializer.serializeChunk(chunk)) {
@@ -395,6 +438,9 @@ HandledResponse InferenceServer::handleRawRequestWithSink(std::string_view rawHt
                     }
                 }
             }
+
+            if (emittedToolCall && finalReason == FinishReason::Stop)
+                finalReason = FinishReason::ToolCalls;
 
             const ChatCompletionChunk finalChunk {
                 .id = completionId,
@@ -406,6 +452,7 @@ HandledResponse InferenceServer::handleRawRequestWithSink(std::string_view rawHt
                         .index = 0,
                         .role = firstDelta ? std::optional<MessageRole>(MessageRole::Assistant) : std::nullopt,
                         .content = std::nullopt,
+                        .toolCalls = { },
                         .finishReason = finalReason } }
             };
             const std::string fallbackFinal = R"({"id":")" + completionId + R"(","object":"chat.completion.chunk","created":)"

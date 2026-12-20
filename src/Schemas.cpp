@@ -40,10 +40,53 @@ const Json::Value& chatCompletionRequestSchema()
                     "items": {
                         "type": "object",
                         "additionalProperties": false,
-                        "required": ["role", "content"],
+                        "required": ["role"],
                         "properties": {
                             "role": { "type": "string", "enum": ["system", "user", "assistant", "tool"] },
-                            "content": { "type": "string" }
+                            "content": {
+                                "anyOf": [
+                                    { "type": "string" },
+                                    { "type": "null" }
+                                ]
+                            },
+                            "name": {
+                                "anyOf": [
+                                    { "type": "string" },
+                                    { "type": "null" }
+                                ]
+                            },
+                            "tool_call_id": {
+                                "anyOf": [
+                                    { "type": "string" },
+                                    { "type": "null" }
+                                ]
+                            },
+                            "tool_calls": {
+                                "anyOf": [
+                                    {
+                                        "type": "array",
+                                        "items": {
+                                            "type": "object",
+                                            "additionalProperties": false,
+                                            "required": ["id", "type", "function"],
+                                            "properties": {
+                                                "id": { "type": "string", "minLength": 1 },
+                                                "type": { "type": "string", "const": "function" },
+                                                "function": {
+                                                    "type": "object",
+                                                    "additionalProperties": false,
+                                                    "required": ["name", "arguments"],
+                                                    "properties": {
+                                                        "name": { "type": "string", "minLength": 1 },
+                                                        "arguments": { "type": "string" }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    },
+                                    { "type": "null" }
+                                ]
+                            }
                         }
                     }
                 },
@@ -120,6 +163,70 @@ const Json::Value& chatCompletionRequestSchema()
                         { "type": "null" }
                     ]
                 },
+                "tools": {
+                    "anyOf": [
+                        {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": ["type", "function"],
+                                "properties": {
+                                    "type": { "type": "string", "const": "function" },
+                                    "function": {
+                                        "type": "object",
+                                        "additionalProperties": false,
+                                        "required": ["name"],
+                                        "properties": {
+                                            "name": { "type": "string", "minLength": 1 },
+                                            "description": {
+                                                "anyOf": [
+                                                    { "type": "string" },
+                                                    { "type": "null" }
+                                                ]
+                                            },
+                                            "parameters": {
+                                                "anyOf": [
+                                                    { "type": "object" },
+                                                    { "type": "null" }
+                                                ]
+                                            },
+                                            "strict": {
+                                                "anyOf": [
+                                                    { "type": "boolean" },
+                                                    { "type": "null" }
+                                                ]
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        { "type": "null" }
+                    ]
+                },
+                "tool_choice": {
+                    "anyOf": [
+                        { "type": "string", "enum": ["none", "auto", "required"] },
+                        {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["type", "function"],
+                            "properties": {
+                                "type": { "type": "string", "const": "function" },
+                                "function": {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "required": ["name"],
+                                    "properties": {
+                                        "name": { "type": "string", "minLength": 1 }
+                                    }
+                                }
+                            }
+                        },
+                        { "type": "null" }
+                    ]
+                },
                 "stop": {
                     "anyOf": [
                         { "type": "string" },
@@ -165,7 +272,34 @@ const Json::Value& chatCompletionResponseSchema()
                                 "required": ["role", "content"],
                                 "properties": {
                                     "role": { "type": "string", "const": "assistant" },
-                                    "content": { "type": "string" }
+                                    "content": {
+                                        "anyOf": [
+                                            { "type": "string" },
+                                            { "type": "null" }
+                                        ]
+                                    },
+                                    "tool_calls": {
+                                        "type": "array",
+                                        "minItems": 1,
+                                        "items": {
+                                            "type": "object",
+                                            "additionalProperties": false,
+                                            "required": ["id", "type", "function"],
+                                            "properties": {
+                                                "id": { "type": "string", "minLength": 1 },
+                                                "type": { "type": "string", "const": "function" },
+                                                "function": {
+                                                    "type": "object",
+                                                    "additionalProperties": false,
+                                                    "required": ["name", "arguments"],
+                                                    "properties": {
+                                                        "name": { "type": "string", "minLength": 1 },
+                                                        "arguments": { "type": "string" }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             },
                             "finish_reason": {
@@ -217,7 +351,29 @@ const Json::Value& chatCompletionChunkSchema()
                                 "additionalProperties": false,
                                 "properties": {
                                     "role": { "type": "string", "const": "assistant" },
-                                    "content": { "type": "string" }
+                                    "content": { "type": "string" },
+                                    "tool_calls": {
+                                        "type": "array",
+                                        "minItems": 1,
+                                        "items": {
+                                            "type": "object",
+                                            "additionalProperties": false,
+                                            "required": ["index", "function"],
+                                            "properties": {
+                                                "index": { "type": "integer", "minimum": 0 },
+                                                "id": { "type": "string", "minLength": 1 },
+                                                "type": { "type": "string", "const": "function" },
+                                                "function": {
+                                                    "type": "object",
+                                                    "additionalProperties": false,
+                                                    "properties": {
+                                                        "name": { "type": "string", "minLength": 1 },
+                                                        "arguments": { "type": "string" }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             },
                             "finish_reason": {

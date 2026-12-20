@@ -29,7 +29,25 @@ std::expected<std::string, APIError> ResponseSerializer::serializeResponse(
     for (const auto& choice : response.choices) {
         Json::Value::Object msgObj;
         msgObj.emplace_back("role", Json::Value(roleToString(choice.message.role)));
-        msgObj.emplace_back("content", Json::Value(choice.message.content));
+        if (choice.message.contentIsNull)
+            msgObj.emplace_back("content", Json::Value(nullptr));
+        else
+            msgObj.emplace_back("content", Json::Value(choice.message.content));
+        if (!choice.message.toolCalls.empty()) {
+            Json::Value::Array tcArr;
+            tcArr.reserve(choice.message.toolCalls.size());
+            for (const auto& tc : choice.message.toolCalls) {
+                Json::Value::Object fnObj;
+                fnObj.emplace_back("name", Json::Value(tc.function.name));
+                fnObj.emplace_back("arguments", Json::Value(tc.function.arguments));
+                Json::Value::Object tcObj;
+                tcObj.emplace_back("id", Json::Value(tc.id));
+                tcObj.emplace_back("type", Json::Value(tc.type));
+                tcObj.emplace_back("function", Json::Value(std::move(fnObj)));
+                tcArr.emplace_back(std::move(tcObj));
+            }
+            msgObj.emplace_back("tool_calls", Json::Value(std::move(tcArr)));
+        }
 
         Json::Value::Object choiceObj;
         choiceObj.emplace_back("index", Json::Value(static_cast<std::int64_t>(choice.index)));
@@ -82,6 +100,26 @@ std::expected<std::string, APIError> ResponseSerializer::serializeChunk(
             deltaObj.emplace_back("role", Json::Value(roleToString(*choice.role)));
         if (choice.content)
             deltaObj.emplace_back("content", Json::Value(*choice.content));
+        if (!choice.toolCalls.empty()) {
+            Json::Value::Array tcArr;
+            tcArr.reserve(choice.toolCalls.size());
+            for (const auto& tcd : choice.toolCalls) {
+                Json::Value::Object fnObj;
+                if (tcd.functionName)
+                    fnObj.emplace_back("name", Json::Value(*tcd.functionName));
+                if (tcd.functionArguments)
+                    fnObj.emplace_back("arguments", Json::Value(*tcd.functionArguments));
+                Json::Value::Object tcObj;
+                tcObj.emplace_back("index", Json::Value(static_cast<std::int64_t>(tcd.index)));
+                if (tcd.id)
+                    tcObj.emplace_back("id", Json::Value(*tcd.id));
+                if (tcd.type)
+                    tcObj.emplace_back("type", Json::Value(*tcd.type));
+                tcObj.emplace_back("function", Json::Value(std::move(fnObj)));
+                tcArr.emplace_back(std::move(tcObj));
+            }
+            deltaObj.emplace_back("tool_calls", Json::Value(std::move(tcArr)));
+        }
 
         Json::Value::Object choiceObj;
         choiceObj.emplace_back("index", Json::Value(static_cast<std::int64_t>(choice.index)));

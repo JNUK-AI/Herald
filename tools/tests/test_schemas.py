@@ -266,3 +266,97 @@ def test_models_and_health_and_stream_usage_schemas_req012():
         "usage": {"prompt_tokens": 8, "completion_tokens": 4, "total_tokens": 12},
     }
     validate_chunk(usage_chunk)
+
+
+def test_tool_calling_schemas_req013():
+    tool_def = {
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "description": "Fetch weather for a city",
+            "parameters": {
+                "type": "object",
+                "properties": {"location": {"type": "string"}, "unit": {"type": "string"}},
+                "required": ["location"],
+            },
+        },
+    }
+    tool_call = {
+        "id": "call_1",
+        "type": "function",
+        "function": {"name": "get_weather", "arguments": '{"location":"Tokyo","unit":"celsius"}'},
+    }
+
+    for choice in ("auto", "none", "required", {"type": "function", "function": {"name": "get_weather"}}):
+        validate_request(
+            {
+                "model": "qwen3.5",
+                "messages": [
+                    {"role": "user", "content": "Weather in Tokyo?"},
+                    {"role": "assistant", "content": None, "tool_calls": [tool_call]},
+                    {"role": "tool", "tool_call_id": "call_1", "content": '{"temp_c":18}'},
+                ],
+                "tools": [tool_def],
+                "tool_choice": choice,
+            }
+        )
+
+    validate_response(
+        {
+            "id": "chatcmpl-tc1",
+            "object": "chat.completion",
+            "created": 1734640000,
+            "model": "qwen3.5",
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": None, "tool_calls": [tool_call]},
+                    "finish_reason": "tool_calls",
+                }
+            ],
+            "usage": {"prompt_tokens": 12, "completion_tokens": 8, "total_tokens": 20},
+        }
+    )
+
+    validate_chunk(
+        {
+            "id": "chatcmpl-tc1",
+            "object": "chat.completion.chunk",
+            "created": 1734640000,
+            "model": "qwen3.5",
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {
+                        "role": "assistant",
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {"name": "get_weather", "arguments": '{"location":"Tokyo"}'},
+                            }
+                        ],
+                    },
+                    "finish_reason": None,
+                }
+            ],
+        }
+    )
+
+    with pytest.raises(fastjsonschema.JsonSchemaException):
+        validate_request(
+            {
+                "model": "qwen3.5",
+                "messages": [{"role": "user", "content": "hi"}],
+                "tool_choice": "invalid_mode",
+            }
+        )
+    with pytest.raises(fastjsonschema.JsonSchemaException):
+        validate_request(
+            {
+                "model": "qwen3.5",
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": [{"type": "invalid", "function": {"name": "f"}}],
+            }
+        )

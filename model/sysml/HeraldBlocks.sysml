@@ -106,6 +106,12 @@ package HeraldBlocks {
             :>> supports_stream_include_usage = true;
             :>> supports_standard_request_fields = true;
         }
+        attribute tool_calling : ToolCallingProfile {
+            :>> supports_tool_definitions = true;
+            :>> supports_tool_choice = true;
+            :>> supports_qwen35_xml_tool_calls = true;
+            :>> supports_streaming_tool_calls = true;
+        }
         port http : HttpPort;
 
         part req_handler : RequestHandler;
@@ -131,5 +137,6 @@ package HeraldBlocks {
         assert satisfy requirement req010 : ReusableLibraryIsolationRequirement by reusable_libraries;
         assert satisfy requirement req011 : ScopedLibraryFormalVerificationRequirement by library_verification;
         assert satisfy requirement req012 : ClientCompatibilityEndpointsRequirement by client_compatibility;
+        assert satisfy requirement req013 : ToolCallingRequirement by tool_calling;
     }
 }

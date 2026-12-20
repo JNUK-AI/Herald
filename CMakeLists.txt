@@ -30,6 +30,7 @@ add_library(herald_core STATIC
     src/RequestHandler.cpp
     src/ResponseSerializer.cpp
     src/ModelRunner.cpp
+    src/ToolCalling.cpp
     src/Qwen35Runner.cpp
     src/InferenceServer.cpp
     src/TcpServer.cpp

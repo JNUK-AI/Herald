@@ -1,0 +1,418 @@
+// REQ-006, REQ-009, REQ-013.
+#include "herald/ToolCalling.hpp"
+
+#include "json/Parser.hpp"
+#include "json/Serializer.hpp"
+#include "json/Value.hpp"
+
+#include <algorithm>
+#include <string>
+#include <utility>
+
+namespace Herald {
+
+namespace {
+
+    /// @brief Opening tag delimiting a Qwen3.5 tool invocation block (`REQ-013`).
+    constexpr std::string_view openToolTag { "<tool_call>" };
+
+    /// @brief Closing tag delimiting a Qwen3.5 tool invocation block (`REQ-013`).
+    constexpr std::string_view closeToolTag { "</tool_call>" };
+
+    /// @brief Trims leading and trailing ASCII whitespace.
+    /// @param[in] sv Input string view.
+    /// @return Trimmed view.
+    /// @throws None (noexcept).
+    [[nodiscard]] std::string_view trimWs(std::string_view sv) noexcept
+    {
+        while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' || sv.front() == '\n'))
+            sv.remove_prefix(1);
+        while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r' || sv.back() == '\n'))
+            sv.remove_suffix(1);
+        return sv;
+    }
+
+    /// @brief Strips at most one leading and one trailing newline from an XML parameter body.
+    /// @param[in] sv Raw slice between `<parameter=name>` and `</parameter>`.
+    /// @return Unwrapped parameter text.
+    /// @throws None (noexcept).
+    [[nodiscard]] std::string_view stripEdgeNewlines(std::string_view sv) noexcept
+    {
+        if (!sv.empty() && sv.front() == '\r')
+            sv.remove_prefix(1);
+        if (!sv.empty() && sv.front() == '\n')
+            sv.remove_prefix(1);
+        if (!sv.empty() && sv.back() == '\n')
+            sv.remove_suffix(1);
+        if (!sv.empty() && sv.back() == '\r')
+            sv.remove_suffix(1);
+        return sv;
+    }
+
+    /// @brief Looks up a declared `ToolDefinition` by function name.
+    /// @param[in] tools Declared tool list.
+    /// @param[in] name Function name to locate.
+    /// @return Pointer to matching `ToolDefinition`, or `nullptr`.
+    /// @throws None (noexcept).
+    [[nodiscard]] const ToolDefinition* findTool(std::span<const ToolDefinition> tools, std::string_view name) noexcept
+    {
+        for (const auto& t : tools) {
+            if (t.function.name == name)
+                return &t;
+        }
+        return nullptr;
+    }
+
+    /// @brief Returns the length of the longest suffix of `buf` that is a prefix of `tag`.
+    /// @param[in] buf Current trailing text buffer.
+    /// @param[in] tag Tag prefix to match against.
+    /// @return Number of bytes to retain so a split tag is not flushed early.
+    /// @throws None (noexcept).
+    [[nodiscard]] std::size_t partialTagSuffixLen(std::string_view buf, std::string_view tag) noexcept
+    {
+        const std::size_t maxLen = std::min(buf.size(), tag.size() - 1);
+        for (std::size_t len = maxLen; len > 0; --len) {
+            if (buf.substr(buf.size() - len) == tag.substr(0, len))
+                return len;
+        }
+        return 0;
+    }
+
+    /// @brief Converts a raw Qwen3.5 XML parameter value into a typed `Json::Value` (`REQ-013`).
+    /// @param[in] rawValue Unwrapped parameter text.
+    /// @param[in] declaredType Optional JSON Schema `type` string from `tools[].function.parameters`.
+    /// @return Typed `Json::Value` (keeps string when `declaredType == "string"`).
+    /// @throws std::bad_alloc if string or JSON allocation fails.
+    [[nodiscard]] Json::Value convertParamValue(std::string_view rawValue, std::string_view declaredType)
+    {
+        if (declaredType == "string")
+            return Json::Value(std::string(rawValue));
+        const std::string_view trimmed = trimWs(rawValue);
+        if (!trimmed.empty()) {
+            if (auto parsed = Json::parse(trimmed); parsed.has_value())
+                return std::move(*parsed);
+        }
+        return Json::Value(std::string(rawValue));
+    }
+
+    /// @brief Renders an assistant `ToolCall` back into Qwen3.5 XML format for multi-turn replay (`REQ-013`).
+    /// @param[in] call Structured tool call to serialize.
+    /// @param[in,out] out Destination prompt string.
+    /// @throws std::bad_alloc if string or JSON allocation fails.
+    void appendToolCallXml(const ToolCall& call, std::string& out)
+    {
+        out.append("<tool_call>\n<function=");
+        out.append(call.function.name);
+        out.append(">\n");
+        if (auto args = Json::parse(call.function.arguments); args && args->isObject()) {
+            for (const auto& [key, val] : args->asObject()) {
+                out.append("<parameter=");
+                out.append(key);
+                out.append(">\n");
+                if (val.isString()) {
+                    out.append(val.asString());
+                } else if (auto ser = Json::serialize(val); ser) {
+                    out.append(*ser);
+                }
+                out.append("\n</parameter>\n");
+            }
+        }
+        out.append("</function>\n</tool_call>");
+    }
+
+} // namespace
+
+FormattedChatPrompt formatQwen35ChatPrompt(
+    const ChatCompletionRequest& request,
+    bool enableThinking)
+{
+    FormattedChatPrompt result;
+    std::string& out = result.fullPrompt;
+    const auto& msgs = request.messages;
+    const bool toolsActive = !request.tools.empty() && request.toolChoiceMode != ToolChoiceMode::None;
+
+    // Merge up to 2 leading system messages matching Qwen3.5 tokenizer.chat_template.
+    std::size_t numSys = 0;
+    std::string mergedSystem;
+    if (!msgs.empty() && msgs[0].role == MessageRole::System) {
+        mergedSystem = std::string(trimWs(msgs[0].content));
+        numSys = 1;
+        if (msgs.size() > 1 && msgs[1].role == MessageRole::System) {
+            const std::string_view second = trimWs(msgs[1].content);
+            if (!second.empty()) {
+                if (!mergedSystem.empty())
+                    mergedSystem.push_back('\n');
+                mergedSystem.append(second);
+            }
+            numSys = 2;
+        }
+    }
+
+    if (toolsActive) {
+        out.append("<|im_start|>system\n");
+        out.append("# Tools\n\nYou have access to the following functions:\n\n<tools>");
+        for (const auto& tool : request.tools) {
+            out.push_back('\n');
+            out.append(tool.rawJson);
+        }
+        out.append("\n</tools>");
+        out.append(
+            "\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n"
+            "<tool_call>\n"
+            "<function=example_function_name>\n"
+            "<parameter=example_parameter_1>\n"
+            "value_1\n"
+            "</parameter>\n"
+            "<parameter=example_parameter_2>\n"
+            "This is the value for the second parameter\n"
+            "that can span\n"
+            "multiple lines\n"
+            "</parameter>\n"
+            "</function>\n"
+            "</tool_call>\n\n"
+            "<IMPORTANT>\n"
+            "Reminder:\n"
+            "- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n"
+            "- Required parameters MUST be specified\n"
+            "- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n"
+            "- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n");
+        if (request.toolChoiceMode == ToolChoiceMode::Required) {
+            out.append("- You MUST call one of the provided functions in your reply.\n");
+        } else if (request.toolChoiceMode == ToolChoiceMode::Function && request.forcedToolName) {
+            out.append("- You MUST call the function '");
+            out.append(*request.forcedToolName);
+            out.append("' in your reply.\n");
+        }
+        out.append("</IMPORTANT>");
+        if (!mergedSystem.empty()) {
+            out.append("\n\n");
+            out.append(mergedSystem);
+        }
+        out.append("<|im_end|>\n");
+        result.systemPrefixChars = out.size();
+    } else if (!mergedSystem.empty()) {
+        out.append("<|im_start|>system\n");
+        out.append(mergedSystem);
+        out.append("<|im_end|>\n");
+        result.systemPrefixChars = out.size();
+    }
+
+    for (std::size_t i = numSys; i < msgs.size(); ++i) {
+        const auto& msg = msgs[i];
+        if (msg.role == MessageRole::System)
+            continue;
+        const std::string_view content = msg.contentIsNull ? std::string_view { } : trimWs(msg.content);
+
+        if (msg.role == MessageRole::User) {
+            out.append("<|im_start|>user\n");
+            out.append(content);
+            out.append("<|im_end|>\n");
+        } else if (msg.role == MessageRole::Assistant) {
+            out.append("<|im_start|>assistant\n");
+            out.append(content);
+            for (std::size_t tcIdx = 0; tcIdx < msg.toolCalls.size(); ++tcIdx) {
+                if (tcIdx == 0) {
+                    if (!content.empty())
+                        out.append("\n\n");
+                } else {
+                    out.push_back('\n');
+                }
+                appendToolCallXml(msg.toolCalls[tcIdx], out);
+            }
+            out.append("<|im_end|>\n");
+        } else if (msg.role == MessageRole::Tool) {
+            // Group consecutive role="tool" messages into a single user turn matching Qwen3.5's template.
+            const bool prevIsTool = (i > numSys && msgs[i - 1].role == MessageRole::Tool);
+            const bool nextIsTool = (i + 1 < msgs.size() && msgs[i + 1].role == MessageRole::Tool);
+            if (!prevIsTool)
+                out.append("<|im_start|>user");
+            out.append("\n<tool_response>\n");
+            out.append(content);
+            out.append("\n</tool_response>");
+            if (!nextIsTool)
+                out.append("<|im_end|>\n");
+        }
+    }
+
+    result.historyPrefixChars = out.size();
+    if (enableThinking)
+        out.append("<|im_start|>assistant\n<think>\n");
+    else
+        out.append("<|im_start|>assistant\n<think>\n\n</think>\n\n");
+    return result;
+}
+
+std::optional<ToolCall> parseToolCallBlock(
+    std::string_view blockBody,
+    std::span<const ToolDefinition> tools,
+    std::string callId)
+{
+    const std::string_view trimmed = trimWs(blockBody);
+    if (trimmed.empty())
+        return std::nullopt;
+
+    // 1. Primary Qwen3.5 XML format: <function=NAME> <parameter=KEY>VAL</parameter> </function>.
+    constexpr std::string_view fnOpen { "<function=" };
+    constexpr std::string_view fnClose { "</function>" };
+    if (const std::size_t fnStart = trimmed.find(fnOpen); fnStart != std::string_view::npos) {
+        const std::size_t nameStart = fnStart + fnOpen.size();
+        const std::size_t nameEnd = trimmed.find('>', nameStart);
+        if (nameEnd == std::string_view::npos)
+            return std::nullopt;
+        const std::string_view fnName = trimWs(trimmed.substr(nameStart, nameEnd - nameStart));
+        if (fnName.empty())
+            return std::nullopt;
+
+        const std::size_t fnBodyStart = nameEnd + 1;
+        const std::size_t fnBodyEnd = trimmed.find(fnClose, fnBodyStart);
+        const std::string_view fnBody = (fnBodyEnd != std::string_view::npos)
+            ? trimmed.substr(fnBodyStart, fnBodyEnd - fnBodyStart)
+            : trimmed.substr(fnBodyStart);
+
+        const ToolDefinition* toolDef = findTool(tools, fnName);
+        Json::Value::Object argsObj;
+
+        constexpr std::string_view paramOpen { "<parameter=" };
+        constexpr std::string_view paramClose { "</parameter>" };
+        std::size_t cursor = 0;
+        while (true) {
+            const std::size_t pStart = fnBody.find(paramOpen, cursor);
+            if (pStart == std::string_view::npos)
+                break;
+            const std::size_t pNameStart = pStart + paramOpen.size();
+            const std::size_t pNameEnd = fnBody.find('>', pNameStart);
+            if (pNameEnd == std::string_view::npos)
+                break;
+            const std::string_view pName = trimWs(fnBody.substr(pNameStart, pNameEnd - pNameStart));
+            const std::size_t pValStart = pNameEnd + 1;
+            const std::size_t pValEnd = fnBody.find(paramClose, pValStart);
+            if (pValEnd == std::string_view::npos)
+                break;
+            const std::string_view rawVal = stripEdgeNewlines(fnBody.substr(pValStart, pValEnd - pValStart));
+            std::string_view declaredType;
+            if (toolDef) {
+                if (const auto it = toolDef->function.parameterTypes.find(std::string(pName));
+                    it != toolDef->function.parameterTypes.end()) {
+                    declaredType = it->second;
+                }
+            }
+            argsObj.emplace_back(std::string(pName), convertParamValue(rawVal, declaredType));
+            cursor = pValEnd + paramClose.size();
+        }
+
+        const auto serialized = Json::serialize(Json::Value(std::move(argsObj)));
+        if (!serialized)
+            return std::nullopt;
+
+        return ToolCall {
+            .id = std::move(callId),
+            .type = "function",
+            .function = ToolCallFunction {
+                .name = std::string(fnName),
+                .arguments = *serialized }
+        };
+    }
+
+    // 2. Fallback JSON format: {"name": "...", "arguments": {...}|"..."}.
+    if (auto parsed = Json::parse(trimmed); parsed && parsed->isObject()) {
+        const auto* nameNode = parsed->find("name");
+        if (!nameNode || !nameNode->isString() || nameNode->asString().empty())
+            return std::nullopt;
+        std::string argsStr = "{}";
+        if (const auto* argsNode = parsed->find("arguments")) {
+            if (argsNode->isString()) {
+                argsStr = argsNode->asString();
+            } else if (auto ser = Json::serialize(*argsNode); ser) {
+                argsStr = *ser;
+            }
+        }
+        return ToolCall {
+            .id = std::move(callId),
+            .type = "function",
+            .function = ToolCallFunction {
+                .name = nameNode->asString(),
+                .arguments = std::move(argsStr) }
+        };
+    }
+
+    return std::nullopt;
+}
+
+StreamingToolCallParser::StreamingToolCallParser(
+    std::span<const ToolDefinition> tools,
+    std::string idPrefix)
+    : m_tools(tools)
+    , m_idPrefix(std::move(idPrefix))
+{
+}
+
+std::vector<TokenEvent> StreamingToolCallParser::feed(std::string_view text)
+{
+    std::vector<TokenEvent> events;
+    if (text.empty())
+        return events;
+    m_buffer.append(text);
+
+    while (!m_buffer.empty()) {
+        if (!m_inToolCall) {
+            const std::size_t openPos = m_buffer.find(openToolTag);
+            if (openPos != std::string::npos) {
+                if (openPos > 0)
+                    events.push_back(TokenEvent { .text = m_buffer.substr(0, openPos) });
+                m_buffer.erase(0, openPos + openToolTag.size());
+                m_inToolCall = true;
+                continue;
+            }
+            const std::size_t hold = partialTagSuffixLen(m_buffer, openToolTag);
+            const std::size_t emitLen = m_buffer.size() - hold;
+            if (emitLen > 0) {
+                events.push_back(TokenEvent { .text = m_buffer.substr(0, emitLen) });
+                m_buffer.erase(0, emitLen);
+            }
+            break;
+        }
+
+        const std::size_t closePos = m_buffer.find(closeToolTag);
+        if (closePos == std::string::npos)
+            break;
+
+        const std::string body = m_buffer.substr(0, closePos);
+        m_buffer.erase(0, closePos + closeToolTag.size());
+        m_inToolCall = false;
+
+        std::string callId = "call_" + m_idPrefix + "_" + std::to_string(m_emittedCalls);
+        if (auto call = parseToolCallBlock(body, m_tools, std::move(callId))) {
+            ++m_emittedCalls;
+            events.push_back(TokenEvent { .text = { }, .toolCall = std::move(*call) });
+        } else {
+            // Preserve unparseable blocks as plain text rather than silently dropping model output.
+            std::string raw;
+            raw.append(openToolTag);
+            raw.append(body);
+            raw.append(closeToolTag);
+            events.push_back(TokenEvent { .text = std::move(raw) });
+        }
+    }
+
+    return events;
+}
+
+std::vector<TokenEvent> StreamingToolCallParser::flush()
+{
+    std::vector<TokenEvent> events;
+    if (m_buffer.empty())
+        return events;
+    if (m_inToolCall) {
+        std::string raw;
+        raw.append(openToolTag);
+        raw.append(m_buffer);
+        events.push_back(TokenEvent { .text = std::move(raw) });
+        m_inToolCall = false;
+    } else {
+        events.push_back(TokenEvent { .text = std::move(m_buffer) });
+    }
+    m_buffer.clear();
+    return events;
+}
+
+} // namespace Herald

@@ -280,4 +280,27 @@ package HeraldVerification {
             verify req012 : ClientCompatibilityEndpointsRequirement;
         }
     }
+
+    verification def VerifyREQ013_ToolCalling {
+        doc /* Discharged by test_schemas.py (test_tool_calling_schemas_req013), herald_tests (testToolCallingEndToEnd), and live Qwen3.5-4B gfx1200 multi-turn tool calling verification. */
+        @VerificationTrace {
+            requirementId = "REQ-013";
+            subsystem = "runner";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "include/herald/ToolCalling.hpp, src/ToolCalling.cpp, include/herald/RequestHandler.hpp, src/RequestHandler.cpp, include/herald/ResponseSerializer.hpp, src/ResponseSerializer.cpp, src/Qwen35Runner.cpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "model/tla/HeraldServer.tla";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+        }
+        subject server : InferenceServer;
+        attribute result : VerificationRecord {
+            :>> verdict = "pass";
+            :>> evidence = "OpenAI tools/tool_choice validation, Qwen3.5 XML <tools>/<tool_call>/<tool_response> ChatML formatting, streaming/non-streaming tool_calls with finish_reason=tool_calls, and multi-turn role=tool verified";
+        }
+        objective {
+            verify req013 : ToolCallingRequirement;
+        }
+    }
 }
