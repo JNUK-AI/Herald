@@ -177,7 +177,7 @@ const Json::Value& chatCompletionRequestSchema()
                 },
                 "reasoning_effort": {
                     "anyOf": [
-                        { "type": "string", "enum": ["none", "minimal", "low", "medium", "high"] },
+                        { "type": "string", "enum": ["off", "none", "minimal", "low", "medium", "high", "xhigh"] },
                         { "type": "null" }
                     ]
                 },

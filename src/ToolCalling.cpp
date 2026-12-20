@@ -249,6 +249,88 @@ FormattedChatPrompt formatQwen35ChatPrompt(
     return result;
 }
 
+FormattedChatPrompt formatQwen4ChatPrompt(
+    const ChatCompletionRequest& request,
+    bool enableThinking)
+{
+    FormattedChatPrompt result;
+    std::string& out = result.fullPrompt;
+
+    // Map OpenAI/Qwen reasoning_effort values onto Qwen4's supported labels: off, low, high, xhigh.
+    std::string_view effort = enableThinking ? std::string_view { "high" } : std::string_view { "off" };
+    if (request.reasoningEffort) {
+        const std::string_view raw = *request.reasoningEffort;
+        if (raw == "none" || raw == "off")
+            effort = "off";
+        else if (raw == "minimal" || raw == "low")
+            effort = "low";
+        else if (raw == "xhigh")
+            effort = "xhigh";
+        else
+            effort = "high";
+    }
+
+    const bool toolsActive = !request.tools.empty() && request.toolChoiceMode != ToolChoiceMode::None;
+
+    out.append("<|im_start|>system\nReasoning effort is set to ");
+    out.append(effort);
+    out.push_back('.');
+    if (toolsActive) {
+        out.append("\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+                   "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
+        for (const auto& tool : request.tools) {
+            if (!tool.rawJson.empty()) {
+                out.append(tool.rawJson);
+                out.push_back('\n');
+            }
+        }
+        out.append("</tools>\n\nIf you choose to call a function, use exactly this format:\n"
+                   "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n"
+                   "{parameter-value}\n</parameter>\n</function>\n</tool_call>");
+        if (request.toolChoiceMode == ToolChoiceMode::Required) {
+            out.append("\n\nYou must call at least one tool in your reply.");
+        } else if (request.toolChoiceMode == ToolChoiceMode::Function && request.forcedToolName) {
+            out.append("\n\nYou must call the function '");
+            out.append(*request.forcedToolName);
+            out.append("' in your reply.");
+        }
+    }
+    out.append("<|im_end|>\n");
+    result.systemPrefixChars = out.size();
+
+    for (const auto& msg : request.messages) {
+        const std::string_view content = msg.contentIsNull ? std::string_view { } : trimWs(msg.content);
+        if (msg.role == MessageRole::System) {
+            out.append("<|im_start|>system\n");
+            out.append(content);
+            out.append("<|im_end|>\n");
+        } else if (msg.role == MessageRole::User) {
+            out.append("<|im_start|>user\n");
+            out.append(content);
+            out.append("<|im_end|>\n");
+        } else if (msg.role == MessageRole::Assistant) {
+            out.append("<|im_start|>assistant\n<think>");
+            if (msg.reasoningContent)
+                out.append(trimWs(*msg.reasoningContent));
+            out.append("</think>");
+            out.append(content);
+            for (const auto& tc : msg.toolCalls)
+                appendToolCallXml(tc, out);
+            out.append("<|im_end|>\n");
+        } else if (msg.role == MessageRole::Tool) {
+            out.append("<|im_start|>tool\n");
+            out.append(content);
+            out.append("\n<|im_end|>\n");
+        }
+    }
+
+    result.historyPrefixChars = out.size();
+    out.append("<|im_start|>assistant\n<think>");
+    if (effort == "off")
+        out.append("</think>");
+    return result;
+}
+
 std::optional<ToolCall> parseToolCallBlock(
     std::string_view blockBody,
     std::span<const ToolDefinition> tools,

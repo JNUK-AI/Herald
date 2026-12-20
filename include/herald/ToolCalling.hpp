@@ -32,6 +32,20 @@ struct FormattedChatPrompt {
     const ChatCompletionRequest& request,
     bool enableThinking);
 
+/// @brief Formats an OpenAI `ChatCompletionRequest` using Qwen4's native `chat_template` (`REQ-013`, `REQ-016`, `REQ-019`).
+/// @details Emits `<|im_start|>system\nReasoning effort is set to <effort>.` (plus `# Tools` and
+///          `<tools>...</tools>` when tools are active), renders assistant history with
+///          `<think>...</think>` reasoning blocks and XML `<tool_call>` blocks, renders `role: "tool"`
+///          turns as `<|im_start|>tool\n...\n<|im_end|>\n`, and opens `<|im_start|>assistant\n<think>`
+///          (or closes `<think></think>` when thinking is off).
+/// @param[in] request Validated chat completion request.
+/// @param[in] enableThinking Leaves `<think>` open when `true`; closes `<think></think>` when `false`.
+/// @return `FormattedChatPrompt` with system and history checkpoint byte offsets.
+/// @throws std::bad_alloc if constructing prompt strings fails.
+[[nodiscard]] FormattedChatPrompt formatQwen4ChatPrompt(
+    const ChatCompletionRequest& request,
+    bool enableThinking);
+
 /// @brief Parses the body inside a `<tool_call>...</tool_call>` block into a `ToolCall` (`REQ-013`).
 /// @details Supports Qwen3.5 XML `<function=NAME><parameter=KEY>VAL</parameter></function>` as the
 ///          primary format, using `ToolFunctionSpec::parameterTypes` to preserve string vs typed JSON

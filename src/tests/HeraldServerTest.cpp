@@ -2185,6 +2185,35 @@ void testQwen4ExpSyntheticForward()
         "synthetic qwen4exp matches response schema");
     runner->reset();
     expect(cpu->liveBufferCount() == 0, "synthetic qwen4exp frees all backend buffers");
+
+    // Verify Qwen4 native chat template formatting (reasoning effort + <tools> + assistant thinking history).
+    Herald::ChatCompletionRequest q4Req;
+    q4Req.model = "qwen4exp-tiny";
+    q4Req.reasoningEffort = "low";
+    Herald::ToolDefinition tool;
+    tool.type = "function";
+    tool.function.name = "get_weather";
+    tool.rawJson = R"({"type":"function","function":{"name":"get_weather"}})";
+    q4Req.tools.push_back(std::move(tool));
+    q4Req.messages.push_back(Herald::ChatMessage { .role = Herald::MessageRole::User, .content = "hi", .toolCalls = { } });
+    Herald::ChatMessage asst;
+    asst.role = Herald::MessageRole::Assistant;
+    asst.reasoningContent = "checking weather";
+    asst.content = "Sunny";
+    q4Req.messages.push_back(std::move(asst));
+    q4Req.messages.push_back(Herald::ChatMessage { .role = Herald::MessageRole::Tool, .content = "20C", .toolCalls = { } });
+    const auto formattedLow = Herald::formatQwen4ChatPrompt(q4Req, true);
+    expect(formattedLow.fullPrompt.find("Reasoning effort is set to low.") != std::string::npos
+            && formattedLow.fullPrompt.find("<tools>") != std::string::npos
+            && formattedLow.fullPrompt.find("<think>checking weather</think>Sunny") != std::string::npos
+            && formattedLow.fullPrompt.find("<|im_start|>tool\n20C\n<|im_end|>\n") != std::string::npos
+            && formattedLow.fullPrompt.ends_with("<|im_start|>assistant\n<think>"),
+        "formatQwen4ChatPrompt matches Qwen4 chat_template with reasoning_effort=low");
+    q4Req.reasoningEffort = "off";
+    const auto formattedOff = Herald::formatQwen4ChatPrompt(q4Req, false);
+    expect(formattedOff.fullPrompt.find("Reasoning effort is set to off.") != std::string::npos
+            && formattedOff.fullPrompt.ends_with("<|im_start|>assistant\n<think></think>"),
+        "formatQwen4ChatPrompt closes think block when reasoning_effort=off");
 }
 
 /// @brief Entry point for Herald core server end-to-end tests (`REQ-001`..`REQ-019`).

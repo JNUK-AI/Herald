@@ -483,10 +483,10 @@ std::expected<ChatCompletionRequest, APIError> RequestHandler::validateParams(co
                 "reasoning_effort"));
         }
         const std::string_view effort = effortNode->asString();
-        if (effort != "none" && effort != "minimal" && effort != "low" && effort != "medium" && effort != "high") {
+        if (effort != "off" && effort != "none" && effort != "minimal" && effort != "low" && effort != "medium" && effort != "high" && effort != "xhigh") {
             return std::unexpected(makeApiError(
                 Http::StatusCode::BadRequest,
-                "Parameter 'reasoning_effort' must be one of 'none', 'minimal', 'low', 'medium', 'high'",
+                "Parameter 'reasoning_effort' must be one of 'off', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh'",
                 "invalid_request_error",
                 "invalid_value",
                 "reasoning_effort"));
@@ -505,7 +505,7 @@ std::expected<ChatCompletionRequest, APIError> RequestHandler::validateParams(co
         }
         req.enableThinking = thinkNode->asBool();
     } else if (req.reasoningEffort) {
-        req.enableThinking = (*req.reasoningEffort != "none");
+        req.enableThinking = (*req.reasoningEffort != "none" && *req.reasoningEffort != "off");
     }
 
     if (const auto* toolsNode = root.find("tools"); toolsNode && !toolsNode->isNull()) {

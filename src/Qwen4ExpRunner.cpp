@@ -1556,14 +1556,10 @@ std::expected<TokenUsage, APIError> Qwen4ExpModelRunner::generateStreaming(
     const TokenCallback& onToken)
 {
     std::lock_guard lock(m_execMutex);
-    std::vector<Tokenizer::ChatTurn> turns;
-    turns.reserve(request.messages.size());
-    for (const auto& msg : request.messages)
-        turns.push_back(Tokenizer::ChatTurn { .role = roleToString(msg.role), .content = msg.content });
 
     const bool thinking = request.enableThinking.value_or(m_options.enableThinking);
-    const std::string prompt = Tokenizer::BpeTokenizer::formatQwen4Chat(turns, thinking);
-    const std::vector<std::uint32_t> promptIds = m_tokenizer.encode(prompt);
+    const FormattedChatPrompt formatted = formatQwen4ChatPrompt(request, thinking);
+    const std::vector<std::uint32_t> promptIds = m_tokenizer.encode(formatted.fullPrompt);
     if (promptIds.empty())
         return std::unexpected(runnerError("Encoded prompt is empty", "empty_prompt"));
     if (promptIds.size() >= m_options.maxContextTokens)
@@ -1584,10 +1580,16 @@ std::expected<TokenUsage, APIError> Qwen4ExpModelRunner::generateStreaming(
     generated.reserve(static_cast<std::size_t>(maxNew));
     FinishReason reason = FinishReason::Length;
     std::size_t pos = promptIds.size();
+    const bool toolsActive = !request.tools.empty() && request.toolChoiceMode != ToolChoiceMode::None;
+    std::optional<StreamingToolCallParser> toolParser;
+    if (toolsActive)
+        toolParser.emplace(request.tools, "q4_" + std::to_string(request.seed.value_or(0)));
     StreamingThinkingParser thinkParser(thinking);
     std::string fullText;
+    bool cancelled = false;
+    bool hitStop = false;
 
-    for (std::uint64_t step = 0; step < maxNew; ++step) {
+    for (std::uint64_t step = 0; step < maxNew && !cancelled && !hitStop; ++step) {
         auto nextId = sampleNextToken(request, generated);
         if (!nextId)
             return std::unexpected(nextId.error());
@@ -1598,24 +1600,77 @@ std::expected<TokenUsage, APIError> Qwen4ExpModelRunner::generateStreaming(
         auto piece = m_tokenizer.decodeToken(*nextId, true);
         if (!piece)
             return std::unexpected(runnerError("Failed to decode token", "decode_error"));
+        if (piece->empty()) {
+            // Qwen4 marks <think>, </think>, <tool_call>, and </tool_call> as token_type=3 (CONTROL).
+            // Preserve those structural delimiters so parsers separate reasoning and tool calls cleanly (REQ-013, REQ-016, REQ-019).
+            if (const auto raw = m_tokenizer.decodeToken(*nextId, false); raw
+                && (*raw == "<think>" || *raw == "</think>" || *raw == "<tool_call>" || *raw == "</tool_call>")) {
+                piece = *raw;
+            }
+        }
         generated.push_back(*nextId);
-        fullText.append(*piece);
 
-        for (auto& ev : thinkParser.feed(*piece)) {
-            if (onToken && !onToken(ev))
-                goto finish_stream;
+        std::string emit = *piece;
+        fullText.append(emit);
+        for (const auto& stopSeq : request.stop) {
+            if (!stopSeq.empty()) {
+                if (const std::size_t found = fullText.find(stopSeq); found != std::string::npos) {
+                    const std::size_t trim = fullText.size() - found;
+                    if (trim <= emit.size())
+                        emit.resize(emit.size() - trim);
+                    hitStop = true;
+                    reason = FinishReason::Stop;
+                    break;
+                }
+            }
         }
 
-        if (step + 1 < maxNew && pos < m_options.maxContextTokens) {
+        for (auto& tev : thinkParser.feed(emit)) {
+            if (!tev.isReasoning && toolParser) {
+                for (auto& ev : toolParser->feed(tev.text)) {
+                    if (onToken && !onToken(ev)) {
+                        cancelled = true;
+                        break;
+                    }
+                }
+            } else if (onToken && !onToken(tev)) {
+                cancelled = true;
+            }
+            if (cancelled)
+                break;
+        }
+
+        if (!cancelled && !hitStop && step + 1 < maxNew && pos < m_options.maxContextTokens) {
             if (auto ok = forwardToken(*nextId, pos++, true); !ok)
                 return std::unexpected(ok.error());
         }
     }
 
-finish_stream:
-    for (auto& ev : thinkParser.flush()) {
-        if (onToken && !onToken(ev))
-            break;
+    if (!cancelled) {
+        for (auto& tev : thinkParser.flush()) {
+            if (!tev.isReasoning && toolParser) {
+                for (auto& ev : toolParser->feed(tev.text)) {
+                    if (onToken && !onToken(ev)) {
+                        cancelled = true;
+                        break;
+                    }
+                }
+            } else if (onToken && !onToken(tev)) {
+                cancelled = true;
+            }
+            if (cancelled)
+                break;
+        }
+    }
+    if (!cancelled && toolParser) {
+        for (auto& ev : toolParser->flush()) {
+            if (onToken && !onToken(ev)) {
+                cancelled = true;
+                break;
+            }
+        }
+        if (toolParser->emittedToolCalls() > 0 && reason == FinishReason::Stop)
+            reason = FinishReason::ToolCalls;
     }
     if (onToken)
         (void)onToken(TokenEvent { .text = { }, .isFinal = true, .finishReason = reason });

@@ -2137,9 +2137,16 @@ std::expected<TokenUsage, APIError> Qwen35ModelRunner::generateStreaming(
             stopLoop = true;
             return true;
         }
-        const auto piece = m_tokenizer->decodeToken(nextId, true);
+        auto piece = m_tokenizer->decodeToken(nextId, true);
         if (!piece)
             return std::unexpected(runnerError(std::string(Tokenizer::describeError(piece.error()))));
+        if (piece->empty()) {
+            // Preserve structural reasoning/tool delimiter tags even when marked token_type=3 (CONTROL) (REQ-013, REQ-016).
+            if (const auto raw = m_tokenizer->decodeToken(nextId, false); raw
+                && (*raw == "<think>" || *raw == "</think>" || *raw == "<tool_call>" || *raw == "</tool_call>")) {
+                piece = *raw;
+            }
+        }
 
         std::string emit = *piece;
         accumulated.append(emit);

@@ -78,6 +78,7 @@ def test_request_schema_valid():
             "messages": [{"role": "user", "content": "Bounds check"}],
             "top_k": 1,
             "presence_penalty": -2.0,
+            "reasoning_effort": "off",
             "enable_thinking": False,
         }
     )
@@ -89,7 +90,7 @@ def test_request_schema_valid():
             "min_p": None,
             "presence_penalty": 2.0,
             "repetition_penalty": None,
-            "reasoning_effort": None,
+            "reasoning_effort": "xhigh",
             "enable_thinking": None,
             "max_completion_tokens": 64,
             "seed": 42,

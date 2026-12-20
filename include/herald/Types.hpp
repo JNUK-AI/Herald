@@ -225,7 +225,7 @@ struct ChatCompletionRequest {
     std::optional<std::uint64_t> topK { }; ///< Optional top-K candidate cap (`>= 1`, `REQ-009`).
     std::optional<double> presencePenalty { }; ///< Optional presence penalty in `[-2.0, 2.0]` (`REQ-009`).
     std::optional<double> repetitionPenalty { }; ///< Optional multiplicative repetition penalty in `[0.01, 10.0]` (`REQ-009`, `REQ-019`).
-    std::optional<std::string> reasoningEffort { }; ///< Optional reasoning effort (`"none"|"minimal"|"low"|"medium"|"high"`, `REQ-016`).
+    std::optional<std::string> reasoningEffort { }; ///< Optional reasoning effort (`"off"|"none"|"minimal"|"low"|"medium"|"high"|"xhigh"`, `REQ-016`).
     std::optional<bool> enableThinking { }; ///< Optional per-request Qwen3.5 thinking toggle (`REQ-009`).
     std::vector<ToolDefinition> tools { }; ///< Optional OpenAI function tool definitions (`REQ-013`).
     ToolChoiceMode toolChoiceMode { ToolChoiceMode::Auto }; ///< Tool selection policy (`REQ-013`).
