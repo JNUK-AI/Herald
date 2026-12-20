@@ -244,7 +244,104 @@ void testLiveOracleParityIfAvailable()
     checkParity(downloadFloats(gpu, gbo, bigQ.size()), downloadFloats(cpu, cbo, bigQ.size()),
         "qwen3.5-scale gqaAttention parity");
 
-    for (auto id : { ga, gb, gw, gd, gp, gpDst, gm, go2, gq4, gq5, gv, go1, gq6, gs, gq, gk, gv2, gdec, gbet, ggq, gkc, gvc, gbq, gbk, gbv, gbo })
+    // Qwen3.5-scale rmsNorm (2560) and softmax (256) parity.
+    constexpr std::size_t qwenHidden = 2560;
+    std::vector<float> rnX(qwenHidden), rnW(qwenHidden);
+    for (std::size_t i = 0; i < qwenHidden; ++i) {
+        rnX[i] = std::sin(static_cast<float>(i) * 0.05F);
+        rnW[i] = 0.5F + 0.5F * std::cos(static_cast<float>(i) * 0.03F);
+    }
+    auto crx = uploadFloats(cpu, rnX), crw = uploadFloats(cpu, rnW);
+    auto crd = *cpu.allocate(qwenHidden * sizeof(float));
+    auto grx = uploadFloats(gpu, rnX), grw = uploadFloats(gpu, rnW);
+    auto grd = *gpu.allocate(qwenHidden * sizeof(float));
+    expect(cpu.rmsNorm(crd, crx, crw, qwenHidden, 1e-6F).has_value()
+            && gpu.rmsNorm(grd, grx, grw, qwenHidden, 1e-6F).has_value(),
+        "qwen3.5-scale rmsNorm ok");
+    checkParity(downloadFloats(gpu, grd, qwenHidden), downloadFloats(cpu, crd, qwenHidden),
+        "qwen3.5-scale rmsNorm parity");
+
+    constexpr std::size_t smLen = 256;
+    std::vector<float> smX(smLen);
+    for (std::size_t i = 0; i < smLen; ++i)
+        smX[i] = std::sin(static_cast<float>(i) * 0.21F) * 4.0F;
+    auto csx = uploadFloats(cpu, smX), csd = *cpu.allocate(smLen * sizeof(float));
+    auto gsx = uploadFloats(gpu, smX), gsd = *gpu.allocate(smLen * sizeof(float));
+    expect(cpu.softmax(csd, csx, smLen).has_value() && gpu.softmax(gsd, gsx, smLen).has_value(),
+        "qwen3.5-scale softmax ok");
+    checkParity(downloadFloats(gpu, gsd, smLen), downloadFloats(cpu, csd, smLen),
+        "qwen3.5-scale softmax parity");
+
+    // Qwen3.5-scale gatedDeltaNetStep parity: 32 heads, headDim = 128 (both out and state).
+    constexpr std::size_t gdnHeads = 32;
+    constexpr std::size_t gdnDim = 128;
+    std::vector<float> gdnS(gdnHeads * gdnDim * gdnDim);
+    std::vector<float> gdnQ(gdnHeads * gdnDim), gdnK(gdnHeads * gdnDim), gdnV(gdnHeads * gdnDim);
+    std::vector<float> gdnDec(gdnHeads), gdnBet(gdnHeads);
+    for (std::size_t i = 0; i < gdnS.size(); ++i)
+        gdnS[i] = 0.01F * std::sin(static_cast<float>(i) * 0.017F);
+    for (std::size_t i = 0; i < gdnQ.size(); ++i) {
+        gdnQ[i] = 0.1F * std::cos(static_cast<float>(i) * 0.09F);
+        gdnK[i] = 0.1F * std::sin(static_cast<float>(i) * 0.11F);
+        gdnV[i] = 0.2F * std::sin(static_cast<float>(i) * 0.07F + 0.3F);
+    }
+    for (std::size_t h = 0; h < gdnHeads; ++h) {
+        gdnDec[h] = 0.85F + 0.004F * static_cast<float>(h);
+        gdnBet[h] = 0.3F + 0.015F * static_cast<float>(h);
+    }
+    auto cgs = uploadFloats(cpu, gdnS), cgq2 = uploadFloats(cpu, gdnQ), cgk = uploadFloats(cpu, gdnK), cgv = uploadFloats(cpu, gdnV);
+    auto cgd = uploadFloats(cpu, gdnDec), cgb = uploadFloats(cpu, gdnBet);
+    auto cgo = *cpu.allocate(gdnQ.size() * sizeof(float));
+    auto ggs = uploadFloats(gpu, gdnS), ggq2 = uploadFloats(gpu, gdnQ), ggk = uploadFloats(gpu, gdnK), ggv = uploadFloats(gpu, gdnV);
+    auto ggd = uploadFloats(gpu, gdnDec), ggb = uploadFloats(gpu, gdnBet);
+    auto ggo = *gpu.allocate(gdnQ.size() * sizeof(float));
+    expect(cpu.gatedDeltaNetStep(cgo, cgs, cgq2, cgk, cgv, cgd, cgb, gdnHeads, gdnDim).has_value()
+            && gpu.gatedDeltaNetStep(ggo, ggs, ggq2, ggk, ggv, ggd, ggb, gdnHeads, gdnDim).has_value(),
+        "qwen3.5-scale gatedDeltaNetStep ok");
+    checkParity(downloadFloats(gpu, ggo, gdnQ.size()), downloadFloats(cpu, cgo, gdnQ.size()),
+        "qwen3.5-scale gatedDeltaNetStep out parity");
+    checkParity(downloadFloats(gpu, ggs, gdnS.size()), downloadFloats(cpu, cgs, gdnS.size()),
+        "qwen3.5-scale gatedDeltaNetStep state parity");
+
+    // Multi-block quantized matVec parity: 8 rows x 2560 cols (10 super-blocks per row).
+    constexpr std::size_t mvRows = 8;
+    constexpr std::size_t mvCols = 2560;
+    constexpr std::size_t blocksPerRow = mvCols / 256;
+    std::vector<float> mvVec(mvCols);
+    for (std::size_t i = 0; i < mvCols; ++i)
+        mvVec[i] = 0.05F * std::sin(static_cast<float>(i) * 0.19F);
+    auto cmv = uploadFloats(cpu, mvVec), gmv = uploadFloats(gpu, mvVec);
+    auto cmvo = *cpu.allocate(mvRows * sizeof(float)), gmvo = *gpu.allocate(mvRows * sizeof(float));
+    std::vector<Gguf::BlockQ4K> q4Mat(mvRows * blocksPerRow, q4);
+    std::vector<Gguf::BlockQ5K> q5Mat(mvRows * blocksPerRow, q5);
+    std::vector<Gguf::BlockQ6K> q6Mat(mvRows * blocksPerRow, q6);
+    auto cm4 = *cpu.allocate(q4Mat.size() * sizeof(Gguf::BlockQ4K));
+    auto gm4 = *gpu.allocate(q4Mat.size() * sizeof(Gguf::BlockQ4K));
+    auto cm5 = *cpu.allocate(q5Mat.size() * sizeof(Gguf::BlockQ5K));
+    auto gm5 = *gpu.allocate(q5Mat.size() * sizeof(Gguf::BlockQ5K));
+    auto cm6 = *cpu.allocate(q6Mat.size() * sizeof(Gguf::BlockQ6K));
+    auto gm6 = *gpu.allocate(q6Mat.size() * sizeof(Gguf::BlockQ6K));
+    expect(cpu.upload(cm4, std::as_bytes(std::span(q4Mat))).has_value()
+            && gpu.upload(gm4, std::as_bytes(std::span(q4Mat))).has_value()
+            && cpu.upload(cm5, std::as_bytes(std::span(q5Mat))).has_value()
+            && gpu.upload(gm5, std::as_bytes(std::span(q5Mat))).has_value()
+            && cpu.upload(cm6, std::as_bytes(std::span(q6Mat))).has_value()
+            && gpu.upload(gm6, std::as_bytes(std::span(q6Mat))).has_value(),
+        "upload multi-block quantized matrices");
+    expect(cpu.matVecQ4K(cmvo, cm4, cmv, mvRows, mvCols).has_value()
+            && gpu.matVecQ4K(gmvo, gm4, gmv, mvRows, mvCols).has_value(),
+        "multi-block matVecQ4K ok");
+    checkParity(downloadFloats(gpu, gmvo, mvRows), downloadFloats(cpu, cmvo, mvRows), "multi-block matVecQ4K parity");
+    expect(cpu.matVecQ5K(cmvo, cm5, cmv, mvRows, mvCols).has_value()
+            && gpu.matVecQ5K(gmvo, gm5, gmv, mvRows, mvCols).has_value(),
+        "multi-block matVecQ5K ok");
+    checkParity(downloadFloats(gpu, gmvo, mvRows), downloadFloats(cpu, cmvo, mvRows), "multi-block matVecQ5K parity");
+    expect(cpu.matVecQ6K(cmvo, cm6, cmv, mvRows, mvCols).has_value()
+            && gpu.matVecQ6K(gmvo, gm6, gmv, mvRows, mvCols).has_value(),
+        "multi-block matVecQ6K ok");
+    checkParity(downloadFloats(gpu, gmvo, mvRows), downloadFloats(cpu, cmvo, mvRows), "multi-block matVecQ6K parity");
+
+    for (auto id : { ga, gb, gw, gd, gp, gpDst, gm, go2, gq4, gq5, gv, go1, gq6, gs, gq, gk, gv2, gdec, gbet, ggq, gkc, gvc, gbq, gbk, gbv, gbo, grx, grw, grd, gsx, gsd, ggs, ggq2, ggk, ggv, ggd, ggb, ggo, gmv, gmvo, gm4, gm5, gm6 })
         expect(gpu.free(id).has_value(), "free gpu buffer");
     expect(gpu.liveBufferCount() == 0, "no leaked OpenCL buffers");
 }

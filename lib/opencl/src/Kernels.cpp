@@ -63,16 +63,26 @@ __kernel void herald_rms_norm(
     uint count,
     float eps)
 {
-    if (get_global_id(0) != 0) {
-        return;
-    }
+    uint lid = (uint)get_local_id(0);
+    __local float shared[64];
+
     float sum_sq = 0.0f;
-    for (uint i = 0; i < count; ++i) {
+    for (uint i = lid; i < count; i += 64u) {
         float v = x[i];
         sum_sq += v * v;
     }
-    float inv_rms = 1.0f / sqrt(sum_sq / (float)count + eps);
-    for (uint i = 0; i < count; ++i) {
+    shared[lid] = sum_sq;
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    for (uint offset = 32u; offset > 0u; offset >>= 1) {
+        if (lid < offset) {
+            shared[lid] += shared[lid + offset];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    float inv_rms = 1.0f / sqrt(shared[0] / (float)count + eps);
+    for (uint i = lid; i < count; i += 64u) {
         dst[i] = x[i] * inv_rms * weight[i];
     }
 }
@@ -96,24 +106,50 @@ __kernel void herald_softmax(
     __global const float* x,
     uint count)
 {
-    if (get_global_id(0) != 0) {
-        return;
-    }
-    float max_val = x[0];
-    for (uint i = 1; i < count; ++i) {
+    uint lid = (uint)get_local_id(0);
+    __local float shared[64];
+
+    float local_max = -FLT_MAX;
+    for (uint i = lid; i < count; i += 64u) {
         float v = x[i];
-        if (v > max_val) {
-            max_val = v;
+        if (v > local_max) {
+            local_max = v;
         }
     }
-    float sum = 0.0f;
-    for (uint i = 0; i < count; ++i) {
+    shared[lid] = local_max;
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    for (uint offset = 32u; offset > 0u; offset >>= 1) {
+        if (lid < offset) {
+            float other = shared[lid + offset];
+            if (other > shared[lid]) {
+                shared[lid] = other;
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    float max_val = shared[0];
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    float local_sum = 0.0f;
+    for (uint i = lid; i < count; i += 64u) {
         float e = exp(x[i] - max_val);
         dst[i] = e;
-        sum += e;
+        local_sum += e;
     }
-    float inv_sum = 1.0f / sum;
-    for (uint i = 0; i < count; ++i) {
+    shared[lid] = local_sum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    for (uint offset = 32u; offset > 0u; offset >>= 1) {
+        if (lid < offset) {
+            shared[lid] += shared[lid + offset];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    float inv_sum = 1.0f / shared[0];
+    for (uint i = lid; i < count; i += 64u) {
         dst[i] *= inv_sum;
     }
 }
@@ -159,16 +195,29 @@ __kernel void herald_matvec_f32(
     uint rows,
     uint cols)
 {
-    uint r = (uint)get_global_id(0);
+    uint r = (uint)get_group_id(0);
     if (r >= rows) {
         return;
     }
+    uint lid = (uint)get_local_id(0);
     uint row_offset = r * cols;
     float acc = 0.0f;
-    for (uint c = 0; c < cols; ++c) {
+    for (uint c = lid; c < cols; c += 32u) {
         acc += weights[row_offset + c] * vec[c];
     }
-    dst[r] = acc;
+    __local float partial[32];
+    partial[lid] = acc;
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    for (uint offset = 16u; offset > 0u; offset >>= 1) {
+        if (lid < offset) {
+            partial[lid] += partial[lid + offset];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (lid == 0u) {
+        dst[r] = partial[0];
+    }
 }
 
 __kernel void herald_matvec_q4_k(
@@ -178,10 +227,11 @@ __kernel void herald_matvec_q4_k(
     uint rows,
     uint cols)
 {
-    uint r = (uint)get_global_id(0);
+    uint r = (uint)get_group_id(0);
     if (r >= rows) {
         return;
     }
+    uint l = (uint)get_local_id(0);
     uint blocks_per_row = cols / 256u;
     float acc = 0.0f;
     for (uint b = 0; b < blocks_per_row; ++b) {
@@ -202,20 +252,27 @@ __kernel void herald_matvec_q4_k(
             herald_unpack_scale_min_k4(sub_block + 1, scales, &sc, &m);
             float d2 = d * (float)sc;
             float m2 = dmin * (float)m;
-            for (uint l = 0; l < 32u; ++l) {
-                float w = d1 * (float)(q[l] & 0x0Fu) - m1;
-                acc += w * vec[col_base + out_offset + l];
-            }
-            for (uint l = 0; l < 32u; ++l) {
-                float w = d2 * (float)(q[l] >> 4) - m2;
-                acc += w * vec[col_base + out_offset + 32u + l];
-            }
+            uchar qv = q[l];
+            acc += (d1 * (float)(qv & 0x0Fu) - m1) * vec[col_base + out_offset + l];
+            acc += (d2 * (float)(qv >> 4) - m2) * vec[col_base + out_offset + 32u + l];
             q += 32u;
             out_offset += 64u;
             sub_block += 2;
         }
     }
-    dst[r] = acc;
+    __local float partial[32];
+    partial[l] = acc;
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    for (uint offset = 16u; offset > 0u; offset >>= 1) {
+        if (l < offset) {
+            partial[l] += partial[l + offset];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (l == 0u) {
+        dst[r] = partial[0];
+    }
 }
 
 __kernel void herald_matvec_q5_k(
@@ -225,10 +282,11 @@ __kernel void herald_matvec_q5_k(
     uint rows,
     uint cols)
 {
-    uint r = (uint)get_global_id(0);
+    uint r = (uint)get_group_id(0);
     if (r >= rows) {
         return;
     }
+    uint l = (uint)get_local_id(0);
     uint blocks_per_row = cols / 256u;
     float acc = 0.0f;
     for (uint b = 0; b < blocks_per_row; ++b) {
@@ -238,6 +296,7 @@ __kernel void herald_matvec_q5_k(
         __global const uchar* scales = blk + 4u;
         __global const uchar* qh = blk + 16u;
         __global const uchar* ql = blk + 48u;
+        uchar qh_val = qh[l];
         uint col_base = b * 256u;
         uint out_offset = 0u;
         int sub_block = 0;
@@ -252,14 +311,11 @@ __kernel void herald_matvec_q5_k(
             herald_unpack_scale_min_k4(sub_block + 1, scales, &sc, &m);
             float d2 = d * (float)sc;
             float m2 = dmin * (float)m;
-            for (uint l = 0; l < 32u; ++l) {
-                float q = (float)((ql[l] & 0x0Fu) + ((qh[l] & u1) ? 16u : 0u));
-                acc += (d1 * q - m1) * vec[col_base + out_offset + l];
-            }
-            for (uint l = 0; l < 32u; ++l) {
-                float q = (float)((ql[l] >> 4) + ((qh[l] & u2) ? 16u : 0u));
-                acc += (d2 * q - m2) * vec[col_base + out_offset + 32u + l];
-            }
+            uchar ql_val = ql[l];
+            float q1 = (float)((ql_val & 0x0Fu) + ((qh_val & u1) ? 16u : 0u));
+            float q2 = (float)((ql_val >> 4) + ((qh_val & u2) ? 16u : 0u));
+            acc += (d1 * q1 - m1) * vec[col_base + out_offset + l];
+            acc += (d2 * q2 - m2) * vec[col_base + out_offset + 32u + l];
             ql += 32u;
             out_offset += 64u;
             sub_block += 2;
@@ -267,7 +323,19 @@ __kernel void herald_matvec_q5_k(
             u2 = (uchar)(u2 << 2);
         }
     }
-    dst[r] = acc;
+    __local float partial[32];
+    partial[l] = acc;
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    for (uint offset = 16u; offset > 0u; offset >>= 1) {
+        if (l < offset) {
+            partial[l] += partial[l + offset];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (l == 0u) {
+        dst[r] = partial[0];
+    }
 }
 
 __kernel void herald_matvec_q6_k(
@@ -277,10 +345,12 @@ __kernel void herald_matvec_q6_k(
     uint rows,
     uint cols)
 {
-    uint r = (uint)get_global_id(0);
+    uint r = (uint)get_group_id(0);
     if (r >= rows) {
         return;
     }
+    uint l = (uint)get_local_id(0);
+    uint is = l / 16u;
     uint blocks_per_row = cols / 256u;
     float acc = 0.0f;
     for (uint b = 0; b < blocks_per_row; ++b) {
@@ -291,23 +361,35 @@ __kernel void herald_matvec_q6_k(
         float d = herald_fp16_to_f32(herald_load_u16(blk + 208u));
         uint col_base = b * 256u;
         for (uint n = 0u; n < 256u; n += 128u) {
-            for (uint l = 0u; l < 32u; ++l) {
-                uint is = l / 16u;
-                int q1 = (int)((ql[l + 0u] & 0x0Fu) | (((qh[l] >> 0) & 3u) << 4)) - 32;
-                int q2 = (int)((ql[l + 32u] & 0x0Fu) | (((qh[l] >> 2) & 3u) << 4)) - 32;
-                int q3 = (int)((ql[l + 0u] >> 4) | (((qh[l] >> 4) & 3u) << 4)) - 32;
-                int q4 = (int)((ql[l + 32u] >> 4) | (((qh[l] >> 6) & 3u) << 4)) - 32;
-                acc += (d * (float)sc[is + 0u] * (float)q1) * vec[col_base + n + l + 0u];
-                acc += (d * (float)sc[is + 2u] * (float)q2) * vec[col_base + n + l + 32u];
-                acc += (d * (float)sc[is + 4u] * (float)q3) * vec[col_base + n + l + 64u];
-                acc += (d * (float)sc[is + 6u] * (float)q4) * vec[col_base + n + l + 96u];
-            }
+            uchar ql0 = ql[l + 0u];
+            uchar ql1 = ql[l + 32u];
+            uchar qhv = qh[l];
+            int q1 = (int)((ql0 & 0x0Fu) | (((qhv >> 0) & 3u) << 4)) - 32;
+            int q2 = (int)((ql1 & 0x0Fu) | (((qhv >> 2) & 3u) << 4)) - 32;
+            int q3 = (int)((ql0 >> 4) | (((qhv >> 4) & 3u) << 4)) - 32;
+            int q4 = (int)((ql1 >> 4) | (((qhv >> 6) & 3u) << 4)) - 32;
+            acc += (d * (float)sc[is + 0u] * (float)q1) * vec[col_base + n + l + 0u];
+            acc += (d * (float)sc[is + 2u] * (float)q2) * vec[col_base + n + l + 32u];
+            acc += (d * (float)sc[is + 4u] * (float)q3) * vec[col_base + n + l + 64u];
+            acc += (d * (float)sc[is + 6u] * (float)q4) * vec[col_base + n + l + 96u];
             ql += 64u;
             qh += 32u;
             sc += 8u;
         }
     }
-    dst[r] = acc;
+    __local float partial[32];
+    partial[l] = acc;
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    for (uint offset = 16u; offset > 0u; offset >>= 1) {
+        if (l < offset) {
+            partial[l] += partial[l + offset];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (l == 0u) {
+        dst[r] = partial[0];
+    }
 }
 
 __kernel void herald_gated_deltanet_step(
@@ -321,33 +403,57 @@ __kernel void herald_gated_deltanet_step(
     uint num_heads,
     uint head_dim)
 {
-    uint h = (uint)get_global_id(0);
+    uint h = (uint)get_group_id(0);
     if (h >= num_heads) {
         return;
     }
+    uint lid = (uint)get_local_id(0);
     float g = decay[h];
     float b = beta[h];
     uint vec_base = h * head_dim;
     uint s_base = h * head_dim * head_dim;
 
-    for (uint idx = 0u; idx < head_dim * head_dim; ++idx) {
-        state[s_base + idx] *= g;
+    __local float k_loc[256];
+    __local float q_loc[256];
+
+    if (head_dim <= 256u) {
+        for (uint i = lid; i < head_dim; i += 64u) {
+            k_loc[i] = k[vec_base + i];
+            q_loc[i] = q[vec_base + i];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        for (uint j = lid; j < head_dim; j += 64u) {
+            float pred = 0.0f;
+            for (uint i = 0u; i < head_dim; ++i) {
+                pred += (state[s_base + i * head_dim + j] * g) * k_loc[i];
+            }
+            float b_err = b * (v[vec_base + j] - pred);
+            float acc = 0.0f;
+            for (uint i = 0u; i < head_dim; ++i) {
+                uint s_idx = s_base + i * head_dim + j;
+                float s_new = state[s_idx] * g + b_err * k_loc[i];
+                state[s_idx] = s_new;
+                acc += s_new * q_loc[i];
+            }
+            out[vec_base + j] = acc;
+        }
+        return;
     }
-    for (uint j = 0u; j < head_dim; ++j) {
+
+    // Fallback for head_dim > 256 reading k/q from global memory.
+    for (uint j = lid; j < head_dim; j += 64u) {
         float pred = 0.0f;
         for (uint i = 0u; i < head_dim; ++i) {
-            pred += state[s_base + i * head_dim + j] * k[vec_base + i];
+            pred += (state[s_base + i * head_dim + j] * g) * k[vec_base + i];
         }
-        float err = v[vec_base + j] - pred;
-        for (uint i = 0u; i < head_dim; ++i) {
-            uint s_idx = s_base + i * head_dim + j;
-            state[s_idx] += b * k[vec_base + i] * err;
-        }
-    }
-    for (uint j = 0u; j < head_dim; ++j) {
+        float b_err = b * (v[vec_base + j] - pred);
         float acc = 0.0f;
         for (uint i = 0u; i < head_dim; ++i) {
-            acc += state[s_base + i * head_dim + j] * q[vec_base + i];
+            uint s_idx = s_base + i * head_dim + j;
+            float s_new = state[s_idx] * g + b_err * k[vec_base + i];
+            state[s_idx] = s_new;
+            acc += s_new * q[vec_base + i];
         }
         out[vec_base + j] = acc;
     }

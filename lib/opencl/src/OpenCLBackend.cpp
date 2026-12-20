@@ -383,7 +383,7 @@ std::expected<void, Compute::ErrorCode> OpenCLBackend::rmsNorm(
     const auto c = static_cast<ClUInt>(count);
     if (!setArg(api, m_kRmsNorm, 0, *dBuf) || !setArg(api, m_kRmsNorm, 1, *xBuf) || !setArg(api, m_kRmsNorm, 2, *wBuf) || !setArg(api, m_kRmsNorm, 3, c) || !setArg(api, m_kRmsNorm, 4, eps))
         return std::unexpected(Compute::ErrorCode::BackendFailure);
-    return launch1D(m_kRmsNorm, 1);
+    return launch1DWithLocal(m_kRmsNorm, 64, 64);
 }
 
 std::expected<void, Compute::ErrorCode> OpenCLBackend::siluMul(
@@ -435,7 +435,7 @@ std::expected<void, Compute::ErrorCode> OpenCLBackend::softmax(
     const auto c = static_cast<ClUInt>(count);
     if (!setArg(api, m_kSoftmax, 0, *dBuf) || !setArg(api, m_kSoftmax, 1, *xBuf) || !setArg(api, m_kSoftmax, 2, c))
         return std::unexpected(Compute::ErrorCode::BackendFailure);
-    return launch1D(m_kSoftmax, 1);
+    return launch1DWithLocal(m_kSoftmax, 64, 64);
 }
 
 std::expected<void, Compute::ErrorCode> OpenCLBackend::rope(
@@ -504,7 +504,7 @@ std::expected<void, Compute::ErrorCode> OpenCLBackend::matVecF32(
     const auto c = static_cast<ClUInt>(cols);
     if (!setArg(api, m_kMatVecF32, 0, *dBuf) || !setArg(api, m_kMatVecF32, 1, *wBuf) || !setArg(api, m_kMatVecF32, 2, *vBuf) || !setArg(api, m_kMatVecF32, 3, r) || !setArg(api, m_kMatVecF32, 4, c))
         return std::unexpected(Compute::ErrorCode::BackendFailure);
-    return launch1D(m_kMatVecF32, rows);
+    return launch1DWithLocal(m_kMatVecF32, rows * 32, 32);
 }
 
 std::expected<void, Compute::ErrorCode> OpenCLBackend::matVecQ4K(
@@ -537,7 +537,7 @@ std::expected<void, Compute::ErrorCode> OpenCLBackend::matVecQ4K(
     const auto c = static_cast<ClUInt>(cols);
     if (!setArg(api, m_kMatVecQ4K, 0, *dBuf) || !setArg(api, m_kMatVecQ4K, 1, *wBuf) || !setArg(api, m_kMatVecQ4K, 2, *vBuf) || !setArg(api, m_kMatVecQ4K, 3, r) || !setArg(api, m_kMatVecQ4K, 4, c))
         return std::unexpected(Compute::ErrorCode::BackendFailure);
-    return launch1D(m_kMatVecQ4K, rows);
+    return launch1DWithLocal(m_kMatVecQ4K, rows * 32, 32);
 }
 
 std::expected<void, Compute::ErrorCode> OpenCLBackend::matVecQ5K(
@@ -570,7 +570,7 @@ std::expected<void, Compute::ErrorCode> OpenCLBackend::matVecQ5K(
     const auto c = static_cast<ClUInt>(cols);
     if (!setArg(api, m_kMatVecQ5K, 0, *dBuf) || !setArg(api, m_kMatVecQ5K, 1, *wBuf) || !setArg(api, m_kMatVecQ5K, 2, *vBuf) || !setArg(api, m_kMatVecQ5K, 3, r) || !setArg(api, m_kMatVecQ5K, 4, c))
         return std::unexpected(Compute::ErrorCode::BackendFailure);
-    return launch1D(m_kMatVecQ5K, rows);
+    return launch1DWithLocal(m_kMatVecQ5K, rows * 32, 32);
 }
 
 std::expected<void, Compute::ErrorCode> OpenCLBackend::matVecQ6K(
@@ -603,7 +603,7 @@ std::expected<void, Compute::ErrorCode> OpenCLBackend::matVecQ6K(
     const auto c = static_cast<ClUInt>(cols);
     if (!setArg(api, m_kMatVecQ6K, 0, *dBuf) || !setArg(api, m_kMatVecQ6K, 1, *wBuf) || !setArg(api, m_kMatVecQ6K, 2, *vBuf) || !setArg(api, m_kMatVecQ6K, 3, r) || !setArg(api, m_kMatVecQ6K, 4, c))
         return std::unexpected(Compute::ErrorCode::BackendFailure);
-    return launch1D(m_kMatVecQ6K, rows);
+    return launch1DWithLocal(m_kMatVecQ6K, rows * 32, 32);
 }
 
 std::expected<void, Compute::ErrorCode> OpenCLBackend::gatedDeltaNetStep(
@@ -663,7 +663,7 @@ std::expected<void, Compute::ErrorCode> OpenCLBackend::gatedDeltaNetStep(
         || !setArg(api, m_kGatedDeltaNet, 8, hd)) {
         return std::unexpected(Compute::ErrorCode::BackendFailure);
     }
-    return launch1D(m_kGatedDeltaNet, numHeads);
+    return launch1DWithLocal(m_kGatedDeltaNet, numHeads * 64, 64);
 }
 
 std::expected<void, Compute::ErrorCode> OpenCLBackend::gqaAttention(
