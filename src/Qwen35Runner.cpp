@@ -240,14 +240,16 @@ namespace {
 
 } // namespace
 
-Qwen35ModelRunner::Qwen35ModelRunner(std::shared_ptr<Compute::Backend> backend, Qwen35RunnerOptions options) noexcept
+Qwen35ModelRunner::Qwen35ModelRunner(std::shared_ptr<Compute::Backend> backend, Qwen35RunnerOptions options)
     : m_backend(std::move(backend))
     , m_options(options)
+    , m_admission(options.maxConcurrent, options.maxQueued, options.queueTimeoutMs)
 {
 }
 
 Qwen35ModelRunner::~Qwen35ModelRunner() noexcept
 {
+    m_admission.shutdown();
     if (!m_backend)
         return;
     for (const auto id : m_ownedBuffers)
@@ -1724,19 +1726,22 @@ std::expected<std::uint32_t, APIError> Qwen35ModelRunner::sampleNextTokenOnDevic
 
 bool Qwen35ModelRunner::tryAcquireSlot() noexcept
 {
-    std::size_t current = m_inFlight.load(std::memory_order_relaxed);
-    while (current < m_options.maxConcurrent) {
-        if (m_inFlight.compare_exchange_weak(
-                current, current + 1, std::memory_order_acquire, std::memory_order_relaxed)) {
-            return true;
-        }
-    }
-    return false;
+    return m_admission.acquire();
 }
 
 void Qwen35ModelRunner::releaseSlot() noexcept
 {
-    m_inFlight.fetch_sub(1, std::memory_order_release);
+    m_admission.release();
+}
+
+void Qwen35ModelRunner::cancelQueuedSlots() noexcept
+{
+    m_admission.shutdown();
+}
+
+AdmissionStats Qwen35ModelRunner::admissionStats() const noexcept
+{
+    return m_admission.stats();
 }
 
 std::expected<ModelRunner::GenerationOutput, APIError> Qwen35ModelRunner::generate(

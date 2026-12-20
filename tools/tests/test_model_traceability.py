@@ -131,7 +131,7 @@ def test_all_requirements_traced_in_sysml_and_tla():
     verif_text = (SYSML_DIR / "HeraldVerification.sysml").read_text(encoding="utf-8")
     cfg_text = CFG_FILE.read_text(encoding="utf-8")
 
-    for i in range(1, 14):
+    for i in range(1, 15):
         req_id = f"REQ-{i:03d}"
         req_usage = f"req{i:03d}"
         assert f"<'{req_id}'>" in req_text

@@ -352,6 +352,32 @@ package HeraldRequirements {
         }
     }
 
+    requirement def <'REQ-014'> BoundedAdmissionQueueRequirement {
+        doc /* The server shall arbitrate concurrent generation slots through a bounded FIFO admission queue with configurable depth and timeout, returning HTTP 429 on overflow/timeout and waking all queued waiters promptly on shutdown. */
+        @NormativeRef {
+            spec_name = "RFC 6585";
+            clause = "§4 429 Too Many Requests";
+            uri = "https://www.rfc-editor.org/rfc/rfc6585#section-4";
+        }
+        @NormativeRef {
+            spec_name = "POSIX.1-2024";
+            clause = "SIGINT/SIGTERM graceful shutdown";
+            uri = "https://pubs.opengroup.org/onlinepubs/9799919799/";
+        }
+        @NormativeRef {
+            spec_name = "ISO/IEC 14882:2024";
+            clause = "[thread.condition] std::condition_variable";
+            uri = "https://www.iso.org/standard/83626.html";
+        }
+        subject aq : AdmissionQueueProfile;
+        require constraint {
+            aq.enforces_fifo_order
+            and aq.enforces_bounded_depth
+            and aq.enforces_wait_timeout
+            and aq.wakes_waiters_on_shutdown
+        }
+    }
+
     dependency req001_standards from AcceptPostRequirement to OpenAIChatCompletionsSpec, RFC9110_HTTPSemantics, RFC9112_HTTP11, RFC8259_JSON;
     dependency req002_standards from ResponseSchemaRequirement to OpenAIChatCompletionsSpec, RFC9110_HTTPSemantics, RFC8259_JSON, JSONSchemaDraft07;
     dependency req003_standards from StreamSSERequirement to WHATWG_HTML_SSE, OpenAIChatCompletionsSpec, RFC9112_HTTP11, JSONSchemaDraft07;
@@ -365,4 +391,5 @@ package HeraldRequirements {
     dependency req011_standards from ScopedLibraryFormalVerificationRequirement to IEEE_1012_2016_VV, OMG_SysML_v2_0, TLAPlus_SpecifyingSystems;
     dependency req012_standards from ClientCompatibilityEndpointsRequirement to OpenAIChatCompletionsSpec, RFC9110_HTTPSemantics, RFC6750_BearerToken, RFC8259_JSON, JSONSchemaDraft07;
     dependency req013_standards from ToolCallingRequirement to OpenAIChatCompletionsSpec, Qwen35_ModelSpec, JSONSchemaDraft07, RFC8259_JSON;
+    dependency req014_standards from BoundedAdmissionQueueRequirement to RFC6585_HTTPStatusCodes, POSIX_2024_Interface, ISO_IEC_14882_2024_Cpp23;
 }

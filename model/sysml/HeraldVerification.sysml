@@ -303,4 +303,27 @@ package HeraldVerification {
             verify req013 : ToolCallingRequirement;
         }
     }
+
+    verification def VerifyREQ014_BoundedAdmissionQueue {
+        doc /* Discharged by herald_tests (testBoundedAdmissionQueue: FIFO order, queue-full 429, timeout 429, TcpServer::requestStop wakeup) and live multi-client AMD gfx1200 concurrency test. */
+        @VerificationTrace {
+            requirementId = "REQ-014";
+            subsystem = "http";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "include/herald/ModelRunner.hpp, src/ModelRunner.cpp, include/herald/Qwen35Runner.hpp, src/Qwen35Runner.cpp, src/TcpServer.cpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "model/tla/HeraldServer.tla";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+        }
+        subject server : InferenceServer;
+        attribute result : VerificationRecord {
+            :>> verdict = "pass";
+            :>> evidence = "Zero-allocation FIFO AdmissionQueue with --max-queued, --queue-timeout-ms, 429 backpressure, and SIGINT/SIGTERM waiter wakeup verified";
+        }
+        objective {
+            verify req014 : BoundedAdmissionQueueRequirement;
+        }
+    }
 }

@@ -1391,7 +1391,132 @@ void testToolCallingEndToEnd()
     }
 }
 
-/// @brief Entry point for Herald core server end-to-end tests (`REQ-001`..`REQ-013`).
+/// @brief Verifies bounded FIFO request admission queue (`REQ-014`).
+/// @details Covers strict FIFO wakeup order, immediate `429` on queue overflow, timeout `429`,
+///          and prompt wakeup of queued loopback HTTP requests during `TcpServer::requestStop()`.
+/// @throws None (aborts via `expect` on failure).
+void testBoundedAdmissionQueue()
+{
+    // 1. Strict FIFO wakeup ordering.
+    {
+        Herald::AdmissionQueue queue(1, 4, 2000);
+        expect(queue.acquire(), "main acquires initial slot");
+
+        std::mutex orderMu;
+        std::vector<int> order;
+        std::atomic<int> started { 0 };
+
+        std::thread w1([&] {
+            started.store(1, std::memory_order_release);
+            expect(queue.acquire(), "worker 1 acquires queued slot");
+            {
+                std::lock_guard<std::mutex> lock(orderMu);
+                order.push_back(1);
+            }
+            queue.release();
+        });
+        while (started.load(std::memory_order_acquire) < 1)
+            std::this_thread::yield();
+        while (queue.stats().queued < 1)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+
+        std::thread w2([&] {
+            started.store(2, std::memory_order_release);
+            expect(queue.acquire(), "worker 2 acquires queued slot");
+            {
+                std::lock_guard<std::mutex> lock(orderMu);
+                order.push_back(2);
+            }
+            queue.release();
+        });
+        while (started.load(std::memory_order_acquire) < 2)
+            std::this_thread::yield();
+        while (queue.stats().queued < 2)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+
+        queue.release();
+        w1.join();
+        w2.join();
+
+        expect(order.size() == 2 && order[0] == 1 && order[1] == 2, "admission queue wakes waiters in strict FIFO order");
+        const auto s = queue.stats();
+        expect(s.admittedImmediate == 1 && s.admittedQueued == 2 && s.inFlight == 0 && s.queued == 0,
+            "admission queue stats track immediate and queued grants");
+    }
+
+    // 2. Queue-full immediate 429 rejection.
+    {
+        Herald::AdmissionQueue queue(1, 1, 2000);
+        expect(queue.acquire(), "acquire active slot for overflow test");
+        std::thread waiter([&] {
+            expect(queue.acquire(), "queued waiter eventually acquires slot");
+            queue.release();
+        });
+        while (queue.stats().queued < 1)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+
+        expect(!queue.acquire(), "third caller immediately rejected when queue is full");
+        expect(queue.stats().rejectedQueueFull == 1, "rejectedQueueFull incremented");
+        queue.release();
+        waiter.join();
+    }
+
+    // 3. Queue timeout rejection (429).
+    {
+        Herald::DeterministicModelRunner runner(1, "ok", 2, 40);
+        Herald::InferenceServer server(runner);
+        expect(runner.tryAcquireSlot(), "hold sole slot for timeout test");
+        const auto resp = server.handleRawRequest(makePostRequest(
+            R"({"model":"m","messages":[{"role":"user","content":"hi"}],"max_tokens":2})"));
+        expectApiError(resp, Http::StatusCode::TooManyRequests, "queued request times out with 429");
+        expect(runner.admissionStats().rejectedTimeout == 1, "rejectedTimeout incremented");
+        runner.releaseSlot();
+    }
+
+    // 4. Graceful TcpServer::requestStop() wakes queued HTTP waiter promptly.
+    {
+        Herald::DeterministicModelRunner runner(1, "ok", 4, 30000);
+        Herald::InferenceServer server(runner);
+        expect(runner.tryAcquireSlot(), "hold sole slot before loopback queued request");
+
+        Herald::TcpServerConfig cfg;
+        cfg.host = "127.0.0.1";
+        cfg.port = 0;
+        cfg.maxConnections = 4;
+        cfg.readTimeoutMs = 5000;
+        auto tcp = Herald::TcpServer::bind(server, cfg);
+        expect(tcp.has_value(), "bind TcpServer for shutdown-wakeup test");
+        const std::uint16_t port = (*tcp)->boundPort();
+
+        std::thread serverThread([&] { (*tcp)->serve(); });
+        std::string clientResp;
+        std::thread clientThread([&] {
+            const int fd = connectLoopback(port);
+            sendAllLoopback(fd, makePostRequest(R"({"model":"m","messages":[{"role":"user","content":"hi"}],"max_tokens":2})"));
+            clientResp = readAllLoopback(fd);
+            ::close(fd);
+        });
+
+        while (runner.admissionStats().queued < 1)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+
+        const auto stopStart = std::chrono::steady_clock::now();
+        (*tcp)->requestStop();
+        clientThread.join();
+        serverThread.join();
+        const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - stopStart)
+                                   .count();
+
+        runner.releaseSlot();
+        expect(elapsedMs < 1000, "TcpServer::requestStop wakes queued waiter well before timeout");
+        expect(clientResp.starts_with("HTTP/1.1 429 Too Many Requests\r\n"),
+            "shutdown-woken waiter receives HTTP 429");
+        expect(runner.admissionStats().rejectedShutdown >= 1, "rejectedShutdown incremented");
+    }
+}
+
+/// @brief Entry point for Herald core server end-to-end tests (`REQ-001`..`REQ-014`).
 /// @return `EXIT_SUCCESS` when all assertions pass.
 /// @throws None (aborts via `expect` on assertion failure).
 int main()
@@ -1407,6 +1532,7 @@ int main()
     testPrefixStateCaching();
     testClientCompatibilityEndpoints();
     testToolCallingEndToEnd();
+    testBoundedAdmissionQueue();
     testLiveQwen35PioneerIfAvailable();
     std::cout << "herald_tests PASSED\n";
     return EXIT_SUCCESS;

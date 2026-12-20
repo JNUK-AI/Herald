@@ -215,6 +215,8 @@ TcpServer::~TcpServer() noexcept
         m_shuttingDown = true;
     }
     m_queueCv.notify_all();
+    // REQ-014: wake any worker threads blocked in ModelRunner's FIFO admission queue before join().
+    m_server.cancelPendingRequests();
     for (auto& w : m_workers) {
         if (w.joinable())
             w.join();
@@ -367,6 +369,8 @@ void TcpServer::serve()
         m_shuttingDown = true;
     }
     m_queueCv.notify_all();
+    // REQ-014: wake any worker threads blocked in ModelRunner's FIFO admission queue before join().
+    m_server.cancelPendingRequests();
     for (auto& w : m_workers) {
         if (w.joinable())
             w.join();

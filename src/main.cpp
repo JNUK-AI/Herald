@@ -58,6 +58,8 @@ struct CliOptions {
     std::size_t maxContextTokens { 2048 }; ///< Maximum KV cache context length (`[64, 262144]`, `REQ-009`).
     bool enableThinking { false }; ///< Default Qwen3.5 thinking mode when request omits `enable_thinking` (`REQ-009`).
     std::size_t maxConnections { 16 }; ///< Worker thread count serving concurrent TCP connections (`REQ-004`).
+    std::size_t maxQueued { 8 }; ///< Maximum queued inference requests before immediate `429` (`REQ-014`).
+    std::uint64_t queueTimeoutMs { 30000 }; ///< Maximum FIFO queue wait time in milliseconds (`REQ-014`).
     int readTimeoutMs { 30000 }; ///< Per-socket read/write timeout in milliseconds (`REQ-008`).
     bool showHelp { false }; ///< Print usage and exit cleanly when `true`.
 };
@@ -69,8 +71,8 @@ void printUsage()
     std::cout << "Usage: herald [--host <ipv4>] [--port <port>] [--api-key <token>] [--model <gguf-path>] [--model-id <name>] "
                  "[--backend auto|opencl|cpu] [--kernel-profile auto|generic|x86_64/generic|amd/zen3|amd/gfx1200] "
                  "[--max-context <64..262144>] [--enable-thinking] [--kv-cache-type f16|q8_0|q4_0|f32] [--prefix-cache-type f16|q8_0|q4_0|f32] "
-                 "[--prefix-cache-slots <0..64>] [--no-prefix-cache] [--max-connections <n>] [--read-timeout-ms <ms>] "
-                 "[--no-mtp] [--mtp-drafts <1..3>]\n";
+                 "[--prefix-cache-slots <0..64>] [--no-prefix-cache] [--max-connections <n>] [--max-queued <0..64>] "
+                 "[--queue-timeout-ms <0..600000>] [--read-timeout-ms <ms>] [--no-mtp] [--mtp-drafts <1..3>]\n";
 }
 
 /// @brief Parses CLI arguments into `CliOptions`.
@@ -175,6 +177,20 @@ void printUsage()
             if (ec != std::errc { } || ptr != valStr.data() + valStr.size() || maxConn == 0)
                 return std::nullopt;
             opts.maxConnections = maxConn;
+        } else if (arg == "--max-queued" && i + 1 < argc) {
+            const std::string_view valStr(argv[++i]);
+            std::size_t maxQ = 0;
+            const auto [ptr, ec] = std::from_chars(valStr.data(), valStr.data() + valStr.size(), maxQ);
+            if (ec != std::errc { } || ptr != valStr.data() + valStr.size() || maxQ > 64)
+                return std::nullopt;
+            opts.maxQueued = maxQ;
+        } else if (arg == "--queue-timeout-ms" && i + 1 < argc) {
+            const std::string_view valStr(argv[++i]);
+            std::uint64_t timeoutMs = 0;
+            const auto [ptr, ec] = std::from_chars(valStr.data(), valStr.data() + valStr.size(), timeoutMs);
+            if (ec != std::errc { } || ptr != valStr.data() + valStr.size() || timeoutMs > 600000)
+                return std::nullopt;
+            opts.queueTimeoutMs = timeoutMs;
         } else if (arg == "--read-timeout-ms" && i + 1 < argc) {
             const std::string_view valStr(argv[++i]);
             int timeoutMs = 0;
@@ -223,7 +239,7 @@ int main(int argc, char* argv[])
     sigemptyset(&ignorePipe.sa_mask);
     (void)::sigaction(SIGPIPE, &ignorePipe, nullptr);
 
-    Herald::DeterministicModelRunner deterministicRunner;
+    Herald::DeterministicModelRunner deterministicRunner(4, "Hello from Herald.", opts->maxQueued, opts->queueTimeoutMs);
     std::unique_ptr<Herald::Qwen35ModelRunner> qwenRunner;
     Herald::ModelRunner* activeRunner = &deterministicRunner;
 
@@ -256,6 +272,8 @@ int main(int argc, char* argv[])
         }
 
         Herald::Qwen35RunnerOptions runnerOpts;
+        runnerOpts.maxQueued = opts->maxQueued;
+        runnerOpts.queueTimeoutMs = opts->queueTimeoutMs;
         runnerOpts.maxContextTokens = opts->maxContextTokens;
         runnerOpts.enableThinking = opts->enableThinking;
         runnerOpts.enableMtp = opts->enableMtp;
@@ -300,6 +318,7 @@ int main(int argc, char* argv[])
                   << " trunk layers, vocab=" << qwenRunner->config().vocabSize
                   << ", max_ctx=" << opts->maxContextTokens
                   << ", kv_cache=" << kvName
+                  << ", queue=" << opts->maxQueued << "@" << opts->queueTimeoutMs << "ms"
                   << ", prefix_cache=" << (opts->prefixCacheSlots > 0 ? (std::to_string(opts->prefixCacheSlots) + "x" + std::string(pcName)) : "disabled")
                   << ", MTP=" << (qwenRunner->mtpActive() ? ("enabled (drafts=" + std::to_string(opts->mtpDraftTokens) + ")") : "disabled")
                   << ")\n";

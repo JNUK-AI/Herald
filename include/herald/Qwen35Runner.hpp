@@ -57,6 +57,8 @@ enum class PrefixCachePrecision : std::uint8_t {
 /// @brief Runtime options configuring `Qwen35ModelRunner` (`REQ-005`, `REQ-006`, `REQ-008`, `REQ-009`).
 struct Qwen35RunnerOptions {
     std::size_t maxConcurrent { 1 }; ///< Maximum simultaneous requests (`429` bound).
+    std::size_t maxQueued { 8 }; ///< Maximum queued waiters before immediate `429` (`REQ-014`).
+    std::uint64_t queueTimeoutMs { 30000 }; ///< Maximum FIFO queue wait time in milliseconds (`REQ-014`).
     std::size_t maxContextTokens { 2048 }; ///< Maximum KV cache sequence length allocated per full-attn layer.
     bool enableThinking { false }; ///< Leaves `<think>\n` open when `true`; closes empty block when `false`.
     bool enableMtp { true }; ///< Enables Multi-Token Prediction speculative decoding when weights exist (`REQ-009`).
@@ -160,6 +162,14 @@ public:
     /// @copydoc ModelRunner::releaseSlot
     void releaseSlot() noexcept override;
 
+    /// @copydoc ModelRunner::cancelQueuedSlots
+    void cancelQueuedSlots() noexcept override;
+
+    /// @brief Returns current admission queue statistics (`REQ-014`).
+    /// @return `AdmissionStats` snapshot.
+    /// @throws None (noexcept).
+    [[nodiscard]] AdmissionStats admissionStats() const noexcept;
+
     /// @copydoc ModelRunner::generate
     [[nodiscard]] std::expected<GenerationOutput, APIError> generate(
         const ChatCompletionRequest& request) override;
@@ -239,7 +249,7 @@ private:
     /// @param[in] backend Compute backend instance.
     /// @param[in] options Runner options.
     /// @throws None (noexcept).
-    Qwen35ModelRunner(std::shared_ptr<Compute::Backend> backend, Qwen35RunnerOptions options) noexcept;
+    Qwen35ModelRunner(std::shared_ptr<Compute::Backend> backend, Qwen35RunnerOptions options);
 
     /// @brief Allocates a backend buffer and tracks it for deterministic cleanup.
     /// @param[in] byteSize Positive allocation byte size.
@@ -445,7 +455,7 @@ private:
 
     std::shared_ptr<Compute::Backend> m_backend; ///< Active compute backend (CPU or OpenCL).
     Qwen35RunnerOptions m_options; ///< Runtime limits and formatting flags.
-    std::atomic<std::size_t> m_inFlight { 0 }; ///< Active request count for `429` enforcement.
+    AdmissionQueue m_admission; ///< Bounded FIFO request admission queue (`REQ-014`).
     std::mutex m_execMutex; ///< Serializes access to mutable layer states and scratch buffers.
     std::optional<Gguf::MappedFile> m_mappedFile { }; ///< Optional mmap backing storage.
     std::optional<Gguf::FileView> m_ggufView { }; ///< Parsed GGUF v3 view.

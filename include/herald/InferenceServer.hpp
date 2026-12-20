@@ -69,6 +69,10 @@ public:
     /// @throws std::bad_alloc if building response buffers fails.
     [[nodiscard]] HandledResponse handleRawRequestWithSink(std::string_view rawHttp, const FallibleWireSink& sink);
 
+    /// @brief Cancels and wakes any requests waiting in the runner's admission queue (`REQ-014`).
+    /// @throws None (noexcept).
+    void cancelPendingRequests() noexcept { m_modelRunner.cancelQueuedSlots(); }
+
 private:
     RequestHandler m_requestHandler { }; ///< HTTP/auth/JSON/schema/params handler.
     ResponseSerializer m_serializer { }; ///< Non-streaming, chunk, and error JSON serializer.

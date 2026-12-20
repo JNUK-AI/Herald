@@ -112,6 +112,12 @@ package HeraldBlocks {
             :>> supports_qwen35_xml_tool_calls = true;
             :>> supports_streaming_tool_calls = true;
         }
+        attribute admission_queue : AdmissionQueueProfile {
+            :>> enforces_fifo_order = true;
+            :>> enforces_bounded_depth = true;
+            :>> enforces_wait_timeout = true;
+            :>> wakes_waiters_on_shutdown = true;
+        }
         port http : HttpPort;
 
         part req_handler : RequestHandler;
@@ -138,5 +144,6 @@ package HeraldBlocks {
         assert satisfy requirement req011 : ScopedLibraryFormalVerificationRequirement by library_verification;
         assert satisfy requirement req012 : ClientCompatibilityEndpointsRequirement by client_compatibility;
         assert satisfy requirement req013 : ToolCallingRequirement by tool_calling;
+        assert satisfy requirement req014 : BoundedAdmissionQueueRequirement by admission_queue;
     }
 }

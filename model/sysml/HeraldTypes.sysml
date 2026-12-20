@@ -259,6 +259,14 @@ package HeraldTypes {
         attribute supports_streaming_tool_calls : Boolean;
     }
 
+    attribute def AdmissionQueueProfile {
+        doc /* Bounded FIFO request admission queue and shutdown-wakeup profile (REQ-014). */
+        attribute enforces_fifo_order : Boolean;
+        attribute enforces_bounded_depth : Boolean;
+        attribute enforces_wait_timeout : Boolean;
+        attribute wakes_waiters_on_shutdown : Boolean;
+    }
+
     attribute def VerificationRecord {
         doc /* Structured verification status and evidence record attached to each verification def. */
         attribute verdict : String;

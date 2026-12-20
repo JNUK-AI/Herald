@@ -5,15 +5,73 @@
 #include "herald/Types.hpp"
 
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
+#include <cstdint>
 #include <expected>
 #include <functional>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace Herald {
+
+/// @brief Diagnostics snapshot summarizing bounded FIFO admission queue behavior (`REQ-014`).
+struct AdmissionStats {
+    std::uint64_t admittedImmediate { 0 }; ///< Requests admitted without waiting in the FIFO queue.
+    std::uint64_t admittedQueued { 0 }; ///< Requests admitted after waiting in the FIFO queue.
+    std::uint64_t rejectedQueueFull { 0 }; ///< Requests rejected immediately with `429` (queue full or disabled).
+    std::uint64_t rejectedTimeout { 0 }; ///< Requests rejected with `429` after exceeding `queueTimeoutMs`.
+    std::uint64_t rejectedShutdown { 0 }; ///< Waiters woken and rejected because the server is shutting down.
+    std::size_t inFlight { 0 }; ///< Current number of active execution slots held.
+    std::size_t queued { 0 }; ///< Current number of callers waiting in the FIFO queue.
+};
+
+/// @brief Zero-allocation bounded FIFO slot admission queue (`REQ-004`, `REQ-008`, `REQ-014`).
+/// @details Uses a monotonic ticket sequence and pre-reserved backing storage so `acquire()`
+///          performs zero heap allocations and wakes waiters promptly on `release()` or `shutdown()`
+///          (`ISO/IEC 14882:2024 [thread.condition]`, `RFC 6585 §4`, `POSIX.1-2024`).
+class AdmissionQueue {
+public:
+    /// @brief Constructs a bounded FIFO admission queue.
+    /// @param[in] maxConcurrent Maximum simultaneous active slots (clamped to `>= 1`).
+    /// @param[in] maxQueued Maximum queued waiters before immediate `429` (`0` disables queueing).
+    /// @param[in] queueTimeoutMs Maximum wait time in milliseconds (`0` disables waiting).
+    /// @throws std::bad_alloc if pre-reserving `m_waitQueue` fails.
+    AdmissionQueue(std::size_t maxConcurrent, std::size_t maxQueued, std::uint64_t queueTimeoutMs);
+
+    /// @brief Attempts to acquire an execution slot, waiting in FIFO order if queued (`REQ-014`).
+    /// @return `true` when a slot is acquired, or `false` on full queue, timeout, or shutdown.
+    /// @throws None (noexcept).
+    [[nodiscard]] bool acquire() noexcept;
+
+    /// @brief Releases one active execution slot and wakes queued waiters (`REQ-014`).
+    /// @throws None (noexcept).
+    void release() noexcept;
+
+    /// @brief Marks the queue as shutting down and wakes all queued waiters immediately (`REQ-014`).
+    /// @throws None (noexcept).
+    void shutdown() noexcept;
+
+    /// @brief Returns a thread-safe snapshot of admission queue counters (`REQ-014`).
+    /// @return Current `AdmissionStats`.
+    /// @throws None (noexcept).
+    [[nodiscard]] AdmissionStats stats() const noexcept;
+
+private:
+    std::size_t m_maxConcurrent { 1 }; ///< Maximum active slots (`>= 1`).
+    std::size_t m_maxQueued { 0 }; ///< Maximum queued waiters (`0` disables queueing).
+    std::uint64_t m_queueTimeoutMs { 0 }; ///< Per-waiter timeout in milliseconds.
+    mutable std::mutex m_mutex; ///< Guards queue state and statistics.
+    std::condition_variable m_cv; ///< Signals slot release or shutdown wakeup.
+    std::size_t m_inFlight { 0 }; ///< Currently active slots.
+    std::uint64_t m_nextTicket { 1 }; ///< Monotonic FIFO ticket generator.
+    std::vector<std::uint64_t> m_waitQueue; ///< Pre-reserved FIFO ticket queue (zero runtime alloc).
+    bool m_shuttingDown { false }; ///< Set by `shutdown()` to reject/wake all waiters.
+    AdmissionStats m_stats { }; ///< Cumulative admission and rejection counters.
+};
 
 /// @brief Abstract inference backend corresponding to `ModelRunner` in `model/sysml/HeraldBlocks.sysml` (`REQ-005`, `REQ-006`, `REQ-008`, `REQ-009`).
 /// @details Isolates GGUF v3 loading, KV/recurrent state management, and AMD `gfx1200` execution
@@ -41,6 +99,10 @@ public:
     /// @brief Releases a previously acquired execution capacity slot.
     /// @throws None (noexcept).
     virtual void releaseSlot() noexcept = 0;
+
+    /// @brief Cancels and wakes any callers waiting in the admission queue during shutdown (`REQ-014`).
+    /// @throws None (noexcept).
+    virtual void cancelQueuedSlots() noexcept { }
 
     /// @brief Runs generation for a validated `ChatCompletionRequest` (`Generate`, `REQ-005`, `REQ-006`).
     /// @param[in] request Validated chat completion request.
@@ -82,10 +144,18 @@ public:
     /// @brief Constructs a `DeterministicModelRunner`.
     /// @param[in] maxConcurrent Maximum simultaneous in-flight requests (`>= 1`).
     /// @param[in] replyText Default deterministic assistant reply text.
-    /// @throws std::bad_alloc if copying `replyText` fails.
+    /// @param[in] maxQueued Maximum queued waiters before immediate `429` (`0` disables queueing).
+    /// @param[in] queueTimeoutMs Maximum FIFO wait time in milliseconds (`0` disables waiting).
+    /// @throws std::bad_alloc if copying `replyText` or reserving queue storage fails.
     explicit DeterministicModelRunner(
         std::size_t maxConcurrent = 4,
-        std::string replyText = "Hello from Herald.");
+        std::string replyText = "Hello from Herald.",
+        std::size_t maxQueued = 0,
+        std::uint64_t queueTimeoutMs = 0);
+
+    /// @brief Wakes any queued waiters before releasing resources (`REQ-014`).
+    /// @throws None (noexcept).
+    ~DeterministicModelRunner() noexcept override;
 
     /// @brief Maps and validates a GGUF v3 model file via `lib/gguf` (`REQ-009`).
     /// @param[in] path Path to a GGUF v3 file (e.g., `/models/unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-Q4_K_M.gguf`).
@@ -117,6 +187,15 @@ public:
     /// @throws None (noexcept).
     void releaseSlot() noexcept override;
 
+    /// @brief Cancels and wakes any callers waiting in the FIFO admission queue (`REQ-014`).
+    /// @throws None (noexcept).
+    void cancelQueuedSlots() noexcept override;
+
+    /// @brief Returns current admission queue counters (`REQ-014`).
+    /// @return `AdmissionStats` snapshot.
+    /// @throws None (noexcept).
+    [[nodiscard]] AdmissionStats admissionStats() const noexcept;
+
     /// @brief Deterministically generates token events honoring `maxTokens` and `stop` (`REQ-005`, `REQ-006`).
     /// @param[in] request Validated chat completion request.
     /// @return `GenerationOutput` or `500` `APIError` when failure simulation is enabled.
@@ -125,8 +204,7 @@ public:
         const ChatCompletionRequest& request) override;
 
 private:
-    std::size_t m_maxConcurrent { 4 }; ///< Maximum concurrent active requests (`429` bound).
-    std::atomic<std::size_t> m_inFlight { 0 }; ///< Currently active request count.
+    AdmissionQueue m_admission; ///< Bounded FIFO request admission queue (`REQ-014`).
     std::string m_replyText; ///< Deterministic assistant reply string.
     bool m_simulateFailure { false }; ///< When `true`, forces pre-commit `500`.
     std::optional<Gguf::MappedFile> m_mappedFile { }; ///< Optional mapped GGUF v3 file (`REQ-009`).

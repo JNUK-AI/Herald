@@ -2,6 +2,8 @@
 #include "herald/ModelRunner.hpp"
 #include "herald/ToolCalling.hpp"
 
+#include <algorithm>
+#include <chrono>
 #include <sstream>
 #include <utility>
 
@@ -31,10 +33,103 @@ namespace {
 
 } // namespace
 
-DeterministicModelRunner::DeterministicModelRunner(std::size_t maxConcurrent, std::string replyText)
-    : m_maxConcurrent(maxConcurrent)
+AdmissionQueue::AdmissionQueue(std::size_t maxConcurrent, std::size_t maxQueued, std::uint64_t queueTimeoutMs)
+    : m_maxConcurrent(std::max<std::size_t>(1, maxConcurrent))
+    , m_maxQueued(maxQueued)
+    , m_queueTimeoutMs(queueTimeoutMs)
+{
+    m_waitQueue.reserve(m_maxQueued);
+}
+
+bool AdmissionQueue::acquire() noexcept
+{
+    std::unique_lock<std::mutex> lock(m_mutex);
+    if (m_shuttingDown) {
+        ++m_stats.rejectedShutdown;
+        return false;
+    }
+
+    // Fast path: admit immediately only when no earlier ticket is already waiting (strict FIFO).
+    if (m_inFlight < m_maxConcurrent && m_waitQueue.empty()) {
+        ++m_inFlight;
+        ++m_stats.admittedImmediate;
+        return true;
+    }
+
+    if (m_maxQueued == 0 || m_queueTimeoutMs == 0 || m_waitQueue.size() >= m_maxQueued) {
+        ++m_stats.rejectedQueueFull;
+        return false;
+    }
+
+    const std::uint64_t ticket = m_nextTicket++;
+    m_waitQueue.push_back(ticket);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(m_queueTimeoutMs);
+
+    const bool ready = m_cv.wait_until(lock, deadline, [&]() noexcept {
+        return m_shuttingDown
+            || (m_inFlight < m_maxConcurrent && !m_waitQueue.empty() && m_waitQueue.front() == ticket);
+    });
+
+    if (ready && !m_shuttingDown && m_inFlight < m_maxConcurrent
+        && !m_waitQueue.empty() && m_waitQueue.front() == ticket) {
+        m_waitQueue.erase(m_waitQueue.begin());
+        ++m_inFlight;
+        ++m_stats.admittedQueued;
+        m_cv.notify_all();
+        return true;
+    }
+
+    if (const auto it = std::find(m_waitQueue.begin(), m_waitQueue.end(), ticket); it != m_waitQueue.end())
+        m_waitQueue.erase(it);
+    if (m_shuttingDown)
+        ++m_stats.rejectedShutdown;
+    else
+        ++m_stats.rejectedTimeout;
+    m_cv.notify_all();
+    return false;
+}
+
+void AdmissionQueue::release() noexcept
+{
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_inFlight > 0)
+            --m_inFlight;
+    }
+    m_cv.notify_all();
+}
+
+void AdmissionQueue::shutdown() noexcept
+{
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_shuttingDown = true;
+    }
+    m_cv.notify_all();
+}
+
+AdmissionStats AdmissionQueue::stats() const noexcept
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    AdmissionStats snapshot = m_stats;
+    snapshot.inFlight = m_inFlight;
+    snapshot.queued = m_waitQueue.size();
+    return snapshot;
+}
+
+DeterministicModelRunner::DeterministicModelRunner(
+    std::size_t maxConcurrent,
+    std::string replyText,
+    std::size_t maxQueued,
+    std::uint64_t queueTimeoutMs)
+    : m_admission(maxConcurrent, maxQueued, queueTimeoutMs)
     , m_replyText(std::move(replyText))
 {
+}
+
+DeterministicModelRunner::~DeterministicModelRunner() noexcept
+{
+    m_admission.shutdown();
 }
 
 std::expected<void, APIError> DeterministicModelRunner::loadGgufMetadata(std::string_view path)
@@ -78,22 +173,22 @@ std::size_t DeterministicModelRunner::loadedTensorCount() const noexcept
 
 bool DeterministicModelRunner::tryAcquireSlot() noexcept
 {
-    std::size_t current = m_inFlight.load(std::memory_order_relaxed);
-    while (current < m_maxConcurrent) {
-        if (m_inFlight.compare_exchange_weak(
-                current,
-                current + 1,
-                std::memory_order_acquire,
-                std::memory_order_relaxed)) {
-            return true;
-        }
-    }
-    return false;
+    return m_admission.acquire();
 }
 
 void DeterministicModelRunner::releaseSlot() noexcept
 {
-    m_inFlight.fetch_sub(1, std::memory_order_release);
+    m_admission.release();
+}
+
+void DeterministicModelRunner::cancelQueuedSlots() noexcept
+{
+    m_admission.shutdown();
+}
+
+AdmissionStats DeterministicModelRunner::admissionStats() const noexcept
+{
+    return m_admission.stats();
 }
 
 std::expected<ModelRunner::GenerationOutput, APIError> DeterministicModelRunner::generate(
