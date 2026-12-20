@@ -32,6 +32,15 @@ inline constexpr double minTopP { 0.0 };
 /// @brief Maximum permitted nucleus sampling `top_p` (`REQ-004`, `chat_completion_request.schema.json`).
 inline constexpr double maxTopP { 1.0 };
 
+/// @brief Minimum permitted `top_k` sampling bound (`REQ-004`, `REQ-009`, `chat_completion_request.schema.json`).
+inline constexpr std::uint64_t minTopK { 1 };
+
+/// @brief Minimum permitted `presence_penalty` (`REQ-004`, `REQ-009`, `chat_completion_request.schema.json`).
+inline constexpr double minPresencePenalty { -2.0 };
+
+/// @brief Maximum permitted `presence_penalty` (`REQ-004`, `REQ-009`, `chat_completion_request.schema.json`).
+inline constexpr double maxPresencePenalty { 2.0 };
+
 /// @brief Minimum permitted `max_tokens` bound (`REQ-004`, `chat_completion_request.schema.json`).
 inline constexpr std::uint64_t minMaxTokens { 1 };
 
@@ -109,6 +118,9 @@ struct ChatCompletionRequest {
     std::optional<std::uint64_t> maxTokens { }; ///< Optional upper bound (`>= 1`).
     std::optional<double> temperature { }; ///< Optional sampling temperature in `[0.0, 2.0]`.
     std::optional<double> topP { }; ///< Optional nucleus probability in `[0.0, 1.0]`.
+    std::optional<std::uint64_t> topK { }; ///< Optional top-K candidate cap (`>= 1`, `REQ-009`).
+    std::optional<double> presencePenalty { }; ///< Optional presence penalty in `[-2.0, 2.0]` (`REQ-009`).
+    std::optional<bool> enableThinking { }; ///< Optional per-request Qwen3.5 thinking toggle (`REQ-009`).
     std::vector<std::string> stop; ///< Up to `maxStopSequences` (`4`) stop strings.
 };
 

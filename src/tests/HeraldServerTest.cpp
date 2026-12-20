@@ -198,6 +198,26 @@ void testAllErrorStatuses()
                        makePostRequest(R"({"model":"x","messages":[{"role":"user","content":"hi"}],"temperature":3.0})",
                            "Bearer secret-token")),
         Http::StatusCode::BadRequest, "400 temperature out of range");
+    expectApiError(server.handleRawRequest(
+                       makePostRequest(R"({"model":"x","messages":[{"role":"user","content":"hi"}],"top_k":0})",
+                           "Bearer secret-token")),
+        Http::StatusCode::BadRequest, "400 top_k below 1");
+    expectApiError(server.handleRawRequest(
+                       makePostRequest(R"({"model":"x","messages":[{"role":"user","content":"hi"}],"top_k":1.5})",
+                           "Bearer secret-token")),
+        Http::StatusCode::BadRequest, "400 top_k non-integer");
+    expectApiError(server.handleRawRequest(
+                       makePostRequest(R"({"model":"x","messages":[{"role":"user","content":"hi"}],"presence_penalty":2.1})",
+                           "Bearer secret-token")),
+        Http::StatusCode::BadRequest, "400 presence_penalty above 2.0");
+    expectApiError(server.handleRawRequest(
+                       makePostRequest(R"({"model":"x","messages":[{"role":"user","content":"hi"}],"presence_penalty":-2.1})",
+                           "Bearer secret-token")),
+        Http::StatusCode::BadRequest, "400 presence_penalty below -2.0");
+    expectApiError(server.handleRawRequest(
+                       makePostRequest(R"({"model":"x","messages":[{"role":"user","content":"hi"}],"enable_thinking":"yes"})",
+                           "Bearer secret-token")),
+        Http::StatusCode::BadRequest, "400 enable_thinking non-boolean");
 
     // Exhaust concurrency slot to trigger 429 Too Many Requests.
     expect(runner.tryAcquireSlot(), "acquire sole slot");
@@ -888,6 +908,101 @@ void testTcpServerHardening()
     serverThread.join();
 }
 
+/// @brief Verifies `top_k`, `presence_penalty`, per-request `enable_thinking`, and custom `maxContextTokens` (`REQ-004`, `REQ-009`).
+/// @throws None (aborts via `expect` on failure).
+void testModelCardSamplingAndThinking()
+{
+    const auto gguf = buildSyntheticQwen35Gguf(true);
+
+    // 1. Per-request enable_thinking toggle and top_k=1 greedy equivalence.
+    {
+        auto cpu = std::make_shared<Compute::CpuBackend>();
+        Herald::Qwen35RunnerOptions opts;
+        opts.maxContextTokens = 64;
+        opts.enableThinking = false;
+        opts.enableMtp = false;
+        auto runner = Herald::Qwen35ModelRunner::loadFromBuffer(gguf, cpu, opts);
+        expect(runner.has_value(), "load synthetic runner for sampling tests");
+        Herald::InferenceServer server(**runner);
+
+        const auto noThink = server.handleRawRequest(makePostRequest(
+            R"({"model":"qwen3.5","messages":[{"role":"user","content":"hi"}],"max_tokens":4,"temperature":0.0,"enable_thinking":false})"));
+        const auto think = server.handleRawRequest(makePostRequest(
+            R"({"model":"qwen3.5","messages":[{"role":"user","content":"hi"}],"max_tokens":4,"temperature":0.0,"enable_thinking":true})"));
+        expect(noThink.status == Http::StatusCode::Ok && think.status == Http::StatusCode::Ok,
+            "enable_thinking true/false return 200 OK");
+        const auto ntJson = Json::parse(extractBody(noThink.wireBytes));
+        const auto thJson = Json::parse(extractBody(think.wireBytes));
+        expect(ntJson.has_value() && thJson.has_value(), "enable_thinking JSON valid");
+        const auto ntPrompt = static_cast<std::uint64_t>(ntJson->find("usage")->find("prompt_tokens")->asNumber());
+        const auto thPrompt = static_cast<std::uint64_t>(thJson->find("usage")->find("prompt_tokens")->asNumber());
+        expect(ntPrompt != thPrompt, "enable_thinking toggles ChatML prompt token count");
+
+        const auto topK1 = server.handleRawRequest(makePostRequest(
+            R"({"model":"qwen3.5","messages":[{"role":"user","content":"hi"}],"max_tokens":4,"temperature":1.0,"top_k":1,"top_p":0.95})"));
+        expect(topK1.status == Http::StatusCode::Ok, "top_k=1 request returns 200 OK");
+        const auto tkJson = Json::parse(extractBody(topK1.wireBytes));
+        expect(tkJson.has_value(), "top_k=1 JSON valid");
+        const auto& greedyText = ntJson->find("choices")->asArray()[0].find("message")->find("content")->asString();
+        const auto& topK1Text = tkJson->find("choices")->asArray()[0].find("message")->find("content")->asString();
+        expect(topK1Text == greedyText, "top_k=1 with temperature=1.0 matches greedy output");
+    }
+
+    // 2. Exact MTP vs non-MTP equivalence under presence_penalty and top_k.
+    {
+        auto cpuRef = std::make_shared<Compute::CpuBackend>();
+        auto cpuMtp = std::make_shared<Compute::CpuBackend>();
+        Herald::Qwen35RunnerOptions refOpts;
+        refOpts.maxContextTokens = 64;
+        refOpts.enableMtp = false;
+        Herald::Qwen35RunnerOptions mtpOpts = refOpts;
+        mtpOpts.enableMtp = true;
+        mtpOpts.mtpDraftTokens = 2;
+
+        auto refRunner = Herald::Qwen35ModelRunner::loadFromBuffer(gguf, cpuRef, refOpts);
+        auto mtpRunner = Herald::Qwen35ModelRunner::loadFromBuffer(gguf, cpuMtp, mtpOpts);
+        expect(refRunner.has_value() && mtpRunner.has_value(), "load ref and MTP runners for penalty equivalence");
+        Herald::InferenceServer refServer(**refRunner);
+        Herald::InferenceServer mtpServer(**mtpRunner);
+
+        for (const std::string_view penalty : { "1.5", "-2.0" }) {
+            const std::string body = R"({"model":"qwen3.5","messages":[{"role":"user","content":"hi"}],"max_tokens":6,"temperature":0.0,"top_k":4,"presence_penalty":)"
+                + std::string(penalty) + "}";
+            const auto rRef = refServer.handleRawRequest(makePostRequest(body));
+            const auto rMtp = mtpServer.handleRawRequest(makePostRequest(body));
+            expect(rRef.status == Http::StatusCode::Ok && rMtp.status == Http::StatusCode::Ok,
+                "presence_penalty MTP equivalence HTTP 200");
+            const auto jRef = Json::parse(extractBody(rRef.wireBytes));
+            const auto jMtp = Json::parse(extractBody(rMtp.wireBytes));
+            expect(jRef.has_value() && jMtp.has_value(), "presence_penalty JSON valid");
+            const auto& textRef = jRef->find("choices")->asArray()[0].find("message")->find("content")->asString();
+            const auto& textMtp = jMtp->find("choices")->asArray()[0].find("message")->find("content")->asString();
+            const auto compRef = static_cast<std::uint64_t>(jRef->find("usage")->find("completion_tokens")->asNumber());
+            const auto compMtp = static_cast<std::uint64_t>(jMtp->find("usage")->find("completion_tokens")->asNumber());
+            expect(textRef == textMtp && compRef == compMtp, "MTP matches non-MTP exactly with presence_penalty");
+        }
+    }
+
+    // 3. Custom maxContextTokens enforcement.
+    {
+        auto cpu = std::make_shared<Compute::CpuBackend>();
+        Herald::Qwen35RunnerOptions opts;
+        opts.maxContextTokens = 20;
+        opts.enableMtp = false;
+        auto runner = Herald::Qwen35ModelRunner::loadFromBuffer(gguf, cpu, opts);
+        expect(runner.has_value(), "load runner with small maxContextTokens=20");
+        Herald::InferenceServer server(**runner);
+
+        const auto okResp = server.handleRawRequest(makePostRequest(
+            R"({"model":"qwen3.5","messages":[{"role":"user","content":"hi"}],"max_tokens":1,"temperature":0.0})"));
+        expect(okResp.status == Http::StatusCode::Ok, "short prompt fits within maxContextTokens=20");
+
+        const auto tooLong = server.handleRawRequest(makePostRequest(
+            R"({"model":"qwen3.5","messages":[{"role":"user","content":"hello world hello world hello world hello world"}],"max_tokens":1,"temperature":0.0})"));
+        expectApiError(tooLong, Http::StatusCode::BadRequest, "prompt exceeding maxContextTokens returns 400");
+    }
+}
+
 /// @brief Entry point for Herald core server end-to-end tests (`REQ-001`..`REQ-011`).
 /// @return `EXIT_SUCCESS` when all assertions pass.
 /// @throws None (aborts via `expect` on assertion failure).
@@ -900,6 +1015,7 @@ int main()
     testTcpServerHardening();
     testSyntheticQwen35EndToEnd();
     testSyntheticQwen35MtpEquivalence();
+    testModelCardSamplingAndThinking();
     testLiveQwen35PioneerIfAvailable();
     std::cout << "herald_tests PASSED\n";
     return EXIT_SUCCESS;

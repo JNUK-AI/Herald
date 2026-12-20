@@ -66,6 +66,24 @@ const Json::Value& chatCompletionRequestSchema()
                         { "type": "null" }
                     ]
                 },
+                "top_k": {
+                    "anyOf": [
+                        { "type": "integer", "minimum": 1 },
+                        { "type": "null" }
+                    ]
+                },
+                "presence_penalty": {
+                    "anyOf": [
+                        { "type": "number", "minimum": -2, "maximum": 2 },
+                        { "type": "null" }
+                    ]
+                },
+                "enable_thinking": {
+                    "anyOf": [
+                        { "type": "boolean" },
+                        { "type": "null" }
+                    ]
+                },
                 "stop": {
                     "anyOf": [
                         { "type": "string" },

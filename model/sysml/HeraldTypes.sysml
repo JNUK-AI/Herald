@@ -73,6 +73,9 @@ package HeraldTypes {
         attribute max_tokens : Positive[0..1];
         attribute temperature : Real[0..1];
         attribute top_p : Real[0..1];
+        attribute top_k : Positive[0..1];
+        attribute presence_penalty : Real[0..1];
+        attribute enable_thinking : Boolean[0..1];
         attribute stop : String[0..4];
     }
 

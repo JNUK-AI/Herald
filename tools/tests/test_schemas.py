@@ -61,7 +61,28 @@ def test_request_schema_valid():
             "max_tokens": 128,
             "temperature": 0.7,
             "top_p": 0.9,
+            "top_k": 20,
+            "presence_penalty": 1.5,
+            "enable_thinking": True,
             "stop": ["</s>", "\n\n"],
+        }
+    )
+    validate_request(
+        {
+            "model": "qwen3.5-4b",
+            "messages": [{"role": "user", "content": "Bounds check"}],
+            "top_k": 1,
+            "presence_penalty": -2.0,
+            "enable_thinking": False,
+        }
+    )
+    validate_request(
+        {
+            "model": "qwen3.5-4b",
+            "messages": [{"role": "user", "content": "Null check"}],
+            "top_k": None,
+            "presence_penalty": 2.0,
+            "enable_thinking": None,
         }
     )
 
@@ -74,6 +95,11 @@ def test_request_schema_valid():
         {"model": "m", "messages": [{"role": "user", "content": "x"}], "temperature": 2.1},
         {"model": "m", "messages": [{"role": "user", "content": "x"}], "temperature": -0.1},
         {"model": "m", "messages": [{"role": "user", "content": "x"}], "max_tokens": 0},
+        {"model": "m", "messages": [{"role": "user", "content": "x"}], "top_k": 0},
+        {"model": "m", "messages": [{"role": "user", "content": "x"}], "top_k": 1.5},
+        {"model": "m", "messages": [{"role": "user", "content": "x"}], "presence_penalty": -2.1},
+        {"model": "m", "messages": [{"role": "user", "content": "x"}], "presence_penalty": 2.1},
+        {"model": "m", "messages": [{"role": "user", "content": "x"}], "enable_thinking": "yes"},
         {
             "model": "m",
             "messages": [{"role": "user", "content": "x"}],

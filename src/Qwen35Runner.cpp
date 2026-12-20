@@ -25,97 +25,24 @@ namespace {
         return makeApiError(Http::StatusCode::InternalServerError, std::move(message), "server_error", std::move(code));
     }
 
-    /// @brief Candidate entry retained during single-pass top-K nucleus sampling (`REQ-009`).
-    struct SampleCandidate {
-        float logit { 0.0F }; ///< Raw logit value for token `id`.
-        std::uint32_t id { 0 }; ///< Vocabulary token index.
-    };
-
-    /// @brief Samples the next token ID from `logits` using greedy argmax or temperature + `top_p`.
-    /// @details Uses a zero-allocation stack-resident min-heap of size `K = 256` to select the top-K
-    ///          candidates in `O(V + K log K)` time without sorting the entire vocabulary (`REQ-009`,
-    ///          `ISO/IEC 14882:2024`). Ties break deterministically by smaller token ID.
-    /// @param[in] logits Vocabulary logits vector.
-    /// @param[in] temperature Sampling temperature (`0.0` = greedy argmax).
-    /// @param[in] topP Nucleus probability threshold in `(0.0, 1.0]`.
-    /// @param[in,out] rng Pseudo-random generator used when `temperature > 0.0`.
-    /// @return Selected token ID, or `0` if `logits` is empty.
+    /// @brief Returns whether `id` has already appeared in `seenTokens` or speculative `extraSeen` (`REQ-009`).
+    /// @param[in] id Candidate token ID.
+    /// @param[in] seenTokens Distinct tokens already emitted in the current completion.
+    /// @param[in] extraSeen Additional speculative draft tokens preceding the current position.
+    /// @return `true` if `id` is present in either set.
     /// @throws None (noexcept).
-    [[nodiscard]] std::uint32_t sampleNextToken(
-        std::span<const float> logits,
-        double temperature,
-        double topP,
-        std::mt19937_64& rng) noexcept
+    [[nodiscard]] bool isSeenToken(
+        std::uint32_t id,
+        const std::unordered_set<std::uint32_t>& seenTokens,
+        std::span<const std::uint32_t> extraSeen) noexcept
     {
-        if (logits.empty())
-            return 0U;
-
-        if (temperature <= 1e-6) {
-            std::size_t bestIdx = 0;
-            float bestVal = logits[0];
-            for (std::size_t i = 1; i < logits.size(); ++i) {
-                if (logits[i] > bestVal) {
-                    bestVal = logits[i];
-                    bestIdx = i;
-                }
-            }
-            return static_cast<std::uint32_t>(bestIdx);
+        if (seenTokens.contains(id))
+            return true;
+        for (const std::uint32_t extra : extraSeen) {
+            if (extra == id)
+                return true;
         }
-
-        constexpr std::size_t maxCandidates = 256;
-        const std::size_t cap = std::min<std::size_t>(logits.size(), maxCandidates);
-        std::array<SampleCandidate, maxCandidates> top { };
-        std::array<float, maxCandidates> probs { };
-
-        // Strict weak ordering placing the worst of the top-K candidates at the heap root `top[0]`.
-        const auto better = [](const SampleCandidate& a, const SampleCandidate& b) noexcept {
-            return a.logit > b.logit || (a.logit == b.logit && a.id < b.id);
-        };
-
-        for (std::size_t i = 0; i < cap; ++i)
-            top[i] = SampleCandidate { .logit = logits[i], .id = static_cast<std::uint32_t>(i) };
-        const auto topEnd = top.begin() + static_cast<std::ptrdiff_t>(cap);
-        std::make_heap(top.begin(), topEnd, better);
-
-        for (std::size_t i = cap; i < logits.size(); ++i) {
-            const float v = logits[i];
-            if (!(v > top[0].logit))
-                continue;
-            std::pop_heap(top.begin(), topEnd, better);
-            top[cap - 1] = SampleCandidate { .logit = v, .id = static_cast<std::uint32_t>(i) };
-            std::push_heap(top.begin(), topEnd, better);
-        }
-
-        std::sort(top.begin(), topEnd, better);
-
-        const float invTemp = 1.0F / static_cast<float>(temperature);
-        const float maxLogit = top[0].logit * invTemp;
-        double total = 0.0;
-        for (std::size_t i = 0; i < cap; ++i) {
-            const float p = std::exp(top[i].logit * invTemp - maxLogit);
-            probs[i] = p;
-            total += static_cast<double>(p);
-        }
-
-        double cumulative = 0.0;
-        std::size_t keep = 0;
-        for (std::size_t i = 0; i < cap; ++i) {
-            probs[i] = static_cast<float>(static_cast<double>(probs[i]) / total);
-            cumulative += static_cast<double>(probs[i]);
-            ++keep;
-            if (cumulative >= topP)
-                break;
-        }
-
-        std::uniform_real_distribution<double> dist(0.0, cumulative);
-        const double target = dist(rng);
-        double acc = 0.0;
-        for (std::size_t i = 0; i < keep; ++i) {
-            acc += static_cast<double>(probs[i]);
-            if (acc >= target)
-                return top[i].id;
-        }
-        return top[keep - 1].id;
+        return false;
     }
 
 } // namespace
@@ -416,8 +343,16 @@ std::expected<void, APIError> Qwen35ModelRunner::initialize(std::span<const std:
         .ssmGroupCount = *ssmGroups,
         .ssmTimeStepRank = *ssmRank,
         .ssmInnerSize = *ssmInner,
-        .vocabSize = static_cast<std::uint32_t>(m_tokenizer->vocabSize())
+        .vocabSize = static_cast<std::uint32_t>(m_tokenizer->vocabSize()),
+        .contextLength = m_ggufView->getUInt32("qwen35.context_length").value_or(0U)
     };
+
+    if (m_options.maxContextTokens == 0
+        || (m_config.contextLength > 0 && m_options.maxContextTokens > m_config.contextLength)) {
+        return std::unexpected(runnerError(
+            "Requested maxContextTokens exceeds model context_length",
+            "invalid_context_length"));
+    }
 
     if (m_config.ssmTimeStepRank % m_config.ssmGroupCount != 0)
         return std::unexpected(runnerError("ssm.time_step_rank must be divisible by ssm.group_count", "invalid_hparams"));
@@ -1254,38 +1189,75 @@ std::expected<void, APIError> Qwen35ModelRunner::forwardBatchVerify(
     return matMat(m_bufVerifyLogits, m_lmHead, m_bufBNorm, batch);
 }
 
-std::expected<std::uint32_t, APIError> Qwen35ModelRunner::sampleNextTokenOnDevice(
-    double temperature,
-    double topP,
-    std::mt19937_64& rng)
+std::expected<void, APIError> Qwen35ModelRunner::extractPenalizedCandidates(
+    const SamplingParams& params,
+    const std::unordered_set<std::uint32_t>& seenTokens,
+    std::span<const std::uint32_t> extraSeen,
+    std::vector<SampleCandidate>& outCandidates)
 {
-    if (auto ok = m_backend->argmax(m_bufArgmaxVal, m_bufArgmaxIdx, m_bufLogits, m_config.vocabSize); !ok)
+    outCandidates.clear();
+    const std::size_t vocab = m_config.vocabSize;
+    if (vocab == 0)
+        return std::unexpected(runnerError("Vocabulary size is zero", "invalid_vocab"));
+
+    if (auto ok = m_backend->argmax(m_bufArgmaxVal, m_bufArgmaxIdx, m_bufLogits, vocab); !ok)
         return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
 
-    if (temperature <= 1e-6) {
+    const bool hasPenalty = std::abs(params.presencePenalty) > 1e-6 && (!seenTokens.empty() || !extraSeen.empty());
+    const bool isGreedy = (params.temperature <= 1e-6);
+
+    // Fast path: unpenalized greedy decoding downloads only 4 bytes from device memory.
+    if (isGreedy && !hasPenalty) {
         std::uint32_t bestId = 0;
         if (!m_backend->download(m_bufArgmaxIdx, std::as_writable_bytes(std::span(&bestId, 1))))
             return std::unexpected(runnerError("Failed to download argmax token ID"));
-        return bestId;
+        outCandidates.push_back(SampleCandidate { .logit = 0.0F, .id = bestId });
+        return { };
     }
 
     constexpr std::size_t maxFiltered = 512;
-    const float margin = 16.0F * static_cast<float>(temperature);
-    if (auto ok = m_backend->filterLogitsAbove(
-            m_bufTopVals, m_bufTopIds, m_bufTopCount, m_bufLogits, m_bufArgmaxVal, m_config.vocabSize, margin, maxFiltered);
-        !ok) {
-        return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+    const float margin = (isGreedy ? 0.0F : 16.0F * static_cast<float>(params.temperature))
+        + (hasPenalty ? (static_cast<float>(std::abs(params.presencePenalty)) + 1e-3F) : 0.0F);
+    bool useFallback = params.topK.has_value() && *params.topK > maxFiltered;
+    std::uint32_t count = 0;
+
+    if (!useFallback) {
+        if (auto ok = m_backend->filterLogitsAbove(
+                m_bufTopVals, m_bufTopIds, m_bufTopCount, m_bufLogits, m_bufArgmaxVal, vocab, margin, maxFiltered);
+            !ok) {
+            return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+        }
+        if (!m_backend->download(m_bufTopCount, std::as_writable_bytes(std::span(&count, 1))))
+            return std::unexpected(runnerError("Failed to download filtered candidate count"));
+        if (count == 0 || count > maxFiltered)
+            useFallback = true;
     }
 
-    std::uint32_t count = 0;
-    if (!m_backend->download(m_bufTopCount, std::as_writable_bytes(std::span(&count, 1))))
-        return std::unexpected(runnerError("Failed to download filtered candidate count"));
+    const auto better = [](const SampleCandidate& a, const SampleCandidate& b) noexcept {
+        return a.logit > b.logit || (a.logit == b.logit && a.id < b.id);
+    };
+    const std::size_t targetCap = isGreedy
+        ? 1U
+        : std::min<std::size_t>(vocab, params.topK ? static_cast<std::size_t>(*params.topK) : 256U);
 
-    if (count == 0 || count > maxFiltered) {
-        std::vector<float> logits(m_config.vocabSize, 0.0F);
+    if (useFallback) {
+        std::vector<float> logits(vocab, 0.0F);
         if (!m_backend->download(m_bufLogits, std::as_writable_bytes(std::span(logits))))
             return std::unexpected(runnerError("Failed to download fallback logits"));
-        return sampleNextToken(logits, temperature, topP, rng);
+        const float pen = static_cast<float>(params.presencePenalty);
+        outCandidates.resize(vocab);
+        for (std::size_t i = 0; i < vocab; ++i) {
+            const auto id = static_cast<std::uint32_t>(i);
+            const float val = hasPenalty && isSeenToken(id, seenTokens, extraSeen) ? (logits[i] - pen) : logits[i];
+            outCandidates[i] = SampleCandidate { .logit = val, .id = id };
+        }
+        std::partial_sort(
+            outCandidates.begin(),
+            outCandidates.begin() + static_cast<std::ptrdiff_t>(targetCap),
+            outCandidates.end(),
+            better);
+        outCandidates.resize(targetCap);
+        return { };
     }
 
     std::array<float, maxFiltered> vals { };
@@ -1295,45 +1267,81 @@ std::expected<std::uint32_t, APIError> Qwen35ModelRunner::sampleNextTokenOnDevic
         return std::unexpected(runnerError("Failed to download filtered logit candidates"));
     }
 
-    std::array<SampleCandidate, maxFiltered> candidates { };
-    for (std::size_t i = 0; i < count; ++i)
-        candidates[i] = SampleCandidate { .logit = vals[i], .id = ids[i] };
-
+    const float pen = static_cast<float>(params.presencePenalty);
+    outCandidates.resize(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        const float val = hasPenalty && isSeenToken(ids[i], seenTokens, extraSeen) ? (vals[i] - pen) : vals[i];
+        outCandidates[i] = SampleCandidate { .logit = val, .id = ids[i] };
+    }
     // Atomic append order on GPU is nondeterministic; sort deterministically by (logit desc, id asc).
-    std::sort(candidates.begin(), candidates.begin() + static_cast<std::ptrdiff_t>(count), [](const SampleCandidate& a, const SampleCandidate& b) noexcept {
-        return a.logit > b.logit || (a.logit == b.logit && a.id < b.id);
-    });
+    std::sort(outCandidates.begin(), outCandidates.end(), better);
+    if (outCandidates.size() > targetCap)
+        outCandidates.resize(targetCap);
+    return { };
+}
 
-    const std::size_t cap = std::min<std::size_t>(count, 256);
-    const float invTemp = 1.0F / static_cast<float>(temperature);
+std::expected<void, APIError> Qwen35ModelRunner::buildSamplingDistribution(
+    const SamplingParams& params,
+    const std::unordered_set<std::uint32_t>& seenTokens,
+    std::span<const std::uint32_t> extraSeen,
+    std::vector<std::pair<std::uint32_t, double>>& distOut)
+{
+    distOut.clear();
+    std::vector<SampleCandidate> candidates;
+    if (auto ok = extractPenalizedCandidates(params, seenTokens, extraSeen, candidates); !ok)
+        return std::unexpected(ok.error());
+
+    if (params.temperature <= 1e-6 || candidates.size() == 1) {
+        distOut.emplace_back(candidates[0].id, 1.0);
+        return { };
+    }
+
+    const float invTemp = 1.0F / static_cast<float>(params.temperature);
     const float maxLogit = candidates[0].logit * invTemp;
-    std::array<float, 256> probs { };
     double total = 0.0;
-    for (std::size_t i = 0; i < cap; ++i) {
-        const float p = std::exp(candidates[i].logit * invTemp - maxLogit);
-        probs[i] = p;
-        total += static_cast<double>(p);
+    distOut.reserve(candidates.size());
+    for (const auto& c : candidates) {
+        const double p = static_cast<double>(std::exp(c.logit * invTemp - maxLogit));
+        distOut.emplace_back(c.id, p);
+        total += p;
     }
 
     double cumulative = 0.0;
     std::size_t keep = 0;
-    for (std::size_t i = 0; i < cap; ++i) {
-        probs[i] = static_cast<float>(static_cast<double>(probs[i]) / total);
-        cumulative += static_cast<double>(probs[i]);
+    for (auto& [id, p] : distOut) {
+        p /= total;
+        cumulative += p;
         ++keep;
-        if (cumulative >= topP)
+        if (cumulative >= params.topP)
             break;
     }
+    distOut.resize(keep);
+    for (auto& [id, p] : distOut)
+        p /= cumulative;
+    return { };
+}
 
-    std::uniform_real_distribution<double> dist(0.0, cumulative);
-    const double target = dist(rng);
+std::expected<std::uint32_t, APIError> Qwen35ModelRunner::sampleNextTokenOnDevice(
+    const SamplingParams& params,
+    const std::unordered_set<std::uint32_t>& seenTokens,
+    std::span<const std::uint32_t> extraSeen,
+    std::mt19937_64& rng)
+{
+    std::vector<std::pair<std::uint32_t, double>> dist;
+    if (auto ok = buildSamplingDistribution(params, seenTokens, extraSeen, dist); !ok)
+        return std::unexpected(ok.error());
+    if (dist.size() == 1)
+        return dist[0].first;
+
+    std::uniform_real_distribution<double> u(0.0, 1.0);
+    const double target = u(rng);
     double acc = 0.0;
-    for (std::size_t i = 0; i < keep; ++i) {
-        acc += static_cast<double>(probs[i]);
+    for (const auto& [id, p] : dist) {
+        acc += p;
         if (acc >= target)
-            return candidates[i].id;
+            return id;
     }
-    return candidates[keep - 1].id;
+    return dist.back().first;
 }
 
 bool Qwen35ModelRunner::tryAcquireSlot() noexcept
@@ -1378,7 +1386,8 @@ std::expected<TokenUsage, APIError> Qwen35ModelRunner::generateStreaming(
     for (const auto& msg : request.messages)
         turns.push_back(Tokenizer::ChatTurn { .role = roleToString(msg.role), .content = msg.content });
 
-    const std::string prompt = Tokenizer::BpeTokenizer::formatQwen35Chat(turns, m_options.enableThinking);
+    const bool effectiveThinking = request.enableThinking.value_or(m_options.enableThinking);
+    const std::string prompt = Tokenizer::BpeTokenizer::formatQwen35Chat(turns, effectiveThinking);
     const std::vector<std::uint32_t> promptIds = m_tokenizer->encode(prompt);
     if (promptIds.empty() || promptIds.size() >= m_options.maxContextTokens) {
         return std::unexpected(makeApiError(
@@ -1451,9 +1460,20 @@ std::expected<TokenUsage, APIError> Qwen35ModelRunner::generateStreaming(
 
     const std::uint64_t defaultMax = 256;
     const std::uint64_t maxGen = request.maxTokens.value_or(defaultMax);
-    const double temperature = request.temperature.value_or(0.0);
-    const double topP = request.topP.value_or(1.0);
-    const bool isGreedy = (temperature <= 1e-6);
+    const SamplingParams sampling {
+        .temperature = request.temperature.value_or(0.0),
+        .topP = request.topP.value_or(1.0),
+        .topK = request.topK,
+        .presencePenalty = request.presencePenalty.value_or(0.0)
+    };
+    const bool isGreedy = (sampling.temperature <= 1e-6);
+    const SamplingParams greedySampling {
+        .temperature = 0.0,
+        .topP = 1.0,
+        .topK = sampling.topK,
+        .presencePenalty = sampling.presencePenalty
+    };
+    std::unordered_set<std::uint32_t> seenTokens;
     std::mt19937_64 rng(m_options.seed.value_or(0x486572616C64ULL));
 
     std::string accumulated;
@@ -1464,6 +1484,7 @@ std::expected<TokenUsage, APIError> Qwen35ModelRunner::generateStreaming(
 
     auto emitToken = [&](std::uint32_t nextId) -> std::expected<bool, APIError> {
         ++completionTokens;
+        seenTokens.insert(nextId);
         if (m_tokenizer->isStopToken(nextId)) {
             reason = FinishReason::Stop;
             stopLoop = true;
@@ -1504,76 +1525,6 @@ std::expected<TokenUsage, APIError> Qwen35ModelRunner::generateStreaming(
         return true;
     };
 
-    auto extractTopP = [&](std::vector<std::pair<std::uint32_t, double>>& distOut) -> std::expected<void, APIError> {
-        distOut.clear();
-        if (auto ok = m_backend->argmax(m_bufArgmaxVal, m_bufArgmaxIdx, m_bufLogits, vocab); !ok)
-            return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
-        constexpr std::size_t maxFiltered = 512;
-        const float margin = 16.0F * static_cast<float>(temperature);
-        if (auto ok = m_backend->filterLogitsAbove(
-                m_bufTopVals, m_bufTopIds, m_bufTopCount, m_bufLogits, m_bufArgmaxVal, vocab, margin, maxFiltered);
-            !ok) {
-            return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
-        }
-        std::uint32_t count = 0;
-        if (!m_backend->download(m_bufTopCount, std::as_writable_bytes(std::span(&count, 1))))
-            return std::unexpected(runnerError("Failed to download filtered candidate count"));
-
-        std::vector<SampleCandidate> candidates;
-        if (count == 0 || count > maxFiltered) {
-            std::vector<float> logits(vocab, 0.0F);
-            if (!m_backend->download(m_bufLogits, std::as_writable_bytes(std::span(logits))))
-                return std::unexpected(runnerError("Failed to download fallback logits"));
-            candidates.reserve(std::min<std::size_t>(vocab, 256));
-            for (std::size_t i = 0; i < vocab; ++i)
-                candidates.push_back(SampleCandidate { .logit = logits[i], .id = static_cast<std::uint32_t>(i) });
-            const std::size_t cap = std::min<std::size_t>(candidates.size(), 256);
-            std::partial_sort(candidates.begin(), candidates.begin() + static_cast<std::ptrdiff_t>(cap), candidates.end(),
-                [](const SampleCandidate& a, const SampleCandidate& b) noexcept {
-                    return a.logit > b.logit || (a.logit == b.logit && a.id < b.id);
-                });
-            candidates.resize(cap);
-        } else {
-            std::array<float, maxFiltered> vals { };
-            std::array<std::uint32_t, maxFiltered> ids { };
-            if (!m_backend->download(m_bufTopVals, std::as_writable_bytes(std::span(vals.data(), count)))
-                || !m_backend->download(m_bufTopIds, std::as_writable_bytes(std::span(ids.data(), count)))) {
-                return std::unexpected(runnerError("Failed to download filtered logit candidates"));
-            }
-            candidates.resize(count);
-            for (std::size_t i = 0; i < count; ++i)
-                candidates[i] = SampleCandidate { .logit = vals[i], .id = ids[i] };
-            std::sort(candidates.begin(), candidates.end(), [](const SampleCandidate& a, const SampleCandidate& b) noexcept {
-                return a.logit > b.logit || (a.logit == b.logit && a.id < b.id);
-            });
-            if (candidates.size() > 256)
-                candidates.resize(256);
-        }
-
-        const float invTemp = 1.0F / static_cast<float>(temperature);
-        const float maxLogit = candidates[0].logit * invTemp;
-        double total = 0.0;
-        distOut.reserve(candidates.size());
-        for (const auto& c : candidates) {
-            const double p = static_cast<double>(std::exp(c.logit * invTemp - maxLogit));
-            distOut.emplace_back(c.id, p);
-            total += p;
-        }
-        double cumulative = 0.0;
-        std::size_t keep = 0;
-        for (auto& [id, p] : distOut) {
-            p /= total;
-            cumulative += p;
-            ++keep;
-            if (cumulative >= topP)
-                break;
-        }
-        distOut.resize(keep);
-        for (auto& [id, p] : distOut)
-            p /= cumulative;
-        return { };
-    };
-
     auto sampleFromDist = [&](const std::vector<std::pair<std::uint32_t, double>>& dist) -> std::uint32_t {
         std::uniform_real_distribution<double> u(0.0, 1.0);
         const double target = u(rng);
@@ -1596,7 +1547,7 @@ std::expected<TokenUsage, APIError> Qwen35ModelRunner::generateStreaming(
 
     if (!m_mtp.loaded || maxGen == 0) {
         for (std::uint64_t step = 0; step < maxGen && pos < m_options.maxContextTokens; ++step) {
-            const auto sampled = sampleNextTokenOnDevice(temperature, topP, rng);
+            const auto sampled = sampleNextTokenOnDevice(sampling, seenTokens, { }, rng);
             if (!sampled)
                 return std::unexpected(sampled.error());
             const std::uint32_t nextId = *sampled;
@@ -1611,7 +1562,7 @@ std::expected<TokenUsage, APIError> Qwen35ModelRunner::generateStreaming(
         }
     } else {
         // Sample and emit the first token immediately from prefill logits (preserves low SSE TTFT).
-        const auto firstTok = sampleNextTokenOnDevice(temperature, topP, rng);
+        const auto firstTok = sampleNextTokenOnDevice(sampling, seenTokens, { }, rng);
         if (!firstTok)
             return std::unexpected(firstTok.error());
         std::uint32_t lastToken = *firstTok;
@@ -1638,7 +1589,7 @@ std::expected<TokenUsage, APIError> Qwen35ModelRunner::generateStreaming(
             if (draftCount == 0) {
                 if (auto ok = forwardToken(pendingTokens.back(), pos++, true); !ok)
                     return std::unexpected(ok.error());
-                const auto sampled = sampleNextTokenOnDevice(temperature, topP, rng);
+                const auto sampled = sampleNextTokenOnDevice(sampling, seenTokens, { }, rng);
                 if (!sampled)
                     return std::unexpected(sampled.error());
                 if (auto ok = emitToken(*sampled); !ok)
@@ -1652,12 +1603,12 @@ std::expected<TokenUsage, APIError> Qwen35ModelRunner::generateStreaming(
             mtpPos += pendingTokens.size();
 
             if (isGreedy) {
-                const auto d0 = sampleNextTokenOnDevice(0.0, 1.0, rng);
+                const auto d0 = sampleNextTokenOnDevice(greedySampling, seenTokens, { }, rng);
                 if (!d0)
                     return std::unexpected(d0.error());
                 drafts[0] = *d0;
             } else {
-                if (auto ok = extractTopP(draftDists[0]); !ok)
+                if (auto ok = buildSamplingDistribution(sampling, seenTokens, { }, draftDists[0]); !ok)
                     return std::unexpected(ok.error());
                 drafts[0] = sampleFromDist(draftDists[0]);
             }
@@ -1668,13 +1619,14 @@ std::expected<TokenUsage, APIError> Qwen35ModelRunner::generateStreaming(
                     return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
                 if (auto ok = forwardMtpToken(drafts[k - 1], m_bufMtpHidden, mtpPos + k - 1, mtpPos + k, true); !ok)
                     return std::unexpected(ok.error());
+                const std::span<const std::uint32_t> extraSeen(drafts.data(), k);
                 if (isGreedy) {
-                    const auto dk = sampleNextTokenOnDevice(0.0, 1.0, rng);
+                    const auto dk = sampleNextTokenOnDevice(greedySampling, seenTokens, extraSeen, rng);
                     if (!dk)
                         return std::unexpected(dk.error());
                     drafts[k] = *dk;
                 } else {
-                    if (auto ok = extractTopP(draftDists[k]); !ok)
+                    if (auto ok = buildSamplingDistribution(sampling, seenTokens, extraSeen, draftDists[k]); !ok)
                         return std::unexpected(ok.error());
                     drafts[k] = sampleFromDist(draftDists[k]);
                 }
@@ -1696,8 +1648,9 @@ std::expected<TokenUsage, APIError> Qwen35ModelRunner::generateStreaming(
                 if (auto ok = m_backend->copyFloatSlice(m_bufLogits, m_bufVerifyLogits, s * vocab, vocab); !ok)
                     return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
 
+                const std::span<const std::uint32_t> extraSeen(drafts.data(), s);
                 if (isGreedy) {
-                    const auto tId = sampleNextTokenOnDevice(0.0, 1.0, rng);
+                    const auto tId = sampleNextTokenOnDevice(greedySampling, seenTokens, extraSeen, rng);
                     if (!tId)
                         return std::unexpected(tId.error());
                     if (s < draftCount && *tId == drafts[s]) {
@@ -1708,7 +1661,7 @@ std::expected<TokenUsage, APIError> Qwen35ModelRunner::generateStreaming(
                     break;
                 }
 
-                if (auto ok = extractTopP(targetDist); !ok)
+                if (auto ok = buildSamplingDistribution(sampling, seenTokens, extraSeen, targetDist); !ok)
                     return std::unexpected(ok.error());
                 if (s == draftCount) {
                     nextBonusToken = sampleFromDist(targetDist);

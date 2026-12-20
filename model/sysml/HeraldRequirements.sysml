@@ -221,7 +221,7 @@ package HeraldRequirements {
     }
 
     requirement def <'REQ-009'> PioneerModelQwen35GGUFRequirement {
-        doc /* The reference/pioneer model shall be /models/unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-Q4_K_M.gguf (GGUF v3, Q4_K_M, hybrid Gated DeltaNet + full GQA + MTP). */
+        doc /* The reference/pioneer model shall be /models/unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-Q4_K_M.gguf (GGUF v3, Q4_K_M, hybrid Gated DeltaNet + full GQA + MTP), supporting model-card sampling controls (top_k, presence_penalty, per-request enable_thinking) and configurable context length (--max-context). */
         @NormativeRef {
             spec_name = "GGUF v3";
             clause = "GGUF v3 header, KV metadata, and Q4_K_M super-blocks";

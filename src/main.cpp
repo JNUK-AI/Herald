@@ -50,6 +50,8 @@ struct CliOptions {
     std::string kernelProfileOverride { }; ///< Optional explicit profile (`"generic"`, `"x86_64/generic"`, `"amd/zen3"`, `"amd/gfx1200"`).
     bool enableMtp { true }; ///< Enables MTP speculative decoding when weights exist (`REQ-009`).
     std::size_t mtpDraftTokens { 2 }; ///< Speculative draft count per step (`[1, 3]`).
+    std::size_t maxContextTokens { 2048 }; ///< Maximum KV cache context length (`[64, 262144]`, `REQ-009`).
+    bool enableThinking { false }; ///< Default Qwen3.5 thinking mode when request omits `enable_thinking` (`REQ-009`).
     std::size_t maxConnections { 16 }; ///< Worker thread count serving concurrent TCP connections (`REQ-004`).
     int readTimeoutMs { 30000 }; ///< Per-socket read/write timeout in milliseconds (`REQ-008`).
     bool showHelp { false }; ///< Print usage and exit cleanly when `true`.
@@ -61,7 +63,8 @@ void printUsage()
 {
     std::cout << "Usage: herald [--host <ipv4>] [--port <port>] [--api-key <token>] [--model <gguf-path>] "
                  "[--backend auto|opencl|cpu] [--kernel-profile auto|generic|x86_64/generic|amd/zen3|amd/gfx1200] "
-                 "[--max-connections <n>] [--read-timeout-ms <ms>] [--no-mtp] [--mtp-drafts <1..3>]\n";
+                 "[--max-context <64..262144>] [--enable-thinking] [--max-connections <n>] [--read-timeout-ms <ms>] "
+                 "[--no-mtp] [--mtp-drafts <1..3>]\n";
 }
 
 /// @brief Parses CLI arguments into `CliOptions`.
@@ -115,6 +118,15 @@ void printUsage()
             } else {
                 return std::nullopt;
             }
+        } else if (arg == "--max-context" && i + 1 < argc) {
+            const std::string_view valStr(argv[++i]);
+            std::size_t maxCtx = 0;
+            const auto [ptr, ec] = std::from_chars(valStr.data(), valStr.data() + valStr.size(), maxCtx);
+            if (ec != std::errc { } || ptr != valStr.data() + valStr.size() || maxCtx < 64 || maxCtx > 262144)
+                return std::nullopt;
+            opts.maxContextTokens = maxCtx;
+        } else if (arg == "--enable-thinking") {
+            opts.enableThinking = true;
         } else if (arg == "--max-connections" && i + 1 < argc) {
             const std::string_view valStr(argv[++i]);
             std::size_t maxConn = 0;
@@ -203,6 +215,8 @@ int main(int argc, char* argv[])
         }
 
         Herald::Qwen35RunnerOptions runnerOpts;
+        runnerOpts.maxContextTokens = opts->maxContextTokens;
+        runnerOpts.enableThinking = opts->enableThinking;
         runnerOpts.enableMtp = opts->enableMtp;
         runnerOpts.mtpDraftTokens = opts->mtpDraftTokens;
         auto loaded = Herald::Qwen35ModelRunner::loadFromFile(*opts->modelPath, std::move(backend), runnerOpts);
@@ -214,6 +228,7 @@ int main(int argc, char* argv[])
         activeRunner = qwenRunner.get();
         std::cout << "Loaded Qwen3.5 GGUF v3 model (" << qwenRunner->config().numLayers
                   << " trunk layers, vocab=" << qwenRunner->config().vocabSize
+                  << ", max_ctx=" << opts->maxContextTokens
                   << ", MTP=" << (qwenRunner->mtpActive() ? ("enabled (drafts=" + std::to_string(opts->mtpDraftTokens) + ")") : "disabled")
                   << ")\n";
     }

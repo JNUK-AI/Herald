@@ -212,6 +212,44 @@ std::expected<ChatCompletionRequest, APIError> RequestHandler::validateParams(co
         req.topP = topP;
     }
 
+    if (const auto* topKNode = root.find("top_k"); topKNode && !topKNode->isNull()) {
+        if (!topKNode->isInteger() || topKNode->asNumber() < static_cast<double>(minTopK)) {
+            return std::unexpected(makeApiError(
+                Http::StatusCode::BadRequest,
+                "Parameter 'top_k' must be an integer >= 1",
+                "invalid_request_error",
+                "invalid_value",
+                "top_k"));
+        }
+        req.topK = static_cast<std::uint64_t>(topKNode->asNumber());
+    }
+
+    if (const auto* penaltyNode = root.find("presence_penalty"); penaltyNode && !penaltyNode->isNull()) {
+        const double penalty = penaltyNode->isNumber() ? penaltyNode->asNumber() : 0.0;
+        if (!penaltyNode->isNumber() || !std::isfinite(penalty)
+            || penalty < minPresencePenalty || penalty > maxPresencePenalty) {
+            return std::unexpected(makeApiError(
+                Http::StatusCode::BadRequest,
+                "Parameter 'presence_penalty' must be in [-2.0, 2.0]",
+                "invalid_request_error",
+                "invalid_value",
+                "presence_penalty"));
+        }
+        req.presencePenalty = penalty;
+    }
+
+    if (const auto* thinkNode = root.find("enable_thinking"); thinkNode && !thinkNode->isNull()) {
+        if (!thinkNode->isBool()) {
+            return std::unexpected(makeApiError(
+                Http::StatusCode::BadRequest,
+                "Parameter 'enable_thinking' must be a boolean",
+                "invalid_request_error",
+                "invalid_type",
+                "enable_thinking"));
+        }
+        req.enableThinking = thinkNode->asBool();
+    }
+
     if (const auto* stopNode = root.find("stop"); stopNode && !stopNode->isNull()) {
         if (stopNode->isString()) {
             req.stop.push_back(stopNode->asString());

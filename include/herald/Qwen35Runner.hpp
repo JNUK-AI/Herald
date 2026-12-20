@@ -16,6 +16,8 @@
 #include <random>
 #include <span>
 #include <string_view>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace Herald {
@@ -39,6 +41,7 @@ struct Qwen35Config {
     std::uint32_t ssmTimeStepRank { 32 }; ///< DeltaNet value/state head count (`qwen35.ssm.time_step_rank`).
     std::uint32_t ssmInnerSize { 4096 }; ///< DeltaNet inner value width (`qwen35.ssm.inner_size`).
     std::uint32_t vocabSize { 0 }; ///< Vocabulary row count derived from `token_embd.weight`.
+    std::uint32_t contextLength { 0 }; ///< Native training context length from GGUF metadata (`0` if unspecified).
 };
 
 /// @brief Runtime options configuring `Qwen35ModelRunner` (`REQ-005`, `REQ-006`, `REQ-008`, `REQ-009`).
@@ -352,16 +355,61 @@ private:
     /// @throws None (noexcept).
     [[nodiscard]] std::expected<void, APIError> restoreRecurrentSnapshot(std::size_t snapSlot) noexcept;
 
+    /// @brief Per-request sampling hyperparameters derived from `ChatCompletionRequest` (`REQ-004`, `REQ-009`).
+    struct SamplingParams {
+        double temperature { 0.0 }; ///< Sampling temperature (`0.0` = greedy argmax).
+        double topP { 1.0 }; ///< Nucleus probability threshold in `[0.0, 1.0]`.
+        std::optional<std::uint64_t> topK { }; ///< Optional top-K candidate cap (`>= 1`).
+        double presencePenalty { 0.0 }; ///< Optional additive presence penalty in `[-2.0, 2.0]`.
+    };
+
+    /// @brief Ranked candidate logit pair retained during sampling (`REQ-009`).
+    struct SampleCandidate {
+        float logit { 0.0F }; ///< Penalized or raw logit value for token `id`.
+        std::uint32_t id { 0 }; ///< Vocabulary token index.
+    };
+
+    /// @brief Extracts top penalized candidates from on-device `m_bufLogits` (`REQ-009`).
+    /// @details Downloads only 4 bytes for unpenalized greedy decoding; falls back to full host
+    ///          logits when `topK > 512` or the filtered GPU candidate count overflows `512`.
+    /// @param[in] params Active sampling hyperparameters.
+    /// @param[in] seenTokens Distinct tokens already emitted in the current completion.
+    /// @param[in] extraSeen Additional speculative draft tokens preceding the current position.
+    /// @param[out] outCandidates Sorted candidate list (descending logit, ascending token ID).
+    /// @return Empty expected on success, or `APIError`.
+    /// @throws std::bad_alloc if allocating candidate buffers fails.
+    [[nodiscard]] std::expected<void, APIError> extractPenalizedCandidates(
+        const SamplingParams& params,
+        const std::unordered_set<std::uint32_t>& seenTokens,
+        std::span<const std::uint32_t> extraSeen,
+        std::vector<SampleCandidate>& outCandidates);
+
+    /// @brief Builds a normalized `top_p` / `top_k` / `presence_penalty` distribution from `m_bufLogits` (`REQ-009`).
+    /// @param[in] params Active sampling hyperparameters.
+    /// @param[in] seenTokens Distinct tokens already emitted in the current completion.
+    /// @param[in] extraSeen Additional speculative draft tokens preceding the current position.
+    /// @param[out] distOut Normalized `(tokenId, probability)` pairs summing to `1.0`.
+    /// @return Empty expected on success, or `APIError`.
+    /// @throws std::bad_alloc if allocating distribution storage fails.
+    [[nodiscard]] std::expected<void, APIError> buildSamplingDistribution(
+        const SamplingParams& params,
+        const std::unordered_set<std::uint32_t>& seenTokens,
+        std::span<const std::uint32_t> extraSeen,
+        std::vector<std::pair<std::uint32_t, double>>& distOut);
+
     /// @brief Samples the next token directly from on-device `m_bufLogits` (`REQ-009`).
-    /// @details Downloads only 4 bytes for greedy decoding or `<= 4 KB` for nucleus sampling.
-    /// @param[in] temperature Sampling temperature (`0.0` = greedy argmax).
-    /// @param[in] topP Nucleus probability threshold in `(0.0, 1.0]`.
-    /// @param[in,out] rng PRNG used when `temperature > 0.0`.
+    /// @details Applies `presence_penalty`, `top_k`, `temperature`, and `top_p` consistently with
+    ///          MTP draft/verify distribution extraction.
+    /// @param[in] params Active sampling hyperparameters.
+    /// @param[in] seenTokens Distinct tokens already emitted in the current completion.
+    /// @param[in] extraSeen Additional speculative draft tokens preceding the current position.
+    /// @param[in,out] rng PRNG used when `params.temperature > 0.0`.
     /// @return Selected token ID, or `APIError`.
     /// @throws std::bad_alloc if fallback host download fails.
     [[nodiscard]] std::expected<std::uint32_t, APIError> sampleNextTokenOnDevice(
-        double temperature,
-        double topP,
+        const SamplingParams& params,
+        const std::unordered_set<std::uint32_t>& seenTokens,
+        std::span<const std::uint32_t> extraSeen,
         std::mt19937_64& rng);
 
     std::shared_ptr<Compute::Backend> m_backend; ///< Active compute backend (CPU or OpenCL).

@@ -27,7 +27,7 @@ DEFAULT_MODEL = Path("/models/unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-Q4_K_M.gguf
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 18080
 
-# Official Qwen3.5-4B model-card reference notes (for baseline gap reporting).
+# Official Qwen3.5-4B model-card reference settings (all supported natively).
 MODEL_CARD_PROFILES: dict[str, dict[str, Any]] = {
     "instruct_general": {
         "mode": "non-thinking (general)",
@@ -37,7 +37,8 @@ MODEL_CARD_PROFILES: dict[str, dict[str, Any]] = {
         "card_min_p": 0.0,
         "card_presence_penalty": 1.5,
         "card_repetition_penalty": 1.0,
-        "server_gaps": ["top_k", "presence_penalty"],
+        "card_enable_thinking": False,
+        "server_gaps": [],
     },
     "instruct_general_sse": {
         "mode": "non-thinking (general, SSE streaming)",
@@ -47,7 +48,8 @@ MODEL_CARD_PROFILES: dict[str, dict[str, Any]] = {
         "card_min_p": 0.0,
         "card_presence_penalty": 1.5,
         "card_repetition_penalty": 1.0,
-        "server_gaps": ["top_k", "presence_penalty"],
+        "card_enable_thinking": False,
+        "server_gaps": [],
     },
     "coding_precise": {
         "mode": "thinking (precise coding / webdev)",
@@ -57,7 +59,8 @@ MODEL_CARD_PROFILES: dict[str, dict[str, Any]] = {
         "card_min_p": 0.0,
         "card_presence_penalty": 0.0,
         "card_repetition_penalty": 1.0,
-        "server_gaps": ["enable_thinking", "top_k"],
+        "card_enable_thinking": True,
+        "server_gaps": [],
     },
     "reasoning_general": {
         "mode": "thinking (general reasoning)",
@@ -67,7 +70,8 @@ MODEL_CARD_PROFILES: dict[str, dict[str, Any]] = {
         "card_min_p": 0.0,
         "card_presence_penalty": 1.5,
         "card_repetition_penalty": 1.0,
-        "server_gaps": ["enable_thinking", "top_k", "presence_penalty"],
+        "card_enable_thinking": True,
+        "server_gaps": [],
     },
 }
 
@@ -438,7 +442,7 @@ def render_markdown(report: dict[str, Any]) -> str:
     ])
     for name, r in report["suite_b_sampling"].items():
         meta = MODEL_CARD_PROFILES[name]
-        gaps = ", ".join(meta["server_gaps"])
+        gaps = ", ".join(meta["server_gaps"]) or "none"
         lines.append(
             f"| `{name}` | {meta['mode']} | {meta['card_temperature']} / {meta['card_top_p']} | "
             f"{'yes' if r.get('stream') else 'no'} | {r.get('prompt_tokens', '-')} | {r.get('completion_tokens', '-')} | "
@@ -463,8 +467,6 @@ def render_markdown(report: dict[str, Any]) -> str:
         "",
         "## Known Gaps vs. Model Card & Production Serving",
         "",
-        "- **Missing request/sampler parameters:** `top_k` (`20` in all official Qwen3.5-4B modes), `presence_penalty` (`1.5` in general modes), and per-request `enable_thinking` toggle are not yet in `model/schemas/chat_completion_request.schema.json` or `Qwen35Runner.cpp`.",
-        "- **Context window cap:** `Qwen35RunnerOptions::maxContextTokens` defaults to `2048` tokens (vs. native `262144` in `Qwen3.5-4B`).",
         "- **Single-request `m_execMutex`:** `Herald::TcpServer` handles concurrent HTTP/1.1 connections with immediate `429` overload rejection, but `Qwen35ModelRunner` executes one request at a time without continuous batching (`maxConcurrent` defaults to `1`).",
         "- **Unoptimized OpenCL kernels:** `herald_gqa_attention` has a triple-nested loop recomputing `Q·K` dot products `head_dim` (256) times per position inside 1 work-item per Q head (`O(seq_len² * head_dim²)`), causing `ctx_256_t1` to exceed `300 s` (timeout) on the unmodified baseline. Single-work-item reductions (`rmsNorm`, `softmax`), 1-thread-per-row `matVec` (`Q4_K`/`Q5_K`/`Q6_K`), and per-layer host<->GPU downloads/uploads in `Qwen35Runner.cpp` compound the overhead.",
         "",
@@ -489,6 +491,7 @@ def main() -> int:
     )
     parser.add_argument("--no-mtp", action="store_true", help="Disable MTP speculative decoding.")
     parser.add_argument("--mtp-drafts", type=int, choices=(1, 2, 3), default=None, help="MTP draft count (1..3).")
+    parser.add_argument("--max-context", type=int, default=None, help="Max context window length passed to herald.")
     parser.add_argument("--suite", choices=("baseline", "extended"), default="baseline", help="Benchmark suite size.")
     parser.add_argument("--json-out", type=Path, default=None, help="Output JSON report path.")
     parser.add_argument("--md-out", type=Path, default=None, help="Output Markdown report path.")
@@ -525,6 +528,8 @@ def main() -> int:
         cmd.append("--no-mtp")
     if args.mtp_drafts is not None:
         cmd.extend(["--mtp-drafts", str(args.mtp_drafts)])
+    if args.max_context is not None:
+        cmd.extend(["--max-context", str(args.max_context)])
 
     vram_before = get_vram_snapshot()
     print(f"Launching {' '.join(cmd)}...", flush=True)
@@ -594,6 +599,9 @@ def main() -> int:
                 "messages": [{"role": "user", "content": base_prompt}],
                 "temperature": meta["card_temperature"],
                 "top_p": meta["card_top_p"],
+                "top_k": meta["card_top_k"],
+                "presence_penalty": meta["card_presence_penalty"],
+                "enable_thinking": meta["card_enable_thinking"],
                 "max_tokens": 16,
                 "stream": is_stream,
             }
