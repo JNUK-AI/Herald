@@ -189,4 +189,12 @@ package HeraldStandards {
         :>> version = "2002";
         :>> uri = "https://lamport.azurewebsites.net/tla/book.html";
     }
+
+    item Qwen4_35B_A3B_Model : NormativeSpecification {
+        doc /* Qwen4-35B-A3B (qwen4exp) sharded GGUF v3 architecture with Hyper-Connections, PLE n-gram table, hybrid Gated DeltaNet + QSA, 256-expert Sparse MoE, and BF16/IQ4_XS/IQ4_NL tensors. */
+        :>> identifier = "Qwen4-35B-A3B";
+        :>> title = "Qwen4-35B-A3B-UD-Q4_K_M Sharded GGUF v3 Architecture (qwen4exp)";
+        :>> version = "UD-Q4_K_M";
+        :>> uri = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF";
+    }
 }

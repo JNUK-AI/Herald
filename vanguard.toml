@@ -174,6 +174,7 @@ sources = [
     "lib/gguf/src/Reader.cpp",
     "lib/gguf/src/MappedFile.cpp",
     "lib/gguf/src/Quant.cpp",
+    "lib/gguf/src/ShardedFile.cpp",
     "lib/gguf/tests/GgufTest.cpp",
 ]
 libs = []
@@ -185,6 +186,7 @@ sources = [
     "lib/gguf/src/Reader.cpp",
     "lib/gguf/src/MappedFile.cpp",
     "lib/gguf/src/Quant.cpp",
+    "lib/gguf/src/ShardedFile.cpp",
     "lib/tokenizer/tests/TokenizerTest.cpp",
 ]
 libs = []
@@ -222,6 +224,7 @@ sources = [
     "lib/gguf/src/Reader.cpp",
     "lib/gguf/src/MappedFile.cpp",
     "lib/gguf/src/Quant.cpp",
+    "lib/gguf/src/ShardedFile.cpp",
     "lib/tokenizer/src/BpeTokenizer.cpp",
     "lib/compute/src/CpuBackend.cpp",
     "lib/compute/kernels/generic/CoreKernels.cpp",
@@ -239,6 +242,7 @@ sources = [
     "src/ModelRunner.cpp",
     "src/ToolCalling.cpp",
     "src/Qwen35Runner.cpp",
+    "src/Qwen4ExpRunner.cpp",
     "src/InferenceServer.cpp",
     "src/TcpServer.cpp",
     "src/tests/HeraldServerTest.cpp",

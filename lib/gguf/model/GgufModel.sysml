@@ -61,7 +61,7 @@ package GgufTypes {
     private import ScalarValues::*;
 
     enum def TensorQuantType {
-        doc /* Core tensor element and quantization formats used by Qwen3.5-4B-Q4_K_M.gguf. */
+        doc /* Core tensor element and quantization formats used by Qwen3.5-4B-Q4_K_M and Qwen4-35B-A3B-UD-Q4_K_M GGUF files. */
         enum f32;
         enum f16;
         enum bf16;
@@ -70,6 +70,8 @@ package GgufTypes {
         enum q4_k;
         enum q5_k;
         enum q6_k;
+        enum iq4_nl;
+        enum iq4_xs;
     }
 
     enum def LoaderPhase {
@@ -87,6 +89,7 @@ package GgufTypes {
         attribute has_valid_metadata : Boolean;
         attribute all_tensors_in_bounds : Boolean;
         attribute is_read_only_mapped : Boolean;
+        attribute supports_sharded_files : Boolean;
     }
 
     attribute def QuantizationSupportProfile {
@@ -143,10 +146,10 @@ package GgufRequirements {
     }
 
     requirement def <'GGUF-003'> Q4KAndQ6KDequantRequirement {
-        doc /* The library shall define exact zero-padding layouts and dequantization routines for 256-element Q4_K (144-byte), Q5_K (176-byte), and Q6_K (210-byte) super-blocks, plus 32-element Q8_0 (34-byte) and Q4_0 (18-byte) blocks and IEEE-754 float32ToFp16 / quantizeQ80 / quantizeQ40 encoders required by Qwen3.5-4B MTP and quantized prefix state caching. */
+        doc /* The library shall define exact zero-padding layouts and dequantization routines for 256-element Q4_K (144-byte), Q5_K (176-byte), Q6_K (210-byte), and IQ4_XS (136-byte) super-blocks, 32-element Q8_0 (34-byte), Q4_0 (18-byte), and IQ4_NL (18-byte) blocks, plus BF16 and IEEE-754 float32ToFp16 / quantizeQ80 / quantizeQ40 encoders required by Qwen3.5-4B and Qwen4-35B-A3B. */
         @NormativeRef {
             spec_name = "GGUF v3";
-            clause = "K-Quant Super-Blocks (Q4_K, Q5_K, Q6_K, QK_K = 256) and Q8_0 (QK8_0 = 32)";
+            clause = "K-Quant Super-Blocks (Q4_K, Q5_K, Q6_K, IQ4_XS, QK_K = 256) and 32-elem blocks (Q8_0, Q4_0, IQ4_NL)";
             uri = "https://github.com/ggml-org/ggml/blob/master/docs/gguf.md";
         }
         subject quant : QuantizationSupportProfile;
@@ -170,10 +173,29 @@ package GgufRequirements {
         }
     }
 
+    requirement def <'GGUF-005'> ShardedGgufLoadingRequirement {
+        doc /* The library shall open multi-shard GGUF v3 files via split.count / split.no / split.tensors.count metadata, validating sequential shard indices and exposing unified bounds-checked tensor lookup. */
+        @NormativeRef {
+            spec_name = "GGUF v3";
+            clause = "Split GGUF Sharding Metadata (split.no, split.count, split.tensors.count)";
+            uri = "https://github.com/ggml-org/ggml/blob/master/docs/gguf.md";
+        }
+        @NormativeRef {
+            spec_name = "POSIX.1-2017";
+            clause = "mmap / munmap PROT_READ MAP_PRIVATE across shards";
+            uri = "https://pubs.opengroup.org/onlinepubs/9699919799/";
+        }
+        subject artifact : GgufFileArtifact;
+        require constraint {
+            artifact.supports_sharded_files and artifact.all_tensors_in_bounds
+        }
+    }
+
     dependency gguf001_standards from HeaderAndMetadataParseRequirement to GGUF_v3_Spec;
     dependency gguf002_standards from MmapTensorBoundsSafetyRequirement to GGUF_v3_Spec, POSIX_2017_Mmap;
     dependency gguf003_standards from Q4KAndQ6KDequantRequirement to GGUF_v3_Spec;
     dependency gguf004_standards from StdlibOnlyIsolationRequirement to ISO_IEC_14882_2024_Cpp23;
+    dependency gguf005_standards from ShardedGgufLoadingRequirement to GGUF_v3_Spec, POSIX_2017_Mmap;
 }
 
 package GgufBlocks {
@@ -191,6 +213,7 @@ package GgufBlocks {
         assert satisfy requirement gguf002 : MmapTensorBoundsSafetyRequirement by artifact;
         assert satisfy requirement gguf003 : Q4KAndQ6KDequantRequirement by quant_profile;
         assert satisfy requirement gguf004 : StdlibOnlyIsolationRequirement by implementation;
+        assert satisfy requirement gguf005 : ShardedGgufLoadingRequirement by artifact;
     }
 }
 
@@ -273,6 +296,25 @@ package GgufVerification {
         subject reader : GgufReader;
         objective {
             verify gguf004 : StdlibOnlyIsolationRequirement;
+        }
+    }
+
+    verification def VerifyGGUF005_ShardedGgufLoading {
+        doc /* Discharged by GgufTest verifying 2-shard ShardedModel loading, cross-shard tensor lookup, and rejection of invalid split.no/split.count sequences. */
+        @VerificationTrace {
+            requirementId = "GGUF-005";
+            subsystem = "gguf";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "lib/gguf/include/gguf/ShardedFile.hpp, lib/gguf/src/ShardedFile.cpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "lib/gguf/model/GgufLoader.tla";
+            runtimeTest = "lib/gguf/tests/GgufTest.cpp";
+        }
+        subject reader : GgufReader;
+        objective {
+            verify gguf005 : ShardedGgufLoadingRequirement;
         }
     }
 }

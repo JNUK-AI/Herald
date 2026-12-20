@@ -54,6 +54,18 @@ inline constexpr std::size_t q5KBlockBytes { 176 };
 /// @brief Encoded byte size of one `Q6_K` super-block (`GGUF v3 specification`, `GGUF-003`).
 inline constexpr std::size_t q6KBlockBytes { 210 };
 
+/// @brief Number of scalar weights per `IQ4_NL` non-linear quantization block (`REQ-019`, `GGUF-003`).
+inline constexpr std::size_t iq4NlBlockElements { 32 };
+
+/// @brief Encoded byte size of one `IQ4_NL` block (`GGUF v3 specification`, `REQ-019`, `GGUF-003`).
+inline constexpr std::size_t iq4NlBlockBytes { 18 };
+
+/// @brief Number of scalar weights per `IQ4_XS` non-linear super-block (`REQ-019`, `GGUF-003`).
+inline constexpr std::size_t iq4XsBlockElements { 256 };
+
+/// @brief Encoded byte size of one `IQ4_XS` super-block (`GGUF v3 specification`, `REQ-019`, `GGUF-003`).
+inline constexpr std::size_t iq4XsBlockBytes { 136 };
+
 /// @brief GGUF v3 metadata value type tags (`GGUF v3 specification`, `GGUF-001`).
 enum class MetadataType : std::uint32_t {
     UInt8 = 0, ///< Unsigned 8-bit integer.
@@ -87,6 +99,8 @@ enum class TensorType : std::uint32_t {
     Q5_K = 13, ///< 5-bit K-quant super-block (256 elems / 176 bytes).
     Q6_K = 14, ///< 6-bit K-quant super-block (256 elems / 210 bytes).
     Q8_K = 15, ///< 8-bit K-quant super-block (256 elems / 292 bytes).
+    IQ4_NL = 20, ///< 4-bit non-linear block quant (32 elems / 18 bytes, `REQ-019`).
+    IQ4_XS = 23, ///< 4-bit non-linear K-quant super-block (256 elems / 136 bytes, `REQ-019`).
     BF16 = 30 ///< 16-bit bfloat16 (1 elem / 2 bytes).
 };
 
@@ -102,7 +116,8 @@ enum class ErrorCode : std::uint8_t {
     TensorOutOfBounds, ///< Tensor data slice extends past the mapped file buffer.
     ArithmeticOverflow, ///< Dimension multiplication, offset alignment, or byte size overflowed `uint64_t`.
     IoError, ///< POSIX `open`, `fstat`, or `mmap` call failed.
-    EmptyFile ///< File length is zero bytes and cannot be mapped.
+    EmptyFile, ///< File length is zero bytes and cannot be mapped.
+    InvalidShardSequence ///< Multi-shard GGUF `split.no` / `split.count` / filename sequence is invalid (`GGUF-005`).
 };
 
 /// @brief Typed metadata value parsed from a GGUF v3 KV table (`GGUF-001`, `REQ-009`).

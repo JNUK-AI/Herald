@@ -257,4 +257,36 @@ void dequantizeQ6K(const BlockQ6K& block, std::span<float, superBlockElements> o
     }
 }
 
+float bf16ToFloat32(std::uint16_t bits) noexcept
+{
+    return std::bit_cast<float>(static_cast<std::uint32_t>(bits) << 16);
+}
+
+void dequantizeIQ4NL(const BlockIQ4NL& block, std::span<float, iq4NlBlockElements> output) noexcept
+{
+    const float d = fp16ToFloat32(block.d);
+    for (std::size_t j = 0; j < iq4NlBlockElements / 2; ++j) {
+        const std::uint8_t q = block.qs[j];
+        output[j] = d * static_cast<float>(iq4NlValues[q & 0x0FU]);
+        output[j + iq4NlBlockElements / 2] = d * static_cast<float>(iq4NlValues[q >> 4]);
+    }
+}
+
+void dequantizeIQ4XS(const BlockIQ4XS& block, std::span<float, iq4XsBlockElements> output) noexcept
+{
+    const float d = fp16ToFloat32(block.d);
+    for (std::size_t ib = 0; ib < 8; ++ib) {
+        const int ls = static_cast<int>(((block.scalesL[ib / 2] >> (4 * (ib % 2))) & 0x0FU)
+            | (((block.scalesH >> (2 * ib)) & 3U) << 4));
+        const float dl = d * static_cast<float>(ls - 32);
+        const std::uint8_t* qs = block.qs + ib * 16;
+        const std::size_t outBase = ib * 32;
+        for (std::size_t j = 0; j < 16; ++j) {
+            const std::uint8_t q = qs[j];
+            output[outBase + j] = dl * static_cast<float>(iq4NlValues[q & 0x0FU]);
+            output[outBase + j + 16] = dl * static_cast<float>(iq4NlValues[q >> 4]);
+        }
+    }
+}
+
 } // namespace Gguf

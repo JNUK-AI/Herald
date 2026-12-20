@@ -531,4 +531,23 @@ std::string BpeTokenizer::formatQwen35Chat(std::span<const ChatTurn> turns, bool
     return out;
 }
 
+std::string BpeTokenizer::formatQwen4Chat(std::span<const ChatTurn> turns, bool enableThinking)
+{
+    std::string out;
+    for (const auto& turn : turns) {
+        const std::string_view role = (turn.role == "developer") ? std::string_view { "system" } : turn.role;
+        out.append("<|im_start|>");
+        out.append(role);
+        out.push_back('\n');
+        out.append(turn.content);
+        if (role == "tool")
+            out.push_back('\n');
+        out.append("<|im_end|>\n");
+    }
+    out.append("<|im_start|>assistant\n<think>");
+    if (!enableThinking)
+        out.append("</think>");
+    return out;
+}
+
 } // namespace Tokenizer

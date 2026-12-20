@@ -418,4 +418,27 @@ package HeraldVerification {
             verify req018 : OperationalTelemetryRequirement;
         }
     }
+
+    verification def VerifyREQ019_MultiArchitectureGGUF {
+        doc /* Discharged by gguf_tests (BF16/IQ4_NL/IQ4_XS, typed array getters, ShardedModel), tokenizer_tests (formatQwen4Chat), herald_tests (testQwen4ExpSyntheticForward), and live 2-shard Qwen4-35B-A3B-UD-Q4_K_M verification on gfx1200 + Zen 3. */
+        @VerificationTrace {
+            requirementId = "REQ-019";
+            subsystem = "runner";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "lib/gguf, lib/tokenizer, include/herald/Qwen4ExpRunner.hpp, src/Qwen4ExpRunner.cpp, src/main.cpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "lib/gguf/model/GgufLoader.tla";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+        }
+        subject server : InferenceServer;
+        attribute result : VerificationRecord {
+            :>> verdict = "pass";
+            :>> evidence = "Multi-shard GGUF v3 loading, BF16/IQ4_NL/IQ4_XS dequantization, formatQwen4Chat, and Qwen4ExpModelRunner (Hyper-Connections, PLE n-gram, DeltaNet+QSA, 256-expert MoE) verified";
+        }
+        objective {
+            verify req019 : MultiArchitectureGGUFRequirement;
+        }
+    }
 }

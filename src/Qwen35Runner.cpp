@@ -364,6 +364,8 @@ std::expected<void, APIError> Qwen35ModelRunner::embeddingLookup(
     case Gguf::TensorType::Q3_K:
     case Gguf::TensorType::Q8_K:
     case Gguf::TensorType::BF16:
+    case Gguf::TensorType::IQ4_NL:
+    case Gguf::TensorType::IQ4_XS:
         return std::unexpected(makeApiError(Http::StatusCode::InternalServerError, "Unsupported embedding format", "server_error", "unsupported_embedding"));
     }
     if (!res)
@@ -401,6 +403,8 @@ std::expected<void, APIError> Qwen35ModelRunner::embeddingLookupBatch(
     case Gguf::TensorType::Q3_K:
     case Gguf::TensorType::Q8_K:
     case Gguf::TensorType::BF16:
+    case Gguf::TensorType::IQ4_NL:
+    case Gguf::TensorType::IQ4_XS:
         return std::unexpected(makeApiError(Http::StatusCode::InternalServerError, "Unsupported embedding format", "server_error", "unsupported_embedding"));
     }
     if (!res)
@@ -440,6 +444,8 @@ std::expected<void, APIError> Qwen35ModelRunner::matVec(
     case Gguf::TensorType::Q3_K:
     case Gguf::TensorType::Q8_K:
     case Gguf::TensorType::BF16:
+    case Gguf::TensorType::IQ4_NL:
+    case Gguf::TensorType::IQ4_XS:
         return std::unexpected(makeApiError(Http::StatusCode::InternalServerError, "Unsupported weight format", "server_error", "unsupported_weight"));
     }
     if (!res)
@@ -480,6 +486,8 @@ std::expected<void, APIError> Qwen35ModelRunner::matMat(
     case Gguf::TensorType::Q3_K:
     case Gguf::TensorType::Q8_K:
     case Gguf::TensorType::BF16:
+    case Gguf::TensorType::IQ4_NL:
+    case Gguf::TensorType::IQ4_XS:
         return std::unexpected(makeApiError(Http::StatusCode::InternalServerError, "Unsupported weight format", "server_error", "unsupported_weight"));
     }
     if (!res)

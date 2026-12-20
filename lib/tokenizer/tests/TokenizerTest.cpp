@@ -69,6 +69,13 @@ void testSyntheticBpe()
     const std::string prompt = Tokenizer::BpeTokenizer::formatQwen35Chat(turns, false);
     expect(prompt == "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
         "Qwen3.5 ChatML formatting matches template");
+
+    const std::string q4NoThink = Tokenizer::BpeTokenizer::formatQwen4Chat(turns, false);
+    expect(q4NoThink == "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think></think>",
+        "Qwen4 non-thinking ChatML formatting matches template");
+    const std::string q4Think = Tokenizer::BpeTokenizer::formatQwen4Chat(turns, true);
+    expect(q4Think == "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>",
+        "Qwen4 thinking ChatML formatting matches template");
 }
 
 /// @brief Tests the real 248,320-token Qwen3.5-4B vocabulary when accessible (`REQ-009`).

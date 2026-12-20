@@ -77,6 +77,10 @@ namespace {
             return TensorType::Q6_K;
         case 15:
             return TensorType::Q8_K;
+        case 20:
+            return TensorType::IQ4_NL;
+        case 23:
+            return TensorType::IQ4_XS;
         case 30:
             return TensorType::BF16;
         default:
@@ -383,6 +387,7 @@ std::optional<std::uint64_t> tensorBlockElements(TensorType type) noexcept
     case TensorType::Q5_1:
     case TensorType::Q8_0:
     case TensorType::Q8_1:
+    case TensorType::IQ4_NL:
         return 32;
     case TensorType::Q2_K:
     case TensorType::Q3_K:
@@ -390,6 +395,7 @@ std::optional<std::uint64_t> tensorBlockElements(TensorType type) noexcept
     case TensorType::Q5_K:
     case TensorType::Q6_K:
     case TensorType::Q8_K:
+    case TensorType::IQ4_XS:
         return superBlockElements;
     }
     return std::nullopt;
@@ -427,6 +433,10 @@ std::optional<std::uint64_t> tensorBlockBytes(TensorType type) noexcept
         return q6KBlockBytes;
     case TensorType::Q8_K:
         return 292;
+    case TensorType::IQ4_NL:
+        return iq4NlBlockBytes;
+    case TensorType::IQ4_XS:
+        return iq4XsBlockBytes;
     }
     return std::nullopt;
 }
@@ -486,6 +496,8 @@ std::string_view describeError(ErrorCode code) noexcept
         return "POSIX I/O error while mapping GGUF file";
     case ErrorCode::EmptyFile:
         return "GGUF file is empty";
+    case ErrorCode::InvalidShardSequence:
+        return "Invalid multi-shard GGUF split sequence or filename";
     }
     std::unreachable();
 }
@@ -669,6 +681,46 @@ std::optional<bool> FileView::getBool(std::string_view key) const noexcept
     if (const auto* val = std::get_if<bool>(&entry->storage))
         return *val;
     return std::nullopt;
+}
+
+const std::vector<bool>* FileView::getBoolArray(std::string_view key) const noexcept
+{
+    const auto* entry = findMetadata(key);
+    if (!entry || entry->type != MetadataType::Array)
+        return nullptr;
+    return std::get_if<std::vector<bool>>(&entry->storage);
+}
+
+const std::vector<std::int32_t>* FileView::getInt32Array(std::string_view key) const noexcept
+{
+    const auto* entry = findMetadata(key);
+    if (!entry || entry->type != MetadataType::Array)
+        return nullptr;
+    return std::get_if<std::vector<std::int32_t>>(&entry->storage);
+}
+
+const std::vector<std::uint32_t>* FileView::getUInt32Array(std::string_view key) const noexcept
+{
+    const auto* entry = findMetadata(key);
+    if (!entry || entry->type != MetadataType::Array)
+        return nullptr;
+    return std::get_if<std::vector<std::uint32_t>>(&entry->storage);
+}
+
+const std::vector<std::uint64_t>* FileView::getUInt64Array(std::string_view key) const noexcept
+{
+    const auto* entry = findMetadata(key);
+    if (!entry || entry->type != MetadataType::Array)
+        return nullptr;
+    return std::get_if<std::vector<std::uint64_t>>(&entry->storage);
+}
+
+const std::vector<std::int64_t>* FileView::getInt64Array(std::string_view key) const noexcept
+{
+    const auto* entry = findMetadata(key);
+    if (!entry || entry->type != MetadataType::Array)
+        return nullptr;
+    return std::get_if<std::vector<std::int64_t>>(&entry->storage);
 }
 
 const TensorInfo* FileView::findTensor(std::string_view name) const noexcept

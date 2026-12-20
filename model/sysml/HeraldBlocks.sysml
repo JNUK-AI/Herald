@@ -142,6 +142,14 @@ package HeraldBlocks {
             :>> reports_token_and_latency_counters = true;
             :>> emits_structured_json_access_logs = true;
         }
+        attribute multi_arch_model : MultiArchModelProfile {
+            :>> supports_qwen35 = true;
+            :>> supports_qwen4exp = true;
+            :>> supports_sharded_gguf = true;
+            :>> supports_sparse_moe = true;
+            :>> supports_hyper_connections = true;
+            :>> supports_ple_ngram = true;
+        }
         port http : HttpPort;
 
         part req_handler : RequestHandler;
@@ -173,5 +181,6 @@ package HeraldBlocks {
         assert satisfy requirement req016 : ReasoningContentExtractionRequirement by reasoning_extraction;
         assert satisfy requirement req017 : HttpTransportErgonomicsRequirement by http_transport;
         assert satisfy requirement req018 : OperationalTelemetryRequirement by operational_telemetry;
+        assert satisfy requirement req019 : MultiArchitectureGGUFRequirement by multi_arch_model;
     }
 }

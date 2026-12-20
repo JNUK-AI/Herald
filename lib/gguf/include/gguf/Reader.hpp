@@ -91,6 +91,36 @@ public:
     /// @throws None (noexcept).
     [[nodiscard]] std::optional<bool> getBool(std::string_view key) const noexcept;
 
+    /// @brief Convenience accessor returning a pointer to a `bool` array metadata value (`REQ-019`, `GGUF-001`).
+    /// @param[in] key Metadata key.
+    /// @return Pointer to the stored vector, or `nullptr` if absent or mismatched type.
+    /// @throws None (noexcept).
+    [[nodiscard]] const std::vector<bool>* getBoolArray(std::string_view key) const noexcept;
+
+    /// @brief Convenience accessor returning a pointer to an `int32_t` array metadata value (`REQ-019`, `GGUF-001`).
+    /// @param[in] key Metadata key.
+    /// @return Pointer to the stored vector, or `nullptr` if absent or mismatched type.
+    /// @throws None (noexcept).
+    [[nodiscard]] const std::vector<std::int32_t>* getInt32Array(std::string_view key) const noexcept;
+
+    /// @brief Convenience accessor returning a pointer to a `uint32_t` array metadata value (`REQ-019`, `GGUF-001`).
+    /// @param[in] key Metadata key.
+    /// @return Pointer to the stored vector, or `nullptr` if absent or mismatched type.
+    /// @throws None (noexcept).
+    [[nodiscard]] const std::vector<std::uint32_t>* getUInt32Array(std::string_view key) const noexcept;
+
+    /// @brief Convenience accessor returning a pointer to a `uint64_t` array metadata value (`REQ-019`, `GGUF-001`).
+    /// @param[in] key Metadata key.
+    /// @return Pointer to the stored vector, or `nullptr` if absent or mismatched type.
+    /// @throws None (noexcept).
+    [[nodiscard]] const std::vector<std::uint64_t>* getUInt64Array(std::string_view key) const noexcept;
+
+    /// @brief Convenience accessor returning a pointer to an `int64_t` array metadata value (`REQ-019`, `GGUF-001`).
+    /// @param[in] key Metadata key.
+    /// @return Pointer to the stored vector, or `nullptr` if absent or mismatched type.
+    /// @throws None (noexcept).
+    [[nodiscard]] const std::vector<std::int64_t>* getInt64Array(std::string_view key) const noexcept;
+
     /// @brief Looks up a tensor descriptor by exact name.
     /// @param[in] name Tensor name (e.g., `"token_embd.weight"`).
     /// @return Pointer to the matching `TensorInfo`, or `nullptr` if absent.

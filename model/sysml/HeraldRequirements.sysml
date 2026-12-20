@@ -472,6 +472,34 @@ package HeraldRequirements {
         }
     }
 
+    requirement def <'REQ-019'> MultiArchitectureGGUFRequirement {
+        doc /* The server shall dispatch across multiple GGUF v3 model architectures (qwen35 and qwen4exp) including multi-shard GGUF files, Hyper-Connections, Per-Layer Embedding (PLE) n-gram tables, hybrid Gated DeltaNet + QSA attention, Sparse MoE routing, and BF16/IQ4_NL/IQ4_XS tensors. */
+        @NormativeRef {
+            spec_name = "GGUF v3";
+            clause = "Sharded split.* metadata, BF16, IQ4_NL (32 elems/18 B), and IQ4_XS (256 elems/136 B)";
+            uri = "https://github.com/ggml-org/ggml/blob/master/docs/gguf.md";
+        }
+        @NormativeRef {
+            spec_name = "Qwen3.5-4B";
+            clause = "Dense hybrid 3:1 Gated DeltaNet + full GQA architecture (qwen35)";
+            uri = "https://huggingface.co/unsloth/Qwen3.5-4B-MTP-GGUF";
+        }
+        @NormativeRef {
+            spec_name = "Qwen4-35B-A3B";
+            clause = "Sharded qwen4exp hybrid Hyper-Connections + PLE + DeltaNet + QSA + 256-expert Sparse MoE";
+            uri = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF";
+        }
+        subject multi_arch : MultiArchModelProfile;
+        require constraint {
+            multi_arch.supports_qwen35
+            and multi_arch.supports_qwen4exp
+            and multi_arch.supports_sharded_gguf
+            and multi_arch.supports_sparse_moe
+            and multi_arch.supports_hyper_connections
+            and multi_arch.supports_ple_ngram
+        }
+    }
+
     dependency req001_standards from AcceptPostRequirement to OpenAIChatCompletionsSpec, RFC9110_HTTPSemantics, RFC9112_HTTP11, RFC8259_JSON;
     dependency req002_standards from ResponseSchemaRequirement to OpenAIChatCompletionsSpec, RFC9110_HTTPSemantics, RFC8259_JSON, JSONSchemaDraft07;
     dependency req003_standards from StreamSSERequirement to WHATWG_HTML_SSE, OpenAIChatCompletionsSpec, RFC9112_HTTP11, JSONSchemaDraft07;
@@ -490,4 +518,5 @@ package HeraldRequirements {
     dependency req016_standards from ReasoningContentExtractionRequirement to OpenAIChatCompletionsSpec, Qwen35_ModelSpec, JSONSchemaDraft07;
     dependency req017_standards from HttpTransportErgonomicsRequirement to RFC9112_HTTP11, RFC9110_HTTPSemantics;
     dependency req018_standards from OperationalTelemetryRequirement to RFC9110_HTTPSemantics, RFC8259_JSON;
+    dependency req019_standards from MultiArchitectureGGUFRequirement to GGUF_v3_Spec, Qwen35_ModelSpec, Qwen4_35B_A3B_Model;
 }

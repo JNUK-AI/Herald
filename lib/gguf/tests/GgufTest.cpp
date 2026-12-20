@@ -1,6 +1,7 @@
 #include "gguf/MappedFile.hpp"
 #include "gguf/Quant.hpp"
 #include "gguf/Reader.hpp"
+#include "gguf/ShardedFile.hpp"
 #include "gguf/Types.hpp"
 
 #include <array>
@@ -249,6 +250,143 @@ void testQuantDequantization()
     Gguf::dequantizeQ40(q40z, outQ40z);
     for (std::size_t i = 0; i < zeros.size(); ++i)
         expect(outQ40z[i] == 0.0F, "Q4_0 zero block exact");
+
+    // BF16 conversion (1.0 = 0x3F80, -2.5 = 0xC020).
+    expect(Gguf::bf16ToFloat32(0x3F80U) == 1.0F, "bf16ToFloat32 1.0");
+    expect(Gguf::bf16ToFloat32(0xC020U) == -2.5F, "bf16ToFloat32 -2.5");
+
+    // IQ4_NL dequantization (d = 1.0, qs[0] = 0x80 -> low=0 (-127), high=8 (+1)).
+    Gguf::BlockIQ4NL iq4nl { };
+    iq4nl.d = 0x3C00U;
+    iq4nl.qs[0] = 0x80U;
+    std::array<float, Gguf::iq4NlBlockElements> outNl { };
+    Gguf::dequantizeIQ4NL(iq4nl, outNl);
+    expect(outNl[0] == -127.0F && outNl[16] == 1.0F, "IQ4_NL codebook lookup");
+
+    // IQ4_XS dequantization (d = 0.5, sub-block 0 scale ls = 34 -> dl = 0.5 * 2 = 1.0, qs[0] = 0xF0 -> -127, 113).
+    Gguf::BlockIQ4XS iq4xs { };
+    iq4xs.d = 0x3800U; // 0.5
+    iq4xs.scalesL[0] = 0x02U; // low 4 bits = 2
+    iq4xs.scalesH = 0x0002U; // high 2 bits = 2 -> ls = (2 | 32) = 34 -> ls - 32 = +2
+    iq4xs.qs[0] = 0xF0U;
+    std::array<float, Gguf::iq4XsBlockElements> outXs { };
+    Gguf::dequantizeIQ4XS(iq4xs, outXs);
+    expect(outXs[0] == -127.0F && outXs[16] == 113.0F, "IQ4_XS codebook + scale lookup");
+}
+
+/// @brief Writes a minimal synthetic GGUF shard with `split.*` metadata and one F32 tensor (`GGUF-005`).
+/// @param[in] splitNo Zero-based shard index.
+/// @param[in] splitCount Total shard count.
+/// @param[in] totalTensors Aggregate tensor count across all shards.
+/// @param[in] tensorName Name of the single 4-float F32 tensor in this shard.
+/// @param[in] firstVal Value written into element 0 of the tensor.
+/// @return Encoded GGUF v3 byte buffer.
+/// @throws std::bad_alloc if buffer growth fails.
+std::vector<std::byte> buildSyntheticShard(
+    std::uint16_t splitNo,
+    std::uint16_t splitCount,
+    std::uint32_t totalTensors,
+    std::string_view tensorName,
+    float firstVal)
+{
+    auto appendRaw = [](std::vector<std::byte>& buf, const void* ptr, std::size_t n) {
+        const auto* b = static_cast<const std::byte*>(ptr);
+        buf.insert(buf.end(), b, b + n);
+    };
+    auto appendStr = [&](std::vector<std::byte>& buf, std::string_view s) {
+        const std::uint64_t len = s.size();
+        appendRaw(buf, &len, sizeof(len));
+        appendRaw(buf, s.data(), s.size());
+    };
+    auto appendU32 = [&](std::vector<std::byte>& buf, std::uint32_t v) { appendRaw(buf, &v, sizeof(v)); };
+    auto appendU16 = [&](std::vector<std::byte>& buf, std::uint16_t v) { appendRaw(buf, &v, sizeof(v)); };
+    auto appendU64 = [&](std::vector<std::byte>& buf, std::uint64_t v) { appendRaw(buf, &v, sizeof(v)); };
+
+    std::vector<std::byte> buf;
+    appendRaw(buf, Gguf::magicBytes.data(), Gguf::magicBytes.size());
+    appendU32(buf, 3U); // version
+    appendU64(buf, 1U); // tensor count
+    appendU64(buf, 4U); // kv count
+
+    appendStr(buf, "split.no");
+    appendU32(buf, static_cast<std::uint32_t>(Gguf::MetadataType::UInt16));
+    appendU16(buf, splitNo);
+
+    appendStr(buf, "split.count");
+    appendU32(buf, static_cast<std::uint32_t>(Gguf::MetadataType::UInt16));
+    appendU16(buf, splitCount);
+
+    appendStr(buf, "split.tensors.count");
+    appendU32(buf, static_cast<std::uint32_t>(Gguf::MetadataType::UInt32));
+    appendU32(buf, totalTensors);
+
+    appendStr(buf, "test.bools");
+    appendU32(buf, static_cast<std::uint32_t>(Gguf::MetadataType::Array));
+    appendU32(buf, static_cast<std::uint32_t>(Gguf::MetadataType::Bool));
+    appendU64(buf, 2U);
+    const std::uint8_t b0 = 1, b1 = 0;
+    appendRaw(buf, &b0, 1);
+    appendRaw(buf, &b1, 1);
+
+    appendStr(buf, tensorName);
+    appendU32(buf, 1U);
+    appendU64(buf, 4U);
+    appendU32(buf, static_cast<std::uint32_t>(Gguf::TensorType::F32));
+    appendU64(buf, 0U);
+
+    while ((buf.size() % 32U) != 0U)
+        buf.push_back(std::byte { 0 });
+
+    const std::array<float, 4> payload { firstVal, 2.0F, 3.0F, 4.0F };
+    appendRaw(buf, payload.data(), sizeof(payload));
+    return buf;
+}
+
+/// @brief Tests 2-shard `ShardedModel::open`, cross-shard lookup, array getters, and invalid sequences (`GGUF-005`).
+/// @throws None (aborts via `expect` on failure).
+void testShardedModelLoading()
+{
+    const std::string base = "/tmp/herald_shard_test_" + std::to_string(::getpid());
+    const std::string p1 = base + "-00001-of-00002.gguf";
+    const std::string p2 = base + "-00002-of-00002.gguf";
+    const auto s1 = buildSyntheticShard(0, 2, 2, "t.shard0", 11.0F);
+    const auto s2 = buildSyntheticShard(1, 2, 2, "t.shard1", 22.0F);
+    {
+        std::ofstream f1(p1, std::ios::binary);
+        std::ofstream f2(p2, std::ios::binary);
+        f1.write(reinterpret_cast<const char*>(s1.data()), static_cast<std::streamsize>(s1.size()));
+        f2.write(reinterpret_cast<const char*>(s2.data()), static_cast<std::streamsize>(s2.size()));
+    }
+
+    const auto model = Gguf::ShardedModel::open(p1);
+    expect(model.has_value(), "open valid 2-shard model");
+    expect(model->shardCount() == 2U && model->totalTensorCount() == 2U, "2 shards and 2 tensors indexed");
+    const auto* bools = model->primaryMetadata().getBoolArray("test.bools");
+    expect(bools != nullptr && bools->size() == 2U && (*bools)[0] && !(*bools)[1], "typed getBoolArray accessor");
+
+    const auto t0 = model->findTensor("t.shard0");
+    const auto t1 = model->findTensor("t.shard1");
+    expect(t0.has_value() && t0->shardIndex == 0U, "shard 0 tensor found");
+    expect(t1.has_value() && t1->shardIndex == 1U, "shard 1 tensor found");
+    float v1 = 0.0F;
+    std::memcpy(&v1, t1->data.data(), sizeof(float));
+    expect(v1 == 22.0F, "shard 1 payload bytes match");
+
+    // Reject opening shard 2 directly (split.no != 0).
+    const auto badStart = Gguf::ShardedModel::open(p2);
+    expect(!badStart.has_value() && badStart.error() == Gguf::ErrorCode::InvalidShardSequence, "reject non-zero first shard");
+
+    // Reject mismatched split.no in shard 2.
+    const auto s2Bad = buildSyntheticShard(0, 2, 2, "t.shard1", 22.0F);
+    {
+        std::ofstream f2(p2, std::ios::binary | std::ios::trunc);
+        f2.write(reinterpret_cast<const char*>(s2Bad.data()), static_cast<std::streamsize>(s2Bad.size()));
+    }
+    const auto badSeq = Gguf::ShardedModel::open(p1);
+    expect(!badSeq.has_value() && badSeq.error() == Gguf::ErrorCode::InvalidShardSequence, "reject duplicate split.no");
+
+    std::remove(p1.c_str());
+    std::remove(p2.c_str());
 }
 
 /// @brief Tests `MappedFile::openReadOnly` round-trip using a temporary file (`GGUF-002`).
@@ -301,6 +439,7 @@ int main()
     testParseErrors();
     testQuantDequantization();
     testMappedFileRoundTrip();
+    testShardedModelLoading();
     testPioneerModelSmokeIfPresent();
     std::cout << "gguf_tests PASSED\n";
     return EXIT_SUCCESS;

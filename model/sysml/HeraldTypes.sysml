@@ -301,6 +301,16 @@ package HeraldTypes {
         attribute emits_structured_json_access_logs : Boolean;
     }
 
+    attribute def MultiArchModelProfile {
+        doc /* Multi-architecture sharded GGUF v3 model support profile covering qwen35 and qwen4exp (REQ-019). */
+        attribute supports_qwen35 : Boolean;
+        attribute supports_qwen4exp : Boolean;
+        attribute supports_sharded_gguf : Boolean;
+        attribute supports_sparse_moe : Boolean;
+        attribute supports_hyper_connections : Boolean;
+        attribute supports_ple_ngram : Boolean;
+    }
+
     attribute def VerificationRecord {
         doc /* Structured verification status and evidence record attached to each verification def. */
         attribute verdict : String;

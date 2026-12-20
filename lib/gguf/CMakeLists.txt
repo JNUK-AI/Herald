@@ -12,6 +12,7 @@ add_library(gguf STATIC
     src/Reader.cpp
     src/MappedFile.cpp
     src/Quant.cpp
+    src/ShardedFile.cpp
 )
 
 target_include_directories(gguf

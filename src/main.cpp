@@ -1,8 +1,11 @@
-// REQ-001, REQ-002, REQ-003, REQ-004, REQ-005, REQ-006, REQ-007, REQ-008, REQ-009.
+// REQ-001, REQ-002, REQ-003, REQ-004, REQ-005, REQ-006, REQ-007, REQ-008, REQ-009, REQ-019.
 #include "compute/CpuBackend.hpp"
+#include "gguf/MappedFile.hpp"
+#include "gguf/Reader.hpp"
 #include "herald/InferenceServer.hpp"
 #include "herald/ModelRunner.hpp"
 #include "herald/Qwen35Runner.hpp"
+#include "herald/Qwen4ExpRunner.hpp"
 #include "herald/TcpServer.hpp"
 #include "opencl/OpenCLBackend.hpp"
 
@@ -267,6 +270,7 @@ int main(int argc, char* argv[])
 
     Herald::DeterministicModelRunner deterministicRunner(4, "Hello from Herald.", opts->maxQueued, opts->queueTimeoutMs);
     std::unique_ptr<Herald::Qwen35ModelRunner> qwenRunner;
+    std::unique_ptr<Herald::Qwen4ExpModelRunner> qwen4Runner;
     Herald::ModelRunner* activeRunner = &deterministicRunner;
 
     if (opts->modelPath) {
@@ -297,57 +301,94 @@ int main(int argc, char* argv[])
                       << ", profile=" << backend->info().kernelProfile << ")\n";
         }
 
-        Herald::Qwen35RunnerOptions runnerOpts;
-        runnerOpts.maxQueued = opts->maxQueued;
-        runnerOpts.queueTimeoutMs = opts->queueTimeoutMs;
-        runnerOpts.maxContextTokens = opts->maxContextTokens;
-        runnerOpts.enableThinking = opts->enableThinking;
-        runnerOpts.enableMtp = opts->enableMtp;
-        runnerOpts.mtpDraftTokens = opts->mtpDraftTokens;
-        runnerOpts.prefixCacheSlots = opts->prefixCacheSlots;
-        runnerOpts.prefixCachePrecision = opts->prefixCachePrecision;
-        runnerOpts.kvCacheType = opts->kvCacheType;
-        auto loaded = Herald::Qwen35ModelRunner::loadFromFile(*opts->modelPath, std::move(backend), runnerOpts);
-        if (!loaded) {
-            std::cerr << "Failed to load Qwen3.5 model: " << loaded.error().message << '\n';
-            return EXIT_FAILURE;
+        // Detect GGUF architecture before dispatching runner (REQ-019).
+        std::string arch;
+        if (auto probeMap = Gguf::MappedFile::openReadOnly(*opts->modelPath); probeMap) {
+            if (auto probeView = Gguf::FileView::parse(probeMap->bytes()); probeView) {
+                if (auto archVal = probeView->getString("general.architecture"); archVal)
+                    arch = std::string(*archVal);
+            }
         }
-        qwenRunner = std::move(*loaded);
-        activeRunner = qwenRunner.get();
-        const std::string_view pcName = [&]() noexcept -> std::string_view {
-            switch (opts->prefixCachePrecision) {
-            case Herald::PrefixCachePrecision::F32:
-                return "f32";
-            case Herald::PrefixCachePrecision::F16:
-                return "f16";
-            case Herald::PrefixCachePrecision::Q8_0:
-                return "q8_0";
-            case Herald::PrefixCachePrecision::Q4_0:
-                return "q4_0";
+
+        if (arch == "qwen4exp") {
+            Herald::Qwen4ExpRunnerOptions q4Opts;
+            q4Opts.maxQueued = opts->maxQueued;
+            q4Opts.queueTimeoutMs = opts->queueTimeoutMs;
+            q4Opts.maxContextTokens = opts->maxContextTokens;
+            q4Opts.enableThinking = opts->enableThinking;
+            auto loaded = Herald::Qwen4ExpModelRunner::loadFromFile(*opts->modelPath, std::move(backend), q4Opts);
+            if (!loaded) {
+                std::cerr << "Failed to load Qwen4Exp model: " << loaded.error().message << '\n';
+                return EXIT_FAILURE;
             }
-            return "f16";
-        }();
-        const std::string_view kvName = [&]() noexcept -> std::string_view {
-            switch (opts->kvCacheType) {
-            case Compute::KvCacheType::F32:
-                return "f32";
-            case Compute::KvCacheType::F16:
-                return "f16";
-            case Compute::KvCacheType::Q8_0:
-                return "q8_0";
-            case Compute::KvCacheType::Q4_0:
-                return "q4_0";
+            qwen4Runner = std::move(*loaded);
+            activeRunner = qwen4Runner.get();
+            std::size_t pleCount = 0;
+            for (const bool hasPle : qwen4Runner->config().pleLayers) {
+                if (hasPle)
+                    ++pleCount;
             }
-            return "f16";
-        }();
-        std::cout << "Loaded Qwen3.5 GGUF v3 model (" << qwenRunner->config().numLayers
-                  << " trunk layers, vocab=" << qwenRunner->config().vocabSize
-                  << ", max_ctx=" << opts->maxContextTokens
-                  << ", kv_cache=" << kvName
-                  << ", queue=" << opts->maxQueued << "@" << opts->queueTimeoutMs << "ms"
-                  << ", prefix_cache=" << (opts->prefixCacheSlots > 0 ? (std::to_string(opts->prefixCacheSlots) + "x" + std::string(pcName)) : "disabled")
-                  << ", MTP=" << (qwenRunner->mtpActive() ? ("enabled (drafts=" + std::to_string(opts->mtpDraftTokens) + ")") : "disabled")
-                  << ")\n";
+            std::cout << "Loaded Qwen4Exp GGUF v3 model (" << qwen4Runner->config().numLayers
+                      << " trunk layers, hc=" << qwen4Runner->config().hcCount
+                      << ", experts=" << qwen4Runner->config().expertCount
+                      << "/top-" << qwen4Runner->config().expertUsedCount
+                      << ", ple_layers=" << pleCount
+                      << ", vocab=" << qwen4Runner->config().vocabSize
+                      << ", max_ctx=" << opts->maxContextTokens
+                      << ", queue=" << opts->maxQueued << "@" << opts->queueTimeoutMs << "ms)\n";
+        } else {
+            Herald::Qwen35RunnerOptions runnerOpts;
+            runnerOpts.maxQueued = opts->maxQueued;
+            runnerOpts.queueTimeoutMs = opts->queueTimeoutMs;
+            runnerOpts.maxContextTokens = opts->maxContextTokens;
+            runnerOpts.enableThinking = opts->enableThinking;
+            runnerOpts.enableMtp = opts->enableMtp;
+            runnerOpts.mtpDraftTokens = opts->mtpDraftTokens;
+            runnerOpts.prefixCacheSlots = opts->prefixCacheSlots;
+            runnerOpts.prefixCachePrecision = opts->prefixCachePrecision;
+            runnerOpts.kvCacheType = opts->kvCacheType;
+            auto loaded = Herald::Qwen35ModelRunner::loadFromFile(*opts->modelPath, std::move(backend), runnerOpts);
+            if (!loaded) {
+                std::cerr << "Failed to load Qwen3.5 model: " << loaded.error().message << '\n';
+                return EXIT_FAILURE;
+            }
+            qwenRunner = std::move(*loaded);
+            activeRunner = qwenRunner.get();
+            const std::string_view pcName = [&]() noexcept -> std::string_view {
+                switch (opts->prefixCachePrecision) {
+                case Herald::PrefixCachePrecision::F32:
+                    return "f32";
+                case Herald::PrefixCachePrecision::F16:
+                    return "f16";
+                case Herald::PrefixCachePrecision::Q8_0:
+                    return "q8_0";
+                case Herald::PrefixCachePrecision::Q4_0:
+                    return "q4_0";
+                }
+                return "f16";
+            }();
+            const std::string_view kvName = [&]() noexcept -> std::string_view {
+                switch (opts->kvCacheType) {
+                case Compute::KvCacheType::F32:
+                    return "f32";
+                case Compute::KvCacheType::F16:
+                    return "f16";
+                case Compute::KvCacheType::Q8_0:
+                    return "q8_0";
+                case Compute::KvCacheType::Q4_0:
+                    return "q4_0";
+                }
+                return "f16";
+            }();
+            std::cout << "Loaded Qwen3.5 GGUF v3 model (" << qwenRunner->config().numLayers
+                      << " trunk layers, vocab=" << qwenRunner->config().vocabSize
+                      << ", max_ctx=" << opts->maxContextTokens
+                      << ", kv_cache=" << kvName
+                      << ", queue=" << opts->maxQueued << "@" << opts->queueTimeoutMs << "ms"
+                      << ", prefix_cache=" << (opts->prefixCacheSlots > 0 ? (std::to_string(opts->prefixCacheSlots) + "x" + std::string(pcName)) : "disabled")
+                      << ", MTP=" << (qwenRunner->mtpActive() ? ("enabled (drafts=" + std::to_string(opts->mtpDraftTokens) + ")") : "disabled")
+                      << ")\n";
+        }
     }
 
     Herald::ServerConfig config;

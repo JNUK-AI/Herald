@@ -123,6 +123,20 @@ public:
         std::span<const ChatTurn> turns,
         bool enableThinking = false);
 
+    /// @brief Formats conversation turns into the canonical Qwen4 ChatML prompt (`REQ-019`).
+    /// @details Mirrors `Qwen4-35B-A3B`'s `tokenizer.chat_template`: maps `"developer"` to
+    ///          `"system"`, emits `<|im_start|>role\ncontent<|im_end|>\n` (with an extra `\n`
+    ///          before `<|im_end|>` for `"tool"` turns), and appends
+    ///          `<|im_start|>assistant\n<think></think>` when `enableThinking` is `false` or
+    ///          `<|im_start|>assistant\n<think>` when `enableThinking` is `true`.
+    /// @param[in] turns Ordered conversation messages.
+    /// @param[in] enableThinking If `true`, leaves `<think>` open for reasoning output.
+    /// @return Formatted prompt string ready for `encode()`.
+    /// @throws std::bad_alloc if string growth fails.
+    [[nodiscard]] static std::string formatQwen4Chat(
+        std::span<const ChatTurn> turns,
+        bool enableThinking = false);
+
 private:
     /// @brief Entry describing a special token matched verbatim before BPE pre-tokenization.
     struct SpecialToken {

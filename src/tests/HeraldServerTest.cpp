@@ -5,6 +5,7 @@
 #include "herald/InferenceServer.hpp"
 #include "herald/ModelRunner.hpp"
 #include "herald/Qwen35Runner.hpp"
+#include "herald/Qwen4ExpRunner.hpp"
 #include "herald/Schemas.hpp"
 #include "herald/TcpServer.hpp"
 #include "herald/ToolCalling.hpp"
@@ -1896,7 +1897,273 @@ void testOperationalTelemetry()
         "access log matches non-streaming completion telemetry");
 }
 
-/// @brief Entry point for Herald core server end-to-end tests (`REQ-001`..`REQ-018`).
+/// @brief Builds a minimal valid synthetic `qwen4exp` GGUF v3 image for unit testing (`REQ-019`).
+/// @details Uses 2 trunk layers (layer 0 recurrent Gated DeltaNet, layer 1 full GQA attention),
+///          `hcCount = 2`, `hcLowRank = 4`, and Sparse MoE (`2` experts, top-`1`, plus shared expert).
+/// @return Complete GGUF v3 binary image.
+/// @throws std::bad_alloc if buffer allocation fails.
+std::vector<std::byte> buildSyntheticQwen4ExpGguf()
+{
+    constexpr std::uint32_t layers = 2;
+    constexpr std::uint32_t hidden = 8;
+    constexpr std::uint32_t hc = 2;
+    constexpr std::uint32_t hcDim = hc * hidden; // 16
+    constexpr std::uint32_t hcLo = 4;
+    constexpr std::uint32_t qHeads = 2;
+    constexpr std::uint32_t kvHeads = 1;
+    constexpr std::uint32_t headDim = 4;
+    constexpr std::uint32_t ropeDim = 4;
+    constexpr std::uint32_t ssmConv = 4;
+    constexpr std::uint32_t ssmState = 4;
+    constexpr std::uint32_t ssmGroups = 2;
+    constexpr std::uint32_t ssmRank = 2;
+    constexpr std::uint32_t ssmInner = ssmRank * ssmState; // 8
+    constexpr std::uint32_t keyDim = ssmGroups * ssmState; // 8
+    constexpr std::uint32_t valDim = ssmRank * ssmState; // 8
+    constexpr std::uint32_t convDim = 2 * keyDim + valDim; // 24
+    constexpr std::uint32_t experts = 2;
+    constexpr std::uint32_t expertsUsed = 1;
+    constexpr std::uint32_t expFf = 8;
+    constexpr std::uint32_t vocab = 8;
+
+    struct TensorSpec {
+        std::string name;
+        std::vector<std::uint64_t> dims;
+        std::uint64_t offset;
+        std::vector<std::byte> bytes;
+    };
+
+    std::vector<TensorSpec> specs;
+    std::uint64_t curOff = 0;
+    auto addTensor = [&](std::string name, std::vector<std::uint64_t> dims, float fillVal) {
+        std::uint64_t count = 1;
+        for (const auto d : dims)
+            count *= d;
+        while ((curOff % 32) != 0)
+            ++curOff;
+        std::vector<float> vals(count, fillVal);
+        std::vector<std::byte> raw(count * sizeof(float));
+        std::memcpy(raw.data(), vals.data(), raw.size());
+        specs.push_back(TensorSpec {
+            .name = std::move(name),
+            .dims = std::move(dims),
+            .offset = curOff,
+            .bytes = std::move(raw) });
+        curOff += count * sizeof(float);
+    };
+
+    addTensor("token_embd.weight", { hidden, vocab }, 0.05F);
+    addTensor("output_hc_norm.weight", { hidden }, 1.0F);
+    addTensor("output_hc_down.weight", { hcDim, hcLo }, 0.02F);
+    addTensor("output_hc_up.weight", { hcLo, hcDim }, 0.02F);
+    addTensor("output.weight", { hidden, vocab }, 0.03F);
+
+    for (std::uint32_t i = 0; i < layers; ++i) {
+        const std::string pfx = "blk." + std::to_string(i) + ".";
+        addTensor(pfx + "hc_attn_norm.weight", { hidden }, 1.0F);
+        addTensor(pfx + "hc_attn_down_inject.weight", { hcDim, hcLo + hc }, 0.02F);
+        addTensor(pfx + "hc_attn_up.weight", { hcLo, hcDim }, 0.02F);
+        addTensor(pfx + "hc_ffn_norm.weight", { hidden }, 1.0F);
+        addTensor(pfx + "hc_ffn_down_inject.weight", { hcDim, hcLo + hc }, 0.02F);
+        addTensor(pfx + "hc_ffn_up.weight", { hcLo, hcDim }, 0.02F);
+
+        if (i == 0) {
+            addTensor(pfx + "attn_qkv_gate.weight", { hidden, convDim + valDim }, 0.01F);
+            addTensor(pfx + "ssm_beta_alpha.weight", { hidden, ssmRank * 2 }, 0.01F);
+            addTensor(pfx + "ssm_conv1d.weight", { ssmConv, convDim }, 0.05F);
+            addTensor(pfx + "ssm_dt.bias", { ssmRank }, 0.0F);
+            addTensor(pfx + "ssm_a", { ssmRank }, -0.5F);
+            addTensor(pfx + "ssm_norm.weight", { ssmState }, 1.0F);
+            addTensor(pfx + "ssm_out.weight", { valDim, hidden }, 0.01F);
+        } else {
+            addTensor(pfx + "attn_q.weight", { hidden, qHeads * headDim * 2 }, 0.01F);
+            addTensor(pfx + "attn_k.weight", { hidden, kvHeads * headDim }, 0.01F);
+            addTensor(pfx + "attn_v.weight", { hidden, kvHeads * headDim }, 0.01F);
+            addTensor(pfx + "attn_output.weight", { qHeads * headDim, hidden }, 0.01F);
+            addTensor(pfx + "attn_q_norm.weight", { headDim }, 1.0F);
+            addTensor(pfx + "attn_k_norm.weight", { headDim }, 1.0F);
+            // PLE n-gram table projection & conv weights on layer 1 (REQ-019).
+            addTensor("per_layer_token_embd.weight", { 4, 8 }, 0.03F);
+            addTensor(pfx + "ple_key.weight", { 16, hcDim }, 0.02F);
+            addTensor(pfx + "ple_value.weight", { 16, hidden }, 0.02F);
+            addTensor(pfx + "ple_norm_key.weight", { hcDim }, 1.0F);
+            addTensor(pfx + "ple_norm_query.weight", { hcDim }, 1.0F);
+            addTensor(pfx + "ple_norm_conv.weight", { hcDim }, 1.0F);
+            addTensor(pfx + "ple_conv1d.weight", { 2, hcDim }, 0.05F);
+        }
+
+        addTensor(pfx + "ffn_gate_inp.weight", { hidden, experts }, 0.05F);
+        addTensor(pfx + "ffn_gate_inp_shexp.weight", { hidden }, 0.05F);
+        addTensor(pfx + "ffn_gate_exps.weight", { hidden, expFf, experts }, 0.02F);
+        addTensor(pfx + "ffn_up_exps.weight", { hidden, expFf, experts }, 0.02F);
+        addTensor(pfx + "ffn_down_exps.weight", { expFf, hidden, experts }, 0.02F);
+        addTensor(pfx + "ffn_gate_shexp.weight", { hidden, expFf }, 0.02F);
+        addTensor(pfx + "ffn_up_shexp.weight", { hidden, expFf }, 0.02F);
+        addTensor(pfx + "ffn_down_shexp.weight", { expFf, hidden }, 0.02F);
+    }
+
+    std::vector<std::byte> out;
+    auto pushU32 = [&](std::uint32_t v) {
+        const auto* p = reinterpret_cast<const std::byte*>(&v);
+        out.insert(out.end(), p, p + 4);
+    };
+    auto pushU64 = [&](std::uint64_t v) {
+        const auto* p = reinterpret_cast<const std::byte*>(&v);
+        out.insert(out.end(), p, p + 8);
+    };
+    auto pushF32 = [&](float v) {
+        const auto* p = reinterpret_cast<const std::byte*>(&v);
+        out.insert(out.end(), p, p + 4);
+    };
+    auto pushStr = [&](std::string_view s) {
+        pushU64(s.size());
+        const auto* p = reinterpret_cast<const std::byte*>(s.data());
+        out.insert(out.end(), p, p + s.size());
+    };
+    auto kvStr = [&](std::string_view k, std::string_view v) {
+        pushStr(k);
+        pushU32(8U);
+        pushStr(v);
+    };
+    auto kvU32 = [&](std::string_view k, std::uint32_t v) {
+        pushStr(k);
+        pushU32(4U);
+        pushU32(v);
+    };
+    auto kvF32 = [&](std::string_view k, float v) {
+        pushStr(k);
+        pushU32(6U);
+        pushF32(v);
+    };
+    auto kvI32Arr = [&](std::string_view k, const std::vector<std::int32_t>& vals) {
+        pushStr(k);
+        pushU32(9U);
+        pushU32(5U);
+        pushU64(vals.size());
+        for (const auto v : vals) {
+            const auto* p = reinterpret_cast<const std::byte*>(&v);
+            out.insert(out.end(), p, p + 4);
+        }
+    };
+    auto kvU64Arr = [&](std::string_view k, const std::vector<std::uint64_t>& vals) {
+        pushStr(k);
+        pushU32(9U);
+        pushU32(10U);
+        pushU64(vals.size());
+        for (const auto v : vals)
+            pushU64(v);
+    };
+    auto kvBoolArr = [&](std::string_view k, const std::vector<std::uint8_t>& vals) {
+        pushStr(k);
+        pushU32(9U);
+        pushU32(7U);
+        pushU64(vals.size());
+        for (const auto b : vals)
+            out.push_back(static_cast<std::byte>(b));
+    };
+    auto kvStrArr = [&](std::string_view k, const std::vector<std::string>& vals) {
+        pushStr(k);
+        pushU32(9U);
+        pushU32(8U);
+        pushU64(vals.size());
+        for (const auto& s : vals)
+            pushStr(s);
+    };
+
+    const std::vector<std::string> tokens = {
+        "h", "i", " ", "o", "k", "<|im_start|>", "<|im_end|>", "\n"
+    };
+
+    pushU32(0x46554747U); // "GGUF"
+    pushU32(3U);
+    pushU64(specs.size());
+    pushU64(32U);
+
+    kvStr("general.architecture", "qwen4exp");
+    kvU32("qwen4exp.block_count", layers);
+    kvU32("qwen4exp.nextn_predict_layers", 0U);
+    kvU32("qwen4exp.embedding_length", hidden);
+    kvU32("qwen4exp.hyper_connection.count", hc);
+    kvU32("qwen4exp.hyper_connection.low_rank", hcLo);
+    kvU32("qwen4exp.attention.head_count", qHeads);
+    kvU32("qwen4exp.attention.head_count_kv", kvHeads);
+    kvU32("qwen4exp.attention.key_length", headDim);
+    kvU32("qwen4exp.rope.dimension_count", ropeDim);
+    kvF32("qwen4exp.rope.freq_base", 10000000.0F);
+    kvF32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6F);
+    kvU32("qwen4exp.ssm.conv_kernel", ssmConv);
+    kvU32("qwen4exp.ssm.state_size", ssmState);
+    kvU32("qwen4exp.ssm.group_count", ssmGroups);
+    kvU32("qwen4exp.ssm.time_step_rank", ssmRank);
+    kvU32("qwen4exp.ssm.inner_size", ssmInner);
+    kvU32("qwen4exp.expert_count", experts);
+    kvU32("qwen4exp.expert_used_count", expertsUsed);
+    kvU32("qwen4exp.expert_feed_forward_length", expFf);
+    kvU32("qwen4exp.expert_shared_feed_forward_length", expFf);
+    kvBoolArr("qwen4exp.attention.recurrent_layers", { 1U, 0U });
+    kvI32Arr("qwen4exp.ple.layers", { 1 });
+    kvU32("qwen4exp.ple.ngram_size", 3U);
+    kvU32("qwen4exp.ple.heads_per_ngram", 2U);
+    kvU32("qwen4exp.ple.conv_kernel", 2U);
+    kvU32("qwen4exp.embedding_length_per_layer_input", 4U);
+    kvU32("qwen4exp.ple.eos_token_id", 6U);
+    kvU64Arr("qwen4exp.ple.layer_multipliers", { 31ULL, 131ULL, 1313ULL });
+    kvU64Arr("qwen4exp.ple.head_offsets", { 0ULL, 2ULL, 4ULL, 6ULL });
+    kvU64Arr("qwen4exp.ple.head_vocab_sizes", { 2ULL, 2ULL, 2ULL, 2ULL });
+    kvStrArr("tokenizer.ggml.tokens", tokens);
+
+    for (const auto& t : specs) {
+        pushStr(t.name);
+        pushU32(static_cast<std::uint32_t>(t.dims.size()));
+        for (const auto d : t.dims)
+            pushU64(d);
+        pushU32(static_cast<std::uint32_t>(Gguf::TensorType::F32));
+        pushU64(t.offset);
+    }
+
+    while ((out.size() % 32) != 0)
+        out.push_back(std::byte { 0 });
+    const std::size_t dataBase = out.size();
+    out.resize(dataBase + curOff, std::byte { 0 });
+    for (const auto& t : specs)
+        std::memcpy(out.data() + dataBase + t.offset, t.bytes.data(), t.bytes.size());
+
+    return out;
+}
+
+/// @brief Verifies synthetic `qwen4exp` loading, forward pass, usage accounting, and cleanup (`REQ-019`).
+/// @throws None (aborts via `expect` on failure).
+void testQwen4ExpSyntheticForward()
+{
+    const auto ggufBytes = buildSyntheticQwen4ExpGguf();
+    auto cpu = std::make_shared<Compute::CpuBackend>();
+    auto runner = Herald::Qwen4ExpModelRunner::loadFromBuffer(
+        ggufBytes,
+        cpu,
+        Herald::Qwen4ExpRunnerOptions {
+            .maxConcurrent = 1,
+            .maxContextTokens = 32,
+            .enableThinking = false,
+            .moeThreads = 1 });
+    expect(runner.has_value(), "load synthetic qwen4exp GGUF");
+    expect((*runner)->config().numLayers == 2U, "synthetic qwen4exp has 2 layers");
+    expect((*runner)->config().hcCount == 2U, "synthetic qwen4exp has hcCount=2");
+    expect((*runner)->config().expertCount == 2U, "synthetic qwen4exp has 2 experts");
+    expect(!(*runner)->config().pleLayers[0] && (*runner)->config().pleLayers[1], "synthetic qwen4exp enables PLE on layer 1 from ARR<I32>");
+
+    Herald::InferenceServer server(**runner);
+    const std::string body = R"({"model":"qwen4exp-tiny","messages":[{"role":"user","content":"hi"}],"temperature":0.0,"max_tokens":4})";
+    const auto resp = server.handleRawRequest(makePostRequest(body));
+    expect(resp.status == Http::StatusCode::Ok, "synthetic qwen4exp HTTP 200");
+    const auto parsed = Json::parse(extractBody(resp.wireBytes));
+    expect(parsed.has_value(), "synthetic qwen4exp valid JSON");
+    expect(Json::validate(*parsed, Herald::chatCompletionResponseSchema()).has_value(),
+        "synthetic qwen4exp matches response schema");
+    runner->reset();
+    expect(cpu->liveBufferCount() == 0, "synthetic qwen4exp frees all backend buffers");
+}
+
+/// @brief Entry point for Herald core server end-to-end tests (`REQ-001`..`REQ-019`).
 /// @return `EXIT_SUCCESS` when all assertions pass.
 /// @throws None (aborts via `expect` on assertion failure).
 int main()
@@ -1917,6 +2184,7 @@ int main()
     testReasoningContentExtraction();
     testHttpTransportErgonomics();
     testOperationalTelemetry();
+    testQwen4ExpSyntheticForward();
     testLiveQwen35PioneerIfAvailable();
     std::cout << "herald_tests PASSED\n";
     return EXIT_SUCCESS;

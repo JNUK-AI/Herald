@@ -2,6 +2,7 @@
 
 #include "gguf/Types.hpp"
 
+#include <array>
 #include <cstdint>
 #include <span>
 
@@ -60,6 +61,39 @@ struct BlockQ6K {
 };
 
 static_assert(sizeof(BlockQ6K) == q6KBlockBytes, "BlockQ6K must be exactly 210 bytes");
+
+/// @brief Canonical GGML non-linear 4-bit codebook shared by `IQ4_NL` and `IQ4_XS` (`GGUF v3`, `REQ-019`, `GGUF-003`).
+inline constexpr std::array<std::int8_t, 16> iq4NlValues {
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+};
+
+/// @brief Binary layout of a 32-element `IQ4_NL` non-linear block (`GGUF v3`, `REQ-019`, `GGUF-003`).
+/// @details Total size is strictly 18 bytes with zero padding (`2 + 16`). Used by `Qwen4-35B-A3B`
+///          shard-2 `per_layer_token_embd.weight`.
+struct BlockIQ4NL {
+    std::uint16_t d { 0 }; ///< FP16 block scale factor.
+    std::uint8_t qs[16] { }; ///< Packed 4-bit indices into `iq4NlValues` (low nibble = first 16, high nibble = last 16).
+};
+
+static_assert(sizeof(BlockIQ4NL) == iq4NlBlockBytes, "BlockIQ4NL must be exactly 18 bytes");
+
+/// @brief Binary layout of a 256-element `IQ4_XS` non-linear super-block (`GGUF v3`, `REQ-019`, `GGUF-003`).
+/// @details Total size is strictly 136 bytes with zero padding (`2 + 2 + 4 + 128`). Used by `Qwen4-35B-A3B`
+///          MoE `ffn_gate_exps` and `ffn_up_exps` tensors.
+struct BlockIQ4XS {
+    std::uint16_t d { 0 }; ///< FP16 super-block scale factor.
+    std::uint16_t scalesH { 0 }; ///< Upper 2 bits of each 6-bit sub-block scale (8 sub-blocks).
+    std::uint8_t scalesL[4] { }; ///< Lower 4 bits of each 6-bit sub-block scale (2 per byte).
+    std::uint8_t qs[128] { }; ///< Packed 4-bit indices into `iq4NlValues` across 8 sub-blocks of 32 weights.
+};
+
+static_assert(sizeof(BlockIQ4XS) == iq4XsBlockBytes, "BlockIQ4XS must be exactly 136 bytes");
+
+/// @brief Converts an IEEE bfloat16 bit pattern to IEEE-754 binary32 (`REQ-019`, `GGUF-003`).
+/// @param[in] bits Raw little-endian 16-bit bfloat16 bit pattern.
+/// @return Equivalent 32-bit `float`.
+/// @throws None (noexcept).
+[[nodiscard]] float bf16ToFloat32(std::uint16_t bits) noexcept;
 
 /// @brief Converts an IEEE-754 binary16 bit pattern to IEEE-754 binary32 (`REQ-009`, `GGUF-003`).
 /// @details Pure C++23 bit-level conversion handling zero, subnormal, normal, infinity, and NaN.
@@ -125,5 +159,21 @@ void dequantizeQ5K(const BlockQ5K& block, std::span<float, superBlockElements> o
 /// @param[out] output Output span receiving exactly `256` dequantized floats.
 /// @throws None (noexcept).
 void dequantizeQ6K(const BlockQ6K& block, std::span<float, superBlockElements> output) noexcept;
+
+/// @brief Dequantizes one 32-element `IQ4_NL` block into `float` values (`REQ-019`, `GGUF-003`).
+/// @details Matches GGML `dequantize_row_iq4_nl`: `output[j] = fp16(d) * iq4NlValues[qs[j] & 0xF]`
+///          and `output[j + 16] = fp16(d) * iq4NlValues[qs[j] >> 4]`.
+/// @param[in] block Input 18-byte `IQ4_NL` block.
+/// @param[out] output Output span receiving exactly `32` dequantized floats.
+/// @throws None (noexcept).
+void dequantizeIQ4NL(const BlockIQ4NL& block, std::span<float, iq4NlBlockElements> output) noexcept;
+
+/// @brief Dequantizes one 256-element `IQ4_XS` super-block into `float` values (`REQ-019`, `GGUF-003`).
+/// @details Matches GGML `dequantize_row_iq4_xs` across 8 sub-blocks of 32 weights with signed `-32`
+///          6-bit sub-block scales.
+/// @param[in] block Input 136-byte `IQ4_XS` super-block.
+/// @param[out] output Output span receiving exactly `256` dequantized floats.
+/// @throws None (noexcept).
+void dequantizeIQ4XS(const BlockIQ4XS& block, std::span<float, iq4XsBlockElements> output) noexcept;
 
 } // namespace Gguf
