@@ -11,3 +11,4 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 include(CTest)
 
 add_subdirectory(lib/sse)
+add_subdirectory(lib/json)
