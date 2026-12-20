@@ -99,6 +99,22 @@ std::expected<std::string, APIError> ResponseSerializer::serializeChunk(
     rootObj.emplace_back("created", Json::Value(static_cast<std::int64_t>(chunk.created)));
     rootObj.emplace_back("model", Json::Value(chunk.model));
     rootObj.emplace_back("choices", Json::Value(std::move(choices)));
+    if (chunk.usage) {
+        // REQ-005 / REQ005_UsageAccountingInv: validate trailing stream usage chunk before emitting.
+        if (chunk.usage->promptTokens > std::numeric_limits<std::uint64_t>::max() - chunk.usage->completionTokens
+            || chunk.usage->totalTokens != chunk.usage->promptTokens + chunk.usage->completionTokens) {
+            return std::unexpected(makeApiError(
+                Http::StatusCode::InternalServerError,
+                "Token usage accounting invariant violated",
+                "server_error",
+                "usage_invariant_violation"));
+        }
+        Json::Value::Object usageObj;
+        usageObj.emplace_back("prompt_tokens", Json::Value(static_cast<std::int64_t>(chunk.usage->promptTokens)));
+        usageObj.emplace_back("completion_tokens", Json::Value(static_cast<std::int64_t>(chunk.usage->completionTokens)));
+        usageObj.emplace_back("total_tokens", Json::Value(static_cast<std::int64_t>(chunk.usage->totalTokens)));
+        rootObj.emplace_back("usage", Json::Value(std::move(usageObj)));
+    }
 
     const Json::Value root(std::move(rootObj));
     if (const auto valid = Json::validate(root, chatCompletionChunkSchema()); !valid) {
@@ -141,6 +157,70 @@ std::string ResponseSerializer::serializeError(const APIError& error) const
     if (auto serialized = Json::serialize(root))
         return std::move(*serialized);
     return R"({"error":{"message":"Internal serialization error","type":"server_error","code":null,"param":null}})";
+}
+
+std::expected<std::string, APIError> ResponseSerializer::serializeModelsList(
+    const ModelsListResponse& response) const
+{
+    Json::Value::Array data;
+    data.reserve(response.data.size());
+    for (const auto& model : response.data) {
+        Json::Value::Object modelObj;
+        modelObj.emplace_back("id", Json::Value(model.id));
+        modelObj.emplace_back("object", Json::Value(model.object));
+        modelObj.emplace_back("created", Json::Value(static_cast<std::int64_t>(model.created)));
+        modelObj.emplace_back("owned_by", Json::Value(model.ownedBy));
+        data.emplace_back(std::move(modelObj));
+    }
+
+    Json::Value::Object rootObj;
+    rootObj.emplace_back("object", Json::Value(response.object));
+    rootObj.emplace_back("data", Json::Value(std::move(data)));
+
+    const Json::Value root(std::move(rootObj));
+    if (const auto valid = Json::validate(root, modelsListResponseSchema()); !valid) {
+        return std::unexpected(makeApiError(
+            Http::StatusCode::InternalServerError,
+            "Models list response failed Draft-07 schema validation: " + valid.error().detail,
+            "server_error",
+            "models_schema_violation"));
+    }
+
+    auto serialized = Json::serialize(root);
+    if (!serialized) {
+        return std::unexpected(makeApiError(
+            Http::StatusCode::InternalServerError,
+            std::string(Json::describeSerializeError(serialized.error())),
+            "server_error",
+            "serialization_error"));
+    }
+    return std::move(*serialized);
+}
+
+std::expected<std::string, APIError> ResponseSerializer::serializeHealth(
+    const HealthResponse& response) const
+{
+    Json::Value::Object rootObj;
+    rootObj.emplace_back("status", Json::Value(response.status));
+
+    const Json::Value root(std::move(rootObj));
+    if (const auto valid = Json::validate(root, healthResponseSchema()); !valid) {
+        return std::unexpected(makeApiError(
+            Http::StatusCode::InternalServerError,
+            "Health response failed Draft-07 schema validation: " + valid.error().detail,
+            "server_error",
+            "health_schema_violation"));
+    }
+
+    auto serialized = Json::serialize(root);
+    if (!serialized) {
+        return std::unexpected(makeApiError(
+            Http::StatusCode::InternalServerError,
+            std::string(Json::describeSerializeError(serialized.error())),
+            "server_error",
+            "serialization_error"));
+    }
+    return std::move(*serialized);
 }
 
 } // namespace Herald

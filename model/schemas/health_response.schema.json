@@ -1,0 +1,15 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://herald.local/schemas/health_response.schema.json",
+  "title": "HealthResponse",
+  "description": "Unauthenticated liveness response payload for GET /health.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["status"],
+  "properties": {
+    "status": {
+      "type": "string",
+      "const": "ok"
+    }
+  }
+}

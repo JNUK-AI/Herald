@@ -54,6 +54,42 @@ const Json::Value& chatCompletionRequestSchema()
                         { "type": "null" }
                     ]
                 },
+                "max_completion_tokens": {
+                    "anyOf": [
+                        { "type": "integer", "minimum": 1 },
+                        { "type": "null" }
+                    ]
+                },
+                "seed": {
+                    "anyOf": [
+                        { "type": "integer" },
+                        { "type": "null" }
+                    ]
+                },
+                "n": {
+                    "anyOf": [
+                        { "type": "integer", "minimum": 1, "maximum": 1 },
+                        { "type": "null" }
+                    ]
+                },
+                "user": {
+                    "anyOf": [
+                        { "type": "string" },
+                        { "type": "null" }
+                    ]
+                },
+                "stream_options": {
+                    "anyOf": [
+                        {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                                "include_usage": { "type": "boolean" }
+                            }
+                        },
+                        { "type": "null" }
+                    ]
+                },
                 "temperature": {
                     "anyOf": [
                         { "type": "number", "minimum": 0, "maximum": 2 },
@@ -116,7 +152,7 @@ const Json::Value& chatCompletionResponseSchema()
                 "model": { "type": "string", "minLength": 1 },
                 "choices": {
                     "type": "array",
-                    "minItems": 1,
+                    "minItems": 0,
                     "items": {
                         "type": "object",
                         "additionalProperties": false,
@@ -169,7 +205,7 @@ const Json::Value& chatCompletionChunkSchema()
                 "model": { "type": "string", "minLength": 1 },
                 "choices": {
                     "type": "array",
-                    "minItems": 1,
+                    "minItems": 0,
                     "items": {
                         "type": "object",
                         "additionalProperties": false,
@@ -195,6 +231,21 @@ const Json::Value& chatCompletionChunkSchema()
                             }
                         }
                     }
+                },
+                "usage": {
+                    "anyOf": [
+                        {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["prompt_tokens", "completion_tokens", "total_tokens"],
+                            "properties": {
+                                "prompt_tokens": { "type": "integer", "minimum": 0 },
+                                "completion_tokens": { "type": "integer", "minimum": 0 },
+                                "total_tokens": { "type": "integer", "minimum": 0 }
+                            }
+                        },
+                        { "type": "null" }
+                    ]
                 }
             }
         })",
@@ -234,6 +285,51 @@ const Json::Value& apiErrorSchema()
             }
         })",
         "api_error.schema.json");
+    return schema;
+}
+
+const Json::Value& modelsListResponseSchema()
+{
+    static const Json::Value schema = parseStaticSchema(
+        R"({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["object", "data"],
+            "properties": {
+                "object": { "type": "string", "const": "list" },
+                "data": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["id", "object", "created", "owned_by"],
+                        "properties": {
+                            "id": { "type": "string", "minLength": 1 },
+                            "object": { "type": "string", "const": "model" },
+                            "created": { "type": "integer", "minimum": 0 },
+                            "owned_by": { "type": "string", "minLength": 1 }
+                        }
+                    }
+                }
+            }
+        })",
+        "models_list_response.schema.json");
+    return schema;
+}
+
+const Json::Value& healthResponseSchema()
+{
+    static const Json::Value schema = parseStaticSchema(
+        R"({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["status"],
+            "properties": {
+                "status": { "type": "string", "const": "ok" }
+            }
+        })",
+        "health_response.schema.json");
     return schema;
 }
 

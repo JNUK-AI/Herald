@@ -10,12 +10,26 @@
 
 namespace Herald {
 
-/// @brief Implements the `RequestHandler` block from `model/sysml/HeraldBlocks.sysml` (`REQ-001`, `REQ-004`).
+/// @brief Parsed HTTP/1.1 request paired with its matched `EndpointRoute` (`REQ-001`, `REQ-012`).
+struct RoutedHttpRequest {
+    EndpointRoute route { EndpointRoute::ChatCompletions }; ///< Matched endpoint route.
+    Http::Request request; ///< Parsed HTTP/1.1 request message.
+};
+
+/// @brief Implements the `RequestHandler` block from `model/sysml/HeraldBlocks.sysml` (`REQ-001`, `REQ-004`, `REQ-012`).
 /// @details Enforces HTTP/1.1 routing (`400`/`404`/`405`), Bearer auth (`401`, `RFC 6750`),
 ///          RFC 8259 JSON parsing (`400`), Draft-07 schema validation (`400`), and sampling
 ///          parameter bounds validation (`400`).
 class RequestHandler {
 public:
+    /// @brief Parses and routes an inbound HTTP/1.1 request across all Herald endpoints (`REQ-001`, `REQ-012`).
+    /// @details Routes `POST /v1/chat/completions`, `GET /v1/models`, and `GET /health`.
+    ///          Returns `400` on malformed HTTP, `404` on unknown path, and `405` on wrong method.
+    /// @param[in] rawHttp Raw HTTP/1.1 request bytes.
+    /// @return `RoutedHttpRequest`, or `APIError` (`400`/`404`/`405`).
+    /// @throws std::bad_alloc if constructing strings or errors fails.
+    [[nodiscard]] std::expected<RoutedHttpRequest, APIError> parseAndRouteHttp(std::string_view rawHttp) const;
+
     /// @brief Parses and routes an inbound HTTP/1.1 request (`ParseHTTP`, `REQ-001`, `REQ-004`).
     /// @details Returns `400` on malformed HTTP, `404` on unknown path, and `405` on non-`POST`.
     /// @param[in] rawHttp Raw HTTP/1.1 request bytes.

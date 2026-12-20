@@ -27,6 +27,7 @@ namespace {
 InferenceServer::InferenceServer(ModelRunner& modelRunner, ServerConfig config)
     : m_modelRunner(modelRunner)
     , m_config(std::move(config))
+    , m_startedAt(nowEpochSeconds())
 {
 }
 
@@ -52,6 +53,7 @@ HandledResponse InferenceServer::handleRawRequestWithSink(std::string_view rawHt
     SSE::StreamEncoder sseEncoder;
 
     Http::Request httpReq;
+    EndpointRoute route = EndpointRoute::ChatCompletions;
     Json::Value jsonRoot;
     ChatCompletionRequest chatReq;
     ModelRunner::GenerationOutput genOut;
@@ -86,13 +88,27 @@ HandledResponse InferenceServer::handleRawRequestWithSink(std::string_view rawHt
             break;
 
         case RequestState::ParseHTTP: {
-            auto res = m_requestHandler.parseHttp(rawHttp);
+            auto res = m_requestHandler.parseAndRouteHttp(rawHttp);
             if (!res) {
                 currentError = std::move(res.error());
                 state = RequestState::SendError;
             } else {
-                httpReq = std::move(*res);
-                state = RequestState::ValidateAuth;
+                route = res->route;
+                httpReq = std::move(res->request);
+                if (route == EndpointRoute::Health) {
+                    // REQ-012 / ParseHTTP_Health: liveness probe bypasses auth and JSON parsing.
+                    auto healthJson = m_serializer.serializeHealth(HealthResponse { .status = "ok" });
+                    if (!healthJson) {
+                        currentError = std::move(healthJson.error());
+                        state = RequestState::SendError;
+                    } else {
+                        responseBody = std::move(*healthJson);
+                        finalStatus = Http::StatusCode::Ok;
+                        state = RequestState::SendResponse;
+                    }
+                } else {
+                    state = RequestState::ValidateAuth;
+                }
             }
             break;
         }
@@ -104,6 +120,23 @@ HandledResponse InferenceServer::handleRawRequestWithSink(std::string_view rawHt
             if (auto res = m_requestHandler.validateAuth(httpReq, expected); !res) {
                 currentError = std::move(res.error());
                 state = RequestState::SendError;
+            } else if (route == EndpointRoute::Models) {
+                // REQ-012 / ValidateAuth_AcceptModels: authenticated GET /v1/models returns OpenAI list.
+                ModelsListResponse listResp;
+                listResp.data.push_back(ModelInfo {
+                    .id = m_config.modelId,
+                    .object = "model",
+                    .created = m_startedAt,
+                    .ownedBy = "herald" });
+                auto modelsJson = m_serializer.serializeModelsList(listResp);
+                if (!modelsJson) {
+                    currentError = std::move(modelsJson.error());
+                    state = RequestState::SendError;
+                } else {
+                    responseBody = std::move(*modelsJson);
+                    finalStatus = Http::StatusCode::Ok;
+                    state = RequestState::SendResponse;
+                }
             } else {
                 state = RequestState::ParseJSON;
             }
@@ -265,7 +298,28 @@ HandledResponse InferenceServer::handleRawRequestWithSink(std::string_view rawHt
                     + R"(","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]})";
                 const auto finalJson = m_serializer.serializeChunk(finalChunk);
                 const std::string_view finalPayload = finalJson ? std::string_view(*finalJson) : std::string_view(fallbackFinal);
-                if (auto finished = sseEncoder.finishWithFinalChunk(finalPayload)) {
+                if (chatReq.streamIncludeUsage && res.has_value()) {
+                    // REQ-012 / EncodeSSE_Finish: emit finish chunk, then trailing choices: [] usage chunk + [DONE].
+                    if (auto frame = sseEncoder.encodeChunk(finalPayload)) {
+                        if (auto out = writer.writeStreamChunk(*frame))
+                            emitWire(*out);
+                    }
+                    const ChatCompletionChunk usageChunk {
+                        .id = completionId,
+                        .object = "chat.completion.chunk",
+                        .created = created,
+                        .model = chatReq.model,
+                        .choices = { },
+                        .usage = *res
+                    };
+                    if (auto usageJson = m_serializer.serializeChunk(usageChunk)) {
+                        if (auto finished = sseEncoder.finishWithFinalChunk(*usageJson)) {
+                            if (auto out = writer.writeStreamChunk(*finished))
+                                emitWire(*out);
+                            doneEmitted = sseEncoder.doneEmitted();
+                        }
+                    }
+                } else if (auto finished = sseEncoder.finishWithFinalChunk(finalPayload)) {
                     if (auto out = writer.writeStreamChunk(*finished))
                         emitWire(*out);
                     doneEmitted = sseEncoder.doneEmitted();
@@ -359,7 +413,27 @@ HandledResponse InferenceServer::handleRawRequestWithSink(std::string_view rawHt
                 + R"(","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]})";
             const auto finalJson = m_serializer.serializeChunk(finalChunk);
             const std::string_view finalPayload = finalJson ? std::string_view(*finalJson) : std::string_view(fallbackFinal);
-            if (auto finished = sseEncoder.finishWithFinalChunk(finalPayload)) {
+            if (chatReq.streamIncludeUsage) {
+                if (auto frame = sseEncoder.encodeChunk(finalPayload)) {
+                    if (auto out = writer.writeStreamChunk(*frame))
+                        wireBytes.append(*out);
+                }
+                const ChatCompletionChunk usageChunk {
+                    .id = completionId,
+                    .object = "chat.completion.chunk",
+                    .created = created,
+                    .model = chatReq.model,
+                    .choices = { },
+                    .usage = genOut.usage
+                };
+                if (auto usageJson = m_serializer.serializeChunk(usageChunk)) {
+                    if (auto finished = sseEncoder.finishWithFinalChunk(*usageJson)) {
+                        if (auto out = writer.writeStreamChunk(*finished))
+                            wireBytes.append(*out);
+                        doneEmitted = sseEncoder.doneEmitted();
+                    }
+                }
+            } else if (auto finished = sseEncoder.finishWithFinalChunk(finalPayload)) {
                 if (auto out = writer.writeStreamChunk(*finished))
                     wireBytes.append(*out);
                 doneEmitted = sseEncoder.doneEmitted();

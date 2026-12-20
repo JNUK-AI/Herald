@@ -1132,7 +1132,127 @@ void testPrefixStateCaching()
     }
 }
 
-/// @brief Entry point for Herald core server end-to-end tests (`REQ-001`..`REQ-011`).
+/// @brief Verifies OpenAI drop-in client compatibility endpoints and request fields (`REQ-012`).
+/// @details Covers unauthenticated `GET /health` (`200`/`405`), authenticated `GET /v1/models`
+///          (`200`/`401`/`405`), SSE `stream_options.include_usage` trailing `choices: []` usage chunk,
+///          standard request fields (`max_completion_tokens`, `seed`, `n=1`, `user`), validation
+///          rejections (`400`), and per-request reproducible `seed` on `Qwen35ModelRunner`.
+/// @throws None (aborts via `expect` on failure).
+void testClientCompatibilityEndpoints()
+{
+    auto makeRaw = [](std::string_view method, std::string_view path, std::string_view authHeader = "") {
+        std::string req;
+        req.append(method).append(" ").append(path).append(" HTTP/1.1\r\nHost: localhost\r\n");
+        if (!authHeader.empty())
+            req.append("Authorization: ").append(authHeader).append("\r\n");
+        req.append("Content-Length: 0\r\n\r\n");
+        return req;
+    };
+
+    // 1. GET /health (unauthenticated) & GET /v1/models (authenticated when bearerToken is set).
+    {
+        Herald::DeterministicModelRunner runner;
+        Herald::ServerConfig cfg;
+        cfg.bearerToken = "secret-key";
+        cfg.modelId = "herald-test-model";
+        Herald::InferenceServer server(runner, cfg);
+
+        const auto healthOk = server.handleRawRequest(makeRaw("GET", "/health"));
+        expect(healthOk.status == Http::StatusCode::Ok && healthOk.finalState == Herald::RequestState::Done,
+            "GET /health returns 200 without auth");
+        const auto healthJson = Json::parse(extractBody(healthOk.wireBytes));
+        expect(healthJson.has_value() && healthJson->find("status") != nullptr
+                && healthJson->find("status")->asString() == "ok",
+            "GET /health body is {\"status\":\"ok\"}");
+
+        const auto healthPost = server.handleRawRequest(makeRaw("POST", "/health"));
+        expectApiError(healthPost, Http::StatusCode::MethodNotAllowed, "POST /health returns 405");
+
+        const auto modelsUnauth = server.handleRawRequest(makeRaw("GET", "/v1/models"));
+        expectApiError(modelsUnauth, Http::StatusCode::Unauthorized, "GET /v1/models without auth returns 401");
+
+        const auto modelsOk = server.handleRawRequest(makeRaw("GET", "/v1/models", "Bearer secret-key"));
+        expect(modelsOk.status == Http::StatusCode::Ok && modelsOk.finalState == Herald::RequestState::Done,
+            "GET /v1/models with valid Bearer returns 200");
+        const auto modelsJson = Json::parse(extractBody(modelsOk.wireBytes));
+        expect(modelsJson.has_value()
+                && modelsJson->find("object")->asString() == "list"
+                && modelsJson->find("data")->asArray().size() == 1
+                && modelsJson->find("data")->asArray()[0].find("id")->asString() == "herald-test-model",
+            "GET /v1/models returns configured model id");
+
+        const auto modelsPost = server.handleRawRequest(makeRaw("POST", "/v1/models", "Bearer secret-key"));
+        expectApiError(modelsPost, Http::StatusCode::MethodNotAllowed, "POST /v1/models returns 405");
+
+        // 2. Streaming with stream_options.include_usage=true emits trailing choices: [] usage chunk + [DONE].
+        const auto sseResp = server.handleRawRequest(makePostRequest(
+            R"({"model":"herald-test-model","messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":true},"max_completion_tokens":8,"seed":42,"n":1,"user":"u1"})",
+            "Bearer secret-key"));
+        expect(sseResp.status == Http::StatusCode::Ok && sseResp.doneEmitted,
+            "stream_options.include_usage SSE completes with [DONE]");
+        const std::string body = std::string(extractBody(sseResp.wireBytes));
+        expect(body.ends_with("data: [DONE]\n\n"), "SSE usage stream ends with data: [DONE]\\n\\n");
+        const auto lastDataPos = body.rfind("data: {", body.size() - 15);
+        expect(lastDataPos != std::string::npos, "trailing usage chunk frame present");
+        const auto frameEnd = body.find("\n\n", lastDataPos);
+        const auto usageChunkJson = Json::parse(std::string_view(body).substr(lastDataPos + 6, frameEnd - (lastDataPos + 6)));
+        expect(usageChunkJson.has_value()
+                && usageChunkJson->find("choices")->asArray().empty()
+                && usageChunkJson->find("usage") != nullptr,
+            "trailing stream chunk has empty choices and usage object");
+        const auto* u = usageChunkJson->find("usage");
+        const auto p = static_cast<std::uint64_t>(u->find("prompt_tokens")->asNumber());
+        const auto c = static_cast<std::uint64_t>(u->find("completion_tokens")->asNumber());
+        const auto t = static_cast<std::uint64_t>(u->find("total_tokens")->asNumber());
+        expect(t == p + c, "trailing stream usage satisfies REQ-005");
+
+        // 3. Invalid standard fields return 400.
+        expectApiError(
+            server.handleRawRequest(makePostRequest(
+                R"({"model":"m","messages":[{"role":"user","content":"x"}],"n":2})",
+                "Bearer secret-key")),
+            Http::StatusCode::BadRequest,
+            "n=2 returns 400");
+        expectApiError(
+            server.handleRawRequest(makePostRequest(
+                R"({"model":"m","messages":[{"role":"user","content":"x"}],"seed":1.5})",
+                "Bearer secret-key")),
+            Http::StatusCode::BadRequest,
+            "fractional seed returns 400");
+        expectApiError(
+            server.handleRawRequest(makePostRequest(
+                R"({"model":"m","messages":[{"role":"user","content":"x"}],"stream_options":{"extra":true}})",
+                "Bearer secret-key")),
+            Http::StatusCode::BadRequest,
+            "unknown stream_options field returns 400");
+    }
+
+    // 4. Per-request reproducible seed on synthetic Qwen35ModelRunner.
+    {
+        const auto gguf = buildSyntheticQwen35Gguf(false);
+        auto cpu = std::make_shared<Compute::CpuBackend>();
+        Herald::Qwen35RunnerOptions opts;
+        opts.maxContextTokens = 64;
+        opts.enableMtp = false;
+        auto runner = Herald::Qwen35ModelRunner::loadFromBuffer(gguf, cpu, opts);
+        expect(runner.has_value(), "load synthetic runner for seed test");
+        Herald::InferenceServer server(**runner);
+
+        const std::string req = R"({"model":"qwen3.5","messages":[{"role":"user","content":"hi"}],"max_completion_tokens":6,"temperature":0.9,"seed":12345})";
+        const auto r1 = server.handleRawRequest(makePostRequest(req));
+        const auto r2 = server.handleRawRequest(makePostRequest(req));
+        expect(r1.status == Http::StatusCode::Ok && r2.status == Http::StatusCode::Ok,
+            "seeded requests return 200 OK");
+        const auto j1 = Json::parse(extractBody(r1.wireBytes));
+        const auto j2 = Json::parse(extractBody(r2.wireBytes));
+        expect(j1.has_value() && j2.has_value()
+                && j1->find("choices")->asArray()[0].find("message")->find("content")->asString()
+                    == j2->find("choices")->asArray()[0].find("message")->find("content")->asString(),
+            "identical per-request seed produces identical output");
+    }
+}
+
+/// @brief Entry point for Herald core server end-to-end tests (`REQ-001`..`REQ-012`).
 /// @return `EXIT_SUCCESS` when all assertions pass.
 /// @throws None (aborts via `expect` on assertion failure).
 int main()
@@ -1146,6 +1266,7 @@ int main()
     testSyntheticQwen35MtpEquivalence();
     testModelCardSamplingAndThinking();
     testPrefixStateCaching();
+    testClientCompatibilityEndpoints();
     testLiveQwen35PioneerIfAvailable();
     std::cout << "herald_tests PASSED\n";
     return EXIT_SUCCESS;

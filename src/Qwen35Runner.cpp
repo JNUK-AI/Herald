@@ -1921,7 +1921,10 @@ std::expected<TokenUsage, APIError> Qwen35ModelRunner::generateStreaming(
         .presencePenalty = sampling.presencePenalty
     };
     std::unordered_set<std::uint32_t> seenTokens;
-    std::mt19937_64 rng(m_options.seed.value_or(0x486572616C64ULL));
+    const std::uint64_t effectiveSeed = request.seed
+        ? static_cast<std::uint64_t>(*request.seed)
+        : m_options.seed.value_or(0x486572616C64ULL);
+    std::mt19937_64 rng(effectiveSeed);
 
     std::string accumulated;
     std::uint64_t completionTokens = 0;

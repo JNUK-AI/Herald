@@ -285,6 +285,42 @@ package HeraldRequirements {
         }
     }
 
+    requirement def <'REQ-012'> ClientCompatibilityEndpointsRequirement {
+        doc /* The server shall provide GET /v1/models (authenticated when Bearer auth is configured), unauthenticated GET /health, SSE stream_options.include_usage trailing usage chunks, and standard request fields (max_completion_tokens, seed, n=1, user). */
+        @NormativeRef {
+            spec_name = "OpenAI Chat Completions API";
+            clause = "GET /v1/models, stream_options.include_usage, seed, max_completion_tokens, n, user";
+            uri = "https://platform.openai.com/docs/api-reference/chat";
+        }
+        @NormativeRef {
+            spec_name = "RFC 9110";
+            clause = "§9.3.1 GET, §15.3.1 200 OK, §15.5.6 405 Method Not Allowed";
+            uri = "https://www.rfc-editor.org/rfc/rfc9110#section-9.3.1";
+        }
+        @NormativeRef {
+            spec_name = "RFC 6750";
+            clause = "§2.1 Authorization Request Header Field";
+            uri = "https://www.rfc-editor.org/rfc/rfc6750#section-2.1";
+        }
+        @NormativeRef {
+            spec_name = "RFC 8259";
+            clause = "§4 Objects";
+            uri = "https://www.rfc-editor.org/rfc/rfc8259#section-4";
+        }
+        @NormativeRef {
+            spec_name = "JSON Schema Draft-07";
+            clause = "draft-handrews-json-schema-01 (models_list_response.schema.json, health_response.schema.json)";
+            uri = "https://json-schema.org/draft-07/json-schema-release-notes";
+        }
+        subject compat : ClientCompatibilityProfile;
+        require constraint {
+            compat.supports_models_endpoint
+            and compat.supports_health_endpoint
+            and compat.supports_stream_include_usage
+            and compat.supports_standard_request_fields
+        }
+    }
+
     dependency req001_standards from AcceptPostRequirement to OpenAIChatCompletionsSpec, RFC9110_HTTPSemantics, RFC9112_HTTP11, RFC8259_JSON;
     dependency req002_standards from ResponseSchemaRequirement to OpenAIChatCompletionsSpec, RFC9110_HTTPSemantics, RFC8259_JSON, JSONSchemaDraft07;
     dependency req003_standards from StreamSSERequirement to WHATWG_HTML_SSE, OpenAIChatCompletionsSpec, RFC9112_HTTP11, JSONSchemaDraft07;
@@ -296,4 +332,5 @@ package HeraldRequirements {
     dependency req009_standards from PioneerModelQwen35GGUFRequirement to GGUF_v3_Spec, Qwen35_ModelSpec;
     dependency req010_standards from ReusableLibraryIsolationRequirement to ISO_IEC_25010_2023_SQuaRE, ISO_IEC_14882_2024_Cpp23;
     dependency req011_standards from ScopedLibraryFormalVerificationRequirement to IEEE_1012_2016_VV, OMG_SysML_v2_0, TLAPlus_SpecifyingSystems;
+    dependency req012_standards from ClientCompatibilityEndpointsRequirement to OpenAIChatCompletionsSpec, RFC9110_HTTPSemantics, RFC6750_BearerToken, RFC8259_JSON, JSONSchemaDraft07;
 }

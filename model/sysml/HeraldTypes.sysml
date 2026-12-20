@@ -71,6 +71,11 @@ package HeraldTypes {
         item messages : ChatMessage[1..*];
         attribute stream : Boolean = false;
         attribute max_tokens : Positive[0..1];
+        attribute max_completion_tokens : Positive[0..1];
+        attribute seed : Integer[0..1];
+        attribute n : Positive[0..1];
+        attribute user : String[0..1];
+        attribute stream_include_usage : Boolean = false;
         attribute temperature : Real[0..1];
         attribute top_p : Real[0..1];
         attribute top_k : Positive[0..1];
@@ -95,7 +100,8 @@ package HeraldTypes {
         attribute object : String = "chat.completion.chunk";
         attribute created : Natural;
         attribute model : String;
-        item choices : ChoiceDelta[1..*];
+        item choices : ChoiceDelta[0..*];
+        attribute usage : TokenUsage[0..1];
     }
 
     item def TokenEvent {
@@ -174,6 +180,33 @@ package HeraldTypes {
         attribute individually_formally_verified : Boolean;
         attribute scoped_strictly_to_herald_reqs : Boolean;
         attribute allows_unrequired_spec_surface : Boolean;
+    }
+
+    item def ModelCard {
+        doc /* Single model descriptor entry returned by GET /v1/models (REQ-012). */
+        attribute id : String;
+        attribute object : String = "model";
+        attribute created : Natural;
+        attribute owned_by : String;
+    }
+
+    item def ModelsListResponse {
+        doc /* OpenAI-compatible GET /v1/models list response payload (REQ-012). */
+        attribute object : String = "list";
+        item data : ModelCard[1..*];
+    }
+
+    item def HealthResponse {
+        doc /* Unauthenticated liveness response payload for GET /health (REQ-012). */
+        attribute status : String = "ok";
+    }
+
+    attribute def ClientCompatibilityProfile {
+        doc /* OpenAI drop-in client compatibility feature profile (REQ-012). */
+        attribute supports_models_endpoint : Boolean;
+        attribute supports_health_endpoint : Boolean;
+        attribute supports_stream_include_usage : Boolean;
+        attribute supports_standard_request_fields : Boolean;
     }
 
     attribute def VerificationRecord {

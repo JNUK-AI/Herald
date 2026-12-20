@@ -21,6 +21,8 @@ validate_request = load_validator("chat_completion_request.schema.json")
 validate_response = load_validator("chat_completion_response.schema.json")
 validate_chunk = load_validator("chat_completion_chunk.schema.json")
 validate_error = load_validator("api_error.schema.json")
+validate_models = load_validator("models_list_response.schema.json")
+validate_health = load_validator("health_response.schema.json")
 
 
 def parse_and_verify_sse(raw_stream: str) -> list[dict]:
@@ -83,6 +85,11 @@ def test_request_schema_valid():
             "top_k": None,
             "presence_penalty": 2.0,
             "enable_thinking": None,
+            "max_completion_tokens": 64,
+            "seed": 42,
+            "n": 1,
+            "user": "client-user",
+            "stream_options": {"include_usage": True},
         }
     )
 
@@ -100,6 +107,11 @@ def test_request_schema_valid():
         {"model": "m", "messages": [{"role": "user", "content": "x"}], "presence_penalty": -2.1},
         {"model": "m", "messages": [{"role": "user", "content": "x"}], "presence_penalty": 2.1},
         {"model": "m", "messages": [{"role": "user", "content": "x"}], "enable_thinking": "yes"},
+        {"model": "m", "messages": [{"role": "user", "content": "x"}], "max_completion_tokens": 0},
+        {"model": "m", "messages": [{"role": "user", "content": "x"}], "seed": 1.5},
+        {"model": "m", "messages": [{"role": "user", "content": "x"}], "n": 0},
+        {"model": "m", "messages": [{"role": "user", "content": "x"}], "n": 2},
+        {"model": "m", "messages": [{"role": "user", "content": "x"}], "stream_options": {"extra": True}},
         {
             "model": "m",
             "messages": [{"role": "user", "content": "x"}],
@@ -220,3 +232,37 @@ def test_error_schema_req004():
         validate_error({"error": {"message": "missing type"}})
     with pytest.raises(fastjsonschema.JsonSchemaException):
         validate_error({"error": {"type": "missing_message"}})
+
+
+def test_models_and_health_and_stream_usage_schemas_req012():
+    validate_health({"status": "ok"})
+    with pytest.raises(fastjsonschema.JsonSchemaException):
+        validate_health({"status": "degraded"})
+    with pytest.raises(fastjsonschema.JsonSchemaException):
+        validate_health({"status": "ok", "extra": 1})
+
+    validate_models(
+        {
+            "object": "list",
+            "data": [
+                {
+                    "id": "Qwen3.5-4B-Q4_K_M",
+                    "object": "model",
+                    "created": 1734640000,
+                    "owned_by": "herald",
+                }
+            ],
+        }
+    )
+    with pytest.raises(fastjsonschema.JsonSchemaException):
+        validate_models({"object": "list", "data": []})
+
+    usage_chunk = {
+        "id": "chatcmpl-u1",
+        "object": "chat.completion.chunk",
+        "created": 1734640000,
+        "model": "m",
+        "choices": [],
+        "usage": {"prompt_tokens": 8, "completion_tokens": 4, "total_tokens": 12},
+    }
+    validate_chunk(usage_chunk)

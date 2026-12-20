@@ -257,4 +257,27 @@ package HeraldVerification {
             verify req011 : ScopedLibraryFormalVerificationRequirement;
         }
     }
+
+    verification def VerifyREQ012_ClientCompatibilityEndpoints {
+        doc /* Discharged by HeraldServer.tla (GET /v1/models, GET /health, stream_options.include_usage), test_schemas.py, and herald_tests (testClientCompatibilityEndpoints). */
+        @VerificationTrace {
+            requirementId = "REQ-012";
+            subsystem = "http";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "include/herald/RequestHandler.hpp, src/RequestHandler.cpp, include/herald/InferenceServer.hpp, src/InferenceServer.cpp, include/herald/ResponseSerializer.hpp, src/ResponseSerializer.cpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "model/tla/HeraldServer.tla";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+        }
+        subject server : InferenceServer;
+        attribute result : VerificationRecord {
+            :>> verdict = "pass";
+            :>> evidence = "GET /health (200 unauthenticated, 405 non-GET), GET /v1/models (200 OpenAI list, 401 auth, 405 non-GET), stream_options.include_usage trailing usage chunk, max_completion_tokens, seed, n=1, user verified via schemas, TLA+, and herald_tests";
+        }
+        objective {
+            verify req012 : ClientCompatibilityEndpointsRequirement;
+        }
+    }
 }

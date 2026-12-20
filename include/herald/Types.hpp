@@ -20,6 +20,19 @@ namespace Herald {
 /// @brief Canonical route path accepted for chat completions (`REQ-001`, `HeraldRequirements.sysml`).
 inline constexpr std::string_view chatCompletionsPath { "/v1/chat/completions" };
 
+/// @brief Canonical route path listing available models (`REQ-012`, `OpenAI Chat Completions API`).
+inline constexpr std::string_view modelsPath { "/v1/models" };
+
+/// @brief Canonical unauthenticated liveness probe path (`REQ-012`).
+inline constexpr std::string_view healthPath { "/health" };
+
+/// @brief Recognized HTTP endpoint routes served by Herald (`REQ-001`, `REQ-012`).
+enum class EndpointRoute : std::uint8_t {
+    ChatCompletions, ///< `POST /v1/chat/completions` (authenticated when configured).
+    Models, ///< `GET /v1/models` (authenticated when configured).
+    Health ///< `GET /health` (unauthenticated liveness probe).
+};
+
 /// @brief Minimum permitted sampling temperature (`REQ-004`, `chat_completion_request.schema.json`).
 inline constexpr double minTemperature { 0.0 };
 
@@ -115,7 +128,11 @@ struct ChatCompletionRequest {
     std::string model; ///< Target model identifier.
     std::vector<ChatMessage> messages; ///< Non-empty conversation history.
     bool stream { false }; ///< Enables SSE streaming when `true` (`REQ-003`).
-    std::optional<std::uint64_t> maxTokens { }; ///< Optional upper bound (`>= 1`).
+    std::optional<std::uint64_t> maxTokens { }; ///< Optional upper bound (`>= 1`, accepts `max_tokens` or `max_completion_tokens`).
+    std::optional<std::int64_t> seed { }; ///< Optional per-request PRNG seed for reproducible sampling (`REQ-012`).
+    std::optional<std::uint64_t> n { }; ///< Optional completion count (only `1` supported, `REQ-012`).
+    std::optional<std::string> user { }; ///< Optional opaque end-user identifier (`REQ-012`).
+    bool streamIncludeUsage { false }; ///< Emits a trailing `choices: []` usage chunk when `stream=true` (`REQ-012`).
     std::optional<double> temperature { }; ///< Optional sampling temperature in `[0.0, 2.0]`.
     std::optional<double> topP { }; ///< Optional nucleus probability in `[0.0, 1.0]`.
     std::optional<std::uint64_t> topK { }; ///< Optional top-K candidate cap (`>= 1`, `REQ-009`).
@@ -140,7 +157,27 @@ struct ChatCompletionChunk {
     std::string object { "chat.completion.chunk" }; ///< Constant OpenAI chunk object type tag.
     std::uint64_t created { 0 }; ///< Unix epoch timestamp in seconds.
     std::string model; ///< Model identifier used for generation.
-    std::vector<ChoiceDelta> choices; ///< Non-empty list of choice deltas.
+    std::vector<ChoiceDelta> choices; ///< List of choice deltas (empty on trailing usage chunk, `REQ-012`).
+    std::optional<TokenUsage> usage { }; ///< Optional token usage summary on trailing stream chunk (`REQ-005`, `REQ-012`).
+};
+
+/// @brief Single model descriptor entry returned by `GET /v1/models` (`REQ-012`, `models_list_response.schema.json`).
+struct ModelInfo {
+    std::string id; ///< Model identifier echoed in completions.
+    std::string object { "model" }; ///< Constant OpenAI object type tag.
+    std::uint64_t created { 0 }; ///< Unix epoch timestamp in seconds.
+    std::string ownedBy { "herald" }; ///< Owning organization identifier.
+};
+
+/// @brief Response payload for `GET /v1/models` (`REQ-012`, `models_list_response.schema.json`).
+struct ModelsListResponse {
+    std::string object { "list" }; ///< Constant OpenAI list type tag.
+    std::vector<ModelInfo> data; ///< Non-empty list of available models.
+};
+
+/// @brief Unauthenticated liveness response payload for `GET /health` (`REQ-012`, `health_response.schema.json`).
+struct HealthResponse {
+    std::string status { "ok" }; ///< Constant healthy status string.
 };
 
 /// @brief Internal token event emitted by `ModelRunner` (`HeraldTypes::TokenEvent`).

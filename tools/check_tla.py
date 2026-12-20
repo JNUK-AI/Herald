@@ -46,8 +46,8 @@ STATES = (
 ERROR_STATUSES = {400, 401, 404, 405, 429, 500}
 VALID_STATUSES = {200} | ERROR_STATUSES
 HTTP_METHODS = ("GET", "POST", "OTHER")
-HTTP_PATHS = ("/v1/chat/completions", "/other")
-SSE_FRAME_KINDS = {"chunk", "final_chunk", "done"}
+HTTP_PATHS = ("/v1/chat/completions", "/v1/models", "/health", "/other")
+SSE_FRAME_KINDS = {"chunk", "final_chunk", "usage_chunk", "done"}
 
 
 @dataclass(frozen=True)
@@ -56,6 +56,7 @@ class State:
     http_method: str
     http_path: str
     stream: bool
+    include_usage: bool
     prompt_tokens: int
     max_tokens: int
     completion_tokens: int
@@ -80,29 +81,31 @@ def initial_states() -> list[State]:
     for method in HTTP_METHODS:
         for path in HTTP_PATHS:
             for stream in (False, True):
-                for prompt in range(MAX_PROMPT_TOKENS + 1):
-                    for max_tok in range(1, MAX_COMPLETION_BOUND + 1):
-                        states.append(
-                            State(
-                                pc="Init",
-                                http_method=method,
-                                http_path=path,
-                                stream=stream,
-                                prompt_tokens=prompt,
-                                max_tokens=max_tok,
-                                completion_tokens=0,
-                                total_tokens=0,
-                                finish_reason="none",
-                                headers_sent=False,
-                                sse_frames=(),
-                                done_emitted=False,
-                                response_valid=False,
-                                error_valid=False,
-                                http_status=0,
-                                response_closed=False,
-                                dispatched=False,
+                for include_usage in (False, True):
+                    for prompt in range(MAX_PROMPT_TOKENS + 1):
+                        for max_tok in range(1, MAX_COMPLETION_BOUND + 1):
+                            states.append(
+                                State(
+                                    pc="Init",
+                                    http_method=method,
+                                    http_path=path,
+                                    stream=stream,
+                                    include_usage=include_usage,
+                                    prompt_tokens=prompt,
+                                    max_tokens=max_tok,
+                                    completion_tokens=0,
+                                    total_tokens=0,
+                                    finish_reason="none",
+                                    headers_sent=False,
+                                    sse_frames=(),
+                                    done_emitted=False,
+                                    response_valid=False,
+                                    error_valid=False,
+                                    http_status=0,
+                                    response_closed=False,
+                                    dispatched=False,
+                                )
                             )
-                        )
     return states
 
 
@@ -112,15 +115,24 @@ def successors(s: State) -> list[State]:
     if pc == "Init":
         out.append(replace(s, pc="ParseHTTP"))
     elif pc == "ParseHTTP":
-        if s.http_path == "/v1/chat/completions" and s.http_method == "POST":
+        if (s.http_path == "/v1/chat/completions" and s.http_method == "POST") or (
+            s.http_path == "/v1/models" and s.http_method == "GET"
+        ):
             out.append(replace(s, pc="ValidateAuth"))
+        if s.http_path == "/health" and s.http_method == "GET":
+            out.append(replace(s, pc="SendResponse", http_status=200, response_valid=True))
         out.append(replace(s, pc="SendError", http_status=400, error_valid=True))
-        if s.http_path != "/v1/chat/completions":
+        if s.http_path == "/other":
             out.append(replace(s, pc="SendError", http_status=404, error_valid=True))
-        if s.http_path == "/v1/chat/completions" and s.http_method != "POST":
+        if (s.http_path == "/v1/chat/completions" and s.http_method != "POST") or (
+            s.http_path in {"/v1/models", "/health"} and s.http_method != "GET"
+        ):
             out.append(replace(s, pc="SendError", http_status=405, error_valid=True))
     elif pc == "ValidateAuth":
-        out.append(replace(s, pc="ParseJSON"))
+        if s.http_path == "/v1/chat/completions":
+            out.append(replace(s, pc="ParseJSON"))
+        if s.http_path == "/v1/models":
+            out.append(replace(s, pc="SendResponse", http_status=200, response_valid=True))
         out.append(replace(s, pc="SendError", http_status=401, error_valid=True))
     elif pc == "ParseJSON":
         out.append(replace(s, pc="ValidateSchema"))
@@ -159,11 +171,12 @@ def successors(s: State) -> list[State]:
         for r in FINISH_REASONS:
             if s.completion_tokens == s.max_tokens and r != "length":
                 continue
+            tail = ("final_chunk", "usage_chunk", "done") if s.include_usage else ("final_chunk", "done")
             out.append(
                 replace(
                     s,
                     finish_reason=r,
-                    sse_frames=s.sse_frames + ("final_chunk", "done"),
+                    sse_frames=s.sse_frames + tail,
                     done_emitted=True,
                     total_tokens=s.prompt_tokens + s.completion_tokens,
                     response_valid=True,
@@ -211,20 +224,38 @@ def check_invariants(s: State) -> list[str]:
         fails.append("REQ002_ResponseSchemaInv")
 
     # REQ003_SSESyntaxInv
-    sse_ok = len(s.sse_frames) <= s.max_tokens + 2
+    sse_ok = len(s.sse_frames) <= s.max_tokens + 3
     for i, frame in enumerate(s.sse_frames):
         if frame == "done" and i != len(s.sse_frames) - 1:
             sse_ok = False
-        if frame == "final_chunk" and not (
-            i + 1 < len(s.sse_frames) and s.sse_frames[i + 1] == "done"
+        if frame == "usage_chunk" and not (
+            s.include_usage
+            and i == len(s.sse_frames) - 2
+            and i > 0
+            and s.sse_frames[i - 1] == "final_chunk"
+            and s.sse_frames[i + 1] == "done"
         ):
             sse_ok = False
-    if s.done_emitted and not (
-        len(s.sse_frames) >= 2
-        and s.sse_frames[-2] == "final_chunk"
-        and s.sse_frames[-1] == "done"
-    ):
-        sse_ok = False
+        if frame == "final_chunk" and not (
+            i + 1 < len(s.sse_frames)
+            and s.sse_frames[i + 1] == ("usage_chunk" if s.include_usage else "done")
+        ):
+            sse_ok = False
+    if s.done_emitted:
+        if s.include_usage:
+            if not (
+                len(s.sse_frames) >= 3
+                and s.sse_frames[-3] == "final_chunk"
+                and s.sse_frames[-2] == "usage_chunk"
+                and s.sse_frames[-1] == "done"
+            ):
+                sse_ok = False
+        elif not (
+            len(s.sse_frames) >= 2
+            and s.sse_frames[-2] == "final_chunk"
+            and s.sse_frames[-1] == "done"
+        ):
+            sse_ok = False
     if s.pc in {"SendResponse", "Done"} and s.headers_sent and not s.done_emitted:
         sse_ok = False
     if not sse_ok:
@@ -237,11 +268,19 @@ def check_invariants(s: State) -> list[str]:
         fails.append("REQ004_ErrorSchemaInv")
 
     # REQ005_UsageAccountingInv
-    if s.response_valid and s.total_tokens != s.prompt_tokens + s.completion_tokens:
+    if (
+        s.response_valid
+        and s.http_path == "/v1/chat/completions"
+        and s.total_tokens != s.prompt_tokens + s.completion_tokens
+    ):
         fails.append("REQ005_UsageAccountingInv")
 
     # REQ006_FinishReasonInv
-    if s.response_valid and s.finish_reason not in FINISH_REASONS:
+    if (
+        s.response_valid
+        and s.http_path == "/v1/chat/completions"
+        and s.finish_reason not in FINISH_REASONS
+    ):
         fails.append("REQ006_FinishReasonInv")
 
     # NoErrorAfterSSECommitInv

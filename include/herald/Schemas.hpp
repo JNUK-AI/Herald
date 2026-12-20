@@ -28,4 +28,16 @@ namespace Herald {
 /// @throws std::bad_alloc or std::runtime_error only on first initialization failure.
 [[nodiscard]] const Json::Value& apiErrorSchema();
 
+/// @brief Returns the parsed Draft-07 schema for `GET /v1/models` responses (`REQ-012`).
+/// @details Mirrors `model/schemas/models_list_response.schema.json`.
+/// @return Const reference to the singleton parsed `Json::Value` schema.
+/// @throws std::bad_alloc or std::runtime_error only on first initialization failure.
+[[nodiscard]] const Json::Value& modelsListResponseSchema();
+
+/// @brief Returns the parsed Draft-07 schema for `GET /health` responses (`REQ-012`).
+/// @details Mirrors `model/schemas/health_response.schema.json`.
+/// @return Const reference to the singleton parsed `Json::Value` schema.
+/// @throws std::bad_alloc or std::runtime_error only on first initialization failure.
+[[nodiscard]] const Json::Value& healthResponseSchema();
+
 } // namespace Herald

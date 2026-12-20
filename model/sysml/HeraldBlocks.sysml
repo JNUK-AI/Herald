@@ -100,6 +100,12 @@ package HeraldBlocks {
             :>> scoped_strictly_to_herald_reqs = true;
             :>> allows_unrequired_spec_surface = false;
         }
+        attribute client_compatibility : ClientCompatibilityProfile {
+            :>> supports_models_endpoint = true;
+            :>> supports_health_endpoint = true;
+            :>> supports_stream_include_usage = true;
+            :>> supports_standard_request_fields = true;
+        }
         port http : HttpPort;
 
         part req_handler : RequestHandler;
@@ -124,5 +130,6 @@ package HeraldBlocks {
         assert satisfy requirement req009 : PioneerModelQwen35GGUFRequirement by model_runner.pioneer_model;
         assert satisfy requirement req010 : ReusableLibraryIsolationRequirement by reusable_libraries;
         assert satisfy requirement req011 : ScopedLibraryFormalVerificationRequirement by library_verification;
+        assert satisfy requirement req012 : ClientCompatibilityEndpointsRequirement by client_compatibility;
     }
 }

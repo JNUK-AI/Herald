@@ -30,6 +30,67 @@ namespace {
 
 } // namespace
 
+std::expected<RoutedHttpRequest, APIError> RequestHandler::parseAndRouteHttp(std::string_view rawHttp) const
+{
+    auto parsed = Http::parseRequest(rawHttp);
+    if (!parsed) {
+        // RFC 9110 §15.5.1: malformed/incomplete/oversized HTTP maps to 400 Bad Request.
+        return std::unexpected(makeApiError(
+            Http::StatusCode::BadRequest,
+            std::string(Http::describeParseError(parsed.error())),
+            "invalid_request_error",
+            "malformed_http"));
+    }
+
+    // Strip optional query string when routing against canonical endpoint paths.
+    std::string_view path = parsed->target;
+    if (const std::size_t qpos = path.find('?'); qpos != std::string_view::npos)
+        path = path.substr(0, qpos);
+
+    if (path == chatCompletionsPath) {
+        if (parsed->method != Http::Method::Post) {
+            // RFC 9110 §15.5.6: non-POST verb on /v1/chat/completions returns 405 Method Not Allowed.
+            return std::unexpected(makeApiError(
+                Http::StatusCode::MethodNotAllowed,
+                "Only HTTP POST is allowed on /v1/chat/completions",
+                "invalid_request_error",
+                "method_not_allowed"));
+        }
+        return RoutedHttpRequest { .route = EndpointRoute::ChatCompletions, .request = std::move(*parsed) };
+    }
+
+    if (path == modelsPath) {
+        if (parsed->method != Http::Method::Get) {
+            // RFC 9110 §15.5.6: non-GET verb on /v1/models returns 405 Method Not Allowed.
+            return std::unexpected(makeApiError(
+                Http::StatusCode::MethodNotAllowed,
+                "Only HTTP GET is allowed on /v1/models",
+                "invalid_request_error",
+                "method_not_allowed"));
+        }
+        return RoutedHttpRequest { .route = EndpointRoute::Models, .request = std::move(*parsed) };
+    }
+
+    if (path == healthPath) {
+        if (parsed->method != Http::Method::Get) {
+            // RFC 9110 §15.5.6: non-GET verb on /health returns 405 Method Not Allowed.
+            return std::unexpected(makeApiError(
+                Http::StatusCode::MethodNotAllowed,
+                "Only HTTP GET is allowed on /health",
+                "invalid_request_error",
+                "method_not_allowed"));
+        }
+        return RoutedHttpRequest { .route = EndpointRoute::Health, .request = std::move(*parsed) };
+    }
+
+    // RFC 9110 §15.5.5: unknown request target path returns 404 Not Found.
+    return std::unexpected(makeApiError(
+        Http::StatusCode::NotFound,
+        "Unknown endpoint path '" + std::string(path) + "'",
+        "invalid_request_error",
+        "not_found"));
+}
+
 std::expected<Http::Request, APIError> RequestHandler::parseHttp(std::string_view rawHttp) const
 {
     auto parsed = Http::parseRequest(rawHttp);
@@ -184,6 +245,77 @@ std::expected<ChatCompletionRequest, APIError> RequestHandler::validateParams(co
                 "max_tokens"));
         }
         req.maxTokens = static_cast<std::uint64_t>(maxTokNode->asNumber());
+    }
+
+    // REQ-012: max_completion_tokens takes precedence over legacy max_tokens when both are supplied.
+    if (const auto* maxCompNode = root.find("max_completion_tokens"); maxCompNode && !maxCompNode->isNull()) {
+        if (!maxCompNode->isInteger() || maxCompNode->asNumber() < static_cast<double>(minMaxTokens)) {
+            return std::unexpected(makeApiError(
+                Http::StatusCode::BadRequest,
+                "Parameter 'max_completion_tokens' must be an integer >= 1",
+                "invalid_request_error",
+                "invalid_value",
+                "max_completion_tokens"));
+        }
+        req.maxTokens = static_cast<std::uint64_t>(maxCompNode->asNumber());
+    }
+
+    if (const auto* seedNode = root.find("seed"); seedNode && !seedNode->isNull()) {
+        if (!seedNode->isInteger()) {
+            return std::unexpected(makeApiError(
+                Http::StatusCode::BadRequest,
+                "Parameter 'seed' must be an integer",
+                "invalid_request_error",
+                "invalid_type",
+                "seed"));
+        }
+        req.seed = static_cast<std::int64_t>(seedNode->asNumber());
+    }
+
+    if (const auto* nNode = root.find("n"); nNode && !nNode->isNull()) {
+        if (!nNode->isInteger() || static_cast<std::int64_t>(nNode->asNumber()) != 1) {
+            return std::unexpected(makeApiError(
+                Http::StatusCode::BadRequest,
+                "Parameter 'n' must equal 1",
+                "invalid_request_error",
+                "invalid_value",
+                "n"));
+        }
+        req.n = 1;
+    }
+
+    if (const auto* userNode = root.find("user"); userNode && !userNode->isNull()) {
+        if (!userNode->isString()) {
+            return std::unexpected(makeApiError(
+                Http::StatusCode::BadRequest,
+                "Parameter 'user' must be a string",
+                "invalid_request_error",
+                "invalid_type",
+                "user"));
+        }
+        req.user = userNode->asString();
+    }
+
+    if (const auto* streamOptsNode = root.find("stream_options"); streamOptsNode && !streamOptsNode->isNull()) {
+        if (!streamOptsNode->isObject()) {
+            return std::unexpected(makeApiError(
+                Http::StatusCode::BadRequest,
+                "Parameter 'stream_options' must be an object",
+                "invalid_request_error",
+                "invalid_type",
+                "stream_options"));
+        }
+        if (const auto* incUsageNode = streamOptsNode->find("include_usage")) {
+            if (!incUsageNode->isBool()) {
+                return std::unexpected(makeApiError(
+                    Http::StatusCode::BadRequest,
+                    "Parameter 'stream_options.include_usage' must be a boolean",
+                    "invalid_request_error",
+                    "invalid_type",
+                    "stream_options"));
+            }
+            req.streamIncludeUsage = incUsageNode->asBool();
+        }
     }
 
     if (const auto* tempNode = root.find("temperature"); tempNode && !tempNode->isNull()) {

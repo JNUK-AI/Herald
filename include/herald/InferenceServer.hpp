@@ -74,6 +74,7 @@ private:
     ResponseSerializer m_serializer { }; ///< Non-streaming, chunk, and error JSON serializer.
     ModelRunner& m_modelRunner; ///< Injected model execution backend.
     ServerConfig m_config; ///< Server runtime configuration.
+    std::uint64_t m_startedAt { 0 }; ///< Unix epoch seconds captured at startup for `/v1/models` (`REQ-012`).
     std::atomic<std::uint64_t> m_requestCounter { 0 }; ///< Monotonic atomic counter used for completion IDs.
 };
 

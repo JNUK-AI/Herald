@@ -33,6 +33,20 @@ public:
     /// @return Compact JSON string matching `model/schemas/api_error.schema.json`.
     /// @throws std::bad_alloc if JSON construction or serialization fails.
     [[nodiscard]] std::string serializeError(const APIError& error) const;
+
+    /// @brief Serializes a `GET /v1/models` response payload (`REQ-012`).
+    /// @details Validates against `modelsListResponseSchema()` before returning.
+    /// @param[in] response Models list response to serialize.
+    /// @return Compact JSON string matching `model/schemas/models_list_response.schema.json`, or `500` `APIError`.
+    /// @throws std::bad_alloc if JSON construction or serialization fails.
+    [[nodiscard]] std::expected<std::string, APIError> serializeModelsList(const ModelsListResponse& response) const;
+
+    /// @brief Serializes a `GET /health` liveness payload (`REQ-012`).
+    /// @details Validates against `healthResponseSchema()` before returning.
+    /// @param[in] response Health response to serialize.
+    /// @return Compact JSON string matching `model/schemas/health_response.schema.json`, or `500` `APIError`.
+    /// @throws std::bad_alloc if JSON construction or serialization fails.
+    [[nodiscard]] std::expected<std::string, APIError> serializeHealth(const HealthResponse& response) const;
 };
 
 } // namespace Herald

@@ -39,6 +39,44 @@
         { "type": "null" }
       ]
     },
+    "max_completion_tokens": {
+      "anyOf": [
+        { "type": "integer", "minimum": 1 },
+        { "type": "null" }
+      ]
+    },
+    "seed": {
+      "anyOf": [
+        { "type": "integer" },
+        { "type": "null" }
+      ]
+    },
+    "n": {
+      "anyOf": [
+        { "type": "integer", "minimum": 1, "maximum": 1 },
+        { "type": "null" }
+      ]
+    },
+    "user": {
+      "anyOf": [
+        { "type": "string" },
+        { "type": "null" }
+      ]
+    },
+    "stream_options": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "include_usage": {
+              "type": "boolean"
+            }
+          }
+        },
+        { "type": "null" }
+      ]
+    },
     "temperature": {
       "anyOf": [
         { "type": "number", "minimum": 0, "maximum": 2 },

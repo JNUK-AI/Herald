@@ -7,6 +7,8 @@ package HeraldBehavior {
 
         attribute http_valid : Boolean;
         attribute path_valid : Boolean;
+        attribute is_health_route : Boolean;
+        attribute is_models_route : Boolean;
         attribute method_valid : Boolean;
         attribute auth_valid : Boolean;
         attribute json_valid : Boolean;
@@ -44,8 +46,13 @@ package HeraldBehavior {
 
         transition http_accepted
             first ParseHTTP
-            if http_valid and path_valid and method_valid
+            if http_valid and path_valid and method_valid and not is_health_route
             then ValidateAuth;
+
+        transition health_ok
+            first ParseHTTP
+            if http_valid and is_health_route and method_valid
+            then SendResponse;
 
         transition http_malformed
             first ParseHTTP
@@ -64,8 +71,13 @@ package HeraldBehavior {
 
         transition auth_accepted
             first ValidateAuth
-            if auth_valid
+            if auth_valid and not is_models_route
             then ParseJSON;
+
+        transition models_auth_accepted
+            first ValidateAuth
+            if auth_valid and is_models_route
+            then SendResponse;
 
         transition auth_rejected
             first ValidateAuth

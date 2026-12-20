@@ -10,6 +10,7 @@
 #include <charconv>
 #include <csignal>
 #include <cstdlib>
+#include <filesystem>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -45,6 +46,7 @@ struct CliOptions {
     std::uint16_t port { 8080 }; ///< TCP listen port.
     std::optional<std::string> apiKey { }; ///< Optional Bearer API key (`RFC 6750`).
     std::optional<std::string> modelPath { }; ///< Optional GGUF v3 model path (`REQ-009`).
+    std::optional<std::string> modelId { }; ///< Optional model ID advertised by `GET /v1/models` (`REQ-012`).
     BackendMode backendMode { BackendMode::Auto }; ///< Compute backend selection (`REQ-008`).
     Compute::KernelProfile kernelProfile { Compute::KernelProfile::Auto }; ///< Kernel hierarchy selection (`COMP-005`, `OCL-005`).
     std::string kernelProfileOverride { }; ///< Optional explicit profile (`"generic"`, `"x86_64/generic"`, `"amd/zen3"`, `"amd/gfx1200"`).
@@ -64,7 +66,7 @@ struct CliOptions {
 /// @throws None.
 void printUsage()
 {
-    std::cout << "Usage: herald [--host <ipv4>] [--port <port>] [--api-key <token>] [--model <gguf-path>] "
+    std::cout << "Usage: herald [--host <ipv4>] [--port <port>] [--api-key <token>] [--model <gguf-path>] [--model-id <name>] "
                  "[--backend auto|opencl|cpu] [--kernel-profile auto|generic|x86_64/generic|amd/zen3|amd/gfx1200] "
                  "[--max-context <64..262144>] [--enable-thinking] [--kv-cache-type f16|q8_0|q4_0|f32] [--prefix-cache-type f16|q8_0|q4_0|f32] "
                  "[--prefix-cache-slots <0..64>] [--no-prefix-cache] [--max-connections <n>] [--read-timeout-ms <ms>] "
@@ -98,6 +100,8 @@ void printUsage()
             opts.apiKey = argv[++i];
         } else if (arg == "--model" && i + 1 < argc) {
             opts.modelPath = argv[++i];
+        } else if (arg == "--model-id" && i + 1 < argc) {
+            opts.modelId = argv[++i];
         } else if (arg == "--backend" && i + 1 < argc) {
             const std::string_view mode(argv[++i]);
             if (mode == "auto")
@@ -303,6 +307,13 @@ int main(int argc, char* argv[])
 
     Herald::ServerConfig config;
     config.bearerToken = opts->apiKey;
+    if (opts->modelId && !opts->modelId->empty()) {
+        config.modelId = *opts->modelId;
+    } else if (opts->modelPath) {
+        config.modelId = std::filesystem::path(*opts->modelPath).stem().string();
+    } else {
+        config.modelId = "herald-deterministic";
+    }
     Herald::InferenceServer server(*activeRunner, std::move(config));
 
     Herald::TcpServerConfig tcpCfg;
