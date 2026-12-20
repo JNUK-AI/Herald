@@ -53,6 +53,7 @@ package HeraldTypes {
         doc /* Maps to JSON field "message". */
         item chat_message : ChatMessage;
         attribute finish_reason : FinishReason;
+        attribute is_valid_finish_reason : Boolean;
     }
 
     item def ChoiceDelta {
@@ -117,6 +118,7 @@ package HeraldTypes {
     item def HttpRequest {
         doc /* Parsed inbound HTTP/1.1 request passed to RequestHandler (REQ-001). */
         attribute method : HttpMethod;
+        attribute is_post : Boolean;
         attribute path : String;
         attribute auth_header : String[0..1];
         attribute raw_body : String;

@@ -27,7 +27,7 @@ package HeraldRequirements {
         }
         subject req : HttpRequest;
         require constraint {
-            req.method == HttpMethod::POST and req.path == "/v1/chat/completions"
+            req.is_post and req.path == "/v1/chat/completions"
         }
     }
 
@@ -159,11 +159,7 @@ package HeraldRequirements {
         }
         subject choice : Choice;
         require constraint {
-            choice.finish_reason == FinishReason::stop
-            or choice.finish_reason == FinishReason::length
-            or choice.finish_reason == FinishReason::content_filter
-            or choice.finish_reason == FinishReason::tool_calls
-            or choice.finish_reason == FinishReason::function_call
+            choice.is_valid_finish_reason
         }
     }
 
@@ -284,21 +280,6 @@ package HeraldRequirements {
             and lib_verif.scoped_strictly_to_herald_reqs
             and not lib_verif.allows_unrequired_spec_surface
         }
-    }
-
-    requirement def HeraldServerContract {
-        doc /* Composite OpenAI Chat Completions, platform, and implementation contract for the Herald GGUF inference server. */
-        requirement req001 : AcceptPostRequirement;
-        requirement req002 : ResponseSchemaRequirement;
-        requirement req003 : StreamSSERequirement;
-        requirement req004 : ErrorSchemaRequirement;
-        requirement req005 : UsageAccountingRequirement;
-        requirement req006 : FinishReasonsRequirement;
-        requirement req007 : StdlibOnlyCpp23Requirement;
-        requirement req008 : PortableComputePlatformRequirement;
-        requirement req009 : PioneerModelQwen35GGUFRequirement;
-        requirement req010 : ReusableLibraryIsolationRequirement;
-        requirement req011 : ScopedLibraryFormalVerificationRequirement;
     }
 
     dependency req001_standards from AcceptPostRequirement to OpenAIChatCompletionsSpec, RFC9110_HTTPSemantics, RFC9112_HTTP11, RFC8259_JSON;

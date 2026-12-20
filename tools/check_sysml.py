@@ -601,6 +601,11 @@ def check_sysml_hygiene(files: list[Path]) -> list[str]:
                 errors.append(
                     f"{path.name}: metaclass mismatch — item '{usage_name}' cannot be typed by attribute def '{type_name}' (use 'attribute')"
                 )
+        for _, constraint_body in extract_brace_blocks(cleaned, r"\brequire\s+constraint\s*\{"):
+            for qual_match in re.finditer(r"\b([A-Za-z_][A-Za-z0-9_]*::[A-Za-z_][A-Za-z0-9_]*)\b", constraint_body):
+                errors.append(
+                    f"{path.name}: unresolved-constraint-reference — qualified reference '{qual_match.group(1)}' in require constraint (use a boolean/attribute predicate)"
+                )
         for pkg_match, pkg_body in extract_brace_blocks(
             cleaned, r"\bpackage\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{"
         ):

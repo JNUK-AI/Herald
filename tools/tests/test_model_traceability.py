@@ -342,6 +342,9 @@ package BadPkg {
         attribute x : SomeItem;
         attribute state : Boolean;
         satisfy requirement req001 : SomeReq by x;
+        require constraint {
+            mode == Mode::a
+        }
     }
 }
 package EmptyImportPkg {
@@ -360,6 +363,7 @@ package EmptyImportPkg {
     assert any("EmptyImportPkg" in e and "unused 'private import ScalarValues::*'" in e for e in errs)
     assert any("satisfy-without-assert" in e for e in errs)
     assert any("missing-doc" in e and "SomeItem" in e for e in errs)
+    assert any("unresolved-constraint-reference" in e and "Mode::a" in e for e in errs)
 
     top_level_files = sorted(SYSML_DIR.glob("*.sysml"))
     assert check_sysml.check_sysml_hygiene(top_level_files) == []
