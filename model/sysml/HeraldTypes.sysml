@@ -165,4 +165,10 @@ package HeraldTypes {
         attribute scoped_strictly_to_herald_reqs : Boolean;
         attribute allows_unrequired_spec_surface : Boolean;
     }
+
+    attribute def VerificationRecord {
+        doc /* Structured verification status and evidence record attached to each verification def. */
+        attribute verdict : String;
+        attribute evidence : String;
+    }
 }

@@ -71,9 +71,19 @@ package HeraldBlocks {
 
     part def InferenceServer {
         doc /* Top-level Herald GGUF inference server composing request handling, generation, serialization, and SSE encoding. */
-        attribute implementation : ImplementationProfile;
-        attribute reusable_libraries : LibraryIsolationProfile;
-        attribute library_verification : LibraryVerificationProfile;
+        attribute implementation : ImplementationProfile {
+            :>> language_standard = "ISO/IEC 14882:2024";
+            :>> third_party_dep_count = 0;
+        }
+        attribute reusable_libraries : LibraryIsolationProfile {
+            :>> library_root = "lib/";
+            :>> allows_herald_back_dependencies = false;
+        }
+        attribute library_verification : LibraryVerificationProfile {
+            :>> individually_formally_verified = true;
+            :>> scoped_strictly_to_herald_reqs = true;
+            :>> allows_unrequired_spec_surface = false;
+        }
         port http : HttpPort;
 
         part req_handler : RequestHandler;
