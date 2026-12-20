@@ -15,6 +15,7 @@ add_subdirectory(lib/json)
 add_subdirectory(lib/http)
 add_subdirectory(lib/gguf)
 add_subdirectory(lib/compute)
+add_subdirectory(lib/opencl)
 
 add_library(herald_core STATIC
     src/Types.cpp

@@ -1,0 +1,214 @@
+// REQ-007, REQ-008, REQ-009, REQ-010, REQ-011 / OCL-001, OCL-002, OCL-003.
+#include "compute/CpuBackend.hpp"
+#include "gguf/Quant.hpp"
+#include "opencl/Kernels.hpp"
+#include "opencl/OpenCLBackend.hpp"
+
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <span>
+#include <string_view>
+#include <vector>
+
+/// @brief Standalone offline and live-GPU oracle parity tests for `lib/opencl` (`REQ-007`..`REQ-011`).
+namespace {
+
+/// @brief Verifies a boolean condition and aborts with diagnostics on failure.
+/// @param[in] condition Predicate expected to evaluate to `true`.
+/// @param[in] label Descriptive assertion label.
+/// @throws None (terminates process on failure).
+void expect(bool condition, std::string_view label)
+{
+    if (!condition) {
+        std::cerr << "FAIL: " << label << '\n';
+        std::exit(EXIT_FAILURE);
+    }
+}
+
+/// @brief Checks approximate floating-point equality against CPU oracle.
+/// @param[in] actual GPU output value.
+/// @param[in] expected CPU reference value.
+/// @param[in] tol Absolute tolerance.
+/// @return `true` if `|actual - expected| <= tol`.
+/// @throws None (noexcept).
+[[nodiscard]] bool approx(float actual, float expected, float tol = 1e-3F) noexcept
+{
+    return std::abs(actual - expected) <= tol;
+}
+
+/// @brief Uploads host floats to a backend buffer.
+/// @param[in,out] backend Target backend.
+/// @param[in] data Host float values.
+/// @return Allocated `Compute::BufferId`.
+/// @throws None (aborts via `expect` on failure).
+Compute::BufferId uploadFloats(Compute::Backend& backend, const std::vector<float>& data)
+{
+    const auto id = backend.allocate(data.size() * sizeof(float));
+    expect(id.has_value(), "allocate float buffer");
+    expect(backend.upload(*id, std::as_bytes(std::span(data))).has_value(), "upload float buffer");
+    return *id;
+}
+
+/// @brief Downloads floats from a backend buffer.
+/// @param[in] backend Source backend.
+/// @param[in] id Source buffer handle.
+/// @param[in] count Number of floats.
+/// @return Host vector of floats.
+/// @throws None (aborts via `expect` on failure).
+std::vector<float> downloadFloats(const Compute::Backend& backend, Compute::BufferId id, std::size_t count)
+{
+    std::vector<float> out(count, 0.0F);
+    expect(backend.download(id, std::as_writable_bytes(std::span(out))).has_value(), "download float buffer");
+    return out;
+}
+
+/// @brief Verifies offline loader error handling and embedded OpenCL 1.2 kernel coverage (`OCL-001`, `OCL-002`).
+/// @throws None (aborts via `expect` on failure).
+void testOfflineLoaderAndKernelSource()
+{
+    const auto missing = OpenCL::OpenCLBackend::create(OpenCL::DeviceSelection {
+        .preferGpu = true,
+        .deviceIndex = 0,
+        .libraryPath = "/nonexistent/libOpenCL.so.99" });
+    expect(!missing.has_value() && missing.error() == Compute::ErrorCode::NotSupported,
+        "missing OpenCL ICD returns NotSupported");
+
+    const std::string_view src = OpenCL::embeddedKernelSource();
+    constexpr std::array<std::string_view, 10> requiredKernels {
+        "herald_add",
+        "herald_rms_norm",
+        "herald_silu_mul",
+        "herald_softmax",
+        "herald_rope",
+        "herald_matvec_f32",
+        "herald_matvec_q4_k",
+        "herald_matvec_q6_k",
+        "herald_gated_deltanet_step",
+        "herald_gqa_attention"
+    };
+    for (const auto name : requiredKernels)
+        expect(src.find(name) != std::string_view::npos, "embedded OpenCL source contains kernel");
+}
+
+/// @brief Compares all 10 OpenCL kernels against `Compute::CpuBackend` when a live OpenCL ICD is present (`OCL-002`, `OCL-003`).
+/// @throws None (aborts via `expect` on parity failure).
+void testLiveOracleParityIfAvailable()
+{
+    auto ocl = OpenCL::OpenCLBackend::create();
+    if (!ocl) {
+        std::cout << "OpenCL runtime unavailable in this environment; skipping live GPU parity checks\n";
+        return;
+    }
+
+    OpenCL::OpenCLBackend& gpu = **ocl;
+    Compute::CpuBackend cpu;
+    std::cout << "Testing live OpenCL device: " << gpu.info().deviceName << '\n';
+
+    const auto checkParity = [&](const std::vector<float>& got, const std::vector<float>& ref, std::string_view label) {
+        expect(got.size() == ref.size(), label);
+        for (std::size_t i = 0; i < got.size(); ++i)
+            expect(approx(got[i], ref[i]), label);
+    };
+
+    const std::vector<float> aData { 1.0F, 2.0F, 3.0F, 4.0F };
+    const std::vector<float> bData { 0.5F, -1.0F, 2.5F, 3.0F };
+    const std::vector<float> wData { 1.0F, 0.5F, 2.0F, 1.5F };
+
+    auto ca = uploadFloats(cpu, aData), cb = uploadFloats(cpu, bData), cw = uploadFloats(cpu, wData);
+    auto cd = *cpu.allocate(4 * sizeof(float));
+    auto ga = uploadFloats(gpu, aData), gb = uploadFloats(gpu, bData), gw = uploadFloats(gpu, wData);
+    auto gd = *gpu.allocate(4 * sizeof(float));
+
+    expect(cpu.add(cd, ca, cb, 4).has_value() && gpu.add(gd, ga, gb, 4).has_value(), "add ok");
+    checkParity(downloadFloats(gpu, gd, 4), downloadFloats(cpu, cd, 4), "add parity");
+
+    expect(cpu.rmsNorm(cd, ca, cw, 4, 1e-6F).has_value() && gpu.rmsNorm(gd, ga, gw, 4, 1e-6F).has_value(), "rmsNorm ok");
+    checkParity(downloadFloats(gpu, gd, 4), downloadFloats(cpu, cd, 4), "rmsNorm parity");
+
+    expect(cpu.siluMul(cd, ca, cb, 4).has_value() && gpu.siluMul(gd, ga, gb, 4).has_value(), "siluMul ok");
+    checkParity(downloadFloats(gpu, gd, 4), downloadFloats(cpu, cd, 4), "siluMul parity");
+
+    expect(cpu.softmax(cd, ca, 4).has_value() && gpu.softmax(gd, ga, 4).has_value(), "softmax ok");
+    checkParity(downloadFloats(gpu, gd, 4), downloadFloats(cpu, cd, 4), "softmax parity");
+
+    expect(cpu.rope(cd, ca, 1, 4, 3, 10000.0F).has_value() && gpu.rope(gd, ga, 1, 4, 3, 10000.0F).has_value(), "rope ok");
+    checkParity(downloadFloats(gpu, gd, 4), downloadFloats(cpu, cd, 4), "rope parity");
+
+    const std::vector<float> mData { 1.0F, 2.0F, 3.0F, 4.0F, -1.0F, 0.5F, 2.0F, -2.0F };
+    auto cm = uploadFloats(cpu, mData), gm = uploadFloats(gpu, mData);
+    auto co2 = *cpu.allocate(2 * sizeof(float)), go2 = *gpu.allocate(2 * sizeof(float));
+    expect(cpu.matVecF32(co2, cm, ca, 2, 4).has_value() && gpu.matVecF32(go2, gm, ga, 2, 4).has_value(), "matVecF32 ok");
+    checkParity(downloadFloats(gpu, go2, 2), downloadFloats(cpu, co2, 2), "matVecF32 parity");
+
+    Gguf::BlockQ4K q4 { };
+    q4.d = 0x3C00U;
+    q4.dmin = 0x3800U;
+    q4.scales[0] = 3;
+    q4.scales[4] = 1;
+    std::memset(q4.qs, 0x25, 32);
+    auto cq4 = *cpu.allocate(sizeof(q4)), gq4 = *gpu.allocate(sizeof(q4));
+    expect(cpu.upload(cq4, std::as_bytes(std::span(&q4, 1))).has_value(), "cpu upload Q4_K");
+    expect(gpu.upload(gq4, std::as_bytes(std::span(&q4, 1))).has_value(), "gpu upload Q4_K");
+    std::vector<float> v256(256, 0.25F);
+    auto cv = uploadFloats(cpu, v256), gv = uploadFloats(gpu, v256);
+    auto co1 = *cpu.allocate(sizeof(float)), go1 = *gpu.allocate(sizeof(float));
+    expect(cpu.matVecQ4K(co1, cq4, cv, 1, 256).has_value() && gpu.matVecQ4K(go1, gq4, gv, 1, 256).has_value(), "matVecQ4K ok");
+    checkParity(downloadFloats(gpu, go1, 1), downloadFloats(cpu, co1, 1), "matVecQ4K parity");
+
+    Gguf::BlockQ6K q6 { };
+    q6.d = 0x3C00U;
+    q6.scales[0] = 2;
+    q6.ql[0] = 0x05U;
+    q6.qh[0] = 0x02U;
+    auto cq6 = *cpu.allocate(sizeof(q6)), gq6 = *gpu.allocate(sizeof(q6));
+    expect(cpu.upload(cq6, std::as_bytes(std::span(&q6, 1))).has_value(), "cpu upload Q6_K");
+    expect(gpu.upload(gq6, std::as_bytes(std::span(&q6, 1))).has_value(), "gpu upload Q6_K");
+    expect(cpu.matVecQ6K(co1, cq6, cv, 1, 256).has_value() && gpu.matVecQ6K(go1, gq6, gv, 1, 256).has_value(), "matVecQ6K ok");
+    checkParity(downloadFloats(gpu, go1, 1), downloadFloats(cpu, co1, 1), "matVecQ6K parity");
+
+    const std::vector<float> sInit { 0.1F, 0.2F, 0.3F, 0.4F };
+    const std::vector<float> qVec { 1.0F, 0.5F };
+    const std::vector<float> kVec { 0.5F, 1.0F };
+    const std::vector<float> vVec { 2.0F, -1.0F };
+    const std::vector<float> dec { 0.9F };
+    const std::vector<float> bet { 0.5F };
+    auto cs = uploadFloats(cpu, sInit), cq = uploadFloats(cpu, qVec), ck = uploadFloats(cpu, kVec), cv2 = uploadFloats(cpu, vVec);
+    auto cdec = uploadFloats(cpu, dec), cbet = uploadFloats(cpu, bet);
+    auto gs = uploadFloats(gpu, sInit), gq = uploadFloats(gpu, qVec), gk = uploadFloats(gpu, kVec), gv2 = uploadFloats(gpu, vVec);
+    auto gdec = uploadFloats(gpu, dec), gbet = uploadFloats(gpu, bet);
+    expect(cpu.gatedDeltaNetStep(co2, cs, cq, ck, cv2, cdec, cbet, 1, 2).has_value()
+            && gpu.gatedDeltaNetStep(go2, gs, gq, gk, gv2, gdec, gbet, 1, 2).has_value(),
+        "gatedDeltaNetStep ok");
+    checkParity(downloadFloats(gpu, go2, 2), downloadFloats(cpu, co2, 2), "gatedDeltaNetStep parity");
+
+    const std::vector<float> gqaQ { 1.0F, 0.0F, 0.5F, 1.0F };
+    const std::vector<float> kCache { 1.0F, 0.0F, 0.0F, 1.0F };
+    const std::vector<float> vCache { 2.0F, 4.0F, 6.0F, 8.0F };
+    auto cgq = uploadFloats(cpu, gqaQ), ckc = uploadFloats(cpu, kCache), cvc = uploadFloats(cpu, vCache);
+    auto ggq = uploadFloats(gpu, gqaQ), gkc = uploadFloats(gpu, kCache), gvc = uploadFloats(gpu, vCache);
+    expect(cpu.gqaAttention(cd, cgq, ckc, cvc, 2, 1, 2, 2, 0.7071F).has_value()
+            && gpu.gqaAttention(gd, ggq, gkc, gvc, 2, 1, 2, 2, 0.7071F).has_value(),
+        "gqaAttention ok");
+    checkParity(downloadFloats(gpu, gd, 4), downloadFloats(cpu, cd, 4), "gqaAttention parity");
+
+    for (auto id : { ga, gb, gw, gd, gm, go2, gq4, gv, go1, gq6, gs, gq, gk, gv2, gdec, gbet, ggq, gkc, gvc })
+        expect(gpu.free(id).has_value(), "free gpu buffer");
+    expect(gpu.liveBufferCount() == 0, "no leaked OpenCL buffers");
+}
+
+} // namespace
+
+/// @brief Entry point for standalone `lib/opencl` tests (`REQ-007`..`REQ-011`).
+/// @return `EXIT_SUCCESS` when all assertions pass.
+/// @throws None (aborts via `expect` on assertion failure).
+int main()
+{
+    testOfflineLoaderAndKernelSource();
+    testLiveOracleParityIfAvailable();
+    std::cout << "opencl_tests PASSED\n";
+    return EXIT_SUCCESS;
+}

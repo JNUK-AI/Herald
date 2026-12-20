@@ -1,0 +1,219 @@
+#pragma once
+
+#include "compute/Backend.hpp"
+#include "opencl/Loader.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+
+namespace OpenCL {
+
+/// @brief Runtime device selection options for `OpenCLBackend::create` (`REQ-008`, `OCL-001`).
+struct DeviceSelection {
+    bool preferGpu { true }; ///< Prefer `CL_DEVICE_TYPE_GPU` before falling back to all devices.
+    std::size_t deviceIndex { 0 }; ///< Index into the enumerated device list.
+    std::string libraryPath { }; ///< Optional explicit `libOpenCL.so` path for `dlopen`.
+};
+
+/// @brief Dynamic `dlopen` OpenCL 1.2/3.0 implementation of `Compute::Backend` (`REQ-007`..`REQ-011`).
+/// @details Compiles all 10 OpenCL C 1.2 kernels at runtime (`embeddedKernelSource()`) and targets
+///          AMD `gfx1200`, Polaris, NVIDIA Kepler, and NVIDIA Maxwell without any link-time SDK.
+///          Releases all device buffers, kernels, program, command queue, context, and library handle
+///          deterministically on destruction (`ClosedReleasesAllInv`, `OCL-003`).
+class OpenCLBackend final : public Compute::Backend {
+public:
+    /// @brief Loads OpenCL via `dlopen`, selects a device, and compiles all 10 kernels.
+    /// @param[in] selection Optional device selection and library path configuration.
+    /// @return Owned `OpenCLBackend` on success, or `Compute::ErrorCode` (`NotSupported` / `BackendFailure`).
+    /// @throws std::bad_alloc if internal strings or maps fail to allocate.
+    [[nodiscard]] static std::expected<std::unique_ptr<OpenCLBackend>, Compute::ErrorCode> create(
+        const DeviceSelection& selection = { });
+
+    /// @brief Releases all live buffers, kernels, program, queue, context, and `dlopen` handle (`OCL-003`).
+    /// @throws None (noexcept).
+    ~OpenCLBackend() noexcept override;
+
+    OpenCLBackend(const OpenCLBackend&) = delete;
+    OpenCLBackend& operator=(const OpenCLBackend&) = delete;
+    OpenCLBackend(OpenCLBackend&&) = delete;
+    OpenCLBackend& operator=(OpenCLBackend&&) = delete;
+
+    /// @copydoc Compute::Backend::info
+    [[nodiscard]] const Compute::BackendInfo& info() const noexcept override { return m_info; }
+
+    /// @brief Returns the count of currently live device buffers (leak check helper).
+    /// @return Number of live `cl_mem` allocations.
+    /// @throws None (noexcept).
+    [[nodiscard]] std::size_t liveBufferCount() const noexcept { return m_buffers.size(); }
+
+    /// @brief Returns the OpenCL compiler build log captured during initialization.
+    /// @return Build log view (empty on clean build).
+    /// @throws None (noexcept).
+    [[nodiscard]] std::string_view buildLog() const noexcept { return m_buildLog; }
+
+    /// @copydoc Compute::Backend::allocate
+    [[nodiscard]] std::expected<Compute::BufferId, Compute::ErrorCode> allocate(std::size_t byteSize) override;
+
+    /// @copydoc Compute::Backend::free
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> free(Compute::BufferId id) noexcept override;
+
+    /// @copydoc Compute::Backend::bufferSize
+    [[nodiscard]] std::expected<std::size_t, Compute::ErrorCode> bufferSize(Compute::BufferId id) const noexcept override;
+
+    /// @copydoc Compute::Backend::upload
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> upload(
+        Compute::BufferId dst,
+        std::span<const std::byte> src,
+        std::size_t dstOffset = 0) noexcept override;
+
+    /// @copydoc Compute::Backend::download
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> download(
+        Compute::BufferId src,
+        std::span<std::byte> dst,
+        std::size_t srcOffset = 0) const noexcept override;
+
+    /// @copydoc Compute::Backend::add
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> add(
+        Compute::BufferId dst,
+        Compute::BufferId a,
+        Compute::BufferId b,
+        std::size_t count) noexcept override;
+
+    /// @copydoc Compute::Backend::rmsNorm
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> rmsNorm(
+        Compute::BufferId dst,
+        Compute::BufferId x,
+        Compute::BufferId weight,
+        std::size_t count,
+        float eps) noexcept override;
+
+    /// @copydoc Compute::Backend::siluMul
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> siluMul(
+        Compute::BufferId dst,
+        Compute::BufferId gate,
+        Compute::BufferId up,
+        std::size_t count) noexcept override;
+
+    /// @copydoc Compute::Backend::softmax
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> softmax(
+        Compute::BufferId dst,
+        Compute::BufferId x,
+        std::size_t count) noexcept override;
+
+    /// @copydoc Compute::Backend::rope
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> rope(
+        Compute::BufferId dst,
+        Compute::BufferId src,
+        std::size_t numHeads,
+        std::size_t headDim,
+        std::size_t position,
+        float thetaBase) noexcept override;
+
+    /// @copydoc Compute::Backend::matVecF32
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> matVecF32(
+        Compute::BufferId dst,
+        Compute::BufferId weights,
+        Compute::BufferId vec,
+        std::size_t rows,
+        std::size_t cols) noexcept override;
+
+    /// @copydoc Compute::Backend::matVecQ4K
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> matVecQ4K(
+        Compute::BufferId dst,
+        Compute::BufferId q4kWeights,
+        Compute::BufferId vec,
+        std::size_t rows,
+        std::size_t cols) noexcept override;
+
+    /// @copydoc Compute::Backend::matVecQ6K
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> matVecQ6K(
+        Compute::BufferId dst,
+        Compute::BufferId q6kWeights,
+        Compute::BufferId vec,
+        std::size_t rows,
+        std::size_t cols) noexcept override;
+
+    /// @copydoc Compute::Backend::gatedDeltaNetStep
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> gatedDeltaNetStep(
+        Compute::BufferId out,
+        Compute::BufferId stateBuf,
+        Compute::BufferId q,
+        Compute::BufferId k,
+        Compute::BufferId v,
+        Compute::BufferId decay,
+        Compute::BufferId beta,
+        std::size_t numHeads,
+        std::size_t headDim) noexcept override;
+
+    /// @copydoc Compute::Backend::gqaAttention
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> gqaAttention(
+        Compute::BufferId out,
+        Compute::BufferId q,
+        Compute::BufferId kCache,
+        Compute::BufferId vCache,
+        std::size_t numQHeads,
+        std::size_t numKVHeads,
+        std::size_t headDim,
+        std::size_t seqLen,
+        float scale) override;
+
+private:
+    /// @brief Tracks a live `cl_mem` object together with its allocated byte size.
+    struct BufferEntry {
+        ClMem handle { nullptr }; ///< Underlying OpenCL memory handle.
+        std::size_t byteSize { 0 }; ///< Allocated size in bytes.
+    };
+
+    /// @brief Private constructor used exclusively by `OpenCLBackend::create`.
+    /// @param[in] lib Loaded OpenCL dynamic library handle.
+    /// @throws None (noexcept).
+    explicit OpenCLBackend(Library lib) noexcept
+        : m_lib(std::move(lib))
+    {
+    }
+
+    /// @brief Looks up a live buffer handle and verifies it holds at least `requiredBytes`.
+    /// @param[in] id Buffer handle.
+    /// @param[in] requiredBytes Minimum byte length required.
+    /// @return `ClMem` handle on success, or `Compute::ErrorCode`.
+    /// @throws None (noexcept).
+    [[nodiscard]] std::expected<ClMem, Compute::ErrorCode> requireBuffer(
+        Compute::BufferId id,
+        std::size_t requiredBytes) const noexcept;
+
+    /// @brief Enqueues a 1D kernel and waits for completion.
+    /// @param[in] kernel Compiled `cl_kernel` handle.
+    /// @param[in] globalWorkSize Global 1D work-item count (`>= 1`).
+    /// @return Empty expected on success, or `Compute::ErrorCode::BackendFailure`.
+    /// @throws None (noexcept).
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> launch1D(
+        ClKernel kernel,
+        std::size_t globalWorkSize) const noexcept;
+
+    Library m_lib; ///< Owned `dlopen` handle (`OCL-001`).
+    ClDeviceId m_device { nullptr }; ///< Selected OpenCL device.
+    ClContext m_context { nullptr }; ///< Active OpenCL context.
+    ClCommandQueue m_queue { nullptr }; ///< Active in-order command queue.
+    ClProgram m_program { nullptr }; ///< Compiled kernel program.
+    ClKernel m_kAdd { nullptr }; ///< `herald_add` kernel.
+    ClKernel m_kRmsNorm { nullptr }; ///< `herald_rms_norm` kernel.
+    ClKernel m_kSiluMul { nullptr }; ///< `herald_silu_mul` kernel.
+    ClKernel m_kSoftmax { nullptr }; ///< `herald_softmax` kernel.
+    ClKernel m_kRope { nullptr }; ///< `herald_rope` kernel.
+    ClKernel m_kMatVecF32 { nullptr }; ///< `herald_matvec_f32` kernel.
+    ClKernel m_kMatVecQ4K { nullptr }; ///< `herald_matvec_q4_k` kernel.
+    ClKernel m_kMatVecQ6K { nullptr }; ///< `herald_matvec_q6_k` kernel.
+    ClKernel m_kGatedDeltaNet { nullptr }; ///< `herald_gated_deltanet_step` kernel.
+    ClKernel m_kGqaAttention { nullptr }; ///< `herald_gqa_attention` kernel.
+    Compute::BackendInfo m_info { }; ///< Backend and device metadata.
+    std::string m_buildLog { }; ///< OpenCL program build log.
+    std::uint64_t m_nextId { 1 }; ///< Monotonic buffer ID counter.
+    std::unordered_map<std::uint64_t, BufferEntry> m_buffers { }; ///< Live `cl_mem` buffer table.
+};
+
+} // namespace OpenCL
