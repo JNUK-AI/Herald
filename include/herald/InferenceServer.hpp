@@ -1,0 +1,56 @@
+#pragma once
+
+#include "herald/ModelRunner.hpp"
+#include "herald/RequestHandler.hpp"
+#include "herald/ResponseSerializer.hpp"
+#include "herald/Types.hpp"
+#include "http/Types.hpp"
+
+#include <optional>
+#include <string>
+#include <string_view>
+
+namespace Herald {
+
+/// @brief Runtime configuration for `InferenceServer` (`REQ-001`, `REQ-004`).
+struct ServerConfig {
+    std::optional<std::string> bearerToken { }; ///< Optional expected `Authorization: Bearer` token.
+    std::string modelId { "qwen3.5-4b-q4_k_m" }; ///< Default model identifier echoed in responses.
+};
+
+/// @brief Outcome of handling a single raw HTTP/1.1 request (`HeraldServer.tla`, `TerminalCleanInv`).
+struct HandledResponse {
+    Http::StatusCode status { Http::StatusCode::Ok }; ///< Final HTTP status code (`200/400/401/404/405/429/500`).
+    std::string wireBytes; ///< Complete serialized HTTP/1.1 wire bytes.
+    RequestState finalState { RequestState::Done }; ///< Final `HandleChatCompletion` state (always `Done`).
+    bool headersCommitted { false }; ///< `true` once response headers were committed.
+    bool doneEmitted { false }; ///< `true` iff SSE `data: [DONE]\n\n` was emitted (`REQ-003`).
+};
+
+/// @brief Top-level `InferenceServer` executing the 13-state `HandleChatCompletion` state machine (`REQ-001`..`REQ-011`).
+/// @details Composes `RequestHandler`, `ResponseSerializer`, `ModelRunner`, `Http::ResponseWriter`,
+///          and `SSE::StreamEncoder`. Enforces `NoErrorAfterSSECommitInv`, `REQ005_UsageAccountingInv`,
+///          and `TerminalCleanInv` structurally via an exhaustive `switch` with no `default:`.
+class InferenceServer {
+public:
+    /// @brief Constructs an `InferenceServer` bound to `modelRunner` and `config`.
+    /// @param[in,out] modelRunner Non-owning reference to the inference backend.
+    /// @param[in] config Optional Bearer auth token and model identifier.
+    /// @throws std::bad_alloc if copying `config` strings fails.
+    InferenceServer(ModelRunner& modelRunner, ServerConfig config = { });
+
+    /// @brief Processes one raw HTTP/1.1 request through all 13 states of `HandleChatCompletion`.
+    /// @param[in] rawHttp Complete raw HTTP/1.1 request bytes.
+    /// @return `HandledResponse` terminating in `RequestState::Done` (`TerminalCleanInv`).
+    /// @throws std::bad_alloc if building response buffers fails.
+    [[nodiscard]] HandledResponse handleRawRequest(std::string_view rawHttp);
+
+private:
+    RequestHandler m_requestHandler { }; ///< HTTP/auth/JSON/schema/params handler.
+    ResponseSerializer m_serializer { }; ///< Non-streaming, chunk, and error JSON serializer.
+    ModelRunner& m_modelRunner; ///< Injected model execution backend.
+    ServerConfig m_config; ///< Server runtime configuration.
+    std::uint64_t m_requestCounter { 0 }; ///< Monotonic counter used for completion IDs.
+};
+
+} // namespace Herald

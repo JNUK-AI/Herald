@@ -1,0 +1,305 @@
+// REQ-001, REQ-002, REQ-003, REQ-004, REQ-005, REQ-006, REQ-007, REQ-010, REQ-011.
+#include "herald/InferenceServer.hpp"
+
+#include "http/ResponseWriter.hpp"
+#include "sse/SSEEncoder.hpp"
+
+#include <chrono>
+#include <string>
+#include <utility>
+
+namespace Herald {
+
+namespace {
+
+    /// @brief Returns the current Unix epoch timestamp in seconds.
+    /// @return Non-negative epoch seconds.
+    /// @throws None (noexcept).
+    [[nodiscard]] std::uint64_t nowEpochSeconds() noexcept
+    {
+        const auto now = std::chrono::system_clock::now();
+        const auto secs = std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch()).count();
+        return secs > 0 ? static_cast<std::uint64_t>(secs) : 0;
+    }
+
+} // namespace
+
+InferenceServer::InferenceServer(ModelRunner& modelRunner, ServerConfig config)
+    : m_modelRunner(modelRunner)
+    , m_config(std::move(config))
+{
+}
+
+HandledResponse InferenceServer::handleRawRequest(std::string_view rawHttp)
+{
+    RequestState state = RequestState::Init;
+    Http::ResponseWriter writer;
+    SSE::StreamEncoder sseEncoder;
+
+    Http::Request httpReq;
+    Json::Value jsonRoot;
+    ChatCompletionRequest chatReq;
+    ModelRunner::GenerationOutput genOut;
+    APIError currentError;
+    std::string responseBody;
+    std::string wireBytes;
+    bool slotHeld = false;
+    bool headersSent = false;
+    bool doneEmitted = false;
+    Http::StatusCode finalStatus = Http::StatusCode::Ok;
+
+    const std::string completionId = "chatcmpl-" + std::to_string(++m_requestCounter);
+    const std::uint64_t created = nowEpochSeconds();
+
+    // Exhaustive 13-state loop mirroring HandleChatCompletion (HeraldBehavior.sysml / HeraldServer.tla).
+    while (state != RequestState::Done) {
+        switch (state) {
+        case RequestState::Init:
+            state = RequestState::ParseHTTP;
+            break;
+
+        case RequestState::ParseHTTP: {
+            auto res = m_requestHandler.parseHttp(rawHttp);
+            if (!res) {
+                currentError = std::move(res.error());
+                state = RequestState::SendError;
+            } else {
+                httpReq = std::move(*res);
+                state = RequestState::ValidateAuth;
+            }
+            break;
+        }
+
+        case RequestState::ValidateAuth: {
+            const std::optional<std::string_view> expected = m_config.bearerToken
+                ? std::optional<std::string_view>(*m_config.bearerToken)
+                : std::nullopt;
+            if (auto res = m_requestHandler.validateAuth(httpReq, expected); !res) {
+                currentError = std::move(res.error());
+                state = RequestState::SendError;
+            } else {
+                state = RequestState::ParseJSON;
+            }
+            break;
+        }
+
+        case RequestState::ParseJSON: {
+            auto res = m_requestHandler.parseJson(httpReq.body);
+            if (!res) {
+                currentError = std::move(res.error());
+                state = RequestState::SendError;
+            } else {
+                jsonRoot = std::move(*res);
+                state = RequestState::ValidateSchema;
+            }
+            break;
+        }
+
+        case RequestState::ValidateSchema: {
+            if (auto res = m_requestHandler.validateSchema(jsonRoot); !res) {
+                currentError = std::move(res.error());
+                state = RequestState::SendError;
+            } else {
+                state = RequestState::ValidateParams;
+            }
+            break;
+        }
+
+        case RequestState::ValidateParams: {
+            auto res = m_requestHandler.validateParams(jsonRoot);
+            if (!res) {
+                currentError = std::move(res.error());
+                state = RequestState::SendError;
+            } else {
+                chatReq = std::move(*res);
+                state = RequestState::Dispatch;
+            }
+            break;
+        }
+
+        case RequestState::Dispatch: {
+            // RFC 6585 §4 / Dispatch_RateLimit: reject before model execution when capacity is exhausted.
+            if (!m_modelRunner.tryAcquireSlot()) {
+                currentError = makeApiError(
+                    Http::StatusCode::TooManyRequests,
+                    "Server capacity exhausted; retry later",
+                    "rate_limit_error",
+                    "rate_limit_exceeded");
+                state = RequestState::SendError;
+            } else {
+                slotHeld = true;
+                state = RequestState::Generate;
+            }
+            break;
+        }
+
+        case RequestState::Generate: {
+            auto res = m_modelRunner.generate(chatReq);
+            if (!res) {
+                // RFC 9112 §6 / NoErrorAfterSSECommitInv: SendError is only reachable pre-commit.
+                currentError = std::move(res.error());
+                state = RequestState::SendError;
+            } else {
+                genOut = std::move(*res);
+                if (!chatReq.stream) {
+                    state = RequestState::Serialize;
+                } else {
+                    auto sseHeaders = writer.commitEventStreamHeaders();
+                    if (!sseHeaders) {
+                        currentError = makeApiError(
+                            Http::StatusCode::InternalServerError,
+                            std::string(Http::describeWriteError(sseHeaders.error())),
+                            "server_error",
+                            "sse_commit_failed");
+                        state = RequestState::SendError;
+                    } else {
+                        wireBytes.append(*sseHeaders);
+                        headersSent = true;
+                        finalStatus = Http::StatusCode::Ok;
+                        state = RequestState::EncodeSSE;
+                    }
+                }
+            }
+            break;
+        }
+
+        case RequestState::Serialize: {
+            std::string fullContent;
+            FinishReason finishReason = FinishReason::Stop;
+            for (const auto& ev : genOut.events) {
+                fullContent.append(ev.text);
+                if (ev.isFinal && ev.finishReason)
+                    finishReason = *ev.finishReason;
+            }
+
+            const ChatCompletionResponse resp {
+                .id = completionId,
+                .object = "chat.completion",
+                .created = created,
+                .model = chatReq.model,
+                .choices = {
+                    Choice {
+                        .index = 0,
+                        .message = ChatMessage { .role = MessageRole::Assistant, .content = std::move(fullContent) },
+                        .finishReason = finishReason } },
+                .usage = genOut.usage
+            };
+
+            auto serialized = m_serializer.serializeResponse(resp);
+            if (!serialized) {
+                currentError = std::move(serialized.error());
+                state = RequestState::SendError;
+            } else {
+                responseBody = std::move(*serialized);
+                finalStatus = Http::StatusCode::Ok;
+                state = RequestState::SendResponse;
+            }
+            break;
+        }
+
+        case RequestState::EncodeSSE: {
+            // Once headersSent == true, SendError is unreachable (NoErrorAfterSSECommitInv).
+            bool firstDelta = true;
+            FinishReason finalReason = FinishReason::Stop;
+            for (const auto& ev : genOut.events) {
+                if (ev.isFinal) {
+                    if (ev.finishReason)
+                        finalReason = *ev.finishReason;
+                    continue;
+                }
+                const ChatCompletionChunk chunk {
+                    .id = completionId,
+                    .object = "chat.completion.chunk",
+                    .created = created,
+                    .model = chatReq.model,
+                    .choices = {
+                        ChoiceDelta {
+                            .index = 0,
+                            .role = firstDelta ? std::optional<MessageRole>(MessageRole::Assistant) : std::nullopt,
+                            .content = ev.text,
+                            .finishReason = std::nullopt } }
+                };
+                firstDelta = false;
+                if (auto json = m_serializer.serializeChunk(chunk)) {
+                    if (auto frame = sseEncoder.encodeChunk(*json)) {
+                        if (auto out = writer.writeStreamChunk(*frame))
+                            wireBytes.append(*out);
+                    }
+                }
+            }
+
+            const ChatCompletionChunk finalChunk {
+                .id = completionId,
+                .object = "chat.completion.chunk",
+                .created = created,
+                .model = chatReq.model,
+                .choices = {
+                    ChoiceDelta {
+                        .index = 0,
+                        .role = firstDelta ? std::optional<MessageRole>(MessageRole::Assistant) : std::nullopt,
+                        .content = std::nullopt,
+                        .finishReason = finalReason } }
+            };
+            const std::string fallbackFinal = R"({"id":")" + completionId + R"(","object":"chat.completion.chunk","created":)"
+                + std::to_string(created) + R"(,"model":")" + chatReq.model
+                + R"(","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]})";
+            const auto finalJson = m_serializer.serializeChunk(finalChunk);
+            const std::string_view finalPayload = finalJson ? std::string_view(*finalJson) : std::string_view(fallbackFinal);
+            if (auto finished = sseEncoder.finishWithFinalChunk(finalPayload)) {
+                if (auto out = writer.writeStreamChunk(*finished))
+                    wireBytes.append(*out);
+                doneEmitted = sseEncoder.doneEmitted();
+            }
+            state = RequestState::SendResponse;
+            break;
+        }
+
+        case RequestState::SendResponse: {
+            if (headersSent) {
+                (void)writer.closeStream();
+            } else {
+                auto written = writer.writeResponse(Http::StatusCode::Ok, "application/json", responseBody);
+                if (written) {
+                    wireBytes = std::move(*written);
+                    headersSent = writer.headersCommitted();
+                }
+            }
+            if (slotHeld) {
+                m_modelRunner.releaseSlot();
+                slotHeld = false;
+            }
+            state = RequestState::Done;
+            break;
+        }
+
+        case RequestState::SendError: {
+            finalStatus = currentError.httpStatus;
+            const std::string errBody = m_serializer.serializeError(currentError);
+            auto written = writer.writeResponse(finalStatus, "application/json", errBody);
+            if (written) {
+                wireBytes = std::move(*written);
+                headersSent = writer.headersCommitted();
+            }
+            if (slotHeld) {
+                m_modelRunner.releaseSlot();
+                slotHeld = false;
+            }
+            state = RequestState::Done;
+            break;
+        }
+
+        case RequestState::Done:
+            break;
+        }
+    }
+
+    return HandledResponse {
+        .status = finalStatus,
+        .wireBytes = std::move(wireBytes),
+        .finalState = state,
+        .headersCommitted = headersSent,
+        .doneEmitted = doneEmitted
+    };
+}
+
+} // namespace Herald

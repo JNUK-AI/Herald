@@ -1,0 +1,38 @@
+#pragma once
+
+#include "herald/Types.hpp"
+
+#include <expected>
+#include <string>
+
+namespace Herald {
+
+/// @brief Implements `ResponseSerializer` from `model/sysml/HeraldBlocks.sysml` (`REQ-002`, `REQ-003`, `REQ-004`, `REQ-005`, `REQ-006`).
+/// @details Assembles JSON payloads, verifies `REQ-005` token usage accounting, validates every
+///          serialized structure against the corresponding Draft-07 schema in `Schemas.hpp`, and
+///          emits compact single-line RFC 8259 JSON via `lib/json`.
+class ResponseSerializer {
+public:
+    /// @brief Serializes a non-streaming `ChatCompletionResponse` (`REQ-002`, `REQ-005`, `REQ-006`).
+    /// @details Rejects inconsistent `usage` sums before serialization (`REQ005_UsageAccountingInv`).
+    /// @param[in] response Response object to serialize.
+    /// @return Compact JSON string conforming to `chatCompletionResponseSchema()`, or `500` `APIError`.
+    /// @throws std::bad_alloc if JSON construction or serialization fails.
+    [[nodiscard]] std::expected<std::string, APIError> serializeResponse(const ChatCompletionResponse& response) const;
+
+    /// @brief Serializes an SSE streaming `ChatCompletionChunk` (`REQ-003`, `REQ-006`).
+    /// @details Output is guaranteed single-line (no raw CR/LF) for `SSE::StreamEncoder`.
+    /// @param[in] chunk Chunk object to serialize.
+    /// @return Compact single-line JSON string conforming to `chatCompletionChunkSchema()`, or `500` `APIError`.
+    /// @throws std::bad_alloc if JSON construction or serialization fails.
+    [[nodiscard]] std::expected<std::string, APIError> serializeChunk(const ChatCompletionChunk& chunk) const;
+
+    /// @brief Serializes an OpenAI-compatible `APIError` envelope (`REQ-004`).
+    /// @details Validates against `apiErrorSchema()` before returning.
+    /// @param[in] error Error envelope to serialize.
+    /// @return Compact JSON string matching `model/schemas/api_error.schema.json`.
+    /// @throws std::bad_alloc if JSON construction or serialization fails.
+    [[nodiscard]] std::string serializeError(const APIError& error) const;
+};
+
+} // namespace Herald

@@ -14,3 +14,43 @@ add_subdirectory(lib/sse)
 add_subdirectory(lib/json)
 add_subdirectory(lib/http)
 add_subdirectory(lib/gguf)
+
+add_library(herald_core STATIC
+    src/Types.cpp
+    src/Schemas.cpp
+    src/RequestHandler.cpp
+    src/ResponseSerializer.cpp
+    src/ModelRunner.cpp
+    src/InferenceServer.cpp
+)
+
+target_include_directories(herald_core
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+)
+
+target_link_libraries(herald_core
+    PUBLIC
+        sse
+        json
+        http
+        gguf
+)
+
+target_compile_features(herald_core PUBLIC cxx_std_23)
+target_compile_options(herald_core PRIVATE -Wall -Wextra -Wpedantic -Werror -Werror=switch)
+
+add_executable(herald
+    src/main.cpp
+)
+target_link_libraries(herald PRIVATE herald_core)
+target_compile_options(herald PRIVATE -Wall -Wextra -Wpedantic -Werror -Werror=switch)
+
+if(BUILD_TESTING)
+    add_executable(herald_tests
+        src/tests/HeraldServerTest.cpp
+    )
+    target_link_libraries(herald_tests PRIVATE herald_core)
+    target_compile_options(herald_tests PRIVATE -Wall -Wextra -Wpedantic -Werror -Werror=switch)
+    add_test(NAME herald_tests COMMAND herald_tests)
+endif()

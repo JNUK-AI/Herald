@@ -1,0 +1,222 @@
+// REQ-001, REQ-002, REQ-003, REQ-004, REQ-005, REQ-006, REQ-007.
+#include "herald/Schemas.hpp"
+
+#include "json/Parser.hpp"
+
+#include <stdexcept>
+#include <string_view>
+
+namespace Herald {
+
+namespace {
+
+    /// @brief Parses a static schema literal once and returns a cached `Json::Value`.
+    /// @param[in] source JSON Schema Draft-07 text literal matching `model/schemas/*.schema.json`.
+    /// @param[in] label Schema name used in failure diagnostics.
+    /// @return Parsed `Json::Value`.
+    /// @throws std::runtime_error if the embedded literal fails to parse (programmer error).
+    [[nodiscard]] Json::Value parseStaticSchema(std::string_view source, const char* label)
+    {
+        auto parsed = Json::parse(source);
+        if (!parsed)
+            throw std::runtime_error(std::string("Failed to parse embedded schema: ") + label);
+        return std::move(*parsed);
+    }
+
+} // namespace
+
+const Json::Value& chatCompletionRequestSchema()
+{
+    static const Json::Value schema = parseStaticSchema(
+        R"({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["model", "messages"],
+            "properties": {
+                "model": { "type": "string", "minLength": 1 },
+                "messages": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["role", "content"],
+                        "properties": {
+                            "role": { "type": "string", "enum": ["system", "user", "assistant", "tool"] },
+                            "content": { "type": "string" }
+                        }
+                    }
+                },
+                "stream": { "type": "boolean" },
+                "max_tokens": {
+                    "anyOf": [
+                        { "type": "integer", "minimum": 1 },
+                        { "type": "null" }
+                    ]
+                },
+                "temperature": {
+                    "anyOf": [
+                        { "type": "number", "minimum": 0, "maximum": 2 },
+                        { "type": "null" }
+                    ]
+                },
+                "top_p": {
+                    "anyOf": [
+                        { "type": "number", "minimum": 0, "maximum": 1 },
+                        { "type": "null" }
+                    ]
+                },
+                "stop": {
+                    "anyOf": [
+                        { "type": "string" },
+                        {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 4,
+                            "items": { "type": "string" }
+                        },
+                        { "type": "null" }
+                    ]
+                }
+            }
+        })",
+        "chat_completion_request.schema.json");
+    return schema;
+}
+
+const Json::Value& chatCompletionResponseSchema()
+{
+    static const Json::Value schema = parseStaticSchema(
+        R"({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "object", "created", "model", "choices", "usage"],
+            "properties": {
+                "id": { "type": "string", "minLength": 1 },
+                "object": { "type": "string", "const": "chat.completion" },
+                "created": { "type": "integer", "minimum": 0 },
+                "model": { "type": "string", "minLength": 1 },
+                "choices": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["index", "message", "finish_reason"],
+                        "properties": {
+                            "index": { "type": "integer", "minimum": 0 },
+                            "message": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": ["role", "content"],
+                                "properties": {
+                                    "role": { "type": "string", "const": "assistant" },
+                                    "content": { "type": "string" }
+                                }
+                            },
+                            "finish_reason": {
+                                "type": "string",
+                                "enum": ["stop", "length", "content_filter", "tool_calls", "function_call"]
+                            }
+                        }
+                    }
+                },
+                "usage": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["prompt_tokens", "completion_tokens", "total_tokens"],
+                    "properties": {
+                        "prompt_tokens": { "type": "integer", "minimum": 0 },
+                        "completion_tokens": { "type": "integer", "minimum": 0 },
+                        "total_tokens": { "type": "integer", "minimum": 0 }
+                    }
+                }
+            }
+        })",
+        "chat_completion_response.schema.json");
+    return schema;
+}
+
+const Json::Value& chatCompletionChunkSchema()
+{
+    static const Json::Value schema = parseStaticSchema(
+        R"({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "object", "created", "model", "choices"],
+            "properties": {
+                "id": { "type": "string", "minLength": 1 },
+                "object": { "type": "string", "const": "chat.completion.chunk" },
+                "created": { "type": "integer", "minimum": 0 },
+                "model": { "type": "string", "minLength": 1 },
+                "choices": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["index", "delta", "finish_reason"],
+                        "properties": {
+                            "index": { "type": "integer", "minimum": 0 },
+                            "delta": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "properties": {
+                                    "role": { "type": "string", "const": "assistant" },
+                                    "content": { "type": "string" }
+                                }
+                            },
+                            "finish_reason": {
+                                "anyOf": [
+                                    {
+                                        "type": "string",
+                                        "enum": ["stop", "length", "content_filter", "tool_calls", "function_call"]
+                                    },
+                                    { "type": "null" }
+                                ]
+                            }
+                        }
+                    }
+                }
+            }
+        })",
+        "chat_completion_chunk.schema.json");
+    return schema;
+}
+
+const Json::Value& apiErrorSchema()
+{
+    static const Json::Value schema = parseStaticSchema(
+        R"({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["error"],
+            "properties": {
+                "error": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["message", "type"],
+                    "properties": {
+                        "message": { "type": "string", "minLength": 1 },
+                        "type": { "type": "string", "minLength": 1 },
+                        "code": {
+                            "anyOf": [
+                                { "type": "string" },
+                                { "type": "null" }
+                            ]
+                        },
+                        "param": {
+                            "anyOf": [
+                                { "type": "string" },
+                                { "type": "null" }
+                            ]
+                        }
+                    }
+                }
+            }
+        })",
+        "api_error.schema.json");
+    return schema;
+}
+
+} // namespace Herald
