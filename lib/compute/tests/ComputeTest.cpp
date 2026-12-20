@@ -1,0 +1,249 @@
+// REQ-007, REQ-008, REQ-009, REQ-010, REQ-011 / COMP-001, COMP-002, COMP-003.
+#include "compute/Backend.hpp"
+#include "compute/CpuBackend.hpp"
+#include "gguf/Quant.hpp"
+#include "gguf/Types.hpp"
+
+#include <cmath>
+#include <cstddef>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <span>
+#include <string_view>
+#include <vector>
+
+/// @brief Standalone numerical and safety tests for `lib/compute` (`REQ-007`..`REQ-011`).
+namespace {
+
+/// @brief Verifies a boolean test condition and aborts on failure.
+/// @param[in] condition Predicate expected to be `true`.
+/// @param[in] label Descriptive assertion label.
+/// @throws None (terminates process on failure).
+void expect(bool condition, std::string_view label)
+{
+    if (!condition) {
+        std::cerr << "FAIL: " << label << '\n';
+        std::exit(EXIT_FAILURE);
+    }
+}
+
+/// @brief Checks approximate floating-point equality.
+/// @param[in] actual Computed value.
+/// @param[in] expected Reference value.
+/// @param[in] tol Absolute tolerance.
+/// @return `true` if `|actual - expected| <= tol`.
+/// @throws None (noexcept).
+[[nodiscard]] bool approx(float actual, float expected, float tol = 1e-4F) noexcept
+{
+    return std::abs(actual - expected) <= tol;
+}
+
+/// @brief Uploads a `std::vector<float>` into a newly allocated backend buffer.
+/// @param[in,out] backend Target compute backend.
+/// @param[in] data Host float values.
+/// @return Allocated and populated `Compute::BufferId`.
+/// @throws None (aborts via `expect` on failure).
+Compute::BufferId uploadFloats(Compute::Backend& backend, const std::vector<float>& data)
+{
+    const auto id = backend.allocate(data.size() * sizeof(float));
+    expect(id.has_value(), "allocate float buffer");
+    const auto bytes = std::as_bytes(std::span(data));
+    expect(backend.upload(*id, bytes).has_value(), "upload float buffer");
+    return *id;
+}
+
+/// @brief Downloads `count` floats from a backend buffer.
+/// @param[in] backend Source compute backend.
+/// @param[in] id Source buffer handle.
+/// @param[in] count Number of floats to read.
+/// @return Host vector containing downloaded floats.
+/// @throws None (aborts via `expect` on failure).
+std::vector<float> downloadFloats(const Compute::Backend& backend, Compute::BufferId id, std::size_t count)
+{
+    std::vector<float> out(count, 0.0F);
+    expect(backend.download(id, std::as_writable_bytes(std::span(out))).has_value(), "download float buffer");
+    return out;
+}
+
+/// @brief Tests buffer allocation, bounds checks, free, and use-after-free rejection (`COMP-001`).
+/// @throws None (aborts via `expect` on failure).
+void testBufferSafety()
+{
+    Compute::CpuBackend cpu;
+    expect(cpu.info().kind == Compute::BackendKind::CpuReference, "backend kind is CpuReference");
+    expect(cpu.allocate(0).error() == Compute::ErrorCode::InvalidSize, "reject zero-byte allocation");
+    expect(cpu.free(Compute::invalidBufferId).error() == Compute::ErrorCode::InvalidBuffer, "reject freeing invalid handle");
+
+    const auto buf = cpu.allocate(16);
+    expect(buf.has_value() && cpu.liveBufferCount() == 1, "allocate 16 bytes");
+    expect(cpu.bufferSize(*buf) == 16U, "bufferSize matches");
+
+    std::vector<std::byte> tooBig(20, std::byte { 0 });
+    expect(cpu.upload(*buf, tooBig).error() == Compute::ErrorCode::OutOfBounds, "reject out-of-bounds upload");
+    expect(cpu.download(*buf, tooBig).error() == Compute::ErrorCode::OutOfBounds, "reject out-of-bounds download");
+
+    expect(cpu.free(*buf).has_value(), "free succeeds");
+    expect(cpu.liveBufferCount() == 0, "no leaked buffers");
+    expect(cpu.free(*buf).error() == Compute::ErrorCode::InvalidBuffer, "reject double free");
+    expect(cpu.bufferSize(*buf).error() == Compute::ErrorCode::InvalidBuffer, "reject use-after-free");
+    expect(!Compute::describeError(Compute::ErrorCode::OutOfBounds).empty(), "describeError non-empty");
+}
+
+/// @brief Tests `add`, `rmsNorm`, `siluMul`, `softmax`, and `rope` (`COMP-003`).
+/// @throws None (aborts via `expect` on failure).
+void testElementwiseAndRopeOps()
+{
+    Compute::CpuBackend cpu;
+    const auto a = uploadFloats(cpu, { 1.0F, 2.0F, 3.0F, 4.0F });
+    const auto b = uploadFloats(cpu, { 10.0F, 20.0F, 30.0F, 40.0F });
+    const auto w = uploadFloats(cpu, { 1.0F, 1.0F, 1.0F, 1.0F });
+    const auto dst = *cpu.allocate(4 * sizeof(float));
+
+    expect(cpu.add(dst, a, b, 4).has_value(), "add succeeds");
+    const auto addOut = downloadFloats(cpu, dst, 4);
+    expect(approx(addOut[0], 11.0F) && approx(addOut[3], 44.0F), "add values match");
+
+    expect(cpu.rmsNorm(dst, a, w, 4, 0.0F).error() == Compute::ErrorCode::InvalidParameter, "rmsNorm rejects eps<=0");
+    expect(cpu.rmsNorm(dst, a, w, 4, 1e-6F).has_value(), "rmsNorm succeeds");
+    const auto rmsOut = downloadFloats(cpu, dst, 4);
+    const float expectedRms = std::sqrt((1.0F + 4.0F + 9.0F + 16.0F) / 4.0F + 1e-6F);
+    expect(approx(rmsOut[3], 4.0F / expectedRms), "rmsNorm value matches");
+
+    expect(cpu.siluMul(dst, a, b, 4).has_value(), "siluMul succeeds");
+    const auto siluOut = downloadFloats(cpu, dst, 4);
+    expect(approx(siluOut[0], (1.0F / (1.0F + std::exp(-1.0F))) * 10.0F), "siluMul value matches");
+
+    expect(cpu.softmax(dst, a, 4).has_value(), "softmax succeeds");
+    const auto smOut = downloadFloats(cpu, dst, 4);
+    const float smSum = smOut[0] + smOut[1] + smOut[2] + smOut[3];
+    expect(approx(smSum, 1.0F), "softmax sums to 1");
+
+    expect(cpu.rope(dst, a, 1, 3, 1, 10000.0F).error() == Compute::ErrorCode::InvalidShape, "rope rejects odd headDim");
+    expect(cpu.rope(dst, a, 1, 4, 0, 10000.0F).has_value(), "rope pos=0 succeeds");
+    const auto ropeOut = downloadFloats(cpu, dst, 4);
+    expect(approx(ropeOut[0], 1.0F) && approx(ropeOut[3], 4.0F), "rope pos=0 is identity");
+
+    (void)cpu.free(a);
+    (void)cpu.free(b);
+    (void)cpu.free(w);
+    (void)cpu.free(dst);
+    expect(cpu.liveBufferCount() == 0, "elementwise cleanup");
+}
+
+/// @brief Tests `matVecF32`, `matVecQ4K`, and `matVecQ6K` against analytical values (`COMP-002`, `REQ-009`).
+/// @throws None (aborts via `expect` on failure).
+void testMatVecOps()
+{
+    Compute::CpuBackend cpu;
+    const auto f32W = uploadFloats(cpu, { 1.0F, 2.0F, 3.0F, 4.0F, 5.0F, 6.0F });
+    const auto f32V = uploadFloats(cpu, { 1.0F, 0.5F, -1.0F });
+    const auto f32Out = *cpu.allocate(2 * sizeof(float));
+    expect(cpu.matVecF32(f32Out, f32W, f32V, 2, 3).has_value(), "matVecF32 succeeds");
+    const auto mv = downloadFloats(cpu, f32Out, 2);
+    expect(approx(mv[0], -1.0F) && approx(mv[1], 0.5F), "matVecF32 values match");
+
+    // Q4_K: 1 row x 256 cols with every element dequantized to 9.0 (sub-block 0 has 32 elements = 9.0, rest 0).
+    Gguf::BlockQ4K q4 { };
+    q4.d = 0x3C00U;
+    q4.dmin = 0x3C00U;
+    q4.scales[0] = 2;
+    q4.scales[4] = 1;
+    std::memset(q4.qs, 0x05, 32);
+    const auto q4Buf = *cpu.allocate(sizeof(q4));
+    expect(cpu.upload(q4Buf, std::as_bytes(std::span(&q4, 1))).has_value(), "upload Q4_K");
+    const auto ones = uploadFloats(cpu, std::vector<float>(256, 1.0F));
+    const auto out1 = *cpu.allocate(sizeof(float));
+
+    expect(cpu.matVecQ4K(out1, q4Buf, ones, 1, 100).error() == Compute::ErrorCode::InvalidShape, "matVecQ4K rejects cols % 256 != 0");
+    expect(cpu.matVecQ4K(out1, q4Buf, ones, 1, 256).has_value(), "matVecQ4K succeeds");
+    expect(approx(downloadFloats(cpu, out1, 1)[0], 32.0F * 9.0F, 1e-3F), "matVecQ4K dot product matches");
+
+    // Q6_K: element 0 = 10.0, all others 0.
+    Gguf::BlockQ6K q6 { };
+    q6.d = 0x3C00U;
+    q6.scales[0] = 2;
+    q6.ql[0] = 0x05U;
+    q6.qh[0] = 0x02U;
+    // Set other ql/qh entries to represent quantized value 32 (so 32-32 = 0).
+    for (std::size_t i = 1; i < 128; ++i)
+        q6.ql[i] = 0x00U;
+    const auto q6Buf = *cpu.allocate(sizeof(q6));
+    expect(cpu.upload(q6Buf, std::as_bytes(std::span(&q6, 1))).has_value(), "upload Q6_K");
+    std::vector<float> e0(256, 0.0F);
+    e0[0] = 1.0F;
+    const auto e0Buf = uploadFloats(cpu, e0);
+    expect(cpu.matVecQ6K(out1, q6Buf, e0Buf, 1, 256).has_value(), "matVecQ6K succeeds");
+    expect(approx(downloadFloats(cpu, out1, 1)[0], 10.0F, 1e-3F), "matVecQ6K element 0 matches");
+
+    (void)cpu.free(f32W);
+    (void)cpu.free(f32V);
+    (void)cpu.free(f32Out);
+    (void)cpu.free(q4Buf);
+    (void)cpu.free(ones);
+    (void)cpu.free(out1);
+    (void)cpu.free(q6Buf);
+    (void)cpu.free(e0Buf);
+    expect(cpu.liveBufferCount() == 0, "matvec cleanup");
+}
+
+/// @brief Tests `gatedDeltaNetStep` and `gqaAttention` (`COMP-003`, `REQ-009`).
+/// @throws None (aborts via `expect` on failure).
+void testHybridAttentionOps()
+{
+    Compute::CpuBackend cpu;
+    // Gated DeltaNet with 1 head, headDim = 2, zero initial state:
+    // k = [1, 0], v = [3, 5], decay = 1, beta = 1 => S row 0 = [3, 5], out = S^T [1, 0] = [3, 5].
+    const auto state = uploadFloats(cpu, { 0.0F, 0.0F, 0.0F, 0.0F });
+    const auto q = uploadFloats(cpu, { 1.0F, 0.0F });
+    const auto k = uploadFloats(cpu, { 1.0F, 0.0F });
+    const auto v = uploadFloats(cpu, { 3.0F, 5.0F });
+    const auto decay = uploadFloats(cpu, { 1.0F });
+    const auto beta = uploadFloats(cpu, { 1.0F });
+    const auto out = *cpu.allocate(2 * sizeof(float));
+
+    expect(cpu.gatedDeltaNetStep(out, state, q, k, v, decay, beta, 1, 2).has_value(), "gatedDeltaNetStep succeeds");
+    const auto gdnOut = downloadFloats(cpu, out, 2);
+    expect(approx(gdnOut[0], 3.0F) && approx(gdnOut[1], 5.0F), "gatedDeltaNetStep values match");
+
+    // GQA: 2 Q heads sharing 1 KV head, seqLen = 2, headDim = 2.
+    const auto gqaQ = uploadFloats(cpu, { 1.0F, 0.0F, 0.0F, 1.0F });
+    const auto kCache = uploadFloats(cpu, { 1.0F, 0.0F, 1.0F, 0.0F });
+    const auto vCache = uploadFloats(cpu, { 2.0F, 4.0F, 6.0F, 8.0F });
+    const auto gqaOut = *cpu.allocate(4 * sizeof(float));
+    expect(cpu.gqaAttention(gqaOut, gqaQ, kCache, vCache, 3, 2, 2, 2, 1.0F).error() == Compute::ErrorCode::InvalidShape,
+        "gqaAttention rejects non-divisible head counts");
+    expect(cpu.gqaAttention(gqaOut, gqaQ, kCache, vCache, 2, 1, 2, 2, 1.0F).has_value(), "gqaAttention succeeds");
+    const auto att = downloadFloats(cpu, gqaOut, 4);
+    // Identical keys => uniform [0.5, 0.5] average of [2,4] and [6,8] = [4,6].
+    expect(approx(att[0], 4.0F) && approx(att[1], 6.0F) && approx(att[2], 4.0F) && approx(att[3], 6.0F),
+        "gqaAttention values match");
+
+    (void)cpu.free(state);
+    (void)cpu.free(q);
+    (void)cpu.free(k);
+    (void)cpu.free(v);
+    (void)cpu.free(decay);
+    (void)cpu.free(beta);
+    (void)cpu.free(out);
+    (void)cpu.free(gqaQ);
+    (void)cpu.free(kCache);
+    (void)cpu.free(vCache);
+    (void)cpu.free(gqaOut);
+    expect(cpu.liveBufferCount() == 0, "attention cleanup");
+}
+
+} // namespace
+
+/// @brief Entry point for standalone `lib/compute` tests (`REQ-007`..`REQ-011`).
+/// @return `EXIT_SUCCESS` when all assertions pass.
+/// @throws None (aborts via `expect` on assertion failure).
+int main()
+{
+    testBufferSafety();
+    testElementwiseAndRopeOps();
+    testMatVecOps();
+    testHybridAttentionOps();
+    std::cout << "compute_tests PASSED\n";
+    return EXIT_SUCCESS;
+}
