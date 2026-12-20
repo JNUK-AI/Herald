@@ -32,6 +32,11 @@ InferenceServer::InferenceServer(ModelRunner& modelRunner, ServerConfig config)
 
 HandledResponse InferenceServer::handleRawRequest(std::string_view rawHttp)
 {
+    return handleRawRequest(rawHttp, { });
+}
+
+HandledResponse InferenceServer::handleRawRequest(std::string_view rawHttp, const WireSink& sink)
+{
     RequestState state = RequestState::Init;
     Http::ResponseWriter writer;
     SSE::StreamEncoder sseEncoder;
@@ -46,7 +51,15 @@ HandledResponse InferenceServer::handleRawRequest(std::string_view rawHttp)
     bool slotHeld = false;
     bool headersSent = false;
     bool doneEmitted = false;
+    bool streamedIncrementally = false;
     Http::StatusCode finalStatus = Http::StatusCode::Ok;
+
+    const auto emitWire = [&](std::string_view bytes) {
+        if (sink)
+            sink(bytes);
+        else
+            wireBytes.append(bytes);
+    };
 
     const std::string completionId = "chatcmpl-" + std::to_string(++m_requestCounter);
     const std::uint64_t created = nowEpochSeconds();
@@ -134,16 +147,24 @@ HandledResponse InferenceServer::handleRawRequest(std::string_view rawHttp)
         }
 
         case RequestState::Generate: {
-            auto res = m_modelRunner.generate(chatReq);
-            if (!res) {
-                // RFC 9112 §6 / NoErrorAfterSSECommitInv: SendError is only reachable pre-commit.
-                currentError = std::move(res.error());
-                state = RequestState::SendError;
-            } else {
-                genOut = std::move(*res);
-                if (!chatReq.stream) {
-                    state = RequestState::Serialize;
+            if (!chatReq.stream) {
+                auto res = m_modelRunner.generate(chatReq);
+                if (!res) {
+                    // RFC 9112 §6 / NoErrorAfterSSECommitInv: SendError is only reachable pre-commit.
+                    currentError = std::move(res.error());
+                    state = RequestState::SendError;
                 } else {
+                    genOut = std::move(*res);
+                    state = RequestState::Serialize;
+                }
+                break;
+            }
+
+            // True incremental SSE streaming (REQ-003): commit headers on first token event and flush immediately.
+            bool firstDelta = true;
+            FinishReason finalReason = FinishReason::Stop;
+            auto res = m_modelRunner.generateStreaming(chatReq, [&](const TokenEvent& ev) {
+                if (!headersSent) {
                     auto sseHeaders = writer.commitEventStreamHeaders();
                     if (!sseHeaders) {
                         currentError = makeApiError(
@@ -151,14 +172,92 @@ HandledResponse InferenceServer::handleRawRequest(std::string_view rawHttp)
                             std::string(Http::describeWriteError(sseHeaders.error())),
                             "server_error",
                             "sse_commit_failed");
-                        state = RequestState::SendError;
-                    } else {
-                        wireBytes.append(*sseHeaders);
-                        headersSent = true;
-                        finalStatus = Http::StatusCode::Ok;
-                        state = RequestState::EncodeSSE;
+                        return false;
+                    }
+                    emitWire(*sseHeaders);
+                    headersSent = true;
+                    finalStatus = Http::StatusCode::Ok;
+                    streamedIncrementally = true;
+                }
+
+                if (ev.isFinal) {
+                    if (ev.finishReason)
+                        finalReason = *ev.finishReason;
+                    return true;
+                }
+
+                const ChatCompletionChunk chunk {
+                    .id = completionId,
+                    .object = "chat.completion.chunk",
+                    .created = created,
+                    .model = chatReq.model,
+                    .choices = {
+                        ChoiceDelta {
+                            .index = 0,
+                            .role = firstDelta ? std::optional<MessageRole>(MessageRole::Assistant) : std::nullopt,
+                            .content = ev.text,
+                            .finishReason = std::nullopt } }
+                };
+                firstDelta = false;
+                if (auto json = m_serializer.serializeChunk(chunk)) {
+                    if (auto frame = sseEncoder.encodeChunk(*json)) {
+                        if (auto out = writer.writeStreamChunk(*frame))
+                            emitWire(*out);
                     }
                 }
+                return true;
+            });
+
+            if (!res && !headersSent) {
+                if (currentError.message.empty())
+                    currentError = std::move(res.error());
+                state = RequestState::SendError;
+                break;
+            }
+
+            if (!headersSent) {
+                auto sseHeaders = writer.commitEventStreamHeaders();
+                if (!sseHeaders) {
+                    currentError = makeApiError(
+                        Http::StatusCode::InternalServerError,
+                        std::string(Http::describeWriteError(sseHeaders.error())),
+                        "server_error",
+                        "sse_commit_failed");
+                    state = RequestState::SendError;
+                    break;
+                }
+                emitWire(*sseHeaders);
+                headersSent = true;
+                finalStatus = Http::StatusCode::Ok;
+                streamedIncrementally = true;
+            }
+
+            if (streamedIncrementally) {
+                const ChatCompletionChunk finalChunk {
+                    .id = completionId,
+                    .object = "chat.completion.chunk",
+                    .created = created,
+                    .model = chatReq.model,
+                    .choices = {
+                        ChoiceDelta {
+                            .index = 0,
+                            .role = firstDelta ? std::optional<MessageRole>(MessageRole::Assistant) : std::nullopt,
+                            .content = std::nullopt,
+                            .finishReason = finalReason } }
+                };
+                const std::string fallbackFinal = R"({"id":")" + completionId + R"(","object":"chat.completion.chunk","created":)"
+                    + std::to_string(created) + R"(,"model":")" + chatReq.model
+                    + R"(","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]})";
+                const auto finalJson = m_serializer.serializeChunk(finalChunk);
+                const std::string_view finalPayload = finalJson ? std::string_view(*finalJson) : std::string_view(fallbackFinal);
+                if (auto finished = sseEncoder.finishWithFinalChunk(finalPayload)) {
+                    if (auto out = writer.writeStreamChunk(*finished))
+                        emitWire(*out);
+                    doneEmitted = sseEncoder.doneEmitted();
+                }
+                state = RequestState::SendResponse;
+            } else {
+                state = RequestState::EncodeSSE;
             }
             break;
         }
@@ -260,7 +359,7 @@ HandledResponse InferenceServer::handleRawRequest(std::string_view rawHttp)
             } else {
                 auto written = writer.writeResponse(Http::StatusCode::Ok, "application/json", responseBody);
                 if (written) {
-                    wireBytes = std::move(*written);
+                    emitWire(*written);
                     headersSent = writer.headersCommitted();
                 }
             }
@@ -277,7 +376,7 @@ HandledResponse InferenceServer::handleRawRequest(std::string_view rawHttp)
             const std::string errBody = m_serializer.serializeError(currentError);
             auto written = writer.writeResponse(finalStatus, "application/json", errBody);
             if (written) {
-                wireBytes = std::move(*written);
+                emitWire(*written);
                 headersSent = writer.headersCommitted();
             }
             if (slotHeld) {

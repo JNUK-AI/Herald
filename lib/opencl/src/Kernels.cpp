@@ -214,45 +214,75 @@ __kernel void herald_matvec_q4_k(
         return;
     }
     uint l = (uint)get_local_id(0);
+    uint chunk = l >> 3;
+    uint sub = (l & 7u) * 4u;
     uint blocks_per_row = cols / 256u;
     float acc = 0.0f;
+    __local float partial[32];
     __global const uchar* row_ptr = weights + ((size_t)r * (size_t)blocks_per_row * 144u);
+
     for (uint b = 0u; b < blocks_per_row; ++b) {
         __global const uchar* blk = row_ptr + (size_t)b * 144u;
         float d = vload_half(0, (__global const half*)blk);
         float dmin = vload_half(1, (__global const half*)blk);
-        __global const uchar* scales = blk + 4u;
-        __global const uchar* q = blk + 16u;
-        __global const float* vb = vec + b * 256u + l;
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            uchar sc0 = 0;
-            uchar m0 = 0;
-            uchar sc1 = 0;
-            uchar m1 = 0;
-            herald_unpack_scale_min_k4(j * 2, scales, &sc0, &m0);
-            herald_unpack_scale_min_k4(j * 2 + 1, scales, &sc1, &m1);
-            float d1 = d * (float)sc0;
-            float m1f = dmin * (float)m0;
-            float d2 = d * (float)sc1;
-            float m2f = dmin * (float)m1;
-            uchar qv = q[j * 32 + l];
-            acc = fma(fma(d1, (float)(qv & 0x0Fu), -m1f), vb[j * 64], acc);
-            acc = fma(fma(d2, (float)(qv >> 4), -m2f), vb[j * 64 + 32], acc);
+        __global const uint* sc_u = (__global const uint*)(blk + 4u);
+        uint s0 = sc_u[0];
+        uint s1 = sc_u[1];
+        uint s2 = sc_u[2];
+        uint sc0 = 0u;
+        uint m0 = 0u;
+        uint sc1 = 0u;
+        uint m1 = 0u;
+        if (chunk < 2u) {
+            uint sh0 = chunk * 16u;
+            uint sh1 = sh0 + 8u;
+            sc0 = (s0 >> sh0) & 63u;
+            m0 = (s1 >> sh0) & 63u;
+            sc1 = (s0 >> sh1) & 63u;
+            m1 = (s1 >> sh1) & 63u;
+        } else {
+            uint j0 = chunk * 2u - 4u;
+            uint j1 = j0 + 1u;
+            uint b2_0 = (s2 >> (j0 * 8u)) & 0xFFu;
+            uint b2_1 = (s2 >> (j1 * 8u)) & 0xFFu;
+            sc0 = (b2_0 & 0x0Fu) | (((s0 >> (j0 * 8u + 6u)) & 3u) << 4);
+            m0 = (b2_0 >> 4) | (((s1 >> (j0 * 8u + 6u)) & 3u) << 4);
+            sc1 = (b2_1 & 0x0Fu) | (((s0 >> (j1 * 8u + 6u)) & 3u) << 4);
+            m1 = (b2_1 >> 4) | (((s1 >> (j1 * 8u + 6u)) & 3u) << 4);
         }
+
+        uint q4w = ((__global const uint*)(blk + 16u))[l];
+        uint v_off = b * 256u + chunk * 64u + sub;
+        float4 vlo = vload4(0, vec + v_off);
+        float4 vhi = vload4(0, vec + v_off + 32u);
+        float4 wlo = (float4)(
+            (float)(q4w & 0x0Fu),
+            (float)((q4w >> 8) & 0x0Fu),
+            (float)((q4w >> 16) & 0x0Fu),
+            (float)((q4w >> 24) & 0x0Fu));
+        float4 whi = (float4)(
+            (float)((q4w >> 4) & 0x0Fu),
+            (float)((q4w >> 12) & 0x0Fu),
+            (float)((q4w >> 20) & 0x0Fu),
+            (float)((q4w >> 28) & 0x0Fu));
+
+        float sum_lo = vlo.x + vlo.y + vlo.z + vlo.w;
+        float sum_hi = vhi.x + vhi.y + vhi.z + vhi.w;
+        acc = fma(d * (float)sc0, dot(wlo, vlo), fma(-(dmin * (float)m0), sum_lo, acc));
+        acc = fma(d * (float)sc1, dot(whi, vhi), fma(-(dmin * (float)m1), sum_hi, acc));
     }
-    __local float partial[32];
     partial[l] = acc;
     barrier(CLK_LOCAL_MEM_FENCE);
-
-    for (uint offset = 16u; offset > 0u; offset >>= 1) {
-        if (l < offset) {
-            partial[l] += partial[l + offset];
-        }
-        barrier(CLK_LOCAL_MEM_FENCE);
-    }
+    if (l < 16u) { partial[l] += partial[l + 16u]; }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (l < 8u) { partial[l] += partial[l + 8u]; }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (l < 4u) { partial[l] += partial[l + 4u]; }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (l < 2u) { partial[l] += partial[l + 2u]; }
+    barrier(CLK_LOCAL_MEM_FENCE);
     if (l == 0u) {
-        dst[r] = partial[0];
+        dst[r] = partial[0] + partial[1];
     }
 }
 
@@ -889,6 +919,8 @@ __kernel void herald_fused_swiglu_q4_k(
         return;
     }
     uint l = (uint)get_local_id(0);
+    uint chunk = l >> 3;
+    uint sub = (l & 7u) * 4u;
     uint blocks_per_row = cols / 256u;
     float acc_g = 0.0f;
     float acc_u = 0.0f;
@@ -900,53 +932,86 @@ __kernel void herald_fused_swiglu_q4_k(
     for (uint b = 0u; b < blocks_per_row; ++b) {
         __global const uchar* gb = gp + (size_t)b * 144u;
         __global const uchar* ub = up + (size_t)b * 144u;
-        float gd = vload_half(0, (__global const half*)gb);
-        float gm = vload_half(1, (__global const half*)gb);
-        float ud = vload_half(0, (__global const half*)ub);
-        float um = vload_half(1, (__global const half*)ub);
-        __global const float* vb = vec + b * 256u + l;
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            uchar sc0 = 0;
-            uchar m0 = 0;
-            uchar sc1 = 0;
-            uchar m1 = 0;
-            herald_unpack_scale_min_k4(j * 2, gb + 4u, &sc0, &m0);
-            herald_unpack_scale_min_k4(j * 2 + 1, gb + 4u, &sc1, &m1);
-            float gd1 = gd * (float)sc0;
-            float gm1 = gm * (float)m0;
-            float gd2 = gd * (float)sc1;
-            float gm2 = gm * (float)m1;
-            herald_unpack_scale_min_k4(j * 2, ub + 4u, &sc0, &m0);
-            herald_unpack_scale_min_k4(j * 2 + 1, ub + 4u, &sc1, &m1);
-            float ud1 = ud * (float)sc0;
-            float um1 = um * (float)m0;
-            float ud2 = ud * (float)sc1;
-            float um2 = um * (float)m1;
-            float v0 = vb[j * 64];
-            float v1 = vb[j * 64 + 32];
-            uchar gq = gb[16 + j * 32 + l];
-            uchar uq = ub[16 + j * 32 + l];
-            acc_g = fma(fma(gd1, (float)(gq & 0x0Fu), -gm1), v0, acc_g);
-            acc_g = fma(fma(gd2, (float)(gq >> 4), -gm2), v1, acc_g);
-            acc_u = fma(fma(ud1, (float)(uq & 0x0Fu), -um1), v0, acc_u);
-            acc_u = fma(fma(ud2, (float)(uq >> 4), -um2), v1, acc_u);
+        uint v_off = b * 256u + chunk * 64u + sub;
+        float4 vlo = vload4(0, vec + v_off);
+        float4 vhi = vload4(0, vec + v_off + 32u);
+        float sum_lo = vlo.x + vlo.y + vlo.z + vlo.w;
+        float sum_hi = vhi.x + vhi.y + vhi.z + vhi.w;
+
+        {
+            float d = vload_half(0, (__global const half*)gb);
+            float dmin = vload_half(1, (__global const half*)gb);
+            __global const uint* sc_u = (__global const uint*)(gb + 4u);
+            uint s0 = sc_u[0];
+            uint s1 = sc_u[1];
+            uint s2 = sc_u[2];
+            uint sc0 = 0u, m0 = 0u, sc1 = 0u, m1 = 0u;
+            if (chunk < 2u) {
+                uint sh0 = chunk * 16u;
+                uint sh1 = sh0 + 8u;
+                sc0 = (s0 >> sh0) & 63u; m0 = (s1 >> sh0) & 63u;
+                sc1 = (s0 >> sh1) & 63u; m1 = (s1 >> sh1) & 63u;
+            } else {
+                uint j0 = chunk * 2u - 4u;
+                uint j1 = j0 + 1u;
+                uint b2_0 = (s2 >> (j0 * 8u)) & 0xFFu;
+                uint b2_1 = (s2 >> (j1 * 8u)) & 0xFFu;
+                sc0 = (b2_0 & 0x0Fu) | (((s0 >> (j0 * 8u + 6u)) & 3u) << 4);
+                m0 = (b2_0 >> 4) | (((s1 >> (j0 * 8u + 6u)) & 3u) << 4);
+                sc1 = (b2_1 & 0x0Fu) | (((s0 >> (j1 * 8u + 6u)) & 3u) << 4);
+                m1 = (b2_1 >> 4) | (((s1 >> (j1 * 8u + 6u)) & 3u) << 4);
+            }
+            uint q4w = ((__global const uint*)(gb + 16u))[l];
+            float4 wlo = (float4)((float)(q4w & 0x0Fu), (float)((q4w >> 8) & 0x0Fu), (float)((q4w >> 16) & 0x0Fu), (float)((q4w >> 24) & 0x0Fu));
+            float4 whi = (float4)((float)((q4w >> 4) & 0x0Fu), (float)((q4w >> 12) & 0x0Fu), (float)((q4w >> 20) & 0x0Fu), (float)((q4w >> 28) & 0x0Fu));
+            acc_g = fma(d * (float)sc0, dot(wlo, vlo), fma(-(dmin * (float)m0), sum_lo, acc_g));
+            acc_g = fma(d * (float)sc1, dot(whi, vhi), fma(-(dmin * (float)m1), sum_hi, acc_g));
+        }
+
+        {
+            float d = vload_half(0, (__global const half*)ub);
+            float dmin = vload_half(1, (__global const half*)ub);
+            __global const uint* sc_u = (__global const uint*)(ub + 4u);
+            uint s0 = sc_u[0];
+            uint s1 = sc_u[1];
+            uint s2 = sc_u[2];
+            uint sc0 = 0u, m0 = 0u, sc1 = 0u, m1 = 0u;
+            if (chunk < 2u) {
+                uint sh0 = chunk * 16u;
+                uint sh1 = sh0 + 8u;
+                sc0 = (s0 >> sh0) & 63u; m0 = (s1 >> sh0) & 63u;
+                sc1 = (s0 >> sh1) & 63u; m1 = (s1 >> sh1) & 63u;
+            } else {
+                uint j0 = chunk * 2u - 4u;
+                uint j1 = j0 + 1u;
+                uint b2_0 = (s2 >> (j0 * 8u)) & 0xFFu;
+                uint b2_1 = (s2 >> (j1 * 8u)) & 0xFFu;
+                sc0 = (b2_0 & 0x0Fu) | (((s0 >> (j0 * 8u + 6u)) & 3u) << 4);
+                m0 = (b2_0 >> 4) | (((s1 >> (j0 * 8u + 6u)) & 3u) << 4);
+                sc1 = (b2_1 & 0x0Fu) | (((s0 >> (j1 * 8u + 6u)) & 3u) << 4);
+                m1 = (b2_1 >> 4) | (((s1 >> (j1 * 8u + 6u)) & 3u) << 4);
+            }
+            uint q4w = ((__global const uint*)(ub + 16u))[l];
+            float4 wlo = (float4)((float)(q4w & 0x0Fu), (float)((q4w >> 8) & 0x0Fu), (float)((q4w >> 16) & 0x0Fu), (float)((q4w >> 24) & 0x0Fu));
+            float4 whi = (float4)((float)((q4w >> 4) & 0x0Fu), (float)((q4w >> 12) & 0x0Fu), (float)((q4w >> 20) & 0x0Fu), (float)((q4w >> 28) & 0x0Fu));
+            acc_u = fma(d * (float)sc0, dot(wlo, vlo), fma(-(dmin * (float)m0), sum_lo, acc_u));
+            acc_u = fma(d * (float)sc1, dot(whi, vhi), fma(-(dmin * (float)m1), sum_hi, acc_u));
         }
     }
     pg[l] = acc_g;
     pu[l] = acc_u;
     barrier(CLK_LOCAL_MEM_FENCE);
-
-    for (uint offset = 16u; offset > 0u; offset >>= 1) {
-        if (l < offset) {
-            pg[l] += pg[l + offset];
-            pu[l] += pu[l + offset];
-        }
-        barrier(CLK_LOCAL_MEM_FENCE);
-    }
+    if (l < 16u) { pg[l] += pg[l + 16u]; pu[l] += pu[l + 16u]; }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (l < 8u) { pg[l] += pg[l + 8u]; pu[l] += pu[l + 8u]; }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (l < 4u) { pg[l] += pg[l + 4u]; pu[l] += pu[l + 4u]; }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (l < 2u) { pg[l] += pg[l + 2u]; pu[l] += pu[l + 2u]; }
+    barrier(CLK_LOCAL_MEM_FENCE);
     if (l == 0u) {
-        float g = pg[0];
-        dst[r] = (g / (1.0f + exp(-g))) * pu[0];
+        float g = pg[0] + pg[1];
+        dst[r] = (g / (1.0f + exp(-g))) * (pu[0] + pu[1]);
     }
 }
 
@@ -1328,10 +1393,10 @@ __kernel void herald_matmat_q4_k(
 
             if (gt < batch) {
                 __global const float* mp = mat + (size_t)gt * (size_t)cols + k_base + bc;
-                #pragma unroll
-                for (uint i = 0u; i < 8u; ++i) {
-                    Bs[bt][bc + i] = mp[i];
-                }
+                float4 v0 = vload4(0, mp);
+                float4 v1 = vload4(1, mp);
+                Bs[bt][bc + 0u] = v0.x; Bs[bt][bc + 1u] = v0.y; Bs[bt][bc + 2u] = v0.z; Bs[bt][bc + 3u] = v0.w;
+                Bs[bt][bc + 4u] = v1.x; Bs[bt][bc + 5u] = v1.y; Bs[bt][bc + 6u] = v1.z; Bs[bt][bc + 7u] = v1.w;
             } else {
                 #pragma unroll
                 for (uint i = 0u; i < 8u; ++i) {
@@ -1443,10 +1508,10 @@ __kernel void herald_matmat_q5_k(
 
             if (gt < batch) {
                 __global const float* mp = mat + (size_t)gt * (size_t)cols + k_base + bc;
-                #pragma unroll
-                for (uint i = 0u; i < 8u; ++i) {
-                    Bs[bt][bc + i] = mp[i];
-                }
+                float4 v0 = vload4(0, mp);
+                float4 v1 = vload4(1, mp);
+                Bs[bt][bc + 0u] = v0.x; Bs[bt][bc + 1u] = v0.y; Bs[bt][bc + 2u] = v0.z; Bs[bt][bc + 3u] = v0.w;
+                Bs[bt][bc + 4u] = v1.x; Bs[bt][bc + 5u] = v1.y; Bs[bt][bc + 6u] = v1.z; Bs[bt][bc + 7u] = v1.w;
             } else {
                 #pragma unroll
                 for (uint i = 0u; i < 8u; ++i) {
@@ -1551,10 +1616,10 @@ __kernel void herald_matmat_q6_k(
 
             if (gt < batch) {
                 __global const float* mp = mat + (size_t)gt * (size_t)cols + k_base + bc;
-                #pragma unroll
-                for (uint i = 0u; i < 8u; ++i) {
-                    Bs[bt][bc + i] = mp[i];
-                }
+                float4 v0 = vload4(0, mp);
+                float4 v1 = vload4(1, mp);
+                Bs[bt][bc + 0u] = v0.x; Bs[bt][bc + 1u] = v0.y; Bs[bt][bc + 2u] = v0.z; Bs[bt][bc + 3u] = v0.w;
+                Bs[bt][bc + 4u] = v1.x; Bs[bt][bc + 5u] = v1.y; Bs[bt][bc + 6u] = v1.z; Bs[bt][bc + 7u] = v1.w;
             } else {
                 #pragma unroll
                 for (uint i = 0u; i < 8u; ++i) {

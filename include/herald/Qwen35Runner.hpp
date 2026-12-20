@@ -107,6 +107,11 @@ public:
     [[nodiscard]] std::expected<GenerationOutput, APIError> generate(
         const ChatCompletionRequest& request) override;
 
+    /// @copydoc ModelRunner::generateStreaming
+    [[nodiscard]] std::expected<TokenUsage, APIError> generateStreaming(
+        const ChatCompletionRequest& request,
+        const TokenCallback& onToken) override;
+
 private:
     /// @brief Uploaded weight tensor descriptor bound to a backend buffer handle.
     struct WeightTensor {
@@ -310,8 +315,8 @@ private:
     Compute::BufferId m_bufTopCount { Compute::invalidBufferId }; ///< Filtered match count `[1]`.
 
     // Reusable batched prefill scratch buffers (`maxPrefillBatch = 64`).
-    static constexpr std::size_t maxPrefillBatch { 64 }; ///< Maximum prompt chunk size for GEMM prefill.
-    Compute::BufferId m_bufTokenIds { Compute::invalidBufferId }; ///< Uploaded batch token IDs `[64]`.
+    static constexpr std::size_t maxPrefillBatch { 128 }; ///< Maximum prompt chunk size for GEMM prefill.
+    Compute::BufferId m_bufTokenIds { Compute::invalidBufferId }; ///< Uploaded batch token IDs `[128]`.
     Compute::BufferId m_bufBX { Compute::invalidBufferId }; ///< Batched residual stream `[B * hiddenDim]`.
     Compute::BufferId m_bufBNorm { Compute::invalidBufferId }; ///< Batched normalized hidden `[B * hiddenDim]`.
     Compute::BufferId m_bufBProj { Compute::invalidBufferId }; ///< Batched output projection `[B * hiddenDim]`.

@@ -959,6 +959,21 @@ void Qwen35ModelRunner::releaseSlot() noexcept
 std::expected<ModelRunner::GenerationOutput, APIError> Qwen35ModelRunner::generate(
     const ChatCompletionRequest& request)
 {
+    GenerationOutput output;
+    auto usage = generateStreaming(request, [&](const TokenEvent& ev) {
+        output.events.push_back(ev);
+        return true;
+    });
+    if (!usage)
+        return std::unexpected(usage.error());
+    output.usage = *usage;
+    return output;
+}
+
+std::expected<TokenUsage, APIError> Qwen35ModelRunner::generateStreaming(
+    const ChatCompletionRequest& request,
+    const TokenCallback& onToken)
+{
     std::lock_guard<std::mutex> lock(m_execMutex);
 
     std::vector<Tokenizer::ChatTurn> turns;
@@ -1002,10 +1017,10 @@ std::expected<ModelRunner::GenerationOutput, APIError> Qwen35ModelRunner::genera
     const double topP = request.topP.value_or(1.0);
     std::mt19937_64 rng(m_options.seed.value_or(0x486572616C64ULL));
 
-    GenerationOutput output;
     std::string accumulated;
     std::uint64_t completionTokens = 0;
     FinishReason reason = FinishReason::Length;
+    bool cancelled = false;
 
     for (std::uint64_t step = 0; step < maxGen && pos < m_options.maxContextTokens; ++step) {
         const auto sampled = sampleNextTokenOnDevice(temperature, topP, rng);
@@ -1039,8 +1054,13 @@ std::expected<ModelRunner::GenerationOutput, APIError> Qwen35ModelRunner::genera
             }
         }
 
-        if (!emit.empty())
-            output.events.push_back(TokenEvent { .text = std::move(emit), .isFinal = false, .finishReason = std::nullopt });
+        if (!emit.empty() && onToken) {
+            // Emit delta immediately before launching the next token's forward pass (REQ-003).
+            if (!onToken(TokenEvent { .text = std::move(emit), .isFinal = false, .finishReason = std::nullopt })) {
+                cancelled = true;
+                break;
+            }
+        }
         if (hitStop) {
             reason = FinishReason::Stop;
             break;
@@ -1052,12 +1072,13 @@ std::expected<ModelRunner::GenerationOutput, APIError> Qwen35ModelRunner::genera
         }
     }
 
-    output.events.push_back(TokenEvent { .text = "", .isFinal = true, .finishReason = reason });
+    if (!cancelled && onToken)
+        (void)onToken(TokenEvent { .text = "", .isFinal = true, .finishReason = reason });
+
     const auto usage = makeTokenUsage(static_cast<std::uint64_t>(promptIds.size()), completionTokens);
     if (!usage)
         return std::unexpected(runnerError("Token usage accounting overflow", "usage_overflow"));
-    output.usage = *usage;
-    return output;
+    return *usage;
 }
 
 } // namespace Herald

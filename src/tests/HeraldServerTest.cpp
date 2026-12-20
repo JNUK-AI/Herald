@@ -464,6 +464,27 @@ void testLiveQwen35PioneerIfAvailable()
 
 } // namespace
 
+/// @brief Verifies incremental `WireSink` SSE emission ordering (`REQ-003`).
+/// @throws None (aborts via `expect` on failure).
+void testIncrementalSSESink()
+{
+    Herald::DeterministicModelRunner runner(2, "Hi there");
+    Herald::InferenceServer server(runner);
+    const std::string body = R"({"model":"qwen3.5","messages":[{"role":"user","content":"hello"}],"stream":true})";
+
+    std::vector<std::string> chunks;
+    const auto resp = server.handleRawRequest(makePostRequest(body), [&](std::string_view chunk) {
+        chunks.emplace_back(chunk);
+    });
+    expect(resp.status == Http::StatusCode::Ok, "incremental SSE HTTP 200");
+    expect(resp.headersCommitted, "incremental SSE headers committed");
+    expect(resp.doneEmitted, "incremental SSE DONE emitted");
+    expect(resp.finalState == Herald::RequestState::Done, "incremental SSE final state Done");
+    expect(chunks.size() >= 3U, "incremental SSE emitted headers + delta(s) + final frame separately");
+    expect(chunks.front().find("text/event-stream") != std::string::npos, "first sink chunk is SSE headers");
+    expect(chunks.back().find("data: [DONE]\n\n") != std::string::npos, "last sink chunk ends with [DONE]");
+}
+
 /// @brief Entry point for Herald core server end-to-end tests (`REQ-001`..`REQ-011`).
 /// @return `EXIT_SUCCESS` when all assertions pass.
 /// @throws None (aborts via `expect` on assertion failure).
@@ -471,6 +492,7 @@ int main()
 {
     testNonStreamingSuccess();
     testStreamingSSE();
+    testIncrementalSSESink();
     testAllErrorStatuses();
     testSyntheticQwen35EndToEnd();
     testLiveQwen35PioneerIfAvailable();

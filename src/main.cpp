@@ -174,8 +174,9 @@ int main(int argc, char* argv[])
 
         const ssize_t bytesRead = ::recv(clientFd, buf.data(), buf.size(), 0);
         if (bytesRead > 0) {
-            const auto handled = server.handleRawRequest(std::string_view(buf.data(), static_cast<std::size_t>(bytesRead)));
-            sendAll(clientFd, handled.wireBytes);
+            (void)server.handleRawRequest(
+                std::string_view(buf.data(), static_cast<std::size_t>(bytesRead)),
+                [clientFd](std::string_view chunk) { sendAll(clientFd, chunk); });
         }
         ::close(clientFd);
     }

@@ -6,6 +6,7 @@
 #include "herald/Types.hpp"
 #include "http/Types.hpp"
 
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -33,6 +34,9 @@ struct HandledResponse {
 ///          and `TerminalCleanInv` structurally via an exhaustive `switch` with no `default:`.
 class InferenceServer {
 public:
+    /// @brief Optional incremental sink receiving serialized HTTP/SSE wire chunks as they are produced (`REQ-003`).
+    using WireSink = std::function<void(std::string_view)>;
+
     /// @brief Constructs an `InferenceServer` bound to `modelRunner` and `config`.
     /// @param[in,out] modelRunner Non-owning reference to the inference backend.
     /// @param[in] config Optional Bearer auth token and model identifier.
@@ -44,6 +48,13 @@ public:
     /// @return `HandledResponse` terminating in `RequestState::Done` (`TerminalCleanInv`).
     /// @throws std::bad_alloc if building response buffers fails.
     [[nodiscard]] HandledResponse handleRawRequest(std::string_view rawHttp);
+
+    /// @brief Processes one raw HTTP/1.1 request, streaming SSE frames incrementally to `sink` (`REQ-003`).
+    /// @param[in] rawHttp Complete raw HTTP/1.1 request bytes.
+    /// @param[in] sink Optional callback receiving headers and SSE frames immediately as tokens arrive.
+    /// @return `HandledResponse` terminating in `RequestState::Done` (`TerminalCleanInv`).
+    /// @throws std::bad_alloc if building response buffers fails.
+    [[nodiscard]] HandledResponse handleRawRequest(std::string_view rawHttp, const WireSink& sink);
 
 private:
     RequestHandler m_requestHandler { }; ///< HTTP/auth/JSON/schema/params handler.

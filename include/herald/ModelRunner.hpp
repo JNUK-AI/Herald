@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cstddef>
 #include <expected>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -24,6 +25,10 @@ public:
         std::vector<TokenEvent> events; ///< Ordered token events ending with `isFinal == true`.
         TokenUsage usage; ///< Validated token accounting (`REQ-005`).
     };
+
+    /// @brief Callback invoked for each generated token event during incremental streaming (`REQ-003`).
+    /// @details Returns `true` to continue generation or `false` to stop early.
+    using TokenCallback = std::function<bool(const TokenEvent&)>;
 
     /// @brief Virtual destructor for polymorphic cleanup.
     virtual ~ModelRunner() = default;
@@ -43,6 +48,29 @@ public:
     /// @throws std::bad_alloc if allocating token events fails.
     [[nodiscard]] virtual std::expected<GenerationOutput, APIError> generate(
         const ChatCompletionRequest& request) = 0;
+
+    /// @brief Runs incremental token-by-token generation invoking `onToken` as each token arrives (`REQ-003`).
+    /// @details Default implementation delegates to `generate()` and replays events to `onToken`.
+    ///          Hardware backends override this to stream SSE chunks before generation finishes.
+    /// @param[in] request Validated chat completion request.
+    /// @param[in] onToken Callback invoked per `TokenEvent` (ending with `isFinal == true`).
+    /// @return Validated `TokenUsage` on success, or pre-commit `APIError`.
+    /// @throws std::bad_alloc if allocating token events fails.
+    [[nodiscard]] virtual std::expected<TokenUsage, APIError> generateStreaming(
+        const ChatCompletionRequest& request,
+        const TokenCallback& onToken)
+    {
+        auto out = generate(request);
+        if (!out)
+            return std::unexpected(out.error());
+        if (onToken) {
+            for (const auto& ev : out->events) {
+                if (!onToken(ev))
+                    break;
+            }
+        }
+        return out->usage;
+    }
 };
 
 /// @brief Deterministic reference `ModelRunner` supporting GGUF v3 metadata inspection (`REQ-005`, `REQ-006`, `REQ-009`).
