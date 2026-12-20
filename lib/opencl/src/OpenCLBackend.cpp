@@ -128,7 +128,8 @@ std::expected<std::unique_ptr<OpenCLBackend>, Compute::ErrorCode> OpenCLBackend:
 
     const std::string deviceVendor = queryDeviceString(bApi, backend->m_device, clDeviceVendor);
     const std::string deviceName = queryDeviceString(bApi, backend->m_device, clDeviceName);
-    const std::string_view activeProfile = (selection.kernelProfile == Compute::KernelProfile::Generic)
+    const std::string_view activeProfile = (selection.kernelProfile == Compute::KernelProfile::Generic
+                                               || selection.profileOverride == "generic")
         ? std::string_view { "generic" }
         : detectHardwareProfile(deviceVendor, deviceName);
 

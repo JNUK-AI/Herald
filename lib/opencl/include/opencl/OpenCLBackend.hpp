@@ -19,6 +19,7 @@ struct DeviceSelection {
     std::size_t deviceIndex { 0 }; ///< Index into the enumerated device list.
     std::string libraryPath { }; ///< Optional explicit `libOpenCL.so` path for `dlopen`.
     Compute::KernelProfile kernelProfile { Compute::KernelProfile::Auto }; ///< Kernel hierarchy selection (`Auto` or `Generic`).
+    std::string profileOverride { }; ///< Optional explicit profile (`"generic"`, `"amd/gfx1200"`).
 };
 
 /// @brief Dynamic `dlopen` OpenCL 1.2/3.0 implementation of `Compute::Backend` (`REQ-007`..`REQ-011`).

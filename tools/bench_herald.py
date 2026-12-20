@@ -481,7 +481,12 @@ def main() -> int:
     parser.add_argument("--opencl-icd", default=os.environ.get("OCL_ICD_FILENAMES", ""), help="OCL_ICD_FILENAMES value.")
     parser.add_argument("--ld-library-path", default=os.environ.get("LD_LIBRARY_PATH", ""), help="LD_LIBRARY_PATH value.")
     parser.add_argument("--backend", choices=("auto", "opencl", "cpu"), default="auto", help="Compute backend selection.")
-    parser.add_argument("--kernel-profile", choices=("auto", "generic"), default="auto", help="Kernel hierarchy selection.")
+    parser.add_argument(
+        "--kernel-profile",
+        choices=("auto", "generic", "x86_64/generic", "amd/zen3", "amd/gfx1200"),
+        default="auto",
+        help="Kernel hierarchy selection.",
+    )
     parser.add_argument("--no-mtp", action="store_true", help="Disable MTP speculative decoding.")
     parser.add_argument("--mtp-drafts", type=int, choices=(1, 2, 3), default=None, help="MTP draft count (1..3).")
     parser.add_argument("--suite", choices=("baseline", "extended"), default="baseline", help="Benchmark suite size.")

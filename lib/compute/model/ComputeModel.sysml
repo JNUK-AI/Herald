@@ -49,6 +49,14 @@ package ComputeStandards {
         :>> version = "1.0";
         :>> uri = "https://gitlab.com/x86-psABIs/x86-64-ABI";
     }
+
+    item AMD_Zen3_ISA : NormativeSpecification {
+        doc /* AMD64 / Zen 3 processor programming specification governing AVX2, FMA3, and F16C kernel overrides. */
+        :>> identifier = "AMD Zen 3 ISA";
+        :>> title = "AMD64 Architecture / Zen 3 AVX2, FMA3, and F16C Extensions";
+        :>> version = "Family 19h";
+        :>> uri = "https://www.amd.com/en/developer/processor-programming-reference.html";
+    }
 }
 
 package ComputeTypes {
@@ -156,16 +164,21 @@ package ComputeRequirements {
     }
 
     requirement def <'COMP-005'> KernelHierarchyRequirement {
-        doc /* lib/compute shall separate portable kernels/generic/ (including qwen/qwen35/) from hardware-specific optimizations under kernels/<manufacturer>/<model>/, starting with a kernels/x86_64/generic/ baseline using mandatory SSE2 and std::thread. */
+        doc /* lib/compute shall separate portable kernels/generic/ (including qwen/qwen35/) from hardware-specific optimizations under kernels/<manufacturer>/<model>/, covering kernels/x86_64/generic/ (fused SSE2 and hybrid spin/sleep std::thread pool) and kernels/amd/zen3/ (CPUID/XGETBV-gated AVX2, FMA3, and F16C). */
         @NormativeRef {
             spec_name = "ISO/IEC 14882:2024";
-            clause = "Standard library std::thread and portable scalar fallback";
+            clause = "Standard library std::thread, std::atomic, and portable scalar fallback";
             uri = "https://www.iso.org/standard/83626.html";
         }
         @NormativeRef {
             spec_name = "System V AMD64 ABI";
             clause = "Baseline x86-64 ISA with mandatory SSE2 vector instructions";
             uri = "https://gitlab.com/x86-psABIs/x86-64-ABI";
+        }
+        @NormativeRef {
+            spec_name = "AMD Zen 3 ISA";
+            clause = "AVX2, FMA3, and F16C runtime-detected via CPUID/XGETBV";
+            uri = "https://www.amd.com/en/developer/processor-programming-reference.html";
         }
         subject profile : KernelDispatchProfile;
         require constraint {
@@ -177,7 +190,7 @@ package ComputeRequirements {
     dependency comp002_standards from QuantizedMatVecRequirement to GGUF_v3_Spec;
     dependency comp003_standards from HybridAttentionOpsRequirement to Qwen35_ModelSpec;
     dependency comp004_standards from StdlibOnlyIsolationRequirement to ISO_IEC_14882_2024_Cpp23;
-    dependency comp005_standards from KernelHierarchyRequirement to ISO_IEC_14882_2024_Cpp23, SysV_AMD64_ABI;
+    dependency comp005_standards from KernelHierarchyRequirement to ISO_IEC_14882_2024_Cpp23, SysV_AMD64_ABI, AMD_Zen3_ISA;
 }
 
 package ComputeBlocks {
@@ -237,7 +250,7 @@ package ComputeVerification {
     }
 
     verification def VerifyCOMP005_KernelHierarchy {
-        doc /* Discharged by directory layout (lib/compute/kernels/generic/ and kernels/x86_64/generic/) and ComputeTest parity verification between Generic and x86_64/generic Auto profiles. */
+        doc /* Discharged by directory layout (lib/compute/kernels/generic/, kernels/x86_64/generic/, and kernels/amd/zen3/), detectCpuProfile() unit checks, and ComputeTest 3-way parity verification across generic, x86_64/generic, and amd/zen3 profiles. */
         subject hal : ComputeHal;
         objective {
             verify comp005 : KernelHierarchyRequirement;

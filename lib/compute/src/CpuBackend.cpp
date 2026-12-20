@@ -1,6 +1,8 @@
 // REQ-007, REQ-008, REQ-009, REQ-010, REQ-011 / COMP-001, COMP-002, COMP-003, COMP-005.
 #include "compute/CpuBackend.hpp"
 
+#include "amd/zen3/Zen3Kernels.hpp"
+#include "amd/zen3/qwen/qwen35/Zen3Qwen35Kernels.hpp"
 #include "generic/CoreKernels.hpp"
 #include "generic/QuantKernels.hpp"
 #include "generic/qwen/qwen35/Qwen35Kernels.hpp"
@@ -89,8 +91,36 @@ namespace {
 
 CpuBackend::CpuBackend(CpuOptions options)
 {
-    m_useX8664 = (options.profile == KernelProfile::Auto) && Kernels::X8664::isAvailable();
-    if (m_useX8664) {
+    if (options.profile == KernelProfile::Generic || options.profileOverride == "generic") {
+        m_tier = CpuKernelTier::Generic;
+    } else if (options.profileOverride == "x86_64/generic") {
+        m_tier = Kernels::X8664::isAvailable() ? CpuKernelTier::X8664Generic : CpuKernelTier::Generic;
+    } else if (options.profileOverride == "amd/zen3") {
+        if (Kernels::Amd::Zen3::isAvailable())
+            m_tier = CpuKernelTier::AmdZen3;
+        else if (Kernels::X8664::isAvailable())
+            m_tier = CpuKernelTier::X8664Generic;
+        else
+            m_tier = CpuKernelTier::Generic;
+    } else if (Kernels::Amd::Zen3::isAvailable()) {
+        m_tier = CpuKernelTier::AmdZen3;
+    } else if (Kernels::X8664::isAvailable()) {
+        m_tier = CpuKernelTier::X8664Generic;
+    } else {
+        m_tier = CpuKernelTier::Generic;
+    }
+
+    switch (m_tier) {
+    case CpuKernelTier::AmdZen3:
+        m_pool = std::make_unique<Kernels::X8664::ThreadPool>(options.numThreads);
+        m_info = BackendInfo {
+            .kind = BackendKind::CpuReference,
+            .name = "cpu-amd-zen3",
+            .deviceName = "AMD Zen 3 (AVX2 + FMA3 + F16C)",
+            .kernelProfile = "amd/zen3"
+        };
+        break;
+    case CpuKernelTier::X8664Generic:
         m_pool = std::make_unique<Kernels::X8664::ThreadPool>(options.numThreads);
         m_info = BackendInfo {
             .kind = BackendKind::CpuReference,
@@ -98,13 +128,15 @@ CpuBackend::CpuBackend(CpuOptions options)
             .deviceName = "x86-64 Generic Baseline (SSE2)",
             .kernelProfile = "x86_64/generic"
         };
-    } else {
+        break;
+    case CpuKernelTier::Generic:
         m_info = BackendInfo {
             .kind = BackendKind::CpuReference,
             .name = "cpu-generic",
             .deviceName = "ISO C++23 Portable CPU Reference",
             .kernelProfile = "generic"
         };
+        break;
     }
 }
 
@@ -244,10 +276,17 @@ std::expected<void, ErrorCode> CpuBackend::rmsNorm(
         return std::unexpected(xBuf.error());
     if (!wBuf)
         return std::unexpected(wBuf.error());
-    if (m_useX8664)
+    switch (m_tier) {
+    case CpuKernelTier::AmdZen3:
+        Kernels::Amd::Zen3::rmsNorm(**dstBuf, **xBuf, **wBuf, count, eps);
+        break;
+    case CpuKernelTier::X8664Generic:
         Kernels::X8664::rmsNorm(**dstBuf, **xBuf, **wBuf, count, eps);
-    else
+        break;
+    case CpuKernelTier::Generic:
         Kernels::Generic::rmsNorm(**dstBuf, **xBuf, **wBuf, count, eps);
+        break;
+    }
     return { };
 }
 
@@ -352,10 +391,17 @@ std::expected<void, ErrorCode> CpuBackend::matVecF32(
         return std::unexpected(wBuf.error());
     if (!vBuf)
         return std::unexpected(vBuf.error());
-    if (m_useX8664)
+    switch (m_tier) {
+    case CpuKernelTier::AmdZen3:
+        Kernels::Amd::Zen3::matVecF32(*m_pool, **dBuf, **wBuf, **vBuf, rows, cols);
+        break;
+    case CpuKernelTier::X8664Generic:
         Kernels::X8664::matVecF32(*m_pool, **dBuf, **wBuf, **vBuf, rows, cols);
-    else
+        break;
+    case CpuKernelTier::Generic:
         Kernels::Generic::matVecF32(**dBuf, **wBuf, **vBuf, rows, cols);
+        break;
+    }
     return { };
 }
 
@@ -386,10 +432,17 @@ std::expected<void, ErrorCode> CpuBackend::matVecQ4K(
         return std::unexpected(wBuf.error());
     if (!vBuf)
         return std::unexpected(vBuf.error());
-    if (m_useX8664)
+    switch (m_tier) {
+    case CpuKernelTier::AmdZen3:
+        Kernels::Amd::Zen3::matVecQ4K(*m_pool, **dBuf, **wBuf, **vBuf, rows, cols);
+        break;
+    case CpuKernelTier::X8664Generic:
         Kernels::X8664::matVecQ4K(*m_pool, **dBuf, **wBuf, **vBuf, rows, cols);
-    else
+        break;
+    case CpuKernelTier::Generic:
         Kernels::Generic::matVecQ4K(**dBuf, **wBuf, **vBuf, rows, cols);
+        break;
+    }
     return { };
 }
 
@@ -420,10 +473,17 @@ std::expected<void, ErrorCode> CpuBackend::matVecQ5K(
         return std::unexpected(wBuf.error());
     if (!vBuf)
         return std::unexpected(vBuf.error());
-    if (m_useX8664)
+    switch (m_tier) {
+    case CpuKernelTier::AmdZen3:
+        Kernels::Amd::Zen3::matVecQ5K(*m_pool, **dBuf, **wBuf, **vBuf, rows, cols);
+        break;
+    case CpuKernelTier::X8664Generic:
         Kernels::X8664::matVecQ5K(*m_pool, **dBuf, **wBuf, **vBuf, rows, cols);
-    else
+        break;
+    case CpuKernelTier::Generic:
         Kernels::Generic::matVecQ5K(**dBuf, **wBuf, **vBuf, rows, cols);
+        break;
+    }
     return { };
 }
 
@@ -454,10 +514,17 @@ std::expected<void, ErrorCode> CpuBackend::matVecQ6K(
         return std::unexpected(wBuf.error());
     if (!vBuf)
         return std::unexpected(vBuf.error());
-    if (m_useX8664)
+    switch (m_tier) {
+    case CpuKernelTier::AmdZen3:
+        Kernels::Amd::Zen3::matVecQ6K(*m_pool, **dBuf, **wBuf, **vBuf, rows, cols);
+        break;
+    case CpuKernelTier::X8664Generic:
         Kernels::X8664::matVecQ6K(*m_pool, **dBuf, **wBuf, **vBuf, rows, cols);
-    else
+        break;
+    case CpuKernelTier::Generic:
         Kernels::Generic::matVecQ6K(**dBuf, **wBuf, **vBuf, rows, cols);
+        break;
+    }
     return { };
 }
 
@@ -504,10 +571,17 @@ std::expected<void, ErrorCode> CpuBackend::gatedDeltaNetStep(
         return std::unexpected(dBuf.error());
     if (!bBuf)
         return std::unexpected(bBuf.error());
-    if (m_useX8664)
+    switch (m_tier) {
+    case CpuKernelTier::AmdZen3:
+        Kernels::Amd::Zen3::Qwen35::gatedDeltaNetStep(*m_pool, **outBuf, **stBuf, **qBuf, **kBuf, **vBuf, **dBuf, **bBuf, numHeads, headDim);
+        break;
+    case CpuKernelTier::X8664Generic:
         Kernels::X8664::Qwen35::gatedDeltaNetStep(*m_pool, **outBuf, **stBuf, **qBuf, **kBuf, **vBuf, **dBuf, **bBuf, numHeads, headDim);
-    else
+        break;
+    case CpuKernelTier::Generic:
         Kernels::Generic::Qwen35::gatedDeltaNetStep(**outBuf, **stBuf, **qBuf, **kBuf, **vBuf, **dBuf, **bBuf, numHeads, headDim);
+        break;
+    }
     return { };
 }
 
@@ -547,10 +621,19 @@ std::expected<void, ErrorCode> CpuBackend::gqaAttention(
         return std::unexpected(kBuf.error());
     if (!vBuf)
         return std::unexpected(vBuf.error());
-    if (m_useX8664 && headDim <= 512)
-        Kernels::X8664::gqaAttention(*m_pool, **outBuf, **qBuf, **kBuf, **vBuf, numQHeads, numKVHeads, headDim, seqLen, scale);
-    else
-        Kernels::Generic::gqaAttention(**outBuf, **qBuf, **kBuf, **vBuf, numQHeads, numKVHeads, headDim, seqLen, scale);
+    if (headDim <= 512) {
+        switch (m_tier) {
+        case CpuKernelTier::AmdZen3:
+            Kernels::Amd::Zen3::gqaAttention(*m_pool, **outBuf, **qBuf, **kBuf, **vBuf, numQHeads, numKVHeads, headDim, seqLen, scale);
+            return { };
+        case CpuKernelTier::X8664Generic:
+            Kernels::X8664::gqaAttention(*m_pool, **outBuf, **qBuf, **kBuf, **vBuf, numQHeads, numKVHeads, headDim, seqLen, scale);
+            return { };
+        case CpuKernelTier::Generic:
+            break;
+        }
+    }
+    Kernels::Generic::gqaAttention(**outBuf, **qBuf, **kBuf, **vBuf, numQHeads, numKVHeads, headDim, seqLen, scale);
     return { };
 }
 
@@ -870,10 +953,17 @@ std::expected<void, ErrorCode> CpuBackend::fusedSwiGluQ4K(
         return std::unexpected(uBuf.error());
     if (!vBuf)
         return std::unexpected(vBuf.error());
-    if (m_useX8664)
+    switch (m_tier) {
+    case CpuKernelTier::AmdZen3:
+        Kernels::Amd::Zen3::fusedSwiGluQ4K(*m_pool, **dBuf, **gBuf, **uBuf, **vBuf, rows, cols);
+        break;
+    case CpuKernelTier::X8664Generic:
         Kernels::X8664::fusedSwiGluQ4K(*m_pool, **dBuf, **gBuf, **uBuf, **vBuf, rows, cols);
-    else
+        break;
+    case CpuKernelTier::Generic:
         Kernels::Generic::fusedSwiGluQ4K(**dBuf, **gBuf, **uBuf, **vBuf, rows, cols);
+        break;
+    }
     return { };
 }
 
@@ -1003,9 +1093,18 @@ std::expected<void, ErrorCode> CpuBackend::argmax(
         return std::unexpected(oiBuf.error());
     if (!buf)
         return std::unexpected(buf.error());
-    const std::uint32_t idx = m_useX8664
-        ? Kernels::X8664::argmax(*m_pool, **buf, count)
-        : Kernels::Generic::argmax(**buf, count);
+    std::uint32_t idx = 0;
+    switch (m_tier) {
+    case CpuKernelTier::AmdZen3:
+        idx = Kernels::Amd::Zen3::argmax(*m_pool, **buf, count);
+        break;
+    case CpuKernelTier::X8664Generic:
+        idx = Kernels::X8664::argmax(*m_pool, **buf, count);
+        break;
+    case CpuKernelTier::Generic:
+        idx = Kernels::Generic::argmax(**buf, count);
+        break;
+    }
     writeFloat(**ovBuf, 0, readFloat(**buf, idx));
     writeU32(**oiBuf, 0, idx);
     return { };
@@ -1114,10 +1213,17 @@ std::expected<void, ErrorCode> CpuBackend::matMatF32(
         return std::unexpected(wBuf.error());
     if (!xBuf)
         return std::unexpected(xBuf.error());
-    if (m_useX8664)
+    switch (m_tier) {
+    case CpuKernelTier::AmdZen3:
+        Kernels::Amd::Zen3::matMatF32(*m_pool, **dBuf, **wBuf, **xBuf, rows, cols, batch);
+        break;
+    case CpuKernelTier::X8664Generic:
         Kernels::X8664::matMatF32(*m_pool, **dBuf, **wBuf, **xBuf, rows, cols, batch);
-    else
+        break;
+    case CpuKernelTier::Generic:
         Kernels::Generic::matMatF32(**dBuf, **wBuf, **xBuf, rows, cols, batch);
+        break;
+    }
     return { };
 }
 
@@ -1151,10 +1257,17 @@ std::expected<void, ErrorCode> CpuBackend::matMatQ4K(
         return std::unexpected(wBuf.error());
     if (!xBuf)
         return std::unexpected(xBuf.error());
-    if (m_useX8664)
+    switch (m_tier) {
+    case CpuKernelTier::AmdZen3:
+        Kernels::Amd::Zen3::matMatQ4K(*m_pool, **dBuf, **wBuf, **xBuf, rows, cols, batch);
+        break;
+    case CpuKernelTier::X8664Generic:
         Kernels::X8664::matMatQ4K(*m_pool, **dBuf, **wBuf, **xBuf, rows, cols, batch);
-    else
+        break;
+    case CpuKernelTier::Generic:
         Kernels::Generic::matMatQ4K(**dBuf, **wBuf, **xBuf, rows, cols, batch);
+        break;
+    }
     return { };
 }
 
@@ -1188,10 +1301,17 @@ std::expected<void, ErrorCode> CpuBackend::matMatQ5K(
         return std::unexpected(wBuf.error());
     if (!xBuf)
         return std::unexpected(xBuf.error());
-    if (m_useX8664)
+    switch (m_tier) {
+    case CpuKernelTier::AmdZen3:
+        Kernels::Amd::Zen3::matMatQ5K(*m_pool, **dBuf, **wBuf, **xBuf, rows, cols, batch);
+        break;
+    case CpuKernelTier::X8664Generic:
         Kernels::X8664::matMatQ5K(*m_pool, **dBuf, **wBuf, **xBuf, rows, cols, batch);
-    else
+        break;
+    case CpuKernelTier::Generic:
         Kernels::Generic::matMatQ5K(**dBuf, **wBuf, **xBuf, rows, cols, batch);
+        break;
+    }
     return { };
 }
 
@@ -1225,10 +1345,17 @@ std::expected<void, ErrorCode> CpuBackend::matMatQ6K(
         return std::unexpected(wBuf.error());
     if (!xBuf)
         return std::unexpected(xBuf.error());
-    if (m_useX8664)
+    switch (m_tier) {
+    case CpuKernelTier::AmdZen3:
+        Kernels::Amd::Zen3::matMatQ6K(*m_pool, **dBuf, **wBuf, **xBuf, rows, cols, batch);
+        break;
+    case CpuKernelTier::X8664Generic:
         Kernels::X8664::matMatQ6K(*m_pool, **dBuf, **wBuf, **xBuf, rows, cols, batch);
-    else
+        break;
+    case CpuKernelTier::Generic:
         Kernels::Generic::matMatQ6K(**dBuf, **wBuf, **xBuf, rows, cols, batch);
+        break;
+    }
     return { };
 }
 
@@ -1401,10 +1528,17 @@ std::expected<void, ErrorCode> CpuBackend::rmsNormBatch(
         return std::unexpected(xBuf.error());
     if (!wBuf)
         return std::unexpected(wBuf.error());
-    if (m_useX8664)
+    switch (m_tier) {
+    case CpuKernelTier::AmdZen3:
+        Kernels::Amd::Zen3::rmsNormBatch(*m_pool, **dBuf, **xBuf, **wBuf, count, eps, batch);
+        break;
+    case CpuKernelTier::X8664Generic:
         Kernels::X8664::rmsNormBatch(*m_pool, **dBuf, **xBuf, **wBuf, count, eps, batch);
-    else
+        break;
+    case CpuKernelTier::Generic:
         Kernels::Generic::rmsNormBatch(**dBuf, **xBuf, **wBuf, count, eps, batch);
+        break;
+    }
     return { };
 }
 
@@ -1656,10 +1790,17 @@ std::expected<void, ErrorCode> CpuBackend::gatedDeltaNetBatch(
         return std::unexpected(dB.error());
     if (!bB)
         return std::unexpected(bB.error());
-    if (m_useX8664)
+    switch (m_tier) {
+    case CpuKernelTier::AmdZen3:
+        Kernels::Amd::Zen3::Qwen35::gatedDeltaNetBatch(*m_pool, **oB, **sB, **qB, **kB, **vB, **dB, **bB, numHeads, headDim, batch);
+        break;
+    case CpuKernelTier::X8664Generic:
         Kernels::X8664::Qwen35::gatedDeltaNetBatch(*m_pool, **oB, **sB, **qB, **kB, **vB, **dB, **bB, numHeads, headDim, batch);
-    else
+        break;
+    case CpuKernelTier::Generic:
         Kernels::Generic::Qwen35::gatedDeltaNetBatch(**oB, **sB, **qB, **kB, **vB, **dB, **bB, numHeads, headDim, batch);
+        break;
+    }
     return { };
 }
 
@@ -1701,10 +1842,19 @@ std::expected<void, ErrorCode> CpuBackend::gqaAttentionBatch(
         return std::unexpected(kBuf.error());
     if (!vBuf)
         return std::unexpected(vBuf.error());
-    if (m_useX8664 && headDim <= 512)
-        Kernels::X8664::gqaAttentionBatch(*m_pool, **outBuf, **qBuf, **kBuf, **vBuf, numQHeads, numKVHeads, headDim, posStart, batch, scale);
-    else
-        Kernels::Generic::gqaAttentionBatch(**outBuf, **qBuf, **kBuf, **vBuf, numQHeads, numKVHeads, headDim, posStart, batch, scale);
+    if (headDim <= 512) {
+        switch (m_tier) {
+        case CpuKernelTier::AmdZen3:
+            Kernels::Amd::Zen3::gqaAttentionBatch(*m_pool, **outBuf, **qBuf, **kBuf, **vBuf, numQHeads, numKVHeads, headDim, posStart, batch, scale);
+            return { };
+        case CpuKernelTier::X8664Generic:
+            Kernels::X8664::gqaAttentionBatch(*m_pool, **outBuf, **qBuf, **kBuf, **vBuf, numQHeads, numKVHeads, headDim, posStart, batch, scale);
+            return { };
+        case CpuKernelTier::Generic:
+            break;
+        }
+    }
+    Kernels::Generic::gqaAttentionBatch(**outBuf, **qBuf, **kBuf, **vBuf, numQHeads, numKVHeads, headDim, posStart, batch, scale);
     return { };
 }
 
@@ -1771,16 +1921,25 @@ std::expected<void, ErrorCode> CpuBackend::matMatQ80(
         return std::unexpected(wBuf.error());
     if (!xBuf)
         return std::unexpected(xBuf.error());
-    if (m_useX8664) {
+    switch (m_tier) {
+    case CpuKernelTier::AmdZen3:
+        if (batch == 1)
+            Kernels::Amd::Zen3::matVecQ80(*m_pool, **dBuf, **wBuf, **xBuf, rows, cols);
+        else
+            Kernels::Amd::Zen3::matMatQ80(*m_pool, **dBuf, **wBuf, **xBuf, rows, cols, batch);
+        break;
+    case CpuKernelTier::X8664Generic:
         if (batch == 1)
             Kernels::X8664::matVecQ80(*m_pool, **dBuf, **wBuf, **xBuf, rows, cols);
         else
             Kernels::X8664::matMatQ80(*m_pool, **dBuf, **wBuf, **xBuf, rows, cols, batch);
-    } else {
+        break;
+    case CpuKernelTier::Generic:
         if (batch == 1)
             Kernels::Generic::matVecQ80(**dBuf, **wBuf, **xBuf, rows, cols);
         else
             Kernels::Generic::matMatQ80(**dBuf, **wBuf, **xBuf, rows, cols, batch);
+        break;
     }
     return { };
 }
@@ -1900,10 +2059,17 @@ std::expected<void, ErrorCode> CpuBackend::gatedDeltaNetBatchSnap(
             return std::unexpected(s2.error());
         snap2Ptr = *s2;
     }
-    if (m_useX8664)
+    switch (m_tier) {
+    case CpuKernelTier::AmdZen3:
+        Kernels::Amd::Zen3::Qwen35::gatedDeltaNetBatchSnap(*m_pool, **oB, **sB, **snap0, snap1Ptr, snap2Ptr, **qB, **kB, **vB, **dB, **bB, numHeads, headDim, batch);
+        break;
+    case CpuKernelTier::X8664Generic:
         Kernels::X8664::Qwen35::gatedDeltaNetBatchSnap(*m_pool, **oB, **sB, **snap0, snap1Ptr, snap2Ptr, **qB, **kB, **vB, **dB, **bB, numHeads, headDim, batch);
-    else
+        break;
+    case CpuKernelTier::Generic:
         Kernels::Generic::Qwen35::gatedDeltaNetBatchSnap(**oB, **sB, **snap0, snap1Ptr, snap2Ptr, **qB, **kB, **vB, **dB, **bB, numHeads, headDim, batch);
+        break;
+    }
     return { };
 }
 

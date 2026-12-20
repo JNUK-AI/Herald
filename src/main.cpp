@@ -36,6 +36,7 @@ struct CliOptions {
     std::optional<std::string> modelPath { }; ///< Optional GGUF v3 model path (`REQ-009`).
     BackendMode backendMode { BackendMode::Auto }; ///< Compute backend selection (`REQ-008`).
     Compute::KernelProfile kernelProfile { Compute::KernelProfile::Auto }; ///< Kernel hierarchy selection (`COMP-005`, `OCL-005`).
+    std::string kernelProfileOverride { }; ///< Optional explicit profile (`"generic"`, `"x86_64/generic"`, `"amd/zen3"`, `"amd/gfx1200"`).
     bool enableMtp { true }; ///< Enables MTP speculative decoding when weights exist (`REQ-009`).
     std::size_t mtpDraftTokens { 2 }; ///< Speculative draft count per step (`[1, 3]`).
     bool showHelp { false }; ///< Print usage and exit cleanly when `true`.
@@ -46,7 +47,8 @@ struct CliOptions {
 void printUsage()
 {
     std::cout << "Usage: herald [--host <ipv4>] [--port <port>] [--api-key <token>] [--model <gguf-path>] "
-                 "[--backend auto|opencl|cpu] [--kernel-profile auto|generic] [--no-mtp] [--mtp-drafts <1..3>]\n";
+                 "[--backend auto|opencl|cpu] [--kernel-profile auto|generic|x86_64/generic|amd/zen3|amd/gfx1200] "
+                 "[--no-mtp] [--mtp-drafts <1..3>]\n";
 }
 
 /// @brief Parses CLI arguments into `CliOptions`.
@@ -88,12 +90,18 @@ void printUsage()
                 return std::nullopt;
         } else if (arg == "--kernel-profile" && i + 1 < argc) {
             const std::string_view profile(argv[++i]);
-            if (profile == "auto")
+            if (profile == "auto") {
                 opts.kernelProfile = Compute::KernelProfile::Auto;
-            else if (profile == "generic")
+                opts.kernelProfileOverride.clear();
+            } else if (profile == "generic") {
                 opts.kernelProfile = Compute::KernelProfile::Generic;
-            else
+                opts.kernelProfileOverride = "generic";
+            } else if (profile == "x86_64/generic" || profile == "amd/zen3" || profile == "amd/gfx1200") {
+                opts.kernelProfile = Compute::KernelProfile::Auto;
+                opts.kernelProfileOverride = std::string(profile);
+            } else {
                 return std::nullopt;
+            }
         } else if (arg == "--no-mtp") {
             opts.enableMtp = false;
         } else if (arg == "--mtp-drafts" && i + 1 < argc) {
@@ -151,7 +159,10 @@ int main(int argc, char* argv[])
     if (opts->modelPath) {
         std::shared_ptr<Compute::Backend> backend;
         if (opts->backendMode != BackendMode::Cpu) {
-            const OpenCL::DeviceSelection sel { .kernelProfile = opts->kernelProfile };
+            const OpenCL::DeviceSelection sel {
+                .kernelProfile = opts->kernelProfile,
+                .profileOverride = opts->kernelProfileOverride
+            };
             if (auto ocl = OpenCL::OpenCLBackend::create(sel); ocl) {
                 backend = std::shared_ptr<Compute::Backend>(std::move(*ocl));
                 std::cout << "Using backend: " << backend->info().name
@@ -165,7 +176,9 @@ int main(int argc, char* argv[])
             }
         }
         if (!backend) {
-            backend = std::make_shared<Compute::CpuBackend>(Compute::CpuOptions { .profile = opts->kernelProfile });
+            backend = std::make_shared<Compute::CpuBackend>(Compute::CpuOptions {
+                .profile = opts->kernelProfile,
+                .profileOverride = opts->kernelProfileOverride });
             std::cout << "Using backend: " << backend->info().name
                       << " (" << backend->info().deviceName
                       << ", profile=" << backend->info().kernelProfile << ")\n";

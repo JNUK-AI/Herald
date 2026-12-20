@@ -88,11 +88,11 @@ package HeraldVerification {
     }
 
     verification def VerifyREQ008_PortableComputePlatform {
-        doc /* Partially discharged: POSIX.1-2024 (sockets, mmap, dlopen), lib/compute generic/ + x86_64/generic SSE2 CPU baseline, and lib/opencl modular generic/ + qwen/qwen35/ + amd/gfx1200/ 53-kernel dlopen OpenCL 1.2 backend verified on live AMD gfx1200; Apple Metal (M1) and optional native gfx1200 Wave32/WMMA remain pending. */
+        doc /* Partially discharged: POSIX.1-2024 (sockets, mmap, dlopen), lib/compute 3-tier CPU hierarchy (generic/, fused x86_64/generic SSE2, runtime CPUID+XGETBV-dispatched amd/zen3 AVX2+FMA3+F16C) with 3-way parity, and lib/opencl modular generic/ + qwen/qwen35/ + amd/gfx1200/ 53-kernel dlopen OpenCL 1.2 backend verified on live AMD gfx1200; Apple Metal (M1) and optional native gfx1200 Wave32/WMMA remain pending. */
         subject server : InferenceServer;
         attribute result : VerificationRecord {
             :>> verdict = "partial";
-            :>> evidence = "POSIX.1-2024 host (sockets/mmap/dlopen), lib/compute kernels/generic/ + kernels/x86_64/generic/ (ComputeBackend.tla 116 states, compute_tests, benchmarks/BASELINE_X86_64.md), and lib/opencl kernels/{generic,amd/gfx1200} + qwen/qwen35/ 53-kernel dlopen OpenCL 1.2 (OpenCLBackend.tla 18 states, live AMD gfx1200 opencl_tests both profiles, benchmarks/OPT9_MTP.md) verified; Apple Metal (M1) and optional native gfx1200 Wave32/WMMA pending";
+            :>> evidence = "POSIX.1-2024 host (sockets/mmap/dlopen), lib/compute kernels/{generic,x86_64/generic,amd/zen3} (ComputeBackend.tla 116 states, compute_tests 3-way parity + ThreadPool exact-once, benchmarks/OPT10_CPU_ZEN3.md: x86_64/generic 6.33 tok/s fused SSE2 vs amd/zen3 10.08 tok/s AVX2+FMA3+F16C), and lib/opencl kernels/{generic,amd/gfx1200} + qwen/qwen35/ 53-kernel dlopen OpenCL 1.2 (OpenCLBackend.tla 18 states, live AMD gfx1200 opencl_tests both profiles, benchmarks/OPT9_MTP.md) verified; Apple Metal (M1) and optional native gfx1200 Wave32/WMMA pending";
         }
         objective {
             verify req008 : PortableComputePlatformRequirement;
@@ -112,11 +112,11 @@ package HeraldVerification {
     }
 
     verification def VerifyREQ010_ReusableLibraryIsolation {
-        doc /* Discharged by check_library_isolation() across 58 files in all 7 reusable sub-libraries (lib/sse, lib/json, lib/http, lib/gguf, lib/compute incl. kernels/, lib/opencl incl. kernels/*.cl, lib/tokenizer). */
+        doc /* Discharged by check_library_isolation() across 62 files in all 7 reusable sub-libraries (lib/sse, lib/json, lib/http, lib/gguf, lib/compute incl. kernels/, lib/opencl incl. kernels/*.cl, lib/tokenizer). */
         subject server : InferenceServer;
         attribute result : VerificationRecord {
             :>> verdict = "pass";
-            :>> evidence = "check_library_isolation(): 58 lib files across 7 libraries (sse, json, http, gguf, compute incl. kernels/, opencl incl. kernels/*.cl, tokenizer) isolated with zero back-dependencies on Herald headers";
+            :>> evidence = "check_library_isolation(): 62 lib files across 7 libraries (sse, json, http, gguf, compute incl. kernels/, opencl incl. kernels/*.cl, tokenizer) isolated with zero back-dependencies on Herald headers";
         }
         objective {
             verify req010 : ReusableLibraryIsolationRequirement;

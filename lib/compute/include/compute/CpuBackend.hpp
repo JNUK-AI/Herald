@@ -16,8 +16,16 @@ namespace Kernels::X8664 {
 
 /// @brief Runtime options controlling `CpuBackend` kernel selection and threading (`REQ-008`, `COMP-005`).
 struct CpuOptions {
-    KernelProfile profile { KernelProfile::Auto }; ///< `Auto` selects `x86_64/generic` on x86-64 hosts; `Generic` forces scalar oracle.
+    KernelProfile profile { KernelProfile::Auto }; ///< `Auto` selects best host tier (`amd/zen3` or `x86_64/generic`); `Generic` forces scalar oracle.
     std::size_t numThreads { 0 }; ///< Worker thread count (`0` uses `std::thread::hardware_concurrency()`, clamped to `>= 1`).
+    std::string profileOverride { }; ///< Optional explicit profile (`"generic"`, `"x86_64/generic"`, `"amd/zen3"`).
+};
+
+/// @brief Active CPU kernel dispatch tier selected at construction (`COMP-005`).
+enum class CpuKernelTier : std::uint8_t {
+    Generic, ///< Portable scalar ISO C++23 oracle (`kernels/generic/`).
+    X8664Generic, ///< Baseline x86-64 fused SSE2 + `std::thread` (`kernels/x86_64/generic/`).
+    AmdZen3 ///< CPUID/XGETBV-gated AMD Zen 3 AVX2+FMA3+F16C (`kernels/amd/zen3/`).
 };
 
 /// @brief Portable C++23 CPU reference implementation of `Compute::Backend` (`REQ-007`, `REQ-008`, `REQ-009`, `COMP-005`).
@@ -544,8 +552,8 @@ private:
         std::size_t requiredBytes) const noexcept;
 
     BackendInfo m_info; ///< Backend metadata.
-    bool m_useX8664 { false }; ///< `true` when dispatching `x86_64/generic` baseline kernels.
-    std::unique_ptr<Kernels::X8664::ThreadPool> m_pool; ///< Optional worker pool for `x86_64/generic` kernels.
+    CpuKernelTier m_tier { CpuKernelTier::Generic }; ///< Active CPU kernel dispatch tier (`COMP-005`).
+    std::unique_ptr<Kernels::X8664::ThreadPool> m_pool; ///< Optional worker pool for SIMD tiers.
     std::uint64_t m_nextId { 1 }; ///< Monotonic handle generator.
     std::unordered_map<std::uint64_t, std::vector<std::byte>> m_buffers; ///< Live host buffers.
 };

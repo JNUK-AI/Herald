@@ -3,7 +3,29 @@
 
 #include <algorithm>
 
+#if defined(__x86_64__) || defined(_M_X64)
+#include <emmintrin.h> // _mm_pause()
+#endif
+
 namespace Compute::Kernels::X8664 {
+
+namespace {
+
+    /// @brief Emits a CPU pause hint inside short spin loops (`COMP-005`).
+    /// @throws None (noexcept).
+    inline void cpuPause() noexcept
+    {
+#if defined(__x86_64__) || defined(_M_X64)
+        _mm_pause();
+#else
+        std::this_thread::yield();
+#endif
+    }
+
+    /// @brief Spin iterations before workers fall back to sleeping on `m_workCv`.
+    inline constexpr int maxSpinIters = 400;
+
+} // namespace
 
 ThreadPool::ThreadPool(std::size_t numThreads)
 {
@@ -11,6 +33,7 @@ ThreadPool::ThreadPool(std::size_t numThreads)
         const unsigned hw = std::thread::hardware_concurrency();
         numThreads = hw > 0 ? static_cast<std::size_t>(hw) : 1;
     }
+    m_totalThreads = numThreads;
     if (numThreads <= 1)
         return;
 
@@ -23,7 +46,7 @@ ThreadPool::~ThreadPool() noexcept
 {
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        m_stop = true;
+        m_stop.store(true, std::memory_order_seq_cst);
     }
     m_workCv.notify_all();
     for (auto& w : m_workers) {
@@ -46,45 +69,62 @@ void ThreadPool::parallelFor(std::size_t count, std::size_t minParallel, RangeFn
     const std::size_t workerCount = m_workers.size();
     const std::size_t chunk = (count + totalThreads - 1) / totalThreads;
 
-    {
+    // ISO/IEC 14882:2024 [atomics.order]: publish task parameters and bump m_generation with
+    // seq_cst so the Dekker pair with workerLoop's m_sleeping increment cannot lose a wakeup.
+    m_count = count;
+    m_fn = fn;
+    m_context = context;
+    m_remaining.store(workerCount, std::memory_order_relaxed);
+    m_generation.fetch_add(1, std::memory_order_seq_cst);
+
+    if (m_sleeping.load(std::memory_order_seq_cst) > 0) {
         std::lock_guard<std::mutex> lock(m_mutex);
-        m_count = count;
-        m_fn = fn;
-        m_context = context;
-        m_remaining = workerCount;
-        ++m_generation;
+        m_workCv.notify_all();
     }
-    m_workCv.notify_all();
 
     // Calling thread executes the final slice so zero CPU cores sit idle.
     const std::size_t callerBegin = std::min(count, workerCount * chunk);
     if (callerBegin < count)
         fn(callerBegin, count, context);
 
-    std::unique_lock<std::mutex> lock(m_mutex);
-    m_doneCv.wait(lock, [this]() noexcept { return m_remaining == 0; });
+    while (m_remaining.load(std::memory_order_acquire) != 0)
+        cpuPause();
 }
 
 void ThreadPool::workerLoop(std::size_t workerIndex) noexcept
 {
     std::size_t seenGen = 0;
+    const std::size_t totalThreads = m_totalThreads;
     for (;;) {
-        RangeFn fn = nullptr;
-        void* context = nullptr;
-        std::size_t count = 0;
-        std::size_t totalThreads = 0;
-
-        {
-            std::unique_lock<std::mutex> lock(m_mutex);
-            m_workCv.wait(lock, [this, seenGen]() noexcept { return m_stop || m_generation != seenGen; });
-            if (m_stop && m_generation == seenGen)
+        bool gotWork = false;
+        for (int spin = 0; spin < maxSpinIters; ++spin) {
+            if (m_generation.load(std::memory_order_acquire) != seenGen) {
+                gotWork = true;
+                break;
+            }
+            if (m_stop.load(std::memory_order_acquire))
                 return;
-            seenGen = m_generation;
-            fn = m_fn;
-            context = m_context;
-            count = m_count;
-            totalThreads = m_workers.size() + 1;
+            cpuPause();
         }
+
+        if (!gotWork) {
+            std::unique_lock<std::mutex> lock(m_mutex);
+            m_sleeping.fetch_add(1, std::memory_order_seq_cst);
+            m_workCv.wait(lock, [this, seenGen]() noexcept {
+                return m_stop.load(std::memory_order_acquire)
+                    || m_generation.load(std::memory_order_seq_cst) != seenGen;
+            });
+            m_sleeping.fetch_sub(1, std::memory_order_seq_cst);
+            if (m_stop.load(std::memory_order_acquire)
+                && m_generation.load(std::memory_order_acquire) == seenGen) {
+                return;
+            }
+        }
+
+        seenGen = m_generation.load(std::memory_order_acquire);
+        const std::size_t count = m_count;
+        const RangeFn fn = m_fn;
+        void* context = m_context;
 
         const std::size_t chunk = (count + totalThreads - 1) / totalThreads;
         const std::size_t begin = std::min(count, workerIndex * chunk);
@@ -92,11 +132,7 @@ void ThreadPool::workerLoop(std::size_t workerIndex) noexcept
         if (begin < end && fn != nullptr)
             fn(begin, end, context);
 
-        {
-            std::lock_guard<std::mutex> lock(m_mutex);
-            if (--m_remaining == 0)
-                m_doneCv.notify_one();
-        }
+        m_remaining.fetch_sub(1, std::memory_order_release);
     }
 }
 

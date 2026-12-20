@@ -1,9 +1,13 @@
 // REQ-007, REQ-008, REQ-009, REQ-010, REQ-011 / COMP-001, COMP-002, COMP-003.
+#include "amd/zen3/Zen3Kernels.hpp"
 #include "compute/Backend.hpp"
 #include "compute/CpuBackend.hpp"
 #include "gguf/Quant.hpp"
 #include "gguf/Types.hpp"
+#include "x86_64/generic/ThreadPool.hpp"
 
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
@@ -11,6 +15,7 @@
 #include <iostream>
 #include <span>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 /// @brief Standalone numerical and safety tests for `lib/compute` (`REQ-007`..`REQ-011`).
@@ -609,161 +614,311 @@ void testMtpSupportOps()
     expect(cpu.liveBufferCount() == 0, "MTP support ops cleanup");
 }
 
-/// @brief Verifies numerical parity between `Generic` and `Auto` (`x86_64/generic`) profiles (`COMP-005`).
+/// @brief Verifies `detectCpuProfile()` routing and 3-way numerical parity across `generic`, `x86_64/generic`, and `amd/zen3` (`COMP-005`).
 void testKernelProfileParity()
 {
+    using Compute::Kernels::Amd::Zen3::CpuFeatures;
+    using Compute::Kernels::Amd::Zen3::detectCpuProfile;
+    expect(detectCpuProfile(CpuFeatures { .vendor = "AuthenticAMD", .family = 0x19, .hasSse2 = true, .hasAvx2 = true, .hasFma = true, .hasF16c = true, .osSupportsAvx = true }) == "amd/zen3",
+        "detectCpuProfile selects amd/zen3 for Family 19h with AVX2+FMA+F16C");
+    expect(detectCpuProfile(CpuFeatures { .vendor = "AuthenticAMD", .family = 0x17, .hasSse2 = true, .hasAvx2 = true, .hasFma = true, .hasF16c = true, .osSupportsAvx = true }) == "x86_64/generic",
+        "detectCpuProfile falls back to x86_64/generic for Family 17h");
+    expect(detectCpuProfile(CpuFeatures { .vendor = "GenuineIntel", .family = 0x06, .hasSse2 = true, .hasAvx2 = true, .hasFma = true, .hasF16c = true, .osSupportsAvx = true }) == "x86_64/generic",
+        "detectCpuProfile falls back to x86_64/generic for Intel");
+    expect(detectCpuProfile(CpuFeatures { .vendor = "Unknown", .family = 0, .hasSse2 = false, .hasAvx2 = false, .hasFma = false, .hasF16c = false, .osSupportsAvx = false }) == "generic",
+        "detectCpuProfile falls back to generic without SSE2");
+
     Compute::CpuBackend generic(Compute::CpuOptions { .profile = Compute::KernelProfile::Generic });
-    Compute::CpuBackend x86(Compute::CpuOptions { .profile = Compute::KernelProfile::Auto });
     expect(generic.info().kernelProfile == "generic", "Generic profile reported");
+
+    auto checkTier = [&](std::string_view profileName, std::string_view expectedProfile) {
+        Compute::CpuBackend opt(Compute::CpuOptions {
+            .profile = Compute::KernelProfile::Auto,
+            .profileOverride = std::string(profileName) });
+        if (!expectedProfile.empty())
+            expect(opt.info().kernelProfile == expectedProfile, "explicit CPU profile selected");
+
+        constexpr std::size_t rows = 32;
+        constexpr std::size_t cols = 256;
+        constexpr std::size_t maxBatch = 5;
+        const std::size_t outFloats = std::max(maxBatch * rows, cols);
+
+        std::vector<float> f32W(rows * cols, 0.0F);
+        std::vector<float> vec(cols, 0.0F);
+        std::vector<float> mat(maxBatch * cols, 0.0F);
+        for (std::size_t i = 0; i < f32W.size(); ++i)
+            f32W[i] = static_cast<float>((static_cast<int>(i % 19) - 9)) * 0.05F;
+        for (std::size_t i = 0; i < cols; ++i)
+            vec[i] = static_cast<float>((static_cast<int>(i % 13) - 6)) * 0.1F;
+        for (std::size_t i = 0; i < mat.size(); ++i)
+            mat[i] = static_cast<float>((static_cast<int>(i % 17) - 8)) * 0.07F;
+
+        auto gW = uploadFloats(generic, f32W);
+        auto gV = uploadFloats(generic, vec);
+        auto gM = uploadFloats(generic, mat);
+        auto gOut = *generic.allocate(outFloats * sizeof(float));
+
+        auto xW = uploadFloats(opt, f32W);
+        auto xV = uploadFloats(opt, vec);
+        auto xM = uploadFloats(opt, mat);
+        auto xOut = *opt.allocate(outFloats * sizeof(float));
+
+        auto checkVec = [&](const std::vector<float>& a, const std::vector<float>& b, std::string_view label) {
+            expect(a.size() == b.size(), label);
+            for (std::size_t i = 0; i < a.size(); ++i) {
+                const float tol = 1e-4F + 1e-4F * std::max(std::fabs(a[i]), std::fabs(b[i]));
+                if (!(std::fabs(a[i] - b[i]) <= tol)) {
+                    std::cerr << "FAIL (" << label << ") idx=" << i
+                              << " generic=" << a[i] << " opt=" << b[i]
+                              << " diff=" << std::fabs(a[i] - b[i]) << " tol=" << tol << '\n';
+                    std::exit(EXIT_FAILURE);
+                }
+            }
+        };
+
+        expect(generic.matVecF32(gOut, gW, gV, rows, cols).has_value()
+                && opt.matVecF32(xOut, xW, xV, rows, cols).has_value(),
+            "matVecF32 parity exec");
+        checkVec(downloadFloats(generic, gOut, rows), downloadFloats(opt, xOut, rows), "matVecF32 parity");
+
+        expect(generic.matMatF32(gOut, gW, gM, rows, cols, maxBatch).has_value()
+                && opt.matMatF32(xOut, xW, xM, rows, cols, maxBatch).has_value(),
+            "matMatF32 parity exec");
+        checkVec(downloadFloats(generic, gOut, maxBatch * rows), downloadFloats(opt, xOut, maxBatch * rows), "matMatF32 parity");
+
+        // Build deterministic Q4_K, Q5_K, Q6_K, and Q8_0 matrices.
+        std::vector<Gguf::BlockQ4K> q4(rows * (cols / Gguf::superBlockElements));
+        std::vector<Gguf::BlockQ5K> q5(rows * (cols / Gguf::superBlockElements));
+        std::vector<Gguf::BlockQ6K> q6(rows * (cols / Gguf::superBlockElements));
+        std::vector<Gguf::BlockQ80> q8(rows * (cols / Gguf::q80BlockElements));
+        for (std::size_t b = 0; b < q4.size(); ++b) {
+            q4[b].d = 0x3800U; // 0.5
+            q4[b].dmin = 0x3400U; // 0.25
+            for (std::size_t j = 0; j < 12; ++j)
+                q4[b].scales[j] = static_cast<std::uint8_t>((b * 7 + j * 13) & 0xFFU);
+            for (std::size_t j = 0; j < 128; ++j)
+                q4[b].qs[j] = static_cast<std::uint8_t>((b * 11 + j * 5) & 0xFFU);
+
+            q5[b].d = 0x3800U;
+            q5[b].dmin = 0x3400U;
+            for (std::size_t j = 0; j < 12; ++j)
+                q5[b].scales[j] = static_cast<std::uint8_t>((b * 3 + j * 17) & 0xFFU);
+            for (std::size_t j = 0; j < 32; ++j)
+                q5[b].qh[j] = static_cast<std::uint8_t>((b * 29 + j * 7) & 0xFFU);
+            for (std::size_t j = 0; j < 128; ++j)
+                q5[b].qs[j] = static_cast<std::uint8_t>((b * 19 + j * 3) & 0xFFU);
+
+            q6[b].d = 0x3800U;
+            for (std::size_t j = 0; j < 128; ++j)
+                q6[b].ql[j] = static_cast<std::uint8_t>((b * 13 + j * 9) & 0xFFU);
+            for (std::size_t j = 0; j < 64; ++j)
+                q6[b].qh[j] = static_cast<std::uint8_t>((b * 23 + j * 5) & 0xFFU);
+            for (std::size_t j = 0; j < 16; ++j)
+                q6[b].scales[j] = static_cast<std::int8_t>((static_cast<int>(b + j) % 15) - 7);
+        }
+        for (std::size_t b = 0; b < q8.size(); ++b) {
+            q8[b].d = 0x3800U;
+            for (std::size_t j = 0; j < Gguf::q80BlockElements; ++j)
+                q8[b].qs[j] = static_cast<std::int8_t>((static_cast<int>(b + j) % 15) - 7);
+        }
+
+        auto gQ4 = *generic.allocate(q4.size() * sizeof(Gguf::BlockQ4K));
+        auto xQ4 = *opt.allocate(q4.size() * sizeof(Gguf::BlockQ4K));
+        auto gQ5 = *generic.allocate(q5.size() * sizeof(Gguf::BlockQ5K));
+        auto xQ5 = *opt.allocate(q5.size() * sizeof(Gguf::BlockQ5K));
+        auto gQ6 = *generic.allocate(q6.size() * sizeof(Gguf::BlockQ6K));
+        auto xQ6 = *opt.allocate(q6.size() * sizeof(Gguf::BlockQ6K));
+        auto gQ8 = *generic.allocate(q8.size() * sizeof(Gguf::BlockQ80));
+        auto xQ8 = *opt.allocate(q8.size() * sizeof(Gguf::BlockQ80));
+        expect(generic.upload(gQ4, std::as_bytes(std::span(q4))).has_value()
+                && opt.upload(xQ4, std::as_bytes(std::span(q4))).has_value()
+                && generic.upload(gQ5, std::as_bytes(std::span(q5))).has_value()
+                && opt.upload(xQ5, std::as_bytes(std::span(q5))).has_value()
+                && generic.upload(gQ6, std::as_bytes(std::span(q6))).has_value()
+                && opt.upload(xQ6, std::as_bytes(std::span(q6))).has_value()
+                && generic.upload(gQ8, std::as_bytes(std::span(q8))).has_value()
+                && opt.upload(xQ8, std::as_bytes(std::span(q8))).has_value(),
+            "upload quantized parity weights");
+
+        expect(generic.matVecQ4K(gOut, gQ4, gV, rows, cols).has_value() && opt.matVecQ4K(xOut, xQ4, xV, rows, cols).has_value(), "matVecQ4K exec");
+        checkVec(downloadFloats(generic, gOut, rows), downloadFloats(opt, xOut, rows), "matVecQ4K parity");
+        expect(generic.matVecQ5K(gOut, gQ5, gV, rows, cols).has_value() && opt.matVecQ5K(xOut, xQ5, xV, rows, cols).has_value(), "matVecQ5K exec");
+        checkVec(downloadFloats(generic, gOut, rows), downloadFloats(opt, xOut, rows), "matVecQ5K parity");
+        expect(generic.matVecQ6K(gOut, gQ6, gV, rows, cols).has_value() && opt.matVecQ6K(xOut, xQ6, xV, rows, cols).has_value(), "matVecQ6K exec");
+        checkVec(downloadFloats(generic, gOut, rows), downloadFloats(opt, xOut, rows), "matVecQ6K parity");
+        expect(generic.matVecQ80(gOut, gQ8, gV, rows, cols).has_value() && opt.matVecQ80(xOut, xQ8, xV, rows, cols).has_value(), "matVecQ80 exec");
+        checkVec(downloadFloats(generic, gOut, rows), downloadFloats(opt, xOut, rows), "matVecQ80 parity");
+
+        expect(generic.fusedSwiGluQ4K(gOut, gQ4, gQ4, gV, rows, cols).has_value()
+                && opt.fusedSwiGluQ4K(xOut, xQ4, xQ4, xV, rows, cols).has_value(),
+            "fusedSwiGluQ4K exec");
+        checkVec(downloadFloats(generic, gOut, rows), downloadFloats(opt, xOut, rows), "fusedSwiGluQ4K parity");
+
+        for (std::size_t bsz : { std::size_t { 1 }, std::size_t { 2 }, std::size_t { 3 }, std::size_t { 5 } }) {
+            expect(generic.matMatQ4K(gOut, gQ4, gM, rows, cols, bsz).has_value() && opt.matMatQ4K(xOut, xQ4, xM, rows, cols, bsz).has_value(), "matMatQ4K exec");
+            checkVec(downloadFloats(generic, gOut, bsz * rows), downloadFloats(opt, xOut, bsz * rows), "matMatQ4K parity");
+            expect(generic.matMatQ5K(gOut, gQ5, gM, rows, cols, bsz).has_value() && opt.matMatQ5K(xOut, xQ5, xM, rows, cols, bsz).has_value(), "matMatQ5K exec");
+            checkVec(downloadFloats(generic, gOut, bsz * rows), downloadFloats(opt, xOut, bsz * rows), "matMatQ5K parity");
+            expect(generic.matMatQ6K(gOut, gQ6, gM, rows, cols, bsz).has_value() && opt.matMatQ6K(xOut, xQ6, xM, rows, cols, bsz).has_value(), "matMatQ6K exec");
+            checkVec(downloadFloats(generic, gOut, bsz * rows), downloadFloats(opt, xOut, bsz * rows), "matMatQ6K parity");
+            expect(generic.matMatQ80(gOut, gQ8, gM, rows, cols, bsz).has_value() && opt.matMatQ80(xOut, xQ8, xM, rows, cols, bsz).has_value(), "matMatQ80 exec");
+            checkVec(downloadFloats(generic, gOut, bsz * rows), downloadFloats(opt, xOut, bsz * rows), "matMatQ80 parity");
+        }
+
+        // RMSNorm & RMSNormBatch parity.
+        expect(generic.rmsNorm(gOut, gV, gW, cols, 1e-5F).has_value() && opt.rmsNorm(xOut, xV, xW, cols, 1e-5F).has_value(), "rmsNorm exec");
+        checkVec(downloadFloats(generic, gOut, cols), downloadFloats(opt, xOut, cols), "rmsNorm parity");
+        auto gRnB = *generic.allocate(3 * cols * sizeof(float));
+        auto xRnB = *opt.allocate(3 * cols * sizeof(float));
+        expect(generic.rmsNormBatch(gRnB, gM, gW, cols, 3, 1e-5F).has_value()
+                && opt.rmsNormBatch(xRnB, xM, xW, cols, 3, 1e-5F).has_value(),
+            "rmsNormBatch exec");
+        checkVec(downloadFloats(generic, gRnB, 3 * cols), downloadFloats(opt, xRnB, 3 * cols), "rmsNormBatch parity");
+
+        // Gated DeltaNet batch + snap parity (headDim = 16 exercises both SSE2 and AVX2 paths).
+        constexpr std::size_t nh = 4;
+        constexpr std::size_t hd = 16;
+        constexpr std::size_t bsz = 3;
+        std::vector<float> qk(bsz * nh * hd, 0.0F);
+        std::vector<float> vv(bsz * nh * hd, 0.0F);
+        std::vector<float> dec(bsz * nh, 0.9F);
+        std::vector<float> bet(bsz * nh, 0.5F);
+        for (std::size_t i = 0; i < qk.size(); ++i) {
+            qk[i] = static_cast<float>((static_cast<int>(i % 7) - 3)) * 0.08F;
+            vv[i] = static_cast<float>((static_cast<int>(i % 5) - 2)) * 0.12F;
+        }
+        auto gQ = uploadFloats(generic, qk);
+        auto gK = uploadFloats(generic, qk);
+        auto gVv = uploadFloats(generic, vv);
+        auto gD = uploadFloats(generic, dec);
+        auto gB = uploadFloats(generic, bet);
+        auto gS = *generic.allocate(nh * hd * hd * sizeof(float));
+        auto gS0 = *generic.allocate(nh * hd * hd * sizeof(float));
+        auto gS1 = *generic.allocate(nh * hd * hd * sizeof(float));
+        auto gDnOut = *generic.allocate(bsz * nh * hd * sizeof(float));
+        const std::array<Compute::BufferId, 2> gSnaps { gS0, gS1 };
+
+        auto xQ = uploadFloats(opt, qk);
+        auto xK = uploadFloats(opt, qk);
+        auto xVv = uploadFloats(opt, vv);
+        auto xD = uploadFloats(opt, dec);
+        auto xB = uploadFloats(opt, bet);
+        auto xS = *opt.allocate(nh * hd * hd * sizeof(float));
+        auto xS0 = *opt.allocate(nh * hd * hd * sizeof(float));
+        auto xS1 = *opt.allocate(nh * hd * hd * sizeof(float));
+        auto xDnOut = *opt.allocate(bsz * nh * hd * sizeof(float));
+        const std::array<Compute::BufferId, 2> xSnaps { xS0, xS1 };
+
+        expect(generic.gatedDeltaNetBatchSnap(gDnOut, gS, gQ, gK, gVv, gD, gB, gSnaps, nh, hd, bsz).has_value()
+                && opt.gatedDeltaNetBatchSnap(xDnOut, xS, xQ, xK, xVv, xD, xB, xSnaps, nh, hd, bsz).has_value(),
+            "gatedDeltaNetBatchSnap parity exec");
+        checkVec(downloadFloats(generic, gDnOut, bsz * nh * hd), downloadFloats(opt, xDnOut, bsz * nh * hd), "gatedDeltaNetBatchSnap out parity");
+        checkVec(downloadFloats(generic, gS0, nh * hd * hd), downloadFloats(opt, xS0, nh * hd * hd), "gatedDeltaNetBatchSnap snap0 parity");
+
+        // GQA attention single & batch parity.
+        constexpr std::size_t qh = 4;
+        constexpr std::size_t kvh = 2;
+        constexpr std::size_t ahd = 16;
+        constexpr std::size_t seqLen = 6;
+        std::vector<float> qVec(3 * qh * ahd, 0.0F);
+        std::vector<float> kvBuf(seqLen * kvh * ahd, 0.0F);
+        for (std::size_t i = 0; i < qVec.size(); ++i)
+            qVec[i] = static_cast<float>((static_cast<int>(i % 11) - 5)) * 0.09F;
+        for (std::size_t i = 0; i < kvBuf.size(); ++i)
+            kvBuf[i] = static_cast<float>((static_cast<int>(i % 13) - 6)) * 0.06F;
+        auto gAq = uploadFloats(generic, qVec);
+        auto gAk = uploadFloats(generic, kvBuf);
+        auto gAv = uploadFloats(generic, kvBuf);
+        auto gAo = *generic.allocate(3 * qh * ahd * sizeof(float));
+        auto xAq = uploadFloats(opt, qVec);
+        auto xAk = uploadFloats(opt, kvBuf);
+        auto xAv = uploadFloats(opt, kvBuf);
+        auto xAo = *opt.allocate(3 * qh * ahd * sizeof(float));
+        expect(generic.gqaAttention(gAo, gAq, gAk, gAv, qh, kvh, ahd, seqLen, 0.25F).has_value()
+                && opt.gqaAttention(xAo, xAq, xAk, xAv, qh, kvh, ahd, seqLen, 0.25F).has_value(),
+            "gqaAttention parity exec");
+        checkVec(downloadFloats(generic, gAo, qh * ahd), downloadFloats(opt, xAo, qh * ahd), "gqaAttention parity");
+        expect(generic.gqaAttentionBatch(gAo, gAq, gAk, gAv, qh, kvh, ahd, 3, 3, 0.25F).has_value()
+                && opt.gqaAttentionBatch(xAo, xAq, xAk, xAv, qh, kvh, ahd, 3, 3, 0.25F).has_value(),
+            "gqaAttentionBatch parity exec");
+        checkVec(downloadFloats(generic, gAo, 3 * qh * ahd), downloadFloats(opt, xAo, 3 * qh * ahd), "gqaAttentionBatch parity");
+
+        // Argmax parity (above parallel threshold 4096).
+        std::vector<float> logits(5000, -1.0F);
+        logits[3777] = 4.25F;
+        auto gL = uploadFloats(generic, logits);
+        auto xL = uploadFloats(opt, logits);
+        auto gVal = *generic.allocate(sizeof(float));
+        auto gIdx = *generic.allocate(sizeof(std::uint32_t));
+        auto xVal = *opt.allocate(sizeof(float));
+        auto xIdx = *opt.allocate(sizeof(std::uint32_t));
+        expect(generic.argmax(gVal, gIdx, gL, logits.size()).has_value()
+                && opt.argmax(xVal, xIdx, xL, logits.size()).has_value(),
+            "argmax parity exec");
+        std::uint32_t gBest = 0;
+        std::uint32_t xBest = 0;
+        expect(generic.download(gIdx, std::as_writable_bytes(std::span(&gBest, 1))).has_value()
+                && opt.download(xIdx, std::as_writable_bytes(std::span(&xBest, 1))).has_value(),
+            "argmax parity download");
+        expect(gBest == 3777U && xBest == 3777U, "argmax parity");
+
+        for (auto id : { gW, gV, gM, gOut, gQ4, gQ5, gQ6, gQ8, gRnB, gQ, gK, gVv, gD, gB, gS, gS0, gS1, gDnOut, gAq, gAk, gAv, gAo, gL, gVal, gIdx })
+            (void)generic.free(id);
+        for (auto id : { xW, xV, xM, xOut, xQ4, xQ5, xQ6, xQ8, xRnB, xQ, xK, xVv, xD, xB, xS, xS0, xS1, xDnOut, xAq, xAk, xAv, xAo, xL, xVal, xIdx })
+            (void)opt.free(id);
+        expect(generic.liveBufferCount() == 0 && opt.liveBufferCount() == 0, "profile parity cleanup");
+    };
+
 #if defined(__x86_64__) || defined(_M_X64)
-    expect(x86.info().kernelProfile == "x86_64/generic", "Auto selects x86_64/generic on x86-64");
+    checkTier("x86_64/generic", "x86_64/generic");
 #endif
+    if (Compute::Kernels::Amd::Zen3::isAvailable())
+        checkTier("amd/zen3", "amd/zen3");
+}
 
-    // Check matrix ops across enough rows to exercise multi-threaded worker slices.
-    constexpr std::size_t rows = 32;
-    constexpr std::size_t cols = 256;
-    constexpr std::size_t batch = 3;
-
-    std::vector<float> f32W(rows * cols, 0.0F);
-    std::vector<float> vec(cols, 0.0F);
-    std::vector<float> mat(batch * cols, 0.0F);
-    for (std::size_t i = 0; i < f32W.size(); ++i)
-        f32W[i] = static_cast<float>((static_cast<int>(i % 19) - 9)) * 0.05F;
-    for (std::size_t i = 0; i < cols; ++i)
-        vec[i] = static_cast<float>((static_cast<int>(i % 13) - 6)) * 0.1F;
-    for (std::size_t i = 0; i < mat.size(); ++i)
-        mat[i] = static_cast<float>((static_cast<int>(i % 17) - 8)) * 0.07F;
-
-    const std::size_t outFloats = std::max(batch * rows, cols);
-    auto gW = uploadFloats(generic, f32W);
-    auto gV = uploadFloats(generic, vec);
-    auto gM = uploadFloats(generic, mat);
-    auto gOut = *generic.allocate(outFloats * sizeof(float));
-
-    auto xW = uploadFloats(x86, f32W);
-    auto xV = uploadFloats(x86, vec);
-    auto xM = uploadFloats(x86, mat);
-    auto xOut = *x86.allocate(outFloats * sizeof(float));
-
-    expect(generic.matVecF32(gOut, gW, gV, rows, cols).has_value() && x86.matVecF32(xOut, xW, xV, rows, cols).has_value(),
-        "matVecF32 parity exec");
-    auto gv = downloadFloats(generic, gOut, rows);
-    auto xv = downloadFloats(x86, xOut, rows);
-    for (std::size_t i = 0; i < rows; ++i)
-        expect(approx(gv[i], xv[i], 1e-4F), "matVecF32 parity");
-
-    expect(generic.matMatF32(gOut, gW, gM, rows, cols, batch).has_value() && x86.matMatF32(xOut, xW, xM, rows, cols, batch).has_value(),
-        "matMatF32 parity exec");
-    gv = downloadFloats(generic, gOut, batch * rows);
-    xv = downloadFloats(x86, xOut, batch * rows);
-    for (std::size_t i = 0; i < batch * rows; ++i)
-        expect(approx(gv[i], xv[i], 1e-4F), "matMatF32 parity");
-
-    // RMSNorm parity.
-    expect(generic.rmsNorm(gOut, gV, gW, cols, 1e-5F).has_value() && x86.rmsNorm(xOut, xV, xW, cols, 1e-5F).has_value(),
-        "rmsNorm parity exec");
-    gv = downloadFloats(generic, gOut, cols);
-    xv = downloadFloats(x86, xOut, cols);
-    for (std::size_t i = 0; i < cols; ++i)
-        expect(approx(gv[i], xv[i], 1e-4F), "rmsNorm parity");
-
-    // Q8_0 matVec/matMat parity.
-    std::vector<Gguf::BlockQ80> q80(rows * (cols / Gguf::q80BlockElements));
-    for (std::size_t b = 0; b < q80.size(); ++b) {
-        q80[b].d = 0x3800U; // 0.5 in fp16
-        for (std::size_t j = 0; j < Gguf::q80BlockElements; ++j)
-            q80[b].qs[j] = static_cast<std::int8_t>((static_cast<int>(b + j) % 15) - 7);
+/// @brief Verifies `ThreadPool::parallelFor` partitions ranges exactly once across threads and wakes cleanly from sleep (`COMP-005`).
+/// @details Guards against construction-time `m_totalThreads` races and lost wakeups in the
+///          hybrid spin/sleep loop (`ISO/IEC 14882:2024 [atomics.order]`).
+/// @throws None (aborts via `expect` on assertion failure).
+void testThreadPoolExactOnce()
+{
+    Compute::Kernels::X8664::ThreadPool pool(0);
+    constexpr std::array<std::size_t, 10> counts { 1, 2, 3, 4, 7, 15, 16, 17, 32, 64 };
+    for (std::size_t count : counts) {
+        std::vector<std::atomic<int>> hits(count);
+        for (int round = 0; round < 20; ++round) {
+            for (auto& h : hits)
+                h.store(0, std::memory_order_relaxed);
+            pool.parallelFor(
+                count,
+                2,
+                [](std::size_t begin, std::size_t end, void* raw) noexcept {
+                    auto* arr = static_cast<std::atomic<int>*>(raw);
+                    for (std::size_t i = begin; i < end; ++i)
+                        arr[i].fetch_add(1, std::memory_order_relaxed);
+                },
+                hits.data());
+            for (std::size_t i = 0; i < count; ++i)
+                expect(hits[i].load(std::memory_order_relaxed) == 1, "ThreadPool exact-once partition");
+        }
     }
-    auto gQ8 = *generic.allocate(q80.size() * sizeof(Gguf::BlockQ80));
-    auto xQ8 = *x86.allocate(q80.size() * sizeof(Gguf::BlockQ80));
-    expect(generic.upload(gQ8, std::as_bytes(std::span(q80))).has_value()
-            && x86.upload(xQ8, std::as_bytes(std::span(q80))).has_value(),
-        "upload Q8_0 parity weights");
-    expect(generic.matVecQ80(gOut, gQ8, gV, rows, cols).has_value() && x86.matVecQ80(xOut, xQ8, xV, rows, cols).has_value(),
-        "matVecQ80 parity exec");
-    gv = downloadFloats(generic, gOut, rows);
-    xv = downloadFloats(x86, xOut, rows);
-    for (std::size_t i = 0; i < rows; ++i)
-        expect(approx(gv[i], xv[i], 1e-4F), "matVecQ80 parity");
 
-    expect(generic.matMatQ80(gOut, gQ8, gM, rows, cols, batch).has_value()
-            && x86.matMatQ80(xOut, xQ8, xM, rows, cols, batch).has_value(),
-        "matMatQ80 parity exec");
-    gv = downloadFloats(generic, gOut, batch * rows);
-    xv = downloadFloats(x86, xOut, batch * rows);
-    for (std::size_t i = 0; i < batch * rows; ++i)
-        expect(approx(gv[i], xv[i], 1e-4F), "matMatQ80 parity");
-
-    // Gated DeltaNet batch + snap parity (verifies exact column-major state layout s[i*d+j]).
-    constexpr std::size_t nh = 4;
-    constexpr std::size_t hd = 8;
-    constexpr std::size_t bsz = 3;
-    std::vector<float> qk(bsz * nh * hd, 0.1F);
-    std::vector<float> vv(bsz * nh * hd, 0.2F);
-    std::vector<float> dec(bsz * nh, 0.9F);
-    std::vector<float> bet(bsz * nh, 0.5F);
-    for (std::size_t i = 0; i < qk.size(); ++i) {
-        qk[i] = static_cast<float>((static_cast<int>(i % 7) - 3)) * 0.08F;
-        vv[i] = static_cast<float>((static_cast<int>(i % 5) - 2)) * 0.12F;
-    }
-    auto gQ = uploadFloats(generic, qk);
-    auto gK = uploadFloats(generic, qk);
-    auto gVv = uploadFloats(generic, vv);
-    auto gD = uploadFloats(generic, dec);
-    auto gB = uploadFloats(generic, bet);
-    auto gS = *generic.allocate(nh * hd * hd * sizeof(float));
-    auto gS0 = *generic.allocate(nh * hd * hd * sizeof(float));
-    auto gS1 = *generic.allocate(nh * hd * hd * sizeof(float));
-    auto gDnOut = *generic.allocate(bsz * nh * hd * sizeof(float));
-    const std::array<Compute::BufferId, 2> gSnaps { gS0, gS1 };
-
-    auto xQ = uploadFloats(x86, qk);
-    auto xK = uploadFloats(x86, qk);
-    auto xVv = uploadFloats(x86, vv);
-    auto xD = uploadFloats(x86, dec);
-    auto xB = uploadFloats(x86, bet);
-    auto xS = *x86.allocate(nh * hd * hd * sizeof(float));
-    auto xS0 = *x86.allocate(nh * hd * hd * sizeof(float));
-    auto xS1 = *x86.allocate(nh * hd * hd * sizeof(float));
-    auto xDnOut = *x86.allocate(bsz * nh * hd * sizeof(float));
-    const std::array<Compute::BufferId, 2> xSnaps { xS0, xS1 };
-
-    expect(generic.gatedDeltaNetBatchSnap(gDnOut, gS, gQ, gK, gVv, gD, gB, gSnaps, nh, hd, bsz).has_value()
-            && x86.gatedDeltaNetBatchSnap(xDnOut, xS, xQ, xK, xVv, xD, xB, xSnaps, nh, hd, bsz).has_value(),
-        "gatedDeltaNetBatchSnap parity exec");
-    gv = downloadFloats(generic, gDnOut, bsz * nh * hd);
-    xv = downloadFloats(x86, xDnOut, bsz * nh * hd);
-    for (std::size_t i = 0; i < gv.size(); ++i)
-        expect(approx(gv[i], xv[i], 1e-4F), "gatedDeltaNetBatchSnap out parity");
-    gv = downloadFloats(generic, gS0, nh * hd * hd);
-    xv = downloadFloats(x86, xS0, nh * hd * hd);
-    for (std::size_t i = 0; i < gv.size(); ++i)
-        expect(approx(gv[i], xv[i], 1e-4F), "gatedDeltaNetBatchSnap snap0 parity");
-
-    // Argmax parity (above parallel threshold 4096).
-    std::vector<float> logits(5000, -1.0F);
-    logits[3777] = 4.25F;
-    auto gL = uploadFloats(generic, logits);
-    auto xL = uploadFloats(x86, logits);
-    auto gVal = *generic.allocate(sizeof(float));
-    auto gIdx = *generic.allocate(sizeof(std::uint32_t));
-    auto xVal = *x86.allocate(sizeof(float));
-    auto xIdx = *x86.allocate(sizeof(std::uint32_t));
-    expect(generic.argmax(gVal, gIdx, gL, logits.size()).has_value()
-            && x86.argmax(xVal, xIdx, xL, logits.size()).has_value(),
-        "argmax parity exec");
-    std::uint32_t gBest = 0;
-    std::uint32_t xBest = 0;
-    expect(generic.download(gIdx, std::as_writable_bytes(std::span(&gBest, 1))).has_value()
-            && x86.download(xIdx, std::as_writable_bytes(std::span(&xBest, 1))).has_value(),
-        "argmax parity download");
-    expect(gBest == 3777U && xBest == 3777U, "argmax parity");
-
-    for (auto id : { gW, gV, gM, gOut, gQ8, gQ, gK, gVv, gD, gB, gS, gS0, gS1, gDnOut, gL, gVal, gIdx })
-        (void)generic.free(id);
-    for (auto id : { xW, xV, xM, xOut, xQ8, xQ, xK, xVv, xD, xB, xS, xS0, xS1, xDnOut, xL, xVal, xIdx })
-        (void)x86.free(id);
-    expect(generic.liveBufferCount() == 0 && x86.liveBufferCount() == 0, "profile parity cleanup");
+    // Verify clean wakeup after workers enter condition_variable::wait.
+    std::vector<std::atomic<int>> wakeHits(32);
+    for (auto& h : wakeHits)
+        h.store(0, std::memory_order_relaxed);
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    pool.parallelFor(
+        wakeHits.size(),
+        2,
+        [](std::size_t begin, std::size_t end, void* raw) noexcept {
+            auto* arr = static_cast<std::atomic<int>*>(raw);
+            for (std::size_t i = begin; i < end; ++i)
+                arr[i].fetch_add(1, std::memory_order_relaxed);
+        },
+        wakeHits.data());
+    for (std::size_t i = 0; i < wakeHits.size(); ++i)
+        expect(wakeHits[i].load(std::memory_order_relaxed) == 1, "ThreadPool sleep-wake exact-once");
 }
 
 } // namespace
@@ -781,6 +936,7 @@ int main()
     testFusedAndEmbeddingOps();
     testArgmaxAndBatchedPrefillOps();
     testMtpSupportOps();
+    testThreadPoolExactOnce();
     testKernelProfileParity();
     std::cout << "compute_tests PASSED\n";
     return EXIT_SUCCESS;

@@ -225,8 +225,8 @@ The implementation uses **C++23 (`ISO/IEC 14882:2024`) and the C++ standard libr
 ### 6.2 Target Hardware Platform (`POSIX.1-2024` + Pluggable Compute HAL)
 
 - **Host (`POSIX.1-2024`, System V AMD64 ABI on primary host):** Network I/O, request lifecycle orchestration, JSON/SSE handling, `mmap`-backed GGUF weight ingestion, and `dlopen` compute runtime loading.
-- **Verified Backends (`--backend auto|opencl|cpu`, `--kernel-profile auto|generic`):**
-  1. `lib/compute/` — `kernels/generic/` (portable C++23 scalar oracle) + `kernels/generic/qwen/qwen35/` + `kernels/x86_64/generic/` (baseline x86-64 using mandatory SSE2 + `std::thread`, `benchmarks/BASELINE_X86_64.md`).
+- **Verified Backends (`--backend auto|opencl|cpu`, `--kernel-profile auto|generic|x86_64/generic|amd/zen3|amd/gfx1200`):**
+  1. `lib/compute/` — 3-tier CPU kernel hierarchy under `kernels/`: `generic/` (portable C++23 scalar oracle) + `generic/qwen/qwen35/`, `x86_64/generic/` (baseline x86-64 using fused SSE2 + 4-token register tiling + hybrid spin/sleep `ThreadPool`, `6.33 tok/s` ctx-32 decode vs `4.49 tok/s` unfused `BASELINE_X86_64.md`), and `amd/zen3/` (runtime CPUID+XGETBV-dispatched AVX2+FMA3+F16C compiled per-file with `-mavx2 -mfma -mf16c`, `10.08 tok/s` ctx-32 decode, `21.24 tok/s` prefill slope `32→64`, `benchmarks/OPT10_CPU_ZEN3.md`).
   2. `lib/opencl/` — `dlopen` **OpenCL 1.2/3.0** backend embedding 53 modular OpenCL C 1.2 kernels organized under `kernels/generic/`, `kernels/generic/qwen/qwen35/`, and `kernels/amd/gfx1200/RDNA4.cl` (`herald_amd_gfx1200_*` Wave32 overrides + Split-K FlashDecoding + small-batch verification GEMMs), verified live on **AMD `gfx1200`** under both `generic` (`39.83 tok/s`) and `amd/gfx1200` (`80.06 tok/s`) profiles.
 - **Pending Backends (`REQ-008`):** Apple Metal backend for **Apple M1** and optional native AMD `gfx1200` Wave32 / 16×16×16 WMMA acceleration (`v_wmma_f32_16x16x16_*`, column-distributed output fragment mapping `Row = (lane / 16) * 8 + j`, `Col = lane % 16` for `j` in `0..7`).
 
@@ -253,7 +253,7 @@ lib/
 │   └── model/  # Standalone .tla/.cfg + .sysml scoped to REQ-003
 ├── gguf/       # GGUF v3 binary reader & Q4_K/Q5_K/Q6_K/Q8_0 block helpers
 │   └── model/  # Standalone .tla/.cfg + .sysml scoped to REQ-009
-├── compute/    # Compute::Backend HAL, kernels/{generic,x86_64/generic} + qwen/qwen35
+├── compute/    # Compute::Backend HAL, kernels/{generic,x86_64/generic,amd/zen3} + qwen/qwen35
 │   └── model/  # Standalone .tla/.cfg + .sysml scoped to REQ-008, REQ-009
 ├── opencl/     # dlopen OpenCL 1.2/3.0 backend & kernels/{generic,amd/gfx1200} + qwen/qwen35 (53 kernels)
 │   └── model/  # Standalone .tla/.cfg + .sysml scoped to REQ-008, REQ-009
