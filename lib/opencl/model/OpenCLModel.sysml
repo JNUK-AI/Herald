@@ -77,10 +77,12 @@ package OpenCLTypes {
     }
 
     item def OpenCLRuntimeArtifact {
-        doc /* Loading, SDK-independence, and cleanup properties of the dlopen OpenCL runtime. */
+        doc /* Loading, SDK-independence, multi-device enumeration, VRAM query, and cleanup properties of the dlopen OpenCL runtime. */
         attribute uses_dlopen : Boolean;
         attribute requires_link_time_sdk : Boolean;
         attribute releases_all_handles_on_close : Boolean;
+        attribute supports_multi_device_enumeration : Boolean;
+        attribute queries_device_global_mem_size : Boolean;
     }
 
     attribute def KernelParityProfile {
@@ -89,6 +91,7 @@ package OpenCLTypes {
         attribute covers_all_hal_ops : Boolean;
         attribute matches_cpu_oracle : Boolean;
         attribute separates_generic_and_hw_kernels : Boolean;
+        attribute supports_moe_and_hc_ops : Boolean;
     }
 
     attribute def LibraryImplementationProfile {
@@ -105,7 +108,7 @@ package OpenCLRequirements {
     private import OpenCLStandards::*;
 
     requirement def <'OCL-001'> DynamicLoaderRequirement {
-        doc /* lib/opencl shall load the OpenCL ICD loader dynamically at runtime via POSIX.1-2024 dlopen/dlsym without requiring any link-time OpenCL SDK or third-party headers. */
+        doc /* lib/opencl shall load the OpenCL ICD loader dynamically at runtime via POSIX.1-2024 dlopen/dlsym without requiring any link-time OpenCL SDK or third-party headers, and shall support runtime GPU device enumeration (enumerateDeviceCount / concurrent multi-device contexts) and CL_DEVICE_GLOBAL_MEM_SIZE VRAM budgeting. */
         @NormativeRef {
             spec_name = "POSIX.1-2024";
             clause = "dlopen, dlsym, dlclose";
@@ -113,17 +116,20 @@ package OpenCLRequirements {
         }
         @NormativeRef {
             spec_name = "OpenCL 1.2 / 3.0";
-            clause = "ICD Loader ABI (libOpenCL.so.1 / libOpenCL.so)";
+            clause = "ICD Loader ABI (libOpenCL.so.1 / libOpenCL.so), clGetDeviceIDs, and CL_DEVICE_GLOBAL_MEM_SIZE";
             uri = "https://registry.khronos.org/OpenCL/";
         }
         subject runtime : OpenCLRuntimeArtifact;
         require constraint {
-            runtime.uses_dlopen and not runtime.requires_link_time_sdk
+            runtime.uses_dlopen
+            and not runtime.requires_link_time_sdk
+            and runtime.supports_multi_device_enumeration
+            and runtime.queries_device_global_mem_size
         }
     }
 
     requirement def <'OCL-002'> OpenCL12KernelPortabilityRequirement {
-        doc /* All 50 portable kernels under generic/ and generic/qwen/qwen35/ shall use strictly OpenCL 1.2 C99 core features (portable across gfx1200, Polaris, Kepler, and Maxwell) and match the Compute::CpuBackend oracle. */
+        doc /* All 66 portable kernels under generic/ (Core.cl: 24, Quant.cl: 28) and generic/qwen/qwen35/ (Qwen35.cl: 14) shall use strictly OpenCL 1.2 C99 core features (portable across gfx1200, Polaris, Kepler, and Maxwell), cover core, quantized matvec/matmat, Hyper-Connections, Sparse MoE (router, expert GEMV, fused SwiGLU, weighted combine), and batched prefill slice ops, and match the Compute::CpuBackend oracle. */
         @NormativeRef {
             spec_name = "OpenCL 1.2 / 3.0";
             clause = "OpenCL C 1.2 kernel language";
@@ -133,6 +139,7 @@ package OpenCLRequirements {
         require constraint {
             parity.uses_opencl12_core_only
             and parity.covers_all_hal_ops
+            and parity.supports_moe_and_hc_ops
             and parity.matches_cpu_oracle
         }
     }
@@ -166,7 +173,7 @@ package OpenCLRequirements {
     }
 
     requirement def <'OCL-005'> HardwareModelKernelHierarchyRequirement {
-        doc /* lib/opencl shall organize kernels into portable kernels/generic/ (including qwen/qwen35/) and separate hardware/model-specific optimization files under kernels/<manufacturer>/<model>/ (starting with kernels/amd/gfx1200/, providing 14 overrides including Wave32 GEMV/MTP/Split-K, register-resident gated_deltanet_batch, and native RDNA 4 v_wmma_f32_16x16x16_f16 prefill GEMMs via cl_khr_fp16), selected dynamically via CL_DEVICE_VENDOR and CL_DEVICE_NAME with fallback to generic. */
+        doc /* lib/opencl shall organize kernels into portable kernels/generic/ (including qwen/qwen35/) and separate hardware/model-specific optimization files under kernels/<manufacturer>/<model>/ (starting with kernels/amd/gfx1200/, providing 23 overrides including Wave32 dense/MoE GEMV, fused SwiGLU MoE, 4-block Q8_0 Wave32 GEMV, MTP/Split-K, register-resident gated_deltanet_batch, and native RDNA 4 v_wmma_f32_16x16x16_f16 prefill GEMMs for Q4_K/Q5_K/Q6_K/Q8_0 via cl_khr_fp16), selected dynamically via CL_DEVICE_VENDOR and CL_DEVICE_NAME with fallback to generic. */
         @NormativeRef {
             spec_name = "OpenCL 1.2 / 3.0";
             clause = "CL_DEVICE_VENDOR and CL_DEVICE_NAME device identification";
@@ -216,7 +223,7 @@ package OpenCLVerification {
     private import OpenCLStandards::*;
 
     verification def VerifyOCL001_DynamicLoader {
-        doc /* Discharged by CMake build (zero OpenCL SDK link deps) and opencl_tests confirming graceful NotSupported when library path is absent. */
+        doc /* Discharged by CMake build (zero OpenCL SDK link deps) and opencl_tests confirming graceful NotSupported when library path is absent, multi-device enumeration (enumerateDeviceCount), and CL_DEVICE_GLOBAL_MEM_SIZE VRAM query support. */
         @VerificationTrace {
             requirementId = "OCL-001";
             subsystem = "opencl";
@@ -235,7 +242,7 @@ package OpenCLVerification {
     }
 
     verification def VerifyOCL002_OpenCL12KernelPortability {
-        doc /* Discharged by opencl_tests verifying lib/opencl/kernels/ (64 embedded kernels: 50 portable OpenCL C 1.2 generic/ + qwen/qwen35/ and 14 hardware-specialized amd/gfx1200/ overrides, Doxygen and WebKit clang-format gated) and live AMD gfx1200 CPU-oracle parity against Compute::CpuBackend. */
+        doc /* Discharged by opencl_tests verifying lib/opencl/kernels/ (89 embedded kernels: 66 portable OpenCL C 1.2 generic/ [Core.cl: 24, Quant.cl: 28] + qwen/qwen35/ [Qwen35.cl: 14], and 23 hardware-specialized amd/gfx1200/ overrides, Doxygen and WebKit clang-format gated) and live AMD gfx1200 CPU-oracle parity against Compute::CpuBackend. */
         @VerificationTrace {
             requirementId = "OCL-002";
             subsystem = "opencl";
@@ -292,7 +299,7 @@ package OpenCLVerification {
     }
 
     verification def VerifyOCL005_HardwareModelKernelHierarchy {
-        doc /* Discharged by opencl_tests verifying detectHardwareProfile(), kernelSourcesForProfile(), and live CPU-oracle parity under both generic and amd/gfx1200 profiles (including 14 RDNA 4 overrides with native 16x16x16 WMMA prefill GEMMs and register-resident gated_deltanet_batch). */
+        doc /* Discharged by opencl_tests verifying detectHardwareProfile(), kernelSourcesForProfile(), and live CPU-oracle parity under both generic and amd/gfx1200 profiles (including 23 RDNA 4 overrides with Wave32 dense/MoE GEMV, fused SwiGLU MoE, 4-block Q8_0 Wave32 GEMV, native 16x16x16 WMMA prefill GEMMs for Q4_K/Q5_K/Q6_K/Q8_0, and register-resident gated_deltanet_batch). */
         @VerificationTrace {
             requirementId = "OCL-005";
             subsystem = "opencl";

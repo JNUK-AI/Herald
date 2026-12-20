@@ -40,9 +40,9 @@ package ComputeStandards {
     }
 
     item GGUF_v3_Spec : NormativeSpecification {
-        doc /* GGML Universal File Format v3 Q4_K/Q6_K super-block layouts consumed by quantized matvec ops. */
+        doc /* GGML Universal File Format v3 Q4_K/Q5_K/Q6_K/Q8_0/IQ4_XS quantized block layouts consumed by quantized matvec and MoE ops. */
         :>> identifier = "GGUF v3";
-        :>> title = "GGML Universal File Format Specification (v3, Q4_K/Q6_K)";
+        :>> title = "GGML Universal File Format Specification (v3, Q4_K/Q5_K/Q6_K/Q8_0/IQ4_XS)";
         :>> version = "v3";
         :>> uri = "https://github.com/ggml-org/ggml/blob/master/docs/gguf.md";
     }
@@ -53,6 +53,14 @@ package ComputeStandards {
         :>> title = "Qwen3.5-4B Hybrid Gated DeltaNet + GQA + MTP Model Architecture";
         :>> version = "Qwen3.5-4B-Q4_K_M";
         :>> uri = "https://huggingface.co/unsloth/Qwen3.5-4B-MTP-GGUF";
+    }
+
+    item Qwen4_ModelSpec : NormativeSpecification {
+        doc /* Qwen4-35B-A3B hybrid Hyper-Connections + PLE + DeltaNet + QSA + 256-expert Sparse MoE architecture operator specification. */
+        :>> identifier = "Qwen4-35B-A3B";
+        :>> title = "Qwen4-35B-A3B Hybrid Hyper-Connections + PLE + DeltaNet + QSA + 256-Expert Sparse MoE";
+        :>> version = "Qwen4-35B-A3B-UD-Q4_K_M";
+        :>> uri = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF";
     }
 
     item SysV_AMD64_ABI : NormativeSpecification {
@@ -103,6 +111,8 @@ package ComputeTypes {
         attribute supports_quantized_matvec : Boolean;
         attribute supports_gated_deltanet : Boolean;
         attribute supports_gqa_attention : Boolean;
+        attribute supports_sparse_moe_and_hc : Boolean;
+        attribute supports_batched_prefill_ops : Boolean;
         attribute checks_shapes_and_bounds : Boolean;
         attribute supports_x86_64_baseline : Boolean;
     }
@@ -134,10 +144,10 @@ package ComputeRequirements {
     }
 
     requirement def <'COMP-002'> QuantizedMatVecRequirement {
-        doc /* Backends shall support matrix-vector and batched matrix multiplication over F32, Q4_K, Q5_K, Q6_K super-block weights, and Q8_0 (32-element) blocks with checked dimensions. */
+        doc /* Backends shall support matrix-vector, batched matrix multiplication, expert-indexed Sparse MoE GEMV and fused SwiGLU (moeMatVec, moeFusedSwiGlu), and quantized host dot kernels (HostQuant / Zen 3 AVX2+FMA3+F16C) over F32, Q4_K, Q5_K, Q6_K, IQ4_XS (256-element / 136-byte), and Q8_0 (32-element) blocks with checked dimensions. */
         @NormativeRef {
             spec_name = "GGUF v3";
-            clause = "K-Quant Super-Blocks (Q4_K, Q5_K, Q6_K, QK_K = 256) and Q8_0 (QK8_0 = 32)";
+            clause = "K-Quant Super-Blocks (Q4_K, Q5_K, Q6_K, QK_K = 256), IQ4_XS (256 elems / 136 B), and Q8_0 (QK8_0 = 32)";
             uri = "https://github.com/ggml-org/ggml/blob/master/docs/gguf.md";
         }
         subject profile : KernelDispatchProfile;
@@ -147,16 +157,23 @@ package ComputeRequirements {
     }
 
     requirement def <'COMP-003'> HybridAttentionOpsRequirement {
-        doc /* Backends shall provide RMSNorm, RoPE, SiLU*Mul, softmax, add, Gated DeltaNet recurrent step, and Grouped Query Attention primitives required by Qwen3.5-4B. */
+        doc /* Backends shall provide RMSNorm, RoPE, SiLU*Mul, softmax, add, Gated DeltaNet recurrent step, Grouped Query Attention, Hyper-Connections (groupedRmsNorm, hcActivateLo, hcCombineStreams, hcResidualInject), Sparse MoE (moeTopKRouter, moeWeightedCombine), and batched prefill (copyFloatSliceBatch, batched HC/MoE/RoPE) primitives required by Qwen3.5-4B and Qwen4-35B-A3B. */
         @NormativeRef {
             spec_name = "Qwen3.5-4B";
             clause = "Hybrid 3:1 Gated DeltaNet + full GQA operator set";
             uri = "https://huggingface.co/unsloth/Qwen3.5-4B-MTP-GGUF";
         }
+        @NormativeRef {
+            spec_name = "Qwen4-35B-A3B";
+            clause = "Hybrid Hyper-Connections + PLE + DeltaNet + QSA + 256-expert Sparse MoE operator set";
+            uri = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF";
+        }
         subject profile : KernelDispatchProfile;
         require constraint {
             profile.supports_gated_deltanet
             and profile.supports_gqa_attention
+            and profile.supports_sparse_moe_and_hc
+            and profile.supports_batched_prefill_ops
             and profile.checks_shapes_and_bounds
         }
     }
@@ -177,7 +194,7 @@ package ComputeRequirements {
     }
 
     requirement def <'COMP-005'> KernelHierarchyRequirement {
-        doc /* lib/compute shall separate portable kernels/generic/ (including qwen/qwen35/) from hardware-specific optimizations under kernels/<manufacturer>/<model>/, covering kernels/x86_64/generic/ (fused SSE2 and hybrid spin/sleep std::thread pool) and kernels/amd/zen3/ (CPUID/XGETBV-gated AVX2, FMA3, and F16C). */
+        doc /* lib/compute shall separate portable kernels/generic/ (including qwen/qwen35/) from hardware-specific optimizations under kernels/<manufacturer>/<model>/, covering kernels/x86_64/generic/ (fused SSE2 and hybrid spin/sleep std::thread pool) and kernels/amd/zen3/ (CPUID/XGETBV-gated AVX2, FMA3, and F16C including quantized host dot kernels via HostQuant for Q4_K, Q5_K, Q6_K, Q8_0, and IQ4_XS). */
         @NormativeRef {
             spec_name = "ISO/IEC 14882:2024";
             clause = "Standard library std::thread, std::atomic, and portable scalar fallback";
@@ -201,7 +218,7 @@ package ComputeRequirements {
 
     dependency comp001_standards from BufferSafetyRequirement to ISO_IEC_14882_2024_Cpp23;
     dependency comp002_standards from QuantizedMatVecRequirement to GGUF_v3_Spec;
-    dependency comp003_standards from HybridAttentionOpsRequirement to Qwen35_ModelSpec;
+    dependency comp003_standards from HybridAttentionOpsRequirement to Qwen35_ModelSpec, Qwen4_ModelSpec;
     dependency comp004_standards from StdlibOnlyIsolationRequirement to ISO_IEC_14882_2024_Cpp23;
     dependency comp005_standards from KernelHierarchyRequirement to ISO_IEC_14882_2024_Cpp23, SysV_AMD64_ABI, AMD_Zen3_ISA;
 }
@@ -251,7 +268,7 @@ package ComputeVerification {
     }
 
     verification def VerifyCOMP002_QuantizedMatVec {
-        doc /* Discharged by ComputeTest verifying matVecF32, matVecQ4K, matVecQ5K, matVecQ6K, matVecQ80, matMatQ80, and copyBuffer accuracy and shape/bounds validation. */
+        doc /* Discharged by ComputeTest verifying matVecF32, matVecQ4K, matVecQ5K, matVecQ6K, matVecQ80, matMatQ80, IQ4_XS, moeMatVec, moeFusedSwiGlu, quantized HostQuant dot kernels, and copyBuffer accuracy and shape/bounds validation. */
         @VerificationTrace {
             requirementId = "COMP-002";
             subsystem = "compute";
@@ -270,7 +287,7 @@ package ComputeVerification {
     }
 
     verification def VerifyCOMP003_HybridAttentionOps {
-        doc /* Discharged by ComputeTest verifying add, rmsNorm, siluMul, softmax, rope, gatedDeltaNetStep, and gqaAttention (including F32, F16, Q8_0, and Q4_0 active KV cache formats) accuracy and parameter checks. */
+        doc /* Discharged by ComputeTest verifying add, rmsNorm, siluMul, softmax, rope, gatedDeltaNetStep, gqaAttention (including F32, F16, Q8_0, and Q4_0 active KV cache formats), Hyper-Connections (groupedRmsNorm, hcActivateLo, hcCombineStreams, hcResidualInject), Sparse MoE (moeTopKRouter, moeWeightedCombine), and batched prefill (copyFloatSliceBatch, batched HC/MoE/RoPE) accuracy and parameter checks. */
         @VerificationTrace {
             requirementId = "COMP-003";
             subsystem = "compute";
@@ -308,7 +325,7 @@ package ComputeVerification {
     }
 
     verification def VerifyCOMP005_KernelHierarchy {
-        doc /* Discharged by directory layout (lib/compute/kernels/generic/, kernels/x86_64/generic/, and kernels/amd/zen3/), detectCpuProfile() unit checks, and ComputeTest 3-way parity verification across generic, x86_64/generic, and amd/zen3 profiles. */
+        doc /* Discharged by directory layout (lib/compute/kernels/generic/, kernels/x86_64/generic/, and kernels/amd/zen3/), detectCpuProfile() unit checks, and ComputeTest 3-way parity verification across generic, x86_64/generic, and amd/zen3 profiles (including Zen 3 AVX2+FMA3+F16C quantized HostQuant dot kernels for Q4_K, Q5_K, Q6_K, Q8_0, and IQ4_XS). */
         @VerificationTrace {
             requirementId = "COMP-005";
             subsystem = "compute";

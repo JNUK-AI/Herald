@@ -204,6 +204,7 @@ package HeraldTypes {
         attribute supports_metal_m1 : Boolean;
         attribute supports_x86_64_baseline : Boolean;
         attribute supports_manufacturer_model_kernels : Boolean;
+        attribute supports_multi_gpu_offload : Boolean;
     }
 
     attribute def ModelArtifactProfile {
@@ -302,6 +303,7 @@ package HeraldTypes {
         attribute reports_admission_and_cache_stats : Boolean;
         attribute reports_token_and_latency_counters : Boolean;
         attribute emits_structured_json_access_logs : Boolean;
+        attribute reports_split_prefill_decode_tps : Boolean;
     }
 
     attribute def MultiArchModelProfile {
@@ -312,6 +314,9 @@ package HeraldTypes {
         attribute supports_sparse_moe : Boolean;
         attribute supports_hyper_connections : Boolean;
         attribute supports_ple_ngram : Boolean;
+        attribute supports_batched_prefill : Boolean;
+        attribute supports_prefix_caching : Boolean;
+        attribute supports_multi_gpu_moe_offload : Boolean;
     }
 
     attribute def VerificationRecord {

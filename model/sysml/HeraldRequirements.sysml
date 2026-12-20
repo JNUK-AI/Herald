@@ -188,7 +188,7 @@ package HeraldRequirements {
     }
 
     requirement def <'REQ-008'> PortableComputePlatformRequirement {
-        doc /* The implementation shall target POSIX.1-2024 systems via a pluggable compute-backend HAL separating portable generic/ kernels from hardware/model-specific optimizations organized under <manufacturer>/<model>/ (including a generic x86_64/generic CPU baseline and amd/gfx1200 OpenCL overrides), covering portable C++23 CPU reference, dlopen OpenCL 1.2/3.0 (AMD gfx1200 primary host, Polaris, NVIDIA Kepler, Maxwell), Apple Metal (Apple M1), and optional native gfx1200 Wave32/WMMA fast path. */
+        doc /* The implementation shall target POSIX.1-2024 systems via a pluggable compute-backend HAL separating portable generic/ kernels from hardware/model-specific optimizations organized under <manufacturer>/<model>/ (including a generic x86_64/generic CPU baseline and amd/gfx1200 OpenCL overrides), covering portable C++23 CPU reference, dlopen OpenCL 1.2/3.0 (AMD gfx1200 primary host, Polaris, NVIDIA Kepler, Maxwell) with multi-GPU pipeline-parallel offload and VRAM budgeting (--gpus, --gpu-moe-layers), Apple Metal (Apple M1), and optional native gfx1200 Wave32/WMMA fast path. */
         @NormativeRef {
             spec_name = "POSIX.1-2024";
             clause = "Portable system interfaces (sockets, mmap, dlopen)";
@@ -217,6 +217,7 @@ package HeraldRequirements {
             and platform.primary_gpu_target == "gfx1200"
             and platform.supports_x86_64_baseline
             and platform.supports_manufacturer_model_kernels
+            and platform.supports_multi_gpu_offload
         }
     }
 
@@ -452,7 +453,7 @@ package HeraldRequirements {
     }
 
     requirement def <'REQ-018'> OperationalTelemetryRequirement {
-        doc /* The server shall expose unauthenticated GET /metrics in Prometheus text exposition format (0.0.4) with lock-free request, status, token, latency, admission, prefix-cache, and MTP counters, and optionally emit structured compact RFC 8259 JSON access logs. */
+        doc /* The server shall expose unauthenticated GET /metrics in Prometheus text exposition format (0.0.4) with lock-free request, status, token, latency, admission, prefix-cache, and MTP counters, and optionally emit structured compact RFC 8259 JSON access logs including split prefill_tokens_per_sec and decode_tokens_per_sec fields. */
         @NormativeRef {
             spec_name = "RFC 9110";
             clause = "§9.3.1 GET, §15.3.1 200 OK, §15.5.6 405 Method Not Allowed";
@@ -469,11 +470,12 @@ package HeraldRequirements {
             and telemetry.reports_admission_and_cache_stats
             and telemetry.reports_token_and_latency_counters
             and telemetry.emits_structured_json_access_logs
+            and telemetry.reports_split_prefill_decode_tps
         }
     }
 
     requirement def <'REQ-019'> MultiArchitectureGGUFRequirement {
-        doc /* The server shall dispatch across multiple GGUF v3 model architectures (qwen35 and qwen4exp) including multi-shard GGUF files, Hyper-Connections, Per-Layer Embedding (PLE) n-gram tables, hybrid Gated DeltaNet + QSA attention, Sparse MoE routing, and BF16/IQ4_NL/IQ4_XS tensors. */
+        doc /* The server shall dispatch across multiple GGUF v3 model architectures (qwen35 and qwen4exp) including multi-shard GGUF files, Hyper-Connections, Per-Layer Embedding (PLE) n-gram tables, hybrid Gated DeltaNet + QSA attention, Sparse MoE routing, batched prefill, prefix state caching, multi-GPU VRAM MoE offload, and BF16/IQ4_NL/IQ4_XS tensors. */
         @NormativeRef {
             spec_name = "GGUF v3";
             clause = "Sharded split.* metadata, BF16, IQ4_NL (32 elems/18 B), and IQ4_XS (256 elems/136 B)";
@@ -497,6 +499,9 @@ package HeraldRequirements {
             and multi_arch.supports_sparse_moe
             and multi_arch.supports_hyper_connections
             and multi_arch.supports_ple_ngram
+            and multi_arch.supports_batched_prefill
+            and multi_arch.supports_prefix_caching
+            and multi_arch.supports_multi_gpu_moe_offload
         }
     }
 

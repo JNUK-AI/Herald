@@ -56,6 +56,7 @@ package HeraldBlocks {
             :>> supports_metal_m1 = false;
             :>> supports_x86_64_baseline = true;
             :>> supports_manufacturer_model_kernels = true;
+            :>> supports_multi_gpu_offload = true;
         }
         attribute pioneer_model : ModelArtifactProfile {
             :>> gguf_version = 3;
@@ -141,6 +142,7 @@ package HeraldBlocks {
             :>> reports_admission_and_cache_stats = true;
             :>> reports_token_and_latency_counters = true;
             :>> emits_structured_json_access_logs = true;
+            :>> reports_split_prefill_decode_tps = true;
         }
         attribute multi_arch_model : MultiArchModelProfile {
             :>> supports_qwen35 = true;
@@ -149,6 +151,9 @@ package HeraldBlocks {
             :>> supports_sparse_moe = true;
             :>> supports_hyper_connections = true;
             :>> supports_ple_ngram = true;
+            :>> supports_batched_prefill = true;
+            :>> supports_prefix_caching = true;
+            :>> supports_multi_gpu_moe_offload = true;
         }
         port http : HttpPort;
 

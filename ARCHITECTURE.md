@@ -255,7 +255,7 @@ lib/
 │   └── model/  # Standalone .tla/.cfg + .sysml scoped to REQ-009
 ├── compute/    # Compute::Backend HAL, kernels/{generic,x86_64/generic,amd/zen3} + qwen/qwen35
 │   └── model/  # Standalone .tla/.cfg + .sysml scoped to REQ-008, REQ-009
-├── opencl/     # dlopen OpenCL 1.2/3.0 backend & kernels/{generic,amd/gfx1200} + qwen/qwen35 (53 kernels)
+├── opencl/     # dlopen OpenCL 1.2/3.0 backend & kernels/{generic,amd/gfx1200} + qwen/qwen35 (89 kernels)
 │   └── model/  # Standalone .tla/.cfg + .sysml scoped to REQ-008, REQ-009
 └── tokenizer/  # BPE tokenizer & chat template formatter
     └── model/  # Standalone .tla/.cfg + .sysml scoped to REQ-009
@@ -271,8 +271,8 @@ src/            # Herald server executable and OpenAI route orchestration
 | `lib/http/` | `REQ-001`, `REQ-003`, `REQ-004` | HTTP/1.1 request line (`POST` / routing / `400`/`404`/`405`), `Authorization: Bearer` header extraction (`RFC 6750 §2.1`), `Content-Length`, irreversible header commit (`RFC 9112 §6`) | HTTP/2, HTTP/3, chunked trailers, TLS termination, proxies, caching |
 | `lib/sse/` | `REQ-003` | Outbound `data: {json}\n\n` framing, final chunk, and `data: [DONE]\n\n` termination (`WHATWG HTML §9.2`) | Client-side SSE parsing, `Last-Event-ID` reconnection, `event:`/`retry:` fields |
 | `lib/gguf/` | `REQ-009` | GGUF v3 header, KV metadata parsing, `mmap` bounds safety, `Q4_K`/`Q5_K`/`Q6_K`/`Q8_0` blocks required by `Qwen3.5-4B-Q4_K_M.gguf` | GGUF v1/v2, GGUF writing, non-`Q4_K_M` quant formats |
-| `lib/compute/` | `REQ-008`, `REQ-009` | `Compute::Backend` lifecycle, buffer handle validity, deterministic cleanup (`ComputeBackend.tla` 116 states), `generic/` scalar oracle + `x86_64/generic` SSE2 baseline (`COMP-005`) | Vendor GPU drivers, distributed multi-node scheduling |
-| `lib/opencl/` | `REQ-008`, `REQ-009` | Runtime `dlopen` ICD loading, OpenCL C 1.2 core portability (53 kernels under `kernels/generic/`, `qwen/qwen35/`, `amd/gfx1200/`), deterministic handle release (`OpenCLBackend.tla` 18 states), CPU-oracle parity (`OCL-005`) | Link-time OpenCL SDKs, OpenCL 2.0/3.0 optional extensions, vendor-specific pragmas |
+| `lib/compute/` | `REQ-008`, `REQ-009`, `REQ-019` | `Compute::Backend` lifecycle, buffer handle validity, deterministic cleanup (`ComputeBackend.tla` 116 states), `generic/` scalar oracle + `x86_64/generic` SSE2 baseline + `amd/zen3` AVX2/FMA3/F16C `HostQuant`, Hyper-Connections, Sparse MoE, and batched prefill ops (`COMP-002`, `COMP-003`, `COMP-005`) | Vendor GPU drivers, distributed multi-node scheduling |
+| `lib/opencl/` | `REQ-008`, `REQ-009`, `REQ-019` | Runtime `dlopen` ICD loading, multi-device enumeration & VRAM queries, OpenCL C 1.2 core portability (89 kernels: 66 `generic/` + `qwen/qwen35/` and 23 `amd/gfx1200/` overrides), deterministic handle release (`OpenCLBackend.tla` 18 states), CPU-oracle parity (`OCL-001`, `OCL-002`, `OCL-005`) | Link-time OpenCL SDKs, OpenCL 2.0/3.0 optional extensions, vendor-specific pragmas |
 | `lib/tokenizer/` | `REQ-009` | BPE vocabulary/merge loading, special/stop token handling, chat template rendering (`BpeTokenizer.tla` 16 states) | Tokenizer training, non-GGUF tokenizer formats |
 
 **Strict one-way dependency rule:** `include/herald/` and `src/` may include `lib/*`; sub-libraries under `lib/` may depend only on the C++23 standard library, direct OS/hardware ABIs, or sibling `lib/*` packages — never on Herald-specific headers (`include/`, `src/`). Enforced automatically by `check_library_isolation()` and `check_library_formal_verification()` in `tools/check_sysml.py`.
@@ -283,7 +283,7 @@ src/            # Herald server executable and OpenAI route orchestration
 
 | Layer | Tool / Script | What It Proves |
 |---|---|---|
-| SysML v2 & feature traceability check | `tools/check_sysml.py` | Balanced delimiters, no sketch keywords, resolved imports, full `REQ-001`..`REQ-011` definition/`satisfy`/`verify` traceability, `@NormativeRef` + `dependency` linkage to all 20 standards in `HeraldStandards.sysml`, valid 13-state / 24-transition graph, `syster` & `sysml-v2-lsp` zero-problems gate (13 `.sysml` files), `check_cpp_feature_traceability()` (74 files incl. `*.cl`), `check_library_isolation()` (`REQ-010`, 58 files / 7 libs), and `check_library_formal_verification()` (`REQ-011`) |
+| SysML v2 & feature traceability check | `tools/check_sysml.py` | Balanced delimiters, no sketch keywords, resolved imports, full `REQ-001`..`REQ-019` definition/`satisfy`/`verify` traceability, `@NormativeRef` + `dependency` linkage to all 21 standards in `HeraldStandards.sysml`, valid 13-state / 24-transition graph, `syster` & `sysml-v2-lsp` zero-problems gate (13 `.sysml` files), `check_cpp_feature_traceability()`, `check_library_isolation()` (`REQ-010`), and `check_library_formal_verification()` (`REQ-011`) |
 | Exhaustive model checker (offline) | `tools/check_tla.py` (Python BFS + Tarjan SCC) | 1,386 distinct states, 1,782 transitions, 8/8 safety invariants, 3/3 liveness properties, 13/13 states and 7/7 HTTP statuses (`200/400/401/404/405/429/500`) reachable |
 | Official TLC model checker | `tools/check_tla.py` + `.tools/tla2tools.jar` | Independent formal proof of `HeraldServer.tla` (1,386 states) plus all 7 library models (`SSEEncoder.tla` 12, `JsonCodec.tla` 172, `HttpResponseCommit.tla` 16, `GgufLoader.tla` 57, `ComputeBackend.tla` 116, `OpenCLBackend.tla` 18, `BpeTokenizer.tla` 16 states): 0 errors, 0 deadlocks |
 | Wire & cross-artifact tests | `tools/tests/` (`pytest` + `fastjsonschema`) | Draft-07 request/response/chunk/error validation, SSE `[DONE]` wire framing, `REQ-005` usage sum, `check_sysml_hygiene`, `sysml-v2-lsp` zero-problems gate, `.cl` traceability/isolation, and exact alignment across SysML v2, TLA+, and JSON Schemas (23/23) |
