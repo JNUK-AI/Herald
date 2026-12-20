@@ -5,7 +5,7 @@ namespace OpenCL {
 
 namespace {
 
-    /// @brief Portable OpenCL C 1.2 kernel program implementing all 44 `Compute::Backend` primitives.
+    /// @brief Portable OpenCL C 1.2 kernel program implementing all 46 `Compute::Backend` primitives.
     inline constexpr char kernelProgramSource[] = R"CL(
 static inline void herald_unpack_scale_min_k4(int index, __global const uchar* scales, uchar* scale_out, uchar* min_out) {
     if (index < 4) {
@@ -2182,6 +2182,120 @@ __kernel void herald_gqa_attention_batch(
     for (uint d = lid; d < head_dim; d += 64u) {
         out[q_base + d] *= inv_denom;
     }
+}
+
+__kernel void herald_gqa_splitk_stage1(
+    __global float* partial_out,
+    __global float* partial_max,
+    __global float* partial_denom,
+    __global const float* q,
+    __global const float* k_cache,
+    __global const float* v_cache,
+    uint num_q_heads,
+    uint num_kv_heads,
+    uint seq_len,
+    uint split_k,
+    float scale)
+{
+    uint qh = (uint)get_group_id(0);
+    uint s = (uint)get_group_id(1);
+    uint lid = (uint)get_local_id(0);
+    uint group_size = num_q_heads / num_kv_heads;
+    uint kvh = qh / group_size;
+    uint chunk = (seq_len + split_k - 1u) / split_k;
+    uint t_start = s * chunk;
+    uint t_end = min(seq_len, t_start + chunk);
+    size_t meta_idx = (size_t)qh * (size_t)split_k + (size_t)s;
+
+    __local float shared_dot[64];
+
+    if (t_start >= t_end) {
+        ((__global float4*)partial_out)[meta_idx * 64u + lid] = (float4)(0.0f);
+        if (lid == 0u) {
+            partial_max[meta_idx] = -FLT_MAX;
+            partial_denom[meta_idx] = 0.0f;
+        }
+        return;
+    }
+
+    __global const float4* q4 = (__global const float4*)q;
+    __global const float4* k4 = (__global const float4*)k_cache;
+    __global const float4* v4 = (__global const float4*)v_cache;
+    size_t q4_base = (size_t)qh * 64u;
+    uint stride4 = (num_kv_heads * 256u) >> 2;
+    uint kvh_off4 = (kvh * 256u) >> 2;
+
+    float4 q_reg = q4[q4_base + lid];
+    float4 acc_reg = (float4)(0.0f);
+    float running_max = -FLT_MAX;
+    float running_denom = 0.0f;
+
+    for (uint t = t_start; t < t_end; ++t) {
+        size_t kv4_idx = (size_t)t * (size_t)stride4 + (size_t)kvh_off4 + lid;
+        shared_dot[lid] = dot(q_reg, k4[kv4_idx]);
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (lid < 32u) { shared_dot[lid] += shared_dot[lid + 32u]; }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (lid < 16u) { shared_dot[lid] += shared_dot[lid + 16u]; }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (lid < 8u) { shared_dot[lid] += shared_dot[lid + 8u]; }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (lid < 4u) { shared_dot[lid] += shared_dot[lid + 4u]; }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (lid < 2u) { shared_dot[lid] += shared_dot[lid + 2u]; }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        float score = (shared_dot[0] + shared_dot[1]) * scale;
+        float new_max = (t == t_start) ? score : fmax(running_max, score);
+        float rescale = (t == t_start) ? 0.0f : exp(running_max - new_max);
+        float w = exp(score - new_max);
+        running_denom = fma(running_denom, rescale, w);
+        running_max = new_max;
+        acc_reg = fma(acc_reg, (float4)(rescale), (float4)(w) * v4[kv4_idx]);
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    ((__global float4*)partial_out)[meta_idx * 64u + lid] = acc_reg;
+    if (lid == 0u) {
+        partial_max[meta_idx] = running_max;
+        partial_denom[meta_idx] = running_denom;
+    }
+}
+
+__kernel void herald_gqa_splitk_combine(
+    __global float* out,
+    __global const float* partial_out,
+    __global const float* partial_max,
+    __global const float* partial_denom,
+    uint num_q_heads,
+    uint split_k)
+{
+    uint qh = (uint)get_group_id(0);
+    if (qh >= num_q_heads) {
+        return;
+    }
+    uint lid = (uint)get_local_id(0);
+    size_t meta_base = (size_t)qh * (size_t)split_k;
+
+    float global_max = -FLT_MAX;
+    for (uint s = 0u; s < split_k; ++s) {
+        if (partial_denom[meta_base + s] > 0.0f) {
+            global_max = fmax(global_max, partial_max[meta_base + s]);
+        }
+    }
+
+    __global const float4* p4 = (__global const float4*)partial_out;
+    float4 num = (float4)(0.0f);
+    float den = 0.0f;
+    for (uint s = 0u; s < split_k; ++s) {
+        float ds = partial_denom[meta_base + s];
+        if (ds > 0.0f) {
+            float scale = exp(partial_max[meta_base + s] - global_max);
+            num = fma(p4[(meta_base + s) * 64u + lid], (float4)(scale), num);
+            den = fma(ds, scale, den);
+        }
+    }
+    ((__global float4*)out)[(size_t)qh * 64u + lid] = num * (1.0f / den);
 }
 )CL";
 

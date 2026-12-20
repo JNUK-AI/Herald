@@ -21,7 +21,7 @@ struct DeviceSelection {
 };
 
 /// @brief Dynamic `dlopen` OpenCL 1.2/3.0 implementation of `Compute::Backend` (`REQ-007`..`REQ-011`).
-/// @details Compiles all 44 OpenCL C 1.2 kernels at runtime (`embeddedKernelSource()`) and targets
+/// @details Compiles all 46 OpenCL C 1.2 kernels at runtime (`embeddedKernelSource()`) and targets
 ///          AMD `gfx1200`, Polaris, NVIDIA Kepler, and NVIDIA Maxwell without any link-time SDK.
 ///          Enqueues kernels asynchronously on an in-order command queue and synchronizes on
 ///          blocking host downloads, buffer frees, and destruction. Releases all device buffers,
@@ -29,7 +29,7 @@ struct DeviceSelection {
 ///          destruction (`ClosedReleasesAllInv`, `OCL-003`).
 class OpenCLBackend final : public Compute::Backend {
 public:
-    /// @brief Loads OpenCL via `dlopen`, selects a device, and compiles all 44 kernels.
+    /// @brief Loads OpenCL via `dlopen`, selects a device, and compiles all 46 kernels.
     /// @param[in] selection Optional device selection and library path configuration.
     /// @return Owned `OpenCLBackend` on success, or `Compute::ErrorCode` (`NotSupported` / `BackendFailure`).
     /// @throws std::bad_alloc if internal strings or maps fail to allocate.
@@ -591,8 +591,13 @@ private:
     ClKernel m_kDeltaNetPrepareBatch { nullptr }; ///< `herald_deltanet_prepare_batch` kernel.
     ClKernel m_kGatedDeltaNetBatch { nullptr }; ///< `herald_gated_deltanet_batch` kernel.
     ClKernel m_kGqaAttentionBatch { nullptr }; ///< `herald_gqa_attention_batch` kernel.
+    ClKernel m_kGqaSplitKStage1 { nullptr }; ///< `herald_gqa_splitk_stage1` kernel.
+    ClKernel m_kGqaSplitKCombine { nullptr }; ///< `herald_gqa_splitk_combine` kernel.
     ClMem m_argmaxVals { nullptr }; ///< Internal 64-float argmax stage-1 scratch (not in `m_buffers`).
     ClMem m_argmaxIds { nullptr }; ///< Internal 64-uint32 argmax stage-1 scratch (not in `m_buffers`).
+    ClMem m_gqaPartialOut { nullptr }; ///< Internal Split-K GQA partial numerator scratch (`64*16*256` floats).
+    ClMem m_gqaPartialMax { nullptr }; ///< Internal Split-K GQA partial max scratch (`64*16` floats).
+    ClMem m_gqaPartialDenom { nullptr }; ///< Internal Split-K GQA partial denom scratch (`64*16` floats).
     Compute::BackendInfo m_info { }; ///< Backend and device metadata.
     std::string m_buildLog { }; ///< OpenCL program build log.
     std::uint64_t m_nextId { 1 }; ///< Monotonic buffer ID counter.

@@ -206,7 +206,9 @@ std::expected<std::unique_ptr<OpenCLBackend>, Compute::ErrorCode> OpenCLBackend:
         || !makeKernel("herald_causal_conv1d_silu_batch", backend->m_kCausalConv1dSiluBatch)
         || !makeKernel("herald_deltanet_prepare_batch", backend->m_kDeltaNetPrepareBatch)
         || !makeKernel("herald_gated_deltanet_batch", backend->m_kGatedDeltaNetBatch)
-        || !makeKernel("herald_gqa_attention_batch", backend->m_kGqaAttentionBatch)) {
+        || !makeKernel("herald_gqa_attention_batch", backend->m_kGqaAttentionBatch)
+        || !makeKernel("herald_gqa_splitk_stage1", backend->m_kGqaSplitKStage1)
+        || !makeKernel("herald_gqa_splitk_combine", backend->m_kGqaSplitKCombine)) {
         return std::unexpected(Compute::ErrorCode::BackendFailure);
     }
 
@@ -215,6 +217,15 @@ std::expected<std::unique_ptr<OpenCLBackend>, Compute::ErrorCode> OpenCLBackend:
         return std::unexpected(Compute::ErrorCode::BackendFailure);
     backend->m_argmaxIds = bApi.createBuffer(backend->m_context, clMemReadWrite, 64 * sizeof(ClUInt), nullptr, &err);
     if (err != clSuccess || !backend->m_argmaxIds)
+        return std::unexpected(Compute::ErrorCode::BackendFailure);
+    backend->m_gqaPartialOut = bApi.createBuffer(backend->m_context, clMemReadWrite, 64 * 16 * 256 * sizeof(float), nullptr, &err);
+    if (err != clSuccess || !backend->m_gqaPartialOut)
+        return std::unexpected(Compute::ErrorCode::BackendFailure);
+    backend->m_gqaPartialMax = bApi.createBuffer(backend->m_context, clMemReadWrite, 64 * 16 * sizeof(float), nullptr, &err);
+    if (err != clSuccess || !backend->m_gqaPartialMax)
+        return std::unexpected(Compute::ErrorCode::BackendFailure);
+    backend->m_gqaPartialDenom = bApi.createBuffer(backend->m_context, clMemReadWrite, 64 * 16 * sizeof(float), nullptr, &err);
+    if (err != clSuccess || !backend->m_gqaPartialDenom)
         return std::unexpected(Compute::ErrorCode::BackendFailure);
 
     backend->m_info = Compute::BackendInfo {
@@ -288,11 +299,19 @@ OpenCLBackend::~OpenCLBackend() noexcept
     relKernel(m_kDeltaNetPrepareBatch);
     relKernel(m_kGatedDeltaNetBatch);
     relKernel(m_kGqaAttentionBatch);
+    relKernel(m_kGqaSplitKStage1);
+    relKernel(m_kGqaSplitKCombine);
 
     if (m_argmaxVals && api.releaseMemObject)
         (void)api.releaseMemObject(m_argmaxVals);
     if (m_argmaxIds && api.releaseMemObject)
         (void)api.releaseMemObject(m_argmaxIds);
+    if (m_gqaPartialOut && api.releaseMemObject)
+        (void)api.releaseMemObject(m_gqaPartialOut);
+    if (m_gqaPartialMax && api.releaseMemObject)
+        (void)api.releaseMemObject(m_gqaPartialMax);
+    if (m_gqaPartialDenom && api.releaseMemObject)
+        (void)api.releaseMemObject(m_gqaPartialDenom);
 
     if (m_program && api.releaseProgram)
         (void)api.releaseProgram(m_program);
@@ -810,6 +829,37 @@ std::expected<void, Compute::ErrorCode> OpenCLBackend::gqaAttention(
     const auto nkvh = static_cast<ClUInt>(numKVHeads);
     const auto hd = static_cast<ClUInt>(headDim);
     const auto sl = static_cast<ClUInt>(seqLen);
+
+    // Split-K FlashDecoding distributes long KV sequences across 16× more workgroups per head.
+    if (headDim == 256 && numQHeads <= 64 && seqLen >= 128) {
+        constexpr ClUInt splitK = 16;
+        if (!setArg(api, m_kGqaSplitKStage1, 0, m_gqaPartialOut)
+            || !setArg(api, m_kGqaSplitKStage1, 1, m_gqaPartialMax)
+            || !setArg(api, m_kGqaSplitKStage1, 2, m_gqaPartialDenom)
+            || !setArg(api, m_kGqaSplitKStage1, 3, *qBuf)
+            || !setArg(api, m_kGqaSplitKStage1, 4, *kBuf)
+            || !setArg(api, m_kGqaSplitKStage1, 5, *vBuf)
+            || !setArg(api, m_kGqaSplitKStage1, 6, nqh)
+            || !setArg(api, m_kGqaSplitKStage1, 7, nkvh)
+            || !setArg(api, m_kGqaSplitKStage1, 8, sl)
+            || !setArg(api, m_kGqaSplitKStage1, 9, splitK)
+            || !setArg(api, m_kGqaSplitKStage1, 10, scale)) {
+            return std::unexpected(Compute::ErrorCode::BackendFailure);
+        }
+        if (auto ok = launch2DWithLocal(m_kGqaSplitKStage1, numQHeads * 64, splitK, 64, 1); !ok)
+            return ok;
+
+        if (!setArg(api, m_kGqaSplitKCombine, 0, *outBuf)
+            || !setArg(api, m_kGqaSplitKCombine, 1, m_gqaPartialOut)
+            || !setArg(api, m_kGqaSplitKCombine, 2, m_gqaPartialMax)
+            || !setArg(api, m_kGqaSplitKCombine, 3, m_gqaPartialDenom)
+            || !setArg(api, m_kGqaSplitKCombine, 4, nqh)
+            || !setArg(api, m_kGqaSplitKCombine, 5, splitK)) {
+            return std::unexpected(Compute::ErrorCode::BackendFailure);
+        }
+        return launch1DWithLocal(m_kGqaSplitKCombine, numQHeads * 64, 64);
+    }
+
     if (!setArg(api, m_kGqaAttention, 0, *outBuf)
         || !setArg(api, m_kGqaAttention, 1, *qBuf)
         || !setArg(api, m_kGqaAttention, 2, *kBuf)

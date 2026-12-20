@@ -78,7 +78,7 @@ void testOfflineLoaderAndKernelSource()
         "missing OpenCL ICD returns NotSupported");
 
     const std::string_view src = OpenCL::embeddedKernelSource();
-    constexpr std::array<std::string_view, 44> requiredKernels {
+    constexpr std::array<std::string_view, 46> requiredKernels {
         "herald_add",
         "herald_rms_norm",
         "herald_silu_mul",
@@ -122,7 +122,9 @@ void testOfflineLoaderAndKernelSource()
         "herald_causal_conv1d_silu_batch",
         "herald_deltanet_prepare_batch",
         "herald_gated_deltanet_batch",
-        "herald_gqa_attention_batch"
+        "herald_gqa_attention_batch",
+        "herald_gqa_splitk_stage1",
+        "herald_gqa_splitk_combine"
     };
     for (const auto name : requiredKernels)
         expect(src.find(name) != std::string_view::npos, "embedded OpenCL source contains kernel");
@@ -616,7 +618,22 @@ void testLiveOracleParityIfAvailable()
     checkParity(downloadFloats(gpu, gcoB, ccInB.size()), downloadFloats(cpu, ccoB, ccInB.size()), "causalConv1dSiluBatch out parity");
     checkParity(downloadFloats(gpu, gcsB, ccState.size()), downloadFloats(cpu, ccsB, ccState.size()), "causalConv1dSiluBatch state parity");
 
-    for (auto id : { ga, gb, gw, gd, gp, gpDst, gm, go2, gq4, gq5, gv, go1, gq6, gs, gq, gk, gv2, gdec, gbet, ggq, gkc, gvc, gbq, gbk, gbv, gbo, grx, grw, grd, gsx, gsd, ggs, ggq2, ggk, ggv, ggd, ggb, ggo, gmv, gmvo, gm4, gm5, gm6, gsi, gsi0, gsi1, ghrw, ghrd, gsmd, gka, gva, gks, gvs, gcs, gci, gcw, gco, gal, gbr, gdt, gssm, gdq, gdk, gdv, gddec, gdbet, ggrw, ggrd, garx, garr, garn, gfsg, gef, geq, gamx, gamv, gami, gfv, gfi, gfc, gbm, gboB, gf32w, gf32i, gf32o, gtid, gembB, ggqB, ggoB, gcsB, gciB, gcoB })
+    // 10. Split-K FlashDecoding parity at seqLen = 512 (16 Q heads, 4 KV heads, headDim = 256).
+    constexpr std::size_t flashSeq = 512;
+    std::vector<float> flK(flashSeq * qwenKVHeads * qwenHeadDim);
+    std::vector<float> flV(flashSeq * qwenKVHeads * qwenHeadDim);
+    for (std::size_t i = 0; i < flK.size(); ++i) {
+        flK[i] = std::cos(static_cast<float>(i) * 0.031F);
+        flV[i] = std::sin(static_cast<float>(i) * 0.023F + 0.4F);
+    }
+    auto cflK = uploadFloats(cpu, flK), cflV = uploadFloats(cpu, flV);
+    auto gflK = uploadFloats(gpu, flK), gflV = uploadFloats(gpu, flV);
+    expect(cpu.gqaAttention(cbo, cbq, cflK, cflV, qwenQHeads, qwenKVHeads, qwenHeadDim, flashSeq, qwenScale).has_value()
+            && gpu.gqaAttention(gbo, gbq, gflK, gflV, qwenQHeads, qwenKVHeads, qwenHeadDim, flashSeq, qwenScale).has_value(),
+        "split-k gqaAttention seq=512 ok");
+    checkParity(downloadFloats(gpu, gbo, bigQ.size()), downloadFloats(cpu, cbo, bigQ.size()), "split-k gqaAttention seq=512 parity");
+
+    for (auto id : { ga, gb, gw, gd, gp, gpDst, gm, go2, gq4, gq5, gv, go1, gq6, gs, gq, gk, gv2, gdec, gbet, ggq, gkc, gvc, gbq, gbk, gbv, gbo, grx, grw, grd, gsx, gsd, ggs, ggq2, ggk, ggv, ggd, ggb, ggo, gmv, gmvo, gm4, gm5, gm6, gsi, gsi0, gsi1, ghrw, ghrd, gsmd, gka, gva, gks, gvs, gcs, gci, gcw, gco, gal, gbr, gdt, gssm, gdq, gdk, gdv, gddec, gdbet, ggrw, ggrd, garx, garr, garn, gfsg, gef, geq, gamx, gamv, gami, gfv, gfi, gfc, gbm, gboB, gf32w, gf32i, gf32o, gtid, gembB, ggqB, ggoB, gcsB, gciB, gcoB, gflK, gflV })
         expect(gpu.free(id).has_value(), "free gpu buffer");
     expect(gpu.liveBufferCount() == 0, "no leaked OpenCL buffers");
 }
