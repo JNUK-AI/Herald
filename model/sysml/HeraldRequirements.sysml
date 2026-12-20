@@ -1,4 +1,5 @@
 package HeraldRequirements {
+    doc /* Top-level normative requirements REQ-001..REQ-011 for the Herald inference server. */
     private import ScalarValues::*;
     private import HeraldTypes::*;
     private import HeraldStandards::*;

@@ -42,9 +42,13 @@ public:
     /// @throws None (noexcept).
     ~CpuBackend() noexcept override;
 
+    /// @brief Deleted copy constructor (backend owns unique host buffers and pool).
     CpuBackend(const CpuBackend&) = delete;
+    /// @brief Deleted copy assignment operator (backend owns unique host buffers and pool).
     CpuBackend& operator=(const CpuBackend&) = delete;
+    /// @brief Deleted move constructor (backend manages live worker threads).
     CpuBackend(CpuBackend&&) = delete;
+    /// @brief Deleted move assignment operator (backend manages live worker threads).
     CpuBackend& operator=(CpuBackend&&) = delete;
 
     /// @brief Returns metadata describing the CPU reference backend.

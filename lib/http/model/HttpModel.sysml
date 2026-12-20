@@ -18,6 +18,19 @@ package HttpStandards {
         attribute uri : String;
     }
 
+    metadata def VerificationTrace {
+        doc /* Machine-readable traceability link from a requirement to component, formal proofs, and runtime tests. */
+        attribute requirementId : String;
+        attribute subsystem : String;
+        attribute status : String;
+        attribute targetPhase : String;
+        attribute component : String;
+        attribute smtProof : String;
+        attribute bmcProof : String;
+        attribute tlaModel : String;
+        attribute runtimeTest : String;
+    }
+
     item RFC9110_HTTPSemantics : NormativeSpecification {
         doc /* IETF HTTP Semantics covering methods, header field names, and status codes. */
         :>> identifier = "RFC 9110";
@@ -198,9 +211,21 @@ package HttpVerification {
     doc /* Verification objectives for lib/http requirements HTTP-001..HTTP-004 (REQ-001, REQ-003, REQ-004, REQ-007, REQ-010, REQ-011). */
     private import HttpRequirements::*;
     private import HttpBlocks::*;
+    private import HttpStandards::*;
 
     verification def VerifyHTTP001_RequestParsing {
         doc /* Discharged by HttpTest verifying HTTP/1.1 request line, headers, Content-Length, and rejection of malformed or unsupported requests. */
+        @VerificationTrace {
+            requirementId = "HTTP-001";
+            subsystem = "http";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "lib/http/include, lib/http/src";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "lib/http/model/HttpResponseCommit.tla";
+            runtimeTest = "lib/http/tests/HttpTest.cpp";
+        }
         subject codec : HttpCodec;
         objective {
             verify http001 : RequestParsingRequirement;
@@ -209,6 +234,17 @@ package HttpVerification {
 
     verification def VerifyHTTP002_BearerAuthExtraction {
         doc /* Discharged by HttpTest verifying case-insensitive Bearer parsing and RFC 6750 b64token validation. */
+        @VerificationTrace {
+            requirementId = "HTTP-002";
+            subsystem = "http";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "lib/http/include, lib/http/src";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "";
+            runtimeTest = "lib/http/tests/HttpTest.cpp";
+        }
         subject codec : HttpCodec;
         objective {
             verify http002 : BearerAuthExtractionRequirement;
@@ -217,6 +253,17 @@ package HttpVerification {
 
     verification def VerifyHTTP003_IrreversibleHeaderCommit {
         doc /* Discharged by TLC invariants StreamAlways200Inv, ClosedImpliesCommittedInv, OpenHasNoHeadersInv, and HttpTest. */
+        @VerificationTrace {
+            requirementId = "HTTP-003";
+            subsystem = "http";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "lib/http/include, lib/http/src";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "lib/http/model/HttpResponseCommit.tla";
+            runtimeTest = "lib/http/tests/HttpTest.cpp";
+        }
         subject codec : HttpCodec;
         objective {
             verify http003 : IrreversibleHeaderCommitRequirement;
@@ -225,6 +272,17 @@ package HttpVerification {
 
     verification def VerifyHTTP004_StdlibOnlyIsolation {
         doc /* Discharged by CMake build configuration and check_library_isolation() confirming zero third-party or Herald back-dependencies. */
+        @VerificationTrace {
+            requirementId = "HTTP-004";
+            subsystem = "http";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "lib/http/CMakeLists.txt";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "";
+            runtimeTest = "lib/http/tests/HttpTest.cpp";
+        }
         subject codec : HttpCodec;
         objective {
             verify http004 : StdlibOnlyIsolationRequirement;

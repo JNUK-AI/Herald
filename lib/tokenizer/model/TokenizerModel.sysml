@@ -18,6 +18,19 @@ package TokenizerStandards {
         attribute uri : String;
     }
 
+    metadata def VerificationTrace {
+        doc /* Machine-readable traceability link from a requirement to component, formal proofs, and runtime tests. */
+        attribute requirementId : String;
+        attribute subsystem : String;
+        attribute status : String;
+        attribute targetPhase : String;
+        attribute component : String;
+        attribute smtProof : String;
+        attribute bmcProof : String;
+        attribute tlaModel : String;
+        attribute runtimeTest : String;
+    }
+
     item GGUF_v3_Spec : NormativeSpecification {
         doc /* GGML Universal File Format v3 tokenizer metadata keys (tokens, token_type, merges, eos_token_id). */
         :>> identifier = "GGUF v3";
@@ -167,9 +180,21 @@ package TokenizerVerification {
     doc /* Verification objectives for lib/tokenizer requirements TOK-001..TOK-004 (REQ-007, REQ-009, REQ-010, REQ-011). */
     private import TokenizerRequirements::*;
     private import TokenizerBlocks::*;
+    private import TokenizerStandards::*;
 
     verification def VerifyTOK001_GgufVocabularyLoad {
         doc /* Discharged by TokenizerTest verifying vocabulary loading and empty/invalid metadata rejection. */
+        @VerificationTrace {
+            requirementId = "TOK-001";
+            subsystem = "tokenizer";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "lib/tokenizer/include, lib/tokenizer/src";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "lib/tokenizer/model/BpeTokenizer.tla";
+            runtimeTest = "lib/tokenizer/tests/TokenizerTest.cpp";
+        }
         subject tok : BpeTokenizerComponent;
         objective {
             verify tok001 : GgufVocabularyLoadRequirement;
@@ -178,6 +203,17 @@ package TokenizerVerification {
 
     verification def VerifyTOK002_SpecialTokenPreservation {
         doc /* Discharged by TLC invariant SpecialTokenPreservedInv and TokenizerTest special-token exact-match checks. */
+        @VerificationTrace {
+            requirementId = "TOK-002";
+            subsystem = "tokenizer";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "lib/tokenizer/include, lib/tokenizer/src";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "lib/tokenizer/model/BpeTokenizer.tla";
+            runtimeTest = "lib/tokenizer/tests/TokenizerTest.cpp";
+        }
         subject tok : BpeTokenizerComponent;
         objective {
             verify tok002 : SpecialTokenPreservationRequirement;
@@ -186,6 +222,17 @@ package TokenizerVerification {
 
     verification def VerifyTOK003_LosslessByteRoundTrip {
         doc /* Discharged by TLC invariants ValidTokenIdsInv, RoundTripLosslessInv, temporal property MergeTerminationProp, and TokenizerTest round-trip tests. */
+        @VerificationTrace {
+            requirementId = "TOK-003";
+            subsystem = "tokenizer";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "lib/tokenizer/include, lib/tokenizer/src";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "lib/tokenizer/model/BpeTokenizer.tla";
+            runtimeTest = "lib/tokenizer/tests/TokenizerTest.cpp";
+        }
         subject tok : BpeTokenizerComponent;
         objective {
             verify tok003 : LosslessByteRoundTripRequirement;
@@ -194,6 +241,17 @@ package TokenizerVerification {
 
     verification def VerifyTOK004_StdlibOnlyIsolation {
         doc /* Discharged by CMake build configuration and check_library_isolation() confirming zero third-party or Herald back-dependencies. */
+        @VerificationTrace {
+            requirementId = "TOK-004";
+            subsystem = "tokenizer";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "lib/tokenizer/CMakeLists.txt";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "";
+            runtimeTest = "lib/tokenizer/tests/TokenizerTest.cpp";
+        }
         subject tok : BpeTokenizerComponent;
         objective {
             verify tok004 : StdlibOnlyIsolationRequirement;

@@ -1,0 +1,173 @@
+[project]
+name = "herald"
+
+[toolchain]
+lock_file = "verification/toolchain.lock"
+
+[sysml]
+roots = ["model/sysml"]
+subcomponent_globs = ["lib/*/model"]
+stdlib_mode = "path"
+stdlib_path = ".tools/sysml.library"
+require_direct_doc = true
+require_wired_defs = true
+strict_hygiene = true
+enable_lsp = true
+
+[traceability]
+impl_roots = ["lib", "include", "src"]
+extensions = [".h", ".hpp", ".cpp", ".cc", ".cl"]
+inline_req_roots = ["lib", "include", "src"]
+inline_req_regex = "\\bREQ-\\d{3}\\b"
+satisfies_id_regex = "\\bREQ-\\d{3}\\b"
+strict_symbol_component_match = false
+strict_tcb_paths = true
+tcb_files = ["verification/TCB.md"]
+tcb_path_regex = "TCB_FILE:\\s*`([^`]+)`"
+component_model_globs = ["lib/*"]
+normative_ref_fields = ["spec_name", "clause", "uri"]
+valid_planned_phases = ["Phase 1", "Phase 2", "Phase 3"]
+require_planned_evidence = true
+
+[proofs]
+tla_dirs = ["model/tla"]
+tla_globs = ["lib/*/model/*.tla"]
+
+[hooks]
+module = "tools/vanguard_hooks.py"
+
+[dag.library_isolation]
+lib_dir = "lib"
+forbidden_prefixes = ["herald/", "include/", "src/", "../include/", "../src/", "../../include/", "../../src/"]
+forbidden_substrings = ["/include/", "/src/", "/herald/"]
+extensions = [".h", ".hpp", ".cpp", ".cc", ".cl"]
+
+[format]
+style = "file"
+forbid_using_namespace = true
+
+[[format.targets]]
+dir = "lib"
+extensions = [".h", ".hpp", ".cpp", ".cc", ".cl"]
+
+[[format.targets]]
+dir = "include"
+extensions = [".h", ".hpp"]
+
+[[format.targets]]
+dir = "src"
+extensions = [".h", ".hpp", ".cpp", ".cc"]
+
+[[format.targets]]
+dir = "verification/fuzz"
+extensions = [".cpp"]
+
+[doxygen]
+doxyfile = "Doxyfile"
+doxygen_bin = "/usr/bin/doxygen"
+compiler = "/usr/bin/clang++"
+project_roots = ["include", "lib"]
+
+[[doxygen.ast_profiles]]
+name = "core"
+flags = [
+    "-std=c++23",
+    "-I{source_root}/include",
+    "-I{source_root}/lib/sse/include",
+    "-I{source_root}/lib/json/include",
+    "-I{source_root}/lib/http/include",
+    "-I{source_root}/lib/gguf/include",
+    "-I{source_root}/lib/tokenizer/include",
+    "-I{source_root}/lib/compute/include",
+    "-I{source_root}/lib/opencl/include",
+]
+umbrella_header_dirs = [
+    "include",
+    "lib/sse/include",
+    "lib/json/include",
+    "lib/http/include",
+    "lib/gguf/include",
+    "lib/tokenizer/include",
+    "lib/compute/include",
+    "lib/opencl/include",
+]
+
+[ste100]
+mode = "markdown_comments"
+markdown_files = ["verification/TCB.md"]
+project_identifiers = ["Herald", "Vanguard"]
+
+[coverage]
+compiler = "/usr/bin/g++"
+gcov_bin = "/usr/bin/gcov"
+test_glob = "lib/json/*/*.cpp"
+include_dirs = ["lib/json/include"]
+libs = []
+scope_dir = "lib/json"
+min_line_pct = 80.0
+min_function_pct = 95.0
+
+[sanitizers]
+compiler = "/usr/bin/clang++"
+include_dirs = [
+    "include",
+    "lib/sse/include",
+    "lib/json/include",
+    "lib/http/include",
+    "lib/gguf/include",
+    "lib/tokenizer/include",
+    "lib/compute/include",
+    "lib/opencl/include",
+]
+
+[[sanitizers.fuzz_targets]]
+name = "fuzz_sse"
+source = "verification/fuzz/fuzz_sse.cpp"
+run_args = ["-runs=5000", "-max_len=512", "-close_fd_mask=3"]
+
+[[sanitizers.test_suites]]
+name = "sse_asan_tests"
+sources = ["lib/sse/src/SSEEncoder.cpp", "lib/sse/tests/SSEEncoderTest.cpp"]
+libs = []
+
+[[sanitizers.test_suites]]
+name = "json_asan_tests"
+sources = [
+    "lib/json/src/Value.cpp",
+    "lib/json/src/Parser.cpp",
+    "lib/json/src/Serializer.cpp",
+    "lib/json/src/Schema.cpp",
+    "lib/json/tests/JsonTest.cpp",
+]
+libs = []
+
+[[sanitizers.test_suites]]
+name = "http_asan_tests"
+sources = [
+    "lib/http/src/Types.cpp",
+    "lib/http/src/Parser.cpp",
+    "lib/http/src/ResponseWriter.cpp",
+    "lib/http/tests/HttpTest.cpp",
+]
+libs = []
+
+[[sanitizers.test_suites]]
+name = "gguf_asan_tests"
+sources = [
+    "lib/gguf/src/Reader.cpp",
+    "lib/gguf/src/MappedFile.cpp",
+    "lib/gguf/src/Quant.cpp",
+    "lib/gguf/tests/GgufTest.cpp",
+]
+libs = []
+
+[[sanitizers.test_suites]]
+name = "tokenizer_asan_tests"
+sources = [
+    "lib/tokenizer/src/BpeTokenizer.cpp",
+    "lib/gguf/src/Reader.cpp",
+    "lib/gguf/src/MappedFile.cpp",
+    "lib/gguf/src/Quant.cpp",
+    "lib/tokenizer/tests/TokenizerTest.cpp",
+]
+libs = []

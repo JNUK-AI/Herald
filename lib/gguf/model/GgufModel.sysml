@@ -18,6 +18,19 @@ package GgufStandards {
         attribute uri : String;
     }
 
+    metadata def VerificationTrace {
+        doc /* Machine-readable traceability link from a requirement to component, formal proofs, and runtime tests. */
+        attribute requirementId : String;
+        attribute subsystem : String;
+        attribute status : String;
+        attribute targetPhase : String;
+        attribute component : String;
+        attribute smtProof : String;
+        attribute bmcProof : String;
+        attribute tlaModel : String;
+        attribute runtimeTest : String;
+    }
+
     item GGUF_v3_Spec : NormativeSpecification {
         doc /* GGML Universal File Format v3 binary specification and Q4_K/Q5_K/Q6_K super-block layouts. */
         :>> identifier = "GGUF v3";
@@ -184,9 +197,21 @@ package GgufVerification {
     doc /* Verification objectives for lib/gguf requirements GGUF-001..GGUF-004 (REQ-007, REQ-009, REQ-010, REQ-011). */
     private import GgufRequirements::*;
     private import GgufBlocks::*;
+    private import GgufStandards::*;
 
     verification def VerifyGGUF001_HeaderAndMetadataParse {
         doc /* Discharged by GgufTest verifying synthetic GGUF v3 parsing, metadata types, and rejection of bad magic/version/truncation. */
+        @VerificationTrace {
+            requirementId = "GGUF-001";
+            subsystem = "gguf";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "lib/gguf/include, lib/gguf/src";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "lib/gguf/model/GgufLoader.tla";
+            runtimeTest = "lib/gguf/tests/GgufTest.cpp";
+        }
         subject reader : GgufReader;
         objective {
             verify gguf001 : HeaderAndMetadataParseRequirement;
@@ -195,6 +220,17 @@ package GgufVerification {
 
     verification def VerifyGGUF002_MmapTensorBoundsSafety {
         doc /* Discharged by TLC invariants ClosedUnmappedInv, LoadedSoundnessInv, ReadyMappedInv, and GgufTest overflow/out-of-bounds/mmap tests. */
+        @VerificationTrace {
+            requirementId = "GGUF-002";
+            subsystem = "gguf";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "lib/gguf/include, lib/gguf/src";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "lib/gguf/model/GgufLoader.tla";
+            runtimeTest = "lib/gguf/tests/GgufTest.cpp";
+        }
         subject reader : GgufReader;
         objective {
             verify gguf002 : MmapTensorBoundsSafetyRequirement;
@@ -203,6 +239,17 @@ package GgufVerification {
 
     verification def VerifyGGUF003_Q4KAndQ6KDequant {
         doc /* Discharged by static_assert block sizes (144/176/210/34 bytes) and GgufTest numerical checks for fp16ToFloat32, dequantizeQ4K, dequantizeQ5K, dequantizeQ6K, and dequantizeQ80. */
+        @VerificationTrace {
+            requirementId = "GGUF-003";
+            subsystem = "gguf";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "lib/gguf/include, lib/gguf/src";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "";
+            runtimeTest = "lib/gguf/tests/GgufTest.cpp";
+        }
         subject reader : GgufReader;
         objective {
             verify gguf003 : Q4KAndQ6KDequantRequirement;
@@ -211,6 +258,17 @@ package GgufVerification {
 
     verification def VerifyGGUF004_StdlibOnlyIsolation {
         doc /* Discharged by CMake build configuration and check_library_isolation() confirming zero third-party or Herald back-dependencies. */
+        @VerificationTrace {
+            requirementId = "GGUF-004";
+            subsystem = "gguf";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "lib/gguf/CMakeLists.txt";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "";
+            runtimeTest = "lib/gguf/tests/GgufTest.cpp";
+        }
         subject reader : GgufReader;
         objective {
             verify gguf004 : StdlibOnlyIsolationRequirement;

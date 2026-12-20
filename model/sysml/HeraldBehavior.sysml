@@ -1,4 +1,5 @@
 package HeraldBehavior {
+    doc /* Behavioral request-lifecycle state machine for the Herald /v1/chat/completions endpoint. */
     private import ScalarValues::*;
 
     state def HandleChatCompletion {

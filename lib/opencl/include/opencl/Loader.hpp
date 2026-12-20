@@ -139,7 +139,9 @@ public:
     /// @throws None (noexcept).
     ~Library() noexcept;
 
+    /// @brief Deleted copy constructor (library owns unique `dlopen` handle).
     Library(const Library&) = delete;
+    /// @brief Deleted copy assignment operator (library owns unique `dlopen` handle).
     Library& operator=(const Library&) = delete;
 
     /// @brief Transfers ownership of the loaded library handle and API table.

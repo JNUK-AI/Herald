@@ -12,7 +12,7 @@ flowchart LR
     SysML["model/sysml/*.sysml\n(OMG SysML v2.0)"]
     Schemas["model/schemas/*.json\n(JSON Schema Draft-07)"]
     TLA["model/tla/HeraldServer.tla\n(TLA+ / TLC)"]
-    Verify["tools/verify_all.py\n(Static + BFS/SCC + TLC + pytest)"]
+    Verify["Vanguard (tools/vanguard)\n(toolchain.lock + SysML + ABI + Traceability +\nTLC + BFS/SCC + pytest + AST Doxygen + ASan/Fuzz)"]
     Cpp["C++23 Server & OpenCL 1.2\n(stdlib only, POSIX.1-2024 + gfx1200,\nQwen3.5-4B-Q4_K_M.gguf)"]
 
     Specs --> SysML

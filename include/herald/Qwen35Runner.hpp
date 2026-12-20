@@ -91,9 +91,13 @@ public:
     /// @throws None (noexcept).
     ~Qwen35ModelRunner() noexcept override;
 
+    /// @brief Deleted copy constructor (runner owns unique device buffers).
     Qwen35ModelRunner(const Qwen35ModelRunner&) = delete;
+    /// @brief Deleted copy assignment operator (runner owns unique device buffers).
     Qwen35ModelRunner& operator=(const Qwen35ModelRunner&) = delete;
+    /// @brief Deleted move constructor (runner holds pinned buffer handles).
     Qwen35ModelRunner(Qwen35ModelRunner&&) = delete;
+    /// @brief Deleted move assignment operator (runner holds pinned buffer handles).
     Qwen35ModelRunner& operator=(Qwen35ModelRunner&&) = delete;
 
     /// @brief Returns the parsed Qwen3.5 architectural configuration.

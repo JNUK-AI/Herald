@@ -1,4 +1,5 @@
 package HeraldBlocks {
+    doc /* Structural composition, ports, flows, and requirement satisfaction bindings for Herald. */
     private import HeraldTypes::*;
     private import HeraldRequirements::*;
 

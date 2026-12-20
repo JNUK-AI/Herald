@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the complete Herald formal verification suite."""
+"""Run the complete Herald formal verification suite via Vanguard."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 REQ_FILE = ROOT / "model" / "sysml" / "HeraldRequirements.sysml"
+VANGUARD = ROOT / "tools" / "vanguard" / "vanguard.py"
 
 
 def run_step(label: str, cmd: list[str]) -> bool:
@@ -19,10 +20,14 @@ def run_step(label: str, cmd: list[str]) -> bool:
 
 
 def main() -> int:
+    if not VANGUARD.is_file():
+        print(f"ERROR: Vanguard submodule missing at {VANGUARD}", file=sys.stderr)
+        return 1
+
     steps = [
-        ("1. SysML v2 Model Validation", [sys.executable, "tools/check_sysml.py"]),
-        ("2. TLA+ / Exhaustive Model Checking", [sys.executable, "tools/check_tla.py"]),
-        ("3. JSON Schema & Traceability Tests", [sys.executable, "-m", "pytest", "-v", "tools/tests"]),
+        ("1. Vanguard sysml-verify (SysML v2, ABI, Traceability, TLC, BFS, pytest)", [sys.executable, str(VANGUARD), "sysml-verify", ".", "build"]),
+        ("2. Vanguard DAG & Library Isolation", [sys.executable, str(VANGUARD), "dag", "."]),
+        ("3. Vanguard ASD-STE100 Style Check", [sys.executable, str(VANGUARD), "ste100", "."]),
     ]
 
     results: list[tuple[str, bool]] = []

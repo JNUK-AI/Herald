@@ -1,10 +1,23 @@
 package HeraldVerification {
+    doc /* Top-level verification objectives and machine-readable traces for REQ-001..REQ-011. */
     private import HeraldTypes::*;
     private import HeraldRequirements::*;
     private import HeraldBlocks::*;
+    private import HeraldStandards::*;
 
     verification def VerifyREQ001_RouteReachability {
         doc /* Discharged by TLA+ / Python BFS reachability (POST /v1/chat/completions reaches Dispatch), http_tests, json_tests, and herald_tests. */
+        @VerificationTrace {
+            requirementId = "REQ-001";
+            subsystem = "http";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "include/herald/RequestHandler.hpp, src/RequestHandler.cpp, include/herald/InferenceServer.hpp, src/InferenceServer.cpp, lib/http";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "model/tla/HeraldServer.tla";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+        }
         subject server : InferenceServer;
         attribute result : VerificationRecord {
             :>> verdict = "pass";
@@ -17,6 +30,17 @@ package HeraldVerification {
 
     verification def VerifyREQ002_ResponseSchema {
         doc /* Discharged by TLA+ invariant REQ002_ResponseSchemaInv, fastjsonschema Draft-07 validation, json_tests, and herald_tests. */
+        @VerificationTrace {
+            requirementId = "REQ-002";
+            subsystem = "serializer";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "include/herald/Schemas.hpp, src/Schemas.cpp, include/herald/ResponseSerializer.hpp, src/ResponseSerializer.cpp, lib/json";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "model/tla/HeraldServer.tla";
+            runtimeTest = "tools/tests/test_schemas.py";
+        }
         subject server : InferenceServer;
         attribute result : VerificationRecord {
             :>> verdict = "pass";
@@ -29,6 +53,17 @@ package HeraldVerification {
 
     verification def VerifyREQ003_StreamSSE {
         doc /* Discharged by TLA+ REQ003_SSESyntaxInv, NoErrorAfterSSECommitInv, REQ003_StreamCommitLiveness, SSEEncoder.tla, incremental streaming (ModelRunner::generateStreaming, InferenceServer::WireSink), sse_tests, and herald_tests. */
+        @VerificationTrace {
+            requirementId = "REQ-003";
+            subsystem = "sse";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "lib/sse, include/herald/ResponseSerializer.hpp, src/ResponseSerializer.cpp, include/herald/InferenceServer.hpp, src/InferenceServer.cpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "model/tla/HeraldServer.tla";
+            runtimeTest = "lib/sse/tests/SSEEncoderTest.cpp";
+        }
         subject server : InferenceServer;
         attribute result : VerificationRecord {
             :>> verdict = "pass";
@@ -41,6 +76,17 @@ package HeraldVerification {
 
     verification def VerifyREQ004_ErrorSchema {
         doc /* Discharged by TLA+ invariant REQ004_ErrorSchemaInv, Draft-07 validation across 400/401/404/405/429/500, http_tests, json_tests, and herald_tests. */
+        @VerificationTrace {
+            requirementId = "REQ-004";
+            subsystem = "http";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "include/herald/Types.hpp, src/Types.cpp, include/herald/RequestHandler.hpp, src/RequestHandler.cpp, include/herald/Schemas.hpp, src/Schemas.cpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "model/tla/HeraldServer.tla";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+        }
         subject server : InferenceServer;
         attribute result : VerificationRecord {
             :>> verdict = "pass";
@@ -53,6 +99,17 @@ package HeraldVerification {
 
     verification def VerifyREQ005_UsageAccounting {
         doc /* Discharged by TLA+ invariant REQ005_UsageAccountingInv, checked makeTokenUsage(), test_schemas.py, and herald_tests. */
+        @VerificationTrace {
+            requirementId = "REQ-005";
+            subsystem = "serializer";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "include/herald/Types.hpp, src/Types.cpp, include/herald/ResponseSerializer.hpp, src/ResponseSerializer.cpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "model/tla/HeraldServer.tla";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+        }
         subject server : InferenceServer;
         attribute result : VerificationRecord {
             :>> verdict = "pass";
@@ -65,6 +122,17 @@ package HeraldVerification {
 
     verification def VerifyREQ006_FinishReasons {
         doc /* Discharged by TLA+ invariant REQ006_FinishReasonInv, cross-artifact enum alignment tests, and herald_tests. */
+        @VerificationTrace {
+            requirementId = "REQ-006";
+            subsystem = "serializer";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "include/herald/Types.hpp, src/Types.cpp, include/herald/ModelRunner.hpp, src/ModelRunner.cpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "model/tla/HeraldServer.tla";
+            runtimeTest = "tools/tests/test_model_traceability.py";
+        }
         subject server : InferenceServer;
         attribute result : VerificationRecord {
             :>> verdict = "pass";
@@ -77,6 +145,17 @@ package HeraldVerification {
 
     verification def VerifyREQ007_StdlibOnlyCpp23 {
         doc /* Discharged by CMakeLists.txt (-std=c++23, zero third-party deps), clang-format (C++23 and OpenCL C 1.2 *.cl), strict Doxygen, and 8/8 CTest suites. */
+        @VerificationTrace {
+            requirementId = "REQ-007";
+            subsystem = "core";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "CMakeLists.txt, src/tests/HeraldServerTest.cpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+        }
         subject server : InferenceServer;
         attribute result : VerificationRecord {
             :>> verdict = "pass";
@@ -89,6 +168,17 @@ package HeraldVerification {
 
     verification def VerifyREQ008_PortableComputePlatform {
         doc /* Partially discharged: POSIX.1-2024 (sockets, mmap, dlopen), lib/compute 3-tier CPU hierarchy (generic/, fused x86_64/generic SSE2, runtime CPUID+XGETBV-dispatched amd/zen3 AVX2+FMA3+F16C) with 3-way parity, and lib/opencl modular generic/ + qwen/qwen35/ + amd/gfx1200/ 53-kernel dlopen OpenCL 1.2 backend verified on live AMD gfx1200; Apple Metal (M1) and optional native gfx1200 Wave32/WMMA remain pending. */
+        @VerificationTrace {
+            requirementId = "REQ-008";
+            subsystem = "compute";
+            status = "planned";
+            targetPhase = "Phase 2";
+            component = "lib/compute, lib/opencl";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "lib/compute/model/ComputeBackend.tla";
+            runtimeTest = "lib/opencl/tests/OpenCLTest.cpp";
+        }
         subject server : InferenceServer;
         attribute result : VerificationRecord {
             :>> verdict = "partial";
@@ -101,6 +191,17 @@ package HeraldVerification {
 
     verification def VerifyREQ009_PioneerModelQwen35GGUF {
         doc /* Discharged: lib/gguf (Q4_K/Q5_K/Q6_K/Q8_0), lib/tokenizer, and Qwen35ModelRunner hybrid 3:1 Gated DeltaNet + full GQA + Split-K FlashDecoding + blk.32 MTP speculative decoding verified end-to-end against Qwen3.5-4B-Q4_K_M.gguf on live gfx1200. */
+        @VerificationTrace {
+            requirementId = "REQ-009";
+            subsystem = "runner";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "include/herald/Qwen35Runner.hpp, src/Qwen35Runner.cpp, lib/gguf, lib/tokenizer";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "lib/gguf/model/GgufLoader.tla";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+        }
         subject server : InferenceServer;
         attribute result : VerificationRecord {
             :>> verdict = "pass";
@@ -113,6 +214,17 @@ package HeraldVerification {
 
     verification def VerifyREQ010_ReusableLibraryIsolation {
         doc /* Discharged by check_library_isolation() across 62 files in all 7 reusable sub-libraries (lib/sse, lib/json, lib/http, lib/gguf, lib/compute incl. kernels/, lib/opencl incl. kernels/*.cl, lib/tokenizer). */
+        @VerificationTrace {
+            requirementId = "REQ-010";
+            subsystem = "architecture";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "lib";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "";
+            runtimeTest = "tools/tests/test_model_traceability.py";
+        }
         subject server : InferenceServer;
         attribute result : VerificationRecord {
             :>> verdict = "pass";
@@ -125,6 +237,17 @@ package HeraldVerification {
 
     verification def VerifyREQ011_ScopedLibraryFormalVerification {
         doc /* Discharged by check_library_formal_verification(), check_sysml_hygiene(), syster, sysml-v2-lsp, and TLC across all 7 reusable sub-libraries. */
+        @VerificationTrace {
+            requirementId = "REQ-011";
+            subsystem = "verification";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "lib";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "lib/sse/model/SSEEncoder.tla";
+            runtimeTest = "tools/tests/test_model_traceability.py";
+        }
         subject server : InferenceServer;
         attribute result : VerificationRecord {
             :>> verdict = "pass";

@@ -18,6 +18,19 @@ package ComputeStandards {
         attribute uri : String;
     }
 
+    metadata def VerificationTrace {
+        doc /* Machine-readable traceability link from a requirement to component, formal proofs, and runtime tests. */
+        attribute requirementId : String;
+        attribute subsystem : String;
+        attribute status : String;
+        attribute targetPhase : String;
+        attribute component : String;
+        attribute smtProof : String;
+        attribute bmcProof : String;
+        attribute tlaModel : String;
+        attribute runtimeTest : String;
+    }
+
     item ISO_IEC_14882_2024_Cpp23 : NormativeSpecification {
         doc /* ISO/IEC 14882:2024 C++23 language and standard library specification. */
         :>> identifier = "ISO/IEC 14882:2024";
@@ -213,12 +226,24 @@ package ComputeBlocks {
 }
 
 package ComputeVerification {
-    doc /* Verification objectives for lib/compute requirements COMP-001..COMP-004 (REQ-007, REQ-008, REQ-009, REQ-010, REQ-011). */
+    doc /* Verification objectives for lib/compute requirements COMP-001..COMP-005 (REQ-007, REQ-008, REQ-009, REQ-010, REQ-011). */
     private import ComputeRequirements::*;
     private import ComputeBlocks::*;
+    private import ComputeStandards::*;
 
     verification def VerifyCOMP001_BufferSafety {
         doc /* Discharged by TLC invariants NoDispatchAfterFreeInv, ClosedRequiresNoLiveBufferInv, and ComputeTest buffer lifecycle/bounds checks. */
+        @VerificationTrace {
+            requirementId = "COMP-001";
+            subsystem = "compute";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "lib/compute/include, lib/compute/src";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "lib/compute/model/ComputeBackend.tla";
+            runtimeTest = "lib/compute/tests/ComputeTest.cpp";
+        }
         subject hal : ComputeHal;
         objective {
             verify comp001 : BufferSafetyRequirement;
@@ -227,6 +252,17 @@ package ComputeVerification {
 
     verification def VerifyCOMP002_QuantizedMatVec {
         doc /* Discharged by ComputeTest verifying matVecF32, matVecQ4K, matVecQ5K, matVecQ6K, matVecQ80, matMatQ80, and copyBuffer accuracy and shape/bounds validation. */
+        @VerificationTrace {
+            requirementId = "COMP-002";
+            subsystem = "compute";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "lib/compute/kernels";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "lib/compute/model/ComputeBackend.tla";
+            runtimeTest = "lib/compute/tests/ComputeTest.cpp";
+        }
         subject hal : ComputeHal;
         objective {
             verify comp002 : QuantizedMatVecRequirement;
@@ -235,6 +271,17 @@ package ComputeVerification {
 
     verification def VerifyCOMP003_HybridAttentionOps {
         doc /* Discharged by ComputeTest verifying add, rmsNorm, siluMul, softmax, rope, gatedDeltaNetStep, and gqaAttention accuracy and parameter checks. */
+        @VerificationTrace {
+            requirementId = "COMP-003";
+            subsystem = "compute";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "lib/compute/kernels";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "lib/compute/model/ComputeBackend.tla";
+            runtimeTest = "lib/compute/tests/ComputeTest.cpp";
+        }
         subject hal : ComputeHal;
         objective {
             verify comp003 : HybridAttentionOpsRequirement;
@@ -243,6 +290,17 @@ package ComputeVerification {
 
     verification def VerifyCOMP004_StdlibOnlyIsolation {
         doc /* Discharged by CMake build configuration and check_library_isolation() confirming zero third-party or Herald back-dependencies. */
+        @VerificationTrace {
+            requirementId = "COMP-004";
+            subsystem = "compute";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "lib/compute/CMakeLists.txt";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "";
+            runtimeTest = "lib/compute/tests/ComputeTest.cpp";
+        }
         subject hal : ComputeHal;
         objective {
             verify comp004 : StdlibOnlyIsolationRequirement;
@@ -251,6 +309,17 @@ package ComputeVerification {
 
     verification def VerifyCOMP005_KernelHierarchy {
         doc /* Discharged by directory layout (lib/compute/kernels/generic/, kernels/x86_64/generic/, and kernels/amd/zen3/), detectCpuProfile() unit checks, and ComputeTest 3-way parity verification across generic, x86_64/generic, and amd/zen3 profiles. */
+        @VerificationTrace {
+            requirementId = "COMP-005";
+            subsystem = "compute";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "lib/compute/kernels";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "";
+            runtimeTest = "lib/compute/tests/ComputeTest.cpp";
+        }
         subject hal : ComputeHal;
         objective {
             verify comp005 : KernelHierarchyRequirement;

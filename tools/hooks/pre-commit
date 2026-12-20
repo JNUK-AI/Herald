@@ -4,29 +4,27 @@ set -euo pipefail
 REPO_ROOT="$(git rev-parse --show-toplevel)"
 cd "$REPO_ROOT"
 
+VANGUARD="$REPO_ROOT/tools/vanguard/vanguard.py"
+TMP_BUILD="$(mktemp -d "${TMPDIR:-/tmp}/herald-precommit.XXXXXX")"
 cleanup() {
-    rm -rf "$REPO_ROOT/build"
+    rm -rf "$TMP_BUILD"
 }
 trap cleanup EXIT
 
-echo "[pre-commit] 1/3 Running Herald formal verification suite..."
-python3 tools/verify_all.py
+echo "[pre-commit] 1/5 Checking WebKit C++23 / OpenCL formatting..."
+python3 "$VANGUARD" format "$REPO_ROOT"
 
-if [ -d lib ] || [ -d include ] || [ -d src ]; then
-    CPP_FILES="$(find lib include src -type f \( -name '*.h' -o -name '*.hpp' -o -name '*.cpp' -o -name '*.cc' -o -name '*.cl' \) 2>/dev/null || true)"
-    if [ -n "$CPP_FILES" ]; then
-        echo "[pre-commit] 2/3 Checking WebKit C++23 / OpenCL formatting..."
-        # shellcheck disable=SC2086
-        clang-format --dry-run --Werror $CPP_FILES
-    else
-        echo "[pre-commit] 2/3 No C++ files yet; skipping clang-format."
-    fi
-else
-    echo "[pre-commit] 2/3 No C++ directories yet; skipping clang-format."
-fi
+echo "[pre-commit] 2/5 Checking reusable-library isolation (DAG)..."
+python3 "$VANGUARD" dag "$REPO_ROOT"
 
-echo "[pre-commit] 3/3 Running strict Doxygen check..."
-mkdir -p build/docs
-doxygen Doxyfile >/dev/null
+echo "[pre-commit] 3/5 Checking ASD-STE100 style..."
+python3 "$VANGUARD" ste100 "$REPO_ROOT"
+
+echo "[pre-commit] 4/5 Running Doxygen and Clang AST comment coverage..."
+cmake -S "$REPO_ROOT" -B "$TMP_BUILD" -G Ninja -DBUILD_TESTING=OFF >/dev/null
+python3 "$VANGUARD" doxygen "$REPO_ROOT" "$TMP_BUILD"
+
+echo "[pre-commit] 5/5 Running Vanguard sysml-verify..."
+python3 "$VANGUARD" sysml-verify "$REPO_ROOT" "$TMP_BUILD"
 
 echo "[pre-commit] All checks passed."

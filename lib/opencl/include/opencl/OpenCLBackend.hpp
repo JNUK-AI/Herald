@@ -43,9 +43,13 @@ public:
     /// @throws None (noexcept).
     ~OpenCLBackend() noexcept override;
 
+    /// @brief Deleted copy constructor (backend owns unique OpenCL context and buffers).
     OpenCLBackend(const OpenCLBackend&) = delete;
+    /// @brief Deleted copy assignment operator (backend owns unique OpenCL context and buffers).
     OpenCLBackend& operator=(const OpenCLBackend&) = delete;
+    /// @brief Deleted move constructor (backend owns pinned OpenCL handles).
     OpenCLBackend(OpenCLBackend&&) = delete;
+    /// @brief Deleted move assignment operator (backend owns pinned OpenCL handles).
     OpenCLBackend& operator=(OpenCLBackend&&) = delete;
 
     /// @copydoc Compute::Backend::info

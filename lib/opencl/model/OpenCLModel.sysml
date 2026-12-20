@@ -18,6 +18,19 @@ package OpenCLStandards {
         attribute uri : String;
     }
 
+    metadata def VerificationTrace {
+        doc /* Machine-readable traceability link from a requirement to component, formal proofs, and runtime tests. */
+        attribute requirementId : String;
+        attribute subsystem : String;
+        attribute status : String;
+        attribute targetPhase : String;
+        attribute component : String;
+        attribute smtProof : String;
+        attribute bmcProof : String;
+        attribute tlaModel : String;
+        attribute runtimeTest : String;
+    }
+
     item Khronos_OpenCL_Spec : NormativeSpecification {
         doc /* Khronos OpenCL 1.2 / 3.0 compute API and C99 kernel language specification. */
         :>> identifier = "OpenCL 1.2 / 3.0";
@@ -197,12 +210,24 @@ package OpenCLBlocks {
 }
 
 package OpenCLVerification {
-    doc /* Verification objectives for lib/opencl requirements OCL-001..OCL-004 (REQ-007, REQ-008, REQ-009, REQ-010, REQ-011). */
+    doc /* Verification objectives for lib/opencl requirements OCL-001..OCL-005 (REQ-007, REQ-008, REQ-009, REQ-010, REQ-011). */
     private import OpenCLRequirements::*;
     private import OpenCLBlocks::*;
+    private import OpenCLStandards::*;
 
     verification def VerifyOCL001_DynamicLoader {
         doc /* Discharged by CMake build (zero OpenCL SDK link deps) and opencl_tests confirming graceful NotSupported when library path is absent. */
+        @VerificationTrace {
+            requirementId = "OCL-001";
+            subsystem = "opencl";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "lib/opencl/include, lib/opencl/src";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "lib/opencl/model/OpenCLBackend.tla";
+            runtimeTest = "lib/opencl/tests/OpenCLTest.cpp";
+        }
         subject backend : OpenCLComputeBackend;
         objective {
             verify ocl001 : DynamicLoaderRequirement;
@@ -211,6 +236,17 @@ package OpenCLVerification {
 
     verification def VerifyOCL002_OpenCL12KernelPortability {
         doc /* Discharged by opencl_tests verifying lib/opencl/kernels/ (53 OpenCL C 1.2 kernels across generic/, qwen/qwen35/, and amd/gfx1200/, Doxygen and WebKit clang-format gated) and live AMD gfx1200 CPU-oracle parity against Compute::CpuBackend. */
+        @VerificationTrace {
+            requirementId = "OCL-002";
+            subsystem = "opencl";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "lib/opencl/kernels";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "";
+            runtimeTest = "lib/opencl/tests/OpenCLTest.cpp";
+        }
         subject backend : OpenCLComputeBackend;
         objective {
             verify ocl002 : OpenCL12KernelPortabilityRequirement;
@@ -219,6 +255,17 @@ package OpenCLVerification {
 
     verification def VerifyOCL003_DeviceResourceSafety {
         doc /* Discharged by TLC invariants ReadyRequiresProgramAndLibInv, ClosedReleasesAllInv, and opencl_tests buffer leak checks. */
+        @VerificationTrace {
+            requirementId = "OCL-003";
+            subsystem = "opencl";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "lib/opencl/include, lib/opencl/src";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "lib/opencl/model/OpenCLBackend.tla";
+            runtimeTest = "lib/opencl/tests/OpenCLTest.cpp";
+        }
         subject backend : OpenCLComputeBackend;
         objective {
             verify ocl003 : DeviceResourceSafetyRequirement;
@@ -227,6 +274,17 @@ package OpenCLVerification {
 
     verification def VerifyOCL004_StdlibOnlyIsolation {
         doc /* Discharged by CMake build configuration and check_library_isolation() confirming zero third-party or Herald back-dependencies. */
+        @VerificationTrace {
+            requirementId = "OCL-004";
+            subsystem = "opencl";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "lib/opencl/CMakeLists.txt";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "";
+            runtimeTest = "lib/opencl/tests/OpenCLTest.cpp";
+        }
         subject backend : OpenCLComputeBackend;
         objective {
             verify ocl004 : StdlibOnlyIsolationRequirement;
@@ -235,6 +293,17 @@ package OpenCLVerification {
 
     verification def VerifyOCL005_HardwareModelKernelHierarchy {
         doc /* Discharged by opencl_tests verifying detectHardwareProfile(), kernelSourcesForProfile(), and live CPU-oracle parity under both generic and amd/gfx1200 profiles. */
+        @VerificationTrace {
+            requirementId = "OCL-005";
+            subsystem = "opencl";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "lib/opencl/kernels";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "";
+            runtimeTest = "lib/opencl/tests/OpenCLTest.cpp";
+        }
         subject backend : OpenCLComputeBackend;
         objective {
             verify ocl005 : HardwareModelKernelHierarchyRequirement;

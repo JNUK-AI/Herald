@@ -18,6 +18,19 @@ package SSEStandards {
         attribute uri : String;
     }
 
+    metadata def VerificationTrace {
+        doc /* Machine-readable traceability link from a requirement to component, formal proofs, and runtime tests. */
+        attribute requirementId : String;
+        attribute subsystem : String;
+        attribute status : String;
+        attribute targetPhase : String;
+        attribute component : String;
+        attribute smtProof : String;
+        attribute bmcProof : String;
+        attribute tlaModel : String;
+        attribute runtimeTest : String;
+    }
+
     item WHATWG_HTML_SSE : NormativeSpecification {
         doc /* WHATWG HTML Living Standard section 9.2 defining text/event-stream framing. */
         :>> identifier = "WHATWG HTML Living Standard §9.2";
@@ -190,9 +203,21 @@ package SSEVerification {
     doc /* Verification objectives for lib/sse requirements SSE-001..SSE-004 (REQ-003, REQ-007, REQ-010, REQ-011). */
     private import SSERequirements::*;
     private import SSEBlocks::*;
+    private import SSEStandards::*;
 
     verification def VerifySSE001_DataFrameSyntax {
         doc /* Discharged by SSEEncoderTest verifying formatDataFrame output and empty/CR/LF rejection. */
+        @VerificationTrace {
+            requirementId = "SSE-001";
+            subsystem = "sse";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "lib/sse/include, lib/sse/src";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "lib/sse/model/SSEEncoder.tla";
+            runtimeTest = "lib/sse/tests/SSEEncoderTest.cpp";
+        }
         subject encoder : SSEStreamEncoder;
         objective {
             verify sse001 : DataFrameSyntaxRequirement;
@@ -201,6 +226,17 @@ package SSEVerification {
 
     verification def VerifySSE002_DoneTerminator {
         doc /* Discharged by TLC invariants DoneOnlyLastInv, NoChunkAfterFinalInv, ClosedImpliesDoneInv, DoneImpliesClosedInv, and SSEEncoderTest. */
+        @VerificationTrace {
+            requirementId = "SSE-002";
+            subsystem = "sse";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "lib/sse/include, lib/sse/src";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "lib/sse/model/SSEEncoder.tla";
+            runtimeTest = "lib/sse/tests/SSEEncoderTest.cpp";
+        }
         subject encoder : SSEStreamEncoder;
         objective {
             verify sse002 : DoneTerminatorRequirement;
@@ -209,6 +245,17 @@ package SSEVerification {
 
     verification def VerifySSE003_PostCommitNoErrorReset {
         doc /* Discharged by API surface inspection confirming StreamEncoder exposes no error-status reset operation. */
+        @VerificationTrace {
+            requirementId = "SSE-003";
+            subsystem = "sse";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "lib/sse/include, lib/sse/src";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "lib/sse/model/SSEEncoder.tla";
+            runtimeTest = "lib/sse/tests/SSEEncoderTest.cpp";
+        }
         subject encoder : SSEStreamEncoder;
         objective {
             verify sse003 : PostCommitNoErrorResetRequirement;
@@ -217,6 +264,17 @@ package SSEVerification {
 
     verification def VerifySSE004_StdlibOnlyIsolation {
         doc /* Discharged by CMake build configuration and check_library_isolation() confirming zero third-party or Herald back-dependencies. */
+        @VerificationTrace {
+            requirementId = "SSE-004";
+            subsystem = "sse";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "lib/sse/CMakeLists.txt";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "";
+            runtimeTest = "lib/sse/tests/SSEEncoderTest.cpp";
+        }
         subject encoder : SSEStreamEncoder;
         objective {
             verify sse004 : StdlibOnlyIsolationRequirement;

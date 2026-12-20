@@ -1,4 +1,5 @@
 package HeraldStandards {
+    doc /* Normative standards catalog and verification metadata definitions governing Herald requirements. */
     private import ScalarValues::*;
 
     item def NormativeSpecification {
@@ -14,6 +15,19 @@ package HeraldStandards {
         attribute spec_name : String;
         attribute clause : String;
         attribute uri : String;
+    }
+
+    metadata def VerificationTrace {
+        doc /* Machine-readable traceability link from a requirement to component, formal proofs, and runtime tests. */
+        attribute requirementId : String;
+        attribute subsystem : String;
+        attribute status : String;
+        attribute targetPhase : String;
+        attribute component : String;
+        attribute smtProof : String;
+        attribute bmcProof : String;
+        attribute tlaModel : String;
+        attribute runtimeTest : String;
     }
 
     item OpenAIChatCompletionsSpec : NormativeSpecification {

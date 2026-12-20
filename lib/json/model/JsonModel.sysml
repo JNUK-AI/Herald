@@ -18,6 +18,19 @@ package JsonStandards {
         attribute uri : String;
     }
 
+    metadata def VerificationTrace {
+        doc /* Machine-readable traceability link from a requirement to component, formal proofs, and runtime tests. */
+        attribute requirementId : String;
+        attribute subsystem : String;
+        attribute status : String;
+        attribute targetPhase : String;
+        attribute component : String;
+        attribute smtProof : String;
+        attribute bmcProof : String;
+        attribute tlaModel : String;
+        attribute runtimeTest : String;
+    }
+
     item RFC8259_JSON : NormativeSpecification {
         doc /* IETF RFC 8259 defining JSON grammar, UTF-8 encoding, numbers, strings, arrays, and objects. */
         :>> identifier = "RFC 8259";
@@ -171,9 +184,21 @@ package JsonVerification {
     doc /* Verification objectives for lib/json requirements JSON-001..JSON-004 (REQ-001, REQ-002, REQ-004, REQ-005, REQ-006, REQ-007, REQ-010, REQ-011). */
     private import JsonRequirements::*;
     private import JsonBlocks::*;
+    private import JsonStandards::*;
 
     verification def VerifyJSON001_Rfc8259Parse {
         doc /* Discharged by JsonTest covering all RFC 8259 value types, escapes, surrogate pairs, numbers, and error codes, plus TLC AcceptedSoundnessInv and DepthBoundedInv. */
+        @VerificationTrace {
+            requirementId = "JSON-001";
+            subsystem = "json";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "lib/json/include, lib/json/src";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "lib/json/model/JsonCodec.tla";
+            runtimeTest = "lib/json/tests/JsonTest.cpp";
+        }
         subject codec : JsonCodecAndValidator;
         objective {
             verify json001 : Rfc8259ParseRequirement;
@@ -182,6 +207,17 @@ package JsonVerification {
 
     verification def VerifyJSON002_CompactSingleLineSerialize {
         doc /* Discharged by JsonTest verifying compact single-line output, escaping, round-trip equality, and non-finite number rejection. */
+        @VerificationTrace {
+            requirementId = "JSON-002";
+            subsystem = "json";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "lib/json/include, lib/json/src";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "lib/json/model/JsonCodec.tla";
+            runtimeTest = "lib/json/tests/JsonTest.cpp";
+        }
         subject codec : JsonCodecAndValidator;
         objective {
             verify json002 : CompactSingleLineSerializeRequirement;
@@ -190,6 +226,17 @@ package JsonVerification {
 
     verification def VerifyJSON003_Draft07SubsetValidation {
         doc /* Discharged by JsonTest verifying all 13 Draft-07 keywords and OpenAI request/response/chunk/error schema contracts. */
+        @VerificationTrace {
+            requirementId = "JSON-003";
+            subsystem = "json";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "lib/json/include, lib/json/src";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "lib/json/model/JsonCodec.tla";
+            runtimeTest = "lib/json/tests/JsonTest.cpp";
+        }
         subject codec : JsonCodecAndValidator;
         objective {
             verify json003 : Draft07SubsetValidationRequirement;
@@ -198,6 +245,17 @@ package JsonVerification {
 
     verification def VerifyJSON004_StdlibOnlyIsolation {
         doc /* Discharged by CMake build configuration and check_library_isolation() confirming zero third-party or Herald back-dependencies. */
+        @VerificationTrace {
+            requirementId = "JSON-004";
+            subsystem = "json";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "lib/json/CMakeLists.txt";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "";
+            runtimeTest = "lib/json/tests/JsonTest.cpp";
+        }
         subject codec : JsonCodecAndValidator;
         objective {
             verify json004 : StdlibOnlyIsolationRequirement;

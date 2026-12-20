@@ -9,6 +9,12 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 include(CTest)
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+configure_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/Doxyfile.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/Doxyfile"
+    @ONLY
+)
 
 add_subdirectory(lib/sse)
 add_subdirectory(lib/json)
@@ -60,4 +66,12 @@ if(BUILD_TESTING)
     target_link_libraries(herald_tests PRIVATE herald_core)
     target_compile_options(herald_tests PRIVATE -Wall -Wextra -Wpedantic -Werror -Werror=switch)
     add_test(NAME herald_tests COMMAND herald_tests)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/vanguard/cmake/VanguardGates.cmake")
+        include("${CMAKE_CURRENT_SOURCE_DIR}/tools/vanguard/cmake/VanguardGates.cmake")
+        vanguard_register_gates(
+            VANGUARD_DIR "${CMAKE_CURRENT_SOURCE_DIR}/tools/vanguard"
+            CONFIG "${CMAKE_CURRENT_SOURCE_DIR}/vanguard.toml"
+            ENABLE_DAG
+        )
+    endif()
 endif()

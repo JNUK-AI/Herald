@@ -49,9 +49,13 @@ The formal artifacts under `model/` are the **normative source of truth**:
 model/sysml/      # OMG SysML v2.0 model (6 files, 6 packages, incl. HeraldStandards.sysml)
 model/schemas/    # JSON Schema Draft-07 contracts (4 files)
 model/tla/        # TLA+ specification & TLC config (2 files)
-tools/            # check_sysml.py, check_tla.py, verify_all.py, pytest tests
+verification/     # Vanguard toolchain.lock, TCB.md, and bounded libFuzzer harnesses
+vanguard.toml     # Vanguard formal verification & quality-gate manifest
+tools/vanguard/   # Vanguard Git submodule (../Vanguard)
+tools/            # provision_vanguard_tools.py, vanguard_hooks.py, check_sysml.py, check_tla.py, verify_all.py, pytest tests
 .clang-format     # WebKit C++23 formatting configuration
-Doxyfile          # Strict Doxygen configuration (WARN_AS_ERROR = FAIL_ON_WARNINGS)
+Doxyfile          # Strict Doxygen configuration (HTML + XML, WARN_AS_ERROR = FAIL_ON_WARNINGS)
+Doxyfile.in       # CMake out-of-source Doxygen template for Vanguard CTest gates
 ARCHITECTURE.md   # System, behavioral, invariant, and citation architecture
 AGENTS.md         # This file
 ```
@@ -59,16 +63,26 @@ AGENTS.md         # This file
 Required verification commands (run inside the repository root):
 
 ```bash
-# Install the automated pre-commit hook (runs verify_all.py, clang-format, doxygen)
+# Provision local Vanguard tool cache (.cache/verify-tools/) and lock file
+python3 tools/provision_vanguard_tools.py --write-lock
+
+# Install the automated pre-commit hook (runs Vanguard format, dag, ste100, doxygen, sysml-verify)
 python3 tools/install_hooks.py
 
-# Formal model (with .tools/sysml.library), TLC, JSON Schema, and traceability gate
+# Full Vanguard verification gate (via verify_all.py or directly)
 python3 tools/verify_all.py
+python3 tools/vanguard/vanguard.py sysml-verify . build
 
-# C++23 and OpenCL C 1.2 formatting gate (once lib/, include/, and src/ exist)
-clang-format --dry-run --Werror $(find lib include src -type f \( -name '*.h' -o -name '*.hpp' -o -name '*.cpp' -o -name '*.cl' \))
+# Quality gates & CTest (8 C++23 suites + 7 Vanguard gates)
+python3 tools/vanguard/vanguard.py format .
+python3 tools/vanguard/vanguard.py dag .
+python3 tools/vanguard/vanguard.py ste100 .
+python3 tools/vanguard/vanguard.py doxygen . build
+python3 tools/vanguard/vanguard.py coverage . build
+python3 tools/vanguard/vanguard.py sanitizers . build
+cmake -S . -B build -G Ninja && cmake --build build && ctest --test-dir build --output-on-failure
 
-# Doxygen gate (must exit 0 with zero warnings)
+# Standalone Doxygen gate (must exit 0 with zero warnings)
 doxygen Doxyfile
 ```
 

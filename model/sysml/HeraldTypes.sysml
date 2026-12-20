@@ -1,4 +1,5 @@
 package HeraldTypes {
+    doc /* Core value types, enumerations, and message items for the Herald OpenAI-compatible inference server. */
     private import ScalarValues::*;
 
     enum def MessageRole {

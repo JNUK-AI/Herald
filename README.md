@@ -91,9 +91,12 @@ Herald/
 
 ## Running Verification
 
-Install the Git pre-commit hook (enforces `verify_all.py`, `clang-format`, and strict `doxygen` on every commit):
+Herald is formally verified using the **Vanguard** submodule (`tools/vanguard/`, `../Vanguard`), configured in [vanguard.toml](vanguard.toml), pinned by `verification/toolchain.lock`, and bounded by `verification/TCB.md`.
+
+Provision local tool links and install the Git pre-commit hook (enforces Vanguard `format`, `dag`, `ste100`, `doxygen`, and `sysml-verify` on every commit):
 
 ```bash
+python3 tools/provision_vanguard_tools.py --write-lock
 python3 tools/install_hooks.py
 ```
 
@@ -104,12 +107,16 @@ python3 tools/verify_all.py
 cmake -S . -B build -G Ninja && cmake --build build && ctest --test-dir build --output-on-failure
 ```
 
-Individual steps:
+Individual Vanguard gates:
 
 ```bash
-python3 tools/check_sysml.py
-python3 tools/check_tla.py
-python3 -m pytest -v tools/tests
+python3 tools/vanguard/vanguard.py sysml-verify . build
+python3 tools/vanguard/vanguard.py format .
+python3 tools/vanguard/vanguard.py dag .
+python3 tools/vanguard/vanguard.py ste100 .
+python3 tools/vanguard/vanguard.py doxygen . build
+python3 tools/vanguard/vanguard.py coverage . build
+python3 tools/vanguard/vanguard.py sanitizers . build
 ```
 
 To also run the official TLA+ TLC model checker, place `tla2tools.jar` at `.tools/tla2tools.jar` (or pass `--tlc-jar <path>`), and place the SysML v2 standard library at `.tools/sysml.library` (or set `SYSTER_STDLIB_PATH`):

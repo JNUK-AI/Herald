@@ -26,7 +26,9 @@ public:
     /// @throws None (noexcept).
     ~MappedFile() noexcept;
 
+    /// @brief Deleted copy constructor (mapping owns unique OS descriptor).
     MappedFile(const MappedFile&) = delete;
+    /// @brief Deleted copy assignment operator (mapping owns unique OS descriptor).
     MappedFile& operator=(const MappedFile&) = delete;
 
     /// @brief Transfers ownership of the mapping from `other`.
