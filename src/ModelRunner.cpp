@@ -219,6 +219,7 @@ std::expected<ModelRunner::GenerationOutput, APIError> DeterministicModelRunner:
     std::uint64_t completionTokens = 0;
 
     const bool toolsActive = !request.tools.empty() && request.toolChoiceMode != ToolChoiceMode::None;
+    StreamingThinkingParser thinkingParser(false);
     std::optional<StreamingToolCallParser> toolParser;
     if (toolsActive)
         toolParser.emplace(request.tools, "det");
@@ -247,16 +248,27 @@ std::expected<ModelRunner::GenerationOutput, APIError> DeterministicModelRunner:
 
         ++completionTokens;
         if (!piece.empty()) {
-            if (toolParser) {
-                for (auto& ev : toolParser->feed(piece))
-                    output.events.push_back(std::move(ev));
-            } else {
-                output.events.push_back(TokenEvent { .text = std::move(piece), .isFinal = false, .finishReason = std::nullopt });
+            for (auto& thinkEv : thinkingParser.feed(piece)) {
+                if (!thinkEv.isReasoning && toolParser) {
+                    for (auto& tcEv : toolParser->feed(thinkEv.text))
+                        output.events.push_back(std::move(tcEv));
+                } else {
+                    output.events.push_back(std::move(thinkEv));
+                }
             }
         }
         if (hitStop) {
             reason = FinishReason::Stop;
             break;
+        }
+    }
+
+    for (auto& thinkEv : thinkingParser.flush()) {
+        if (!thinkEv.isReasoning && toolParser) {
+            for (auto& tcEv : toolParser->feed(thinkEv.text))
+                output.events.push_back(std::move(tcEv));
+        } else {
+            output.events.push_back(std::move(thinkEv));
         }
     }
 

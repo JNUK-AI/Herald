@@ -422,4 +422,122 @@ std::vector<TokenEvent> StreamingToolCallParser::flush()
     return events;
 }
 
+namespace {
+
+    constexpr std::string_view openThinkTag { "<think>" };
+    constexpr std::string_view closeThinkTag { "</think>" };
+
+    /// @brief Returns the length of the longest proper suffix of `text` that is a prefix of `tag`.
+    /// @param[in] text Input text accumulated so far.
+    /// @param[in] tag Target delimiter tag (`"<think>"` or `"</think>"`).
+    /// @return Matching suffix length in `[0, tag.size() - 1]`.
+    /// @throws None (noexcept).
+    [[nodiscard]] std::size_t trailingPrefixMatchLen(std::string_view text, std::string_view tag) noexcept
+    {
+        const std::size_t maxCheck = std::min(text.size(), tag.size() - 1);
+        for (std::size_t len = maxCheck; len > 0; --len) {
+            if (tag.starts_with(text.substr(text.size() - len)))
+                return len;
+        }
+        return 0;
+    }
+
+} // namespace
+
+StreamingThinkingParser::StreamingThinkingParser(bool startInThinking) noexcept
+    : m_phase(startInThinking ? Phase::InThinking : Phase::DetectOpen)
+    , m_thinkingEnded(false)
+{
+}
+
+std::vector<TokenEvent> StreamingThinkingParser::feed(std::string_view piece)
+{
+    std::vector<TokenEvent> events;
+    if (piece.empty())
+        return events;
+
+    if (m_phase == Phase::Content) {
+        events.push_back(TokenEvent { .text = std::string(piece), .isReasoning = false });
+        return events;
+    }
+
+    m_pending.append(piece);
+    std::size_t cursor = 0;
+
+    while (cursor < m_pending.size()) {
+        const std::string_view rem(m_pending.data() + cursor, m_pending.size() - cursor);
+        switch (m_phase) {
+        case Phase::DetectOpen: {
+            if (rem.starts_with(openThinkTag)) {
+                cursor += openThinkTag.size();
+                m_phase = Phase::AfterOpenWs;
+                continue;
+            }
+            if (openThinkTag.starts_with(rem)) {
+                // Keep buffering partial "<think>" prefix.
+                m_pending.erase(0, cursor);
+                return events;
+            }
+            m_phase = Phase::Content;
+            events.push_back(TokenEvent { .text = std::string(rem), .isReasoning = false });
+            m_pending.clear();
+            return events;
+        }
+        case Phase::AfterOpenWs: {
+            while (cursor < m_pending.size() && (m_pending[cursor] == '\r' || m_pending[cursor] == '\n'))
+                ++cursor;
+            if (cursor < m_pending.size())
+                m_phase = Phase::InThinking;
+            continue;
+        }
+        case Phase::InThinking: {
+            if (const std::size_t closePos = rem.find(closeThinkTag); closePos != std::string_view::npos) {
+                if (closePos > 0)
+                    events.push_back(TokenEvent { .text = std::string(rem.substr(0, closePos)), .isReasoning = true });
+                cursor += closePos + closeThinkTag.size();
+                m_thinkingEnded = true;
+                m_phase = Phase::AfterThinkWs;
+                continue;
+            }
+            const std::size_t keep = trailingPrefixMatchLen(rem, closeThinkTag);
+            const std::size_t emitLen = rem.size() - keep;
+            if (emitLen > 0)
+                events.push_back(TokenEvent { .text = std::string(rem.substr(0, emitLen)), .isReasoning = true });
+            cursor += emitLen;
+            m_pending.erase(0, cursor);
+            return events;
+        }
+        case Phase::AfterThinkWs: {
+            while (cursor < m_pending.size() && (m_pending[cursor] == '\r' || m_pending[cursor] == '\n'))
+                ++cursor;
+            if (cursor < m_pending.size())
+                m_phase = Phase::Content;
+            continue;
+        }
+        case Phase::Content: {
+            events.push_back(TokenEvent { .text = std::string(rem), .isReasoning = false });
+            m_pending.clear();
+            return events;
+        }
+        }
+    }
+
+    m_pending.clear();
+    return events;
+}
+
+std::vector<TokenEvent> StreamingThinkingParser::flush()
+{
+    std::vector<TokenEvent> events;
+    if (m_pending.empty())
+        return events;
+    if (m_phase == Phase::InThinking) {
+        events.push_back(TokenEvent { .text = std::move(m_pending), .isReasoning = true });
+    } else if (m_phase == Phase::DetectOpen || m_phase == Phase::Content) {
+        events.push_back(TokenEvent { .text = std::move(m_pending), .isReasoning = false });
+    }
+    m_pending.clear();
+    return events;
+}
+
 } // namespace Herald

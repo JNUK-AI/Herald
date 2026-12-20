@@ -49,6 +49,12 @@ const Json::Value& chatCompletionRequestSchema()
                                     { "type": "null" }
                                 ]
                             },
+                            "reasoning_content": {
+                                "anyOf": [
+                                    { "type": "string" },
+                                    { "type": "null" }
+                                ]
+                            },
                             "name": {
                                 "anyOf": [
                                     { "type": "string" },
@@ -333,6 +339,12 @@ const Json::Value& chatCompletionResponseSchema()
                                             { "type": "null" }
                                         ]
                                     },
+                                    "reasoning_content": {
+                                        "anyOf": [
+                                            { "type": "string" },
+                                            { "type": "null" }
+                                        ]
+                                    },
                                     "tool_calls": {
                                         "type": "array",
                                         "minItems": 1,
@@ -407,6 +419,7 @@ const Json::Value& chatCompletionChunkSchema()
                                 "properties": {
                                     "role": { "type": "string", "const": "assistant" },
                                     "content": { "type": "string" },
+                                    "reasoning_content": { "type": "string" },
                                     "tool_calls": {
                                         "type": "array",
                                         "minItems": 1,

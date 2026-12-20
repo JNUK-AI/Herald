@@ -33,6 +33,8 @@ std::expected<std::string, APIError> ResponseSerializer::serializeResponse(
             msgObj.emplace_back("content", Json::Value(nullptr));
         else
             msgObj.emplace_back("content", Json::Value(choice.message.content));
+        if (choice.message.reasoningContent && !choice.message.reasoningContent->empty())
+            msgObj.emplace_back("reasoning_content", Json::Value(*choice.message.reasoningContent));
         if (!choice.message.toolCalls.empty()) {
             Json::Value::Array tcArr;
             tcArr.reserve(choice.message.toolCalls.size());
@@ -100,6 +102,8 @@ std::expected<std::string, APIError> ResponseSerializer::serializeChunk(
             deltaObj.emplace_back("role", Json::Value(roleToString(*choice.role)));
         if (choice.content)
             deltaObj.emplace_back("content", Json::Value(*choice.content));
+        if (choice.reasoningContent && !choice.reasoningContent->empty())
+            deltaObj.emplace_back("reasoning_content", Json::Value(*choice.reasoningContent));
         if (!choice.toolCalls.empty()) {
             Json::Value::Array tcArr;
             tcArr.reserve(choice.toolCalls.size());

@@ -29,6 +29,12 @@
               { "type": "null" }
             ]
           },
+          "reasoning_content": {
+            "anyOf": [
+              { "type": "string" },
+              { "type": "null" }
+            ]
+          },
           "name": {
             "anyOf": [
               { "type": "string" },

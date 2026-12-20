@@ -414,3 +414,68 @@ def test_response_format_schemas_req015():
                     "response_format": bad_fmt,
                 }
             )
+
+
+def test_reasoning_content_schemas_req016():
+    validate_request(
+        {
+            "model": "qwen3.5",
+            "messages": [
+                {"role": "user", "content": "2+2?"},
+                {"role": "assistant", "content": "4", "reasoning_content": "Add 2 and 2."},
+                {"role": "user", "content": "Thanks"},
+            ],
+        }
+    )
+    validate_response(
+        {
+            "id": "chatcmpl-r1",
+            "object": "chat.completion",
+            "created": 1734640000,
+            "model": "qwen3.5",
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": "4",
+                        "reasoning_content": "Add 2 and 2.",
+                    },
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 8, "total_tokens": 13},
+        }
+    )
+    validate_chunk(
+        {
+            "id": "chatcmpl-r1",
+            "object": "chat.completion.chunk",
+            "created": 1734640000,
+            "model": "qwen3.5",
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {"role": "assistant", "reasoning_content": "Thinking..."},
+                    "finish_reason": None,
+                }
+            ],
+        }
+    )
+    with pytest.raises(fastjsonschema.JsonSchemaException):
+        validate_response(
+            {
+                "id": "chatcmpl-r2",
+                "object": "chat.completion",
+                "created": 1734640000,
+                "model": "qwen3.5",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "4", "reasoning_content": 123},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 8, "total_tokens": 13},
+            }
+        )

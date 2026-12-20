@@ -404,6 +404,32 @@ package HeraldRequirements {
         }
     }
 
+    requirement def <'REQ-016'> ReasoningContentExtractionRequirement {
+        doc /* The server shall parse Qwen3.5 <think>...</think> reasoning blocks into separate reasoning_content fields on non-streaming messages and streaming SSE deltas, keeping content clean for plain text, tool calls, and structured JSON outputs. */
+        @NormativeRef {
+            spec_name = "OpenAI Chat Completions API";
+            clause = "choices[].message.reasoning_content, choices[].delta.reasoning_content";
+            uri = "https://platform.openai.com/docs/api-reference/chat";
+        }
+        @NormativeRef {
+            spec_name = "Qwen3.5-4B";
+            clause = "<think>...</think> reasoning section delineation";
+            uri = "https://huggingface.co/unsloth/Qwen3.5-4B-MTP-GGUF";
+        }
+        @NormativeRef {
+            spec_name = "JSON Schema Draft-07";
+            clause = "draft-handrews-json-schema-01 (request/response/chunk reasoning_content fields)";
+            uri = "https://json-schema.org/draft-07/json-schema-release-notes";
+        }
+        subject reasoning : ReasoningExtractionProfile;
+        require constraint {
+            reasoning.extracts_think_blocks
+            and reasoning.emits_message_reasoning_content
+            and reasoning.emits_streaming_reasoning_delta
+            and reasoning.preserves_clean_content_for_tools_and_json
+        }
+    }
+
     dependency req001_standards from AcceptPostRequirement to OpenAIChatCompletionsSpec, RFC9110_HTTPSemantics, RFC9112_HTTP11, RFC8259_JSON;
     dependency req002_standards from ResponseSchemaRequirement to OpenAIChatCompletionsSpec, RFC9110_HTTPSemantics, RFC8259_JSON, JSONSchemaDraft07;
     dependency req003_standards from StreamSSERequirement to WHATWG_HTML_SSE, OpenAIChatCompletionsSpec, RFC9112_HTTP11, JSONSchemaDraft07;
@@ -419,4 +445,5 @@ package HeraldRequirements {
     dependency req013_standards from ToolCallingRequirement to OpenAIChatCompletionsSpec, Qwen35_ModelSpec, JSONSchemaDraft07, RFC8259_JSON;
     dependency req014_standards from BoundedAdmissionQueueRequirement to RFC6585_HTTPStatusCodes, POSIX_2024_Interface, ISO_IEC_14882_2024_Cpp23;
     dependency req015_standards from StructuredOutputsRequirement to OpenAIChatCompletionsSpec, RFC8259_JSON, JSONSchemaDraft07;
+    dependency req016_standards from ReasoningContentExtractionRequirement to OpenAIChatCompletionsSpec, Qwen35_ModelSpec, JSONSchemaDraft07;
 }

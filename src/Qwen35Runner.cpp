@@ -2064,6 +2064,7 @@ std::expected<TokenUsage, APIError> Qwen35ModelRunner::generateStreaming(
         }
     }
     bool constraintActive = jsonConstraint.has_value() && !effectiveThinking;
+    StreamingThinkingParser thinkingParser(effectiveThinking);
 
     auto emitToken = [&](std::uint32_t nextId) -> std::expected<bool, APIError> {
         ++completionTokens;
@@ -2076,22 +2077,6 @@ std::expected<TokenUsage, APIError> Qwen35ModelRunner::generateStreaming(
         const auto piece = m_tokenizer->decodeToken(nextId, true);
         if (!piece)
             return std::unexpected(runnerError(std::string(Tokenizer::describeError(piece.error()))));
-
-        if (jsonConstraint) {
-            if (constraintActive) {
-                (void)jsonConstraint->feed(*piece);
-            } else {
-                const std::size_t prevLen = accumulated.size();
-                if (m_thinkCloseTokenId && nextId == *m_thinkCloseTokenId) {
-                    constraintActive = true;
-                } else if (const std::size_t closePos = (accumulated + *piece).find("</think>"); closePos != std::string::npos) {
-                    constraintActive = true;
-                    const std::size_t afterPos = closePos + 8;
-                    if (afterPos > prevLen && afterPos - prevLen < piece->size())
-                        (void)jsonConstraint->feed(std::string_view(*piece).substr(afterPos - prevLen));
-                }
-            }
-        }
 
         std::string emit = *piece;
         accumulated.append(emit);
@@ -2109,21 +2094,37 @@ std::expected<TokenUsage, APIError> Qwen35ModelRunner::generateStreaming(
             }
         }
 
-        if (!emit.empty() && onToken) {
-            if (toolParser) {
-                for (auto& ev : toolParser->feed(emit)) {
-                    if (!onToken(ev)) {
+        const bool wasConstraintActive = constraintActive;
+        auto thinkingEvents = thinkingParser.feed(emit);
+        if (jsonConstraint) {
+            if (wasConstraintActive) {
+                (void)jsonConstraint->feed(*piece);
+            } else if (thinkingParser.thinkingEnded()) {
+                constraintActive = true;
+                for (const auto& tev : thinkingEvents) {
+                    if (!tev.isReasoning && !tev.text.empty())
+                        (void)jsonConstraint->feed(tev.text);
+                }
+            }
+        }
+
+        if (onToken) {
+            for (auto& tev : thinkingEvents) {
+                if (!tev.isReasoning && toolParser) {
+                    for (auto& ev : toolParser->feed(tev.text)) {
+                        if (!onToken(ev)) {
+                            cancelled = true;
+                            stopLoop = true;
+                            return true;
+                        }
+                    }
+                } else {
+                    // Emit delta immediately before launching the next forward pass (REQ-003, REQ-016).
+                    if (!onToken(tev)) {
                         cancelled = true;
                         stopLoop = true;
                         return true;
                     }
-                }
-            } else {
-                // Emit delta immediately before launching the next forward pass (REQ-003).
-                if (!onToken(TokenEvent { .text = std::move(emit), .isFinal = false, .finishReason = std::nullopt })) {
-                    cancelled = true;
-                    stopLoop = true;
-                    return true;
                 }
             }
         }
@@ -2332,6 +2333,24 @@ std::expected<TokenUsage, APIError> Qwen35ModelRunner::generateStreaming(
             if (!pendingTokens.empty()) {
                 if (auto ok = m_backend->copyBuffer(m_bufMtpBH, m_bufBNorm, (accepted + 1) * hiddenBytes); !ok)
                     return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            }
+        }
+    }
+
+    if (!cancelled && onToken) {
+        for (auto& tev : thinkingParser.flush()) {
+            if (!tev.isReasoning && toolParser) {
+                for (auto& ev : toolParser->feed(tev.text)) {
+                    if (!onToken(ev)) {
+                        cancelled = true;
+                        break;
+                    }
+                }
+                if (cancelled)
+                    break;
+            } else if (!onToken(tev)) {
+                cancelled = true;
+                break;
             }
         }
     }

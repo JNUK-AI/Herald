@@ -124,6 +124,12 @@ package HeraldBlocks {
             :>> supports_json_schema = true;
             :>> enforces_token_level_constraints = true;
         }
+        attribute reasoning_extraction : ReasoningExtractionProfile {
+            :>> extracts_think_blocks = true;
+            :>> emits_message_reasoning_content = true;
+            :>> emits_streaming_reasoning_delta = true;
+            :>> preserves_clean_content_for_tools_and_json = true;
+        }
         port http : HttpPort;
 
         part req_handler : RequestHandler;
@@ -152,5 +158,6 @@ package HeraldBlocks {
         assert satisfy requirement req013 : ToolCallingRequirement by tool_calling;
         assert satisfy requirement req014 : BoundedAdmissionQueueRequirement by admission_queue;
         assert satisfy requirement req015 : StructuredOutputsRequirement by structured_outputs;
+        assert satisfy requirement req016 : ReasoningContentExtractionRequirement by reasoning_extraction;
     }
 }

@@ -349,4 +349,27 @@ package HeraldVerification {
             verify req015 : StructuredOutputsRequirement;
         }
     }
+
+    verification def VerifyREQ016_ReasoningContentExtraction {
+        doc /* Discharged by test_schemas.py (test_reasoning_content_schemas_req016), herald_tests (testReasoningContentExtraction), and live Qwen3.5-4B gfx1200 thinking + json_schema tests. */
+        @VerificationTrace {
+            requirementId = "REQ-016";
+            subsystem = "runner";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "include/herald/ToolCalling.hpp, src/ToolCalling.cpp, include/herald/ResponseSerializer.hpp, src/ResponseSerializer.cpp, src/InferenceServer.cpp, src/Qwen35Runner.cpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "model/tla/HeraldServer.tla";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+        }
+        subject server : InferenceServer;
+        attribute result : VerificationRecord {
+            :>> verdict = "pass";
+            :>> evidence = "StreamingThinkingParser extracts Qwen3.5 <think>...</think> into message.reasoning_content and delta.reasoning_content while keeping content clean for tool calls and json_schema";
+        }
+        objective {
+            verify req016 : ReasoningContentExtractionRequirement;
+        }
+    }
 }

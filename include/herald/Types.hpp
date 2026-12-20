@@ -153,6 +153,7 @@ struct ChatMessage {
     MessageRole role { MessageRole::User }; ///< Author role of the message.
     std::string content; ///< UTF-8 text content (empty when `contentIsNull` is `true`).
     bool contentIsNull { false }; ///< Emits JSON `"content": null` when `true` (`REQ-013`).
+    std::optional<std::string> reasoningContent { }; ///< Extracted Qwen3.5 `<think>...</think>` reasoning (`REQ-016`).
     std::optional<std::string> name { }; ///< Optional participant name.
     std::optional<std::string> toolCallId { }; ///< Matching `ToolCall::id` for `role: "tool"` messages (`REQ-013`).
     std::vector<ToolCall> toolCalls { }; ///< Assistant-issued tool calls (`REQ-013`).
@@ -170,6 +171,7 @@ struct ChoiceDelta {
     std::uint64_t index { 0 }; ///< Zero-based choice index.
     std::optional<MessageRole> role { }; ///< Optional role (`assistant` on first delta).
     std::optional<std::string> content { }; ///< Optional incremental text delta.
+    std::optional<std::string> reasoningContent { }; ///< Optional incremental reasoning delta (`REQ-016`).
     std::vector<ToolCallDelta> toolCalls { }; ///< Optional incremental tool call deltas (`REQ-013`).
     std::optional<FinishReason> finishReason { }; ///< Terminal reason on the final chunk only.
 };
@@ -255,6 +257,7 @@ struct HealthResponse {
 struct TokenEvent {
     std::string text; ///< Generated text fragment.
     std::optional<ToolCall> toolCall { }; ///< Parsed tool call emitted when a `<tool_call>` completes (`REQ-013`).
+    bool isReasoning { false }; ///< `true` when `text` originated inside `<think>...</think>` (`REQ-016`).
     bool isFinal { false }; ///< `true` on the final event carrying `finishReason`.
     std::optional<FinishReason> finishReason { }; ///< Present when `isFinal` is `true` (`REQ-006`).
 };

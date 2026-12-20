@@ -83,6 +83,7 @@ package HeraldTypes {
         doc /* Single role-attributed message entry in a chat conversation. */
         attribute role : MessageRole;
         attribute content : String;
+        attribute reasoning_content : String[0..1];
         attribute tool_call_id : String[0..1];
         item tool_calls : ToolCall[0..*];
     }
@@ -101,6 +102,7 @@ package HeraldTypes {
         attribute index : Natural;
         attribute role : MessageRole[0..1];
         attribute content : String[0..1];
+        attribute reasoning_content : String[0..1];
         item tool_calls : ToolCallDelta[0..*];
         attribute finish_reason : FinishReason[0..1];
     }
@@ -273,6 +275,14 @@ package HeraldTypes {
         attribute supports_json_object : Boolean;
         attribute supports_json_schema : Boolean;
         attribute enforces_token_level_constraints : Boolean;
+    }
+
+    attribute def ReasoningExtractionProfile {
+        doc /* Structured reasoning_content extraction profile for Qwen3.5 thinking mode (REQ-016). */
+        attribute extracts_think_blocks : Boolean;
+        attribute emits_message_reasoning_content : Boolean;
+        attribute emits_streaming_reasoning_delta : Boolean;
+        attribute preserves_clean_content_for_tools_and_json : Boolean;
     }
 
     attribute def VerificationRecord {

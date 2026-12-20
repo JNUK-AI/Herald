@@ -82,4 +82,53 @@ private:
     std::size_t m_emittedCalls { 0 }; ///< Count of emitted structured `ToolCall`s.
 };
 
+/// @brief Incremental parser separating Qwen3.5 `<think>...</think>` blocks from final content (`REQ-016`).
+/// @details When `startInThinking` is `true` (prompt ended with `<think>\n`), streams text into
+///          `TokenEvent::isReasoning = true` until `</think>`, trims immediate `\r`/`\n`
+///          separators, then emits all remaining output as normal content (`isReasoning = false`).
+///          When `startInThinking` is `false`, buffers at most a partial `"<think>"` prefix at
+///          stream start so plain text streams with zero extra latency once diverged.
+class StreamingThinkingParser {
+public:
+    /// @brief Constructs a streaming thinking-block parser (`REQ-016`).
+    /// @param[in] startInThinking `true` when the prompt already opened `<think>\n`.
+    /// @throws None (noexcept).
+    explicit StreamingThinkingParser(bool startInThinking) noexcept;
+
+    /// @brief Consumes decoded text and emits separated reasoning and content `TokenEvent`s (`REQ-016`).
+    /// @param[in] piece Incremental decoded token text.
+    /// @return Ordered `TokenEvent`s tagged with `isReasoning`.
+    /// @throws std::bad_alloc if buffering or building output events allocates.
+    [[nodiscard]] std::vector<TokenEvent> feed(std::string_view piece);
+
+    /// @brief Flushes any buffered trailing text at end-of-generation (`REQ-016`).
+    /// @return Remaining buffered `TokenEvent`s tagged according to the active phase.
+    /// @throws std::bad_alloc if building output events allocates.
+    [[nodiscard]] std::vector<TokenEvent> flush();
+
+    /// @brief Reports whether the parser is currently inside a `<think>` block.
+    /// @return `true` while consuming reasoning text.
+    /// @throws None (noexcept).
+    [[nodiscard]] bool inThinking() const noexcept { return m_phase == Phase::InThinking; }
+
+    /// @brief Reports whether a closing `</think>` tag has been consumed (`REQ-015`, `REQ-016`).
+    /// @return `true` once reasoning has terminated and content mode has begun.
+    /// @throws None (noexcept).
+    [[nodiscard]] bool thinkingEnded() const noexcept { return m_thinkingEnded; }
+
+private:
+    /// @brief Internal finite-state phase of `StreamingThinkingParser`.
+    enum class Phase : std::uint8_t {
+        DetectOpen, ///< Checking whether output starts with `<think>`.
+        AfterOpenWs, ///< Stripping optional leading `\r`/`\n` right after `<think>`.
+        InThinking, ///< Inside `<think>...</think>` emitting `isReasoning = true`.
+        AfterThinkWs, ///< Stripping leading `\r`/`\n` separators right after `</think>`.
+        Content ///< Emitting normal assistant content (`isReasoning = false`).
+    };
+
+    Phase m_phase { Phase::Content }; ///< Current parser phase.
+    bool m_thinkingEnded { false }; ///< `true` once `</think>` has been matched.
+    std::string m_pending; ///< Partial tag prefix buffer (at most 7 bytes).
+};
+
 } // namespace Herald

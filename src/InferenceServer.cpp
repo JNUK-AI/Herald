@@ -238,7 +238,9 @@ HandledResponse InferenceServer::handleRawRequestWithSink(std::string_view rawHt
                 ChoiceDelta delta;
                 delta.index = 0;
                 delta.role = firstDelta ? std::optional<MessageRole>(MessageRole::Assistant) : std::nullopt;
-                if (ev.toolCall) {
+                if (ev.isReasoning) {
+                    delta.reasoningContent = ev.text;
+                } else if (ev.toolCall) {
                     emittedToolCall = true;
                     delta.toolCalls.push_back(ToolCallDelta {
                         .index = nextToolIdx++,
@@ -347,10 +349,13 @@ HandledResponse InferenceServer::handleRawRequestWithSink(std::string_view rawHt
 
         case RequestState::Serialize: {
             std::string fullContent;
+            std::string fullReasoning;
             std::vector<ToolCall> toolCalls;
             FinishReason finishReason = FinishReason::Stop;
             for (const auto& ev : genOut.events) {
-                if (ev.toolCall)
+                if (ev.isReasoning)
+                    fullReasoning.append(ev.text);
+                else if (ev.toolCall)
                     toolCalls.push_back(*ev.toolCall);
                 else
                     fullContent.append(ev.text);
@@ -360,6 +365,8 @@ HandledResponse InferenceServer::handleRawRequestWithSink(std::string_view rawHt
 
             ChatMessage assistantMsg;
             assistantMsg.role = MessageRole::Assistant;
+            if (!fullReasoning.empty())
+                assistantMsg.reasoningContent = std::move(fullReasoning);
             if (!toolCalls.empty()) {
                 if (finishReason == FinishReason::Stop)
                     finishReason = FinishReason::ToolCalls;
@@ -412,7 +419,9 @@ HandledResponse InferenceServer::handleRawRequestWithSink(std::string_view rawHt
                 ChoiceDelta delta;
                 delta.index = 0;
                 delta.role = firstDelta ? std::optional<MessageRole>(MessageRole::Assistant) : std::nullopt;
-                if (ev.toolCall) {
+                if (ev.isReasoning) {
+                    delta.reasoningContent = ev.text;
+                } else if (ev.toolCall) {
                     emittedToolCall = true;
                     delta.toolCalls.push_back(ToolCallDelta {
                         .index = nextToolIdx++,

@@ -1574,7 +1574,120 @@ void testStructuredOutputs()
         "formatQwen35ChatPrompt injects JSON schema instruction");
 }
 
-/// @brief Entry point for Herald core server end-to-end tests (`REQ-001`..`REQ-015`).
+/// @brief Verifies `StreamingThinkingParser`, `reasoning_content` serialization, and combined tool/multi-turn behavior (`REQ-016`).
+/// @throws None (aborts via `expect` on assertion failure).
+void testReasoningContentExtraction()
+{
+    // 1. startInThinking=true with split </think> across token chunks.
+    {
+        Herald::StreamingThinkingParser parser(true);
+        std::string reasoning;
+        std::string content;
+        for (const std::string_view piece : { "Step 1: ", "think</th", "ink>\n\n", "Final answer" }) {
+            for (const auto& ev : parser.feed(piece)) {
+                if (ev.isReasoning)
+                    reasoning.append(ev.text);
+                else
+                    content.append(ev.text);
+            }
+        }
+        for (const auto& ev : parser.flush()) {
+            if (ev.isReasoning)
+                reasoning.append(ev.text);
+            else
+                content.append(ev.text);
+        }
+        expect(parser.thinkingEnded(), "thinkingEnded() true after </think>");
+        expect(reasoning == "Step 1: think", "split </think> extracted exact reasoning");
+        expect(content == "Final answer", "post-</think> content stripped leading newlines");
+    }
+
+    // 2. startInThinking=false plain passthrough and truncated flush.
+    {
+        Herald::StreamingThinkingParser plain(false);
+        std::string out;
+        for (const std::string_view piece : { "<not", "_think> hello" }) {
+            for (const auto& ev : plain.feed(piece)) {
+                expect(!ev.isReasoning, "plain text is not marked reasoning");
+                out.append(ev.text);
+            }
+        }
+        expect(out == "<not_think> hello", "non-thinking prefix passed through intact");
+
+        Herald::StreamingThinkingParser trunc(true);
+        std::string r;
+        for (const auto& ev : trunc.feed("partial</th"))
+            r.append(ev.text);
+        for (const auto& ev : trunc.flush()) {
+            expect(ev.isReasoning, "truncated reasoning flush retains isReasoning=true");
+            r.append(ev.text);
+        }
+        expect(r == "partial</th", "truncated reasoning preserved on flush");
+    }
+
+    // 3. HTTP non-streaming and streaming <think>...</think> extraction.
+    {
+        Herald::DeterministicModelRunner runner(4, "<think>plan</think>\n\nanswer");
+        Herald::InferenceServer server(runner);
+
+        const auto ns = server.handleRawRequest(makePostRequest(
+            R"({"model":"qwen3.5","messages":[{"role":"user","content":"hi"}]})"));
+        expect(ns.status == Http::StatusCode::Ok, "non-streaming reasoning returns 200 OK");
+        const auto nsJson = Json::parse(extractBody(ns.wireBytes));
+        expect(nsJson.has_value(), "non-streaming reasoning JSON valid");
+        const auto* msg = nsJson->find("choices")->asArray()[0].find("message");
+        expect(msg->find("reasoning_content")->asString() == "plan", "non-streaming reasoning_content extracted");
+        expect(msg->find("content")->asString() == " answer", "non-streaming content clean");
+
+        const auto st = server.handleRawRequest(makePostRequest(
+            R"({"model":"qwen3.5","messages":[{"role":"user","content":"hi"}],"stream":true})"));
+        expect(st.status == Http::StatusCode::Ok && st.doneEmitted, "streaming reasoning returns 200 + [DONE]");
+        std::string stReasoning;
+        std::string stContent;
+        const std::string_view body = extractBody(st.wireBytes);
+        std::size_t pos = 0;
+        while (pos < body.size()) {
+            const std::size_t nl = body.find('\n', pos);
+            const std::string_view line = (nl == std::string::npos) ? std::string_view(body).substr(pos) : std::string_view(body).substr(pos, nl - pos);
+            pos = (nl == std::string::npos) ? body.size() : nl + 1;
+            if (line.starts_with("data: ") && line != "data: [DONE]") {
+                const auto ev = Json::parse(line.substr(6));
+                expect(ev.has_value(), "reasoning SSE chunk valid JSON");
+                const auto& ch = ev->find("choices")->asArray();
+                if (!ch.empty()) {
+                    const auto* d = ch[0].find("delta");
+                    if (const auto* rc = d->find("reasoning_content"))
+                        stReasoning.append(rc->asString());
+                    if (const auto* c = d->find("content"))
+                        stContent.append(c->asString());
+                }
+            }
+        }
+        expect(stReasoning == "plan", "streaming reasoning_content extracted");
+        expect(stContent == " answer", "streaming content clean");
+    }
+
+    // 4. Combined thinking + tool calling and multi-turn assistant reasoning_content replay.
+    {
+        const std::string combined = "<think>need tool</think>\n\n<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>";
+        Herald::DeterministicModelRunner runner(4, combined);
+        Herald::InferenceServer server(runner);
+
+        const auto resp = server.handleRawRequest(makePostRequest(
+            R"({"model":"qwen3.5","messages":[{"role":"user","content":"weather?"},{"role":"assistant","content":"hi","reasoning_content":"greeting"},{"role":"user","content":"Paris"}],"tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}],"tool_choice":"auto"})"));
+        expect(resp.status == Http::StatusCode::Ok, "thinking + tool_calls + replay returns 200 OK");
+        const auto json = Json::parse(extractBody(resp.wireBytes));
+        expect(json.has_value(), "thinking + tool_calls JSON valid");
+        const auto& c0 = json->find("choices")->asArray()[0];
+        expect(c0.find("finish_reason")->asString() == "tool_calls", "finish_reason is tool_calls");
+        const auto* msg = c0.find("message");
+        expect(msg->find("reasoning_content")->asString() == "need tool", "tool call reasoning_content preserved");
+        expect(msg->find("content")->isNull(), "tool call content stays null when only reasoning preceded tool");
+        expect(msg->find("tool_calls")->asArray().size() == 1, "tool_calls parsed after </think>");
+    }
+}
+
+/// @brief Entry point for Herald core server end-to-end tests (`REQ-001`..`REQ-016`).
 /// @return `EXIT_SUCCESS` when all assertions pass.
 /// @throws None (aborts via `expect` on assertion failure).
 int main()
@@ -1592,6 +1705,7 @@ int main()
     testToolCallingEndToEnd();
     testBoundedAdmissionQueue();
     testStructuredOutputs();
+    testReasoningContentExtraction();
     testLiveQwen35PioneerIfAvailable();
     std::cout << "herald_tests PASSED\n";
     return EXIT_SUCCESS;
