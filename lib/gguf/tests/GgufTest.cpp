@@ -204,6 +204,15 @@ void testQuantDequantization()
     std::array<float, Gguf::superBlockElements> outQ6 { };
     Gguf::dequantizeQ6K(q6, outQ6);
     expect(std::abs(outQ6[0] - 10.0F) < 1e-5F, "Q6_K element 0 = 1*2*(37-32) = 10");
+
+    Gguf::BlockQ80 q8 { };
+    q8.d = 0x3800U; // 0.5
+    q8.qs[0] = 10;
+    q8.qs[31] = -7;
+    std::array<float, Gguf::q80BlockElements> outQ8 { };
+    Gguf::dequantizeQ80(q8, outQ8);
+    expect(std::abs(outQ8[0] - 5.0F) < 1e-5F, "Q8_0 element 0 = 0.5*10 = 5");
+    expect(std::abs(outQ8[31] + 3.5F) < 1e-5F, "Q8_0 element 31 = 0.5*(-7) = -3.5");
 }
 
 /// @brief Tests `MappedFile::openReadOnly` round-trip using a temporary file (`GGUF-002`).

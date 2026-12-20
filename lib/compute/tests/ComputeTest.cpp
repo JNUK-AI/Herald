@@ -561,6 +561,211 @@ void testArgmaxAndBatchedPrefillOps()
     expect(cpu.liveBufferCount() == 0, "argmax and batched prefill cleanup");
 }
 
+/// @brief Tests `copyBuffer`, `matVecQ80`, and `matMatQ80` (`REQ-009`, `COMP-001`, `COMP-002`).
+/// @throws None (aborts via `expect` on failure).
+void testMtpSupportOps()
+{
+    Compute::CpuBackend cpu;
+
+    // 1. copyBuffer with offsets and bounds check.
+    const auto src = uploadFloats(cpu, { 1.0F, 2.0F, 3.0F, 4.0F });
+    const auto dst = uploadFloats(cpu, { 0.0F, 0.0F, 0.0F, 0.0F });
+    expect(cpu.copyBuffer(dst, src, 2 * sizeof(float), 1 * sizeof(float), 2 * sizeof(float)).has_value(),
+        "copyBuffer with offsets succeeds");
+    const auto copied = downloadFloats(cpu, dst, 4);
+    expect(approx(copied[0], 0.0F) && approx(copied[1], 3.0F) && approx(copied[2], 4.0F) && approx(copied[3], 0.0F),
+        "copyBuffer values match");
+    expect(cpu.copyBuffer(dst, src, 3 * sizeof(float), 2 * sizeof(float), 0).error() == Compute::ErrorCode::OutOfBounds,
+        "copyBuffer rejects out-of-bounds dst");
+
+    // 2. matVecQ80 and matMatQ80: 2 rows x 32 cols, batch = 2.
+    std::array<Gguf::BlockQ80, 2> w { };
+    w[0].d = 0x3C00U; // 1.0
+    w[1].d = 0x3800U; // 0.5
+    for (std::size_t i = 0; i < 32; ++i) {
+        w[0].qs[i] = 1;
+        w[1].qs[i] = 2;
+    }
+    const auto wBuf = *cpu.allocate(sizeof(w));
+    expect(cpu.upload(wBuf, std::as_bytes(std::span(w))).has_value(), "upload Q8_0 weights");
+    std::vector<float> mat(64, 1.0F);
+    for (std::size_t i = 0; i < 32; ++i)
+        mat[32 + i] = -0.5F;
+    const auto mBuf = uploadFloats(cpu, mat);
+    const auto mvOut = *cpu.allocate(2 * sizeof(float));
+    const auto mmOut = *cpu.allocate(4 * sizeof(float));
+    expect(cpu.matVecQ80(mvOut, wBuf, mBuf, 2, 32).has_value(), "matVecQ80 succeeds");
+    expect(cpu.matMatQ80(mmOut, wBuf, mBuf, 2, 32, 2).has_value(), "matMatQ80 succeeds");
+    expect(cpu.matVecQ80(mvOut, wBuf, mBuf, 2, 16).error() == Compute::ErrorCode::InvalidShape,
+        "matVecQ80 rejects cols not divisible by 32");
+    const auto mv = downloadFloats(cpu, mvOut, 2);
+    const auto mm = downloadFloats(cpu, mmOut, 4);
+    expect(approx(mv[0], 32.0F) && approx(mv[1], 32.0F), "matVecQ80 values match");
+    expect(approx(mm[0], 32.0F) && approx(mm[1], 32.0F) && approx(mm[2], -16.0F) && approx(mm[3], -16.0F),
+        "matMatQ80 values match");
+
+    for (auto id : { src, dst, wBuf, mBuf, mvOut, mmOut })
+        (void)cpu.free(id);
+    expect(cpu.liveBufferCount() == 0, "MTP support ops cleanup");
+}
+
+/// @brief Verifies numerical parity between `Generic` and `Auto` (`x86_64/generic`) profiles (`COMP-005`).
+void testKernelProfileParity()
+{
+    Compute::CpuBackend generic(Compute::CpuOptions { .profile = Compute::KernelProfile::Generic });
+    Compute::CpuBackend x86(Compute::CpuOptions { .profile = Compute::KernelProfile::Auto });
+    expect(generic.info().kernelProfile == "generic", "Generic profile reported");
+#if defined(__x86_64__) || defined(_M_X64)
+    expect(x86.info().kernelProfile == "x86_64/generic", "Auto selects x86_64/generic on x86-64");
+#endif
+
+    // Check matrix ops across enough rows to exercise multi-threaded worker slices.
+    constexpr std::size_t rows = 32;
+    constexpr std::size_t cols = 256;
+    constexpr std::size_t batch = 3;
+
+    std::vector<float> f32W(rows * cols, 0.0F);
+    std::vector<float> vec(cols, 0.0F);
+    std::vector<float> mat(batch * cols, 0.0F);
+    for (std::size_t i = 0; i < f32W.size(); ++i)
+        f32W[i] = static_cast<float>((static_cast<int>(i % 19) - 9)) * 0.05F;
+    for (std::size_t i = 0; i < cols; ++i)
+        vec[i] = static_cast<float>((static_cast<int>(i % 13) - 6)) * 0.1F;
+    for (std::size_t i = 0; i < mat.size(); ++i)
+        mat[i] = static_cast<float>((static_cast<int>(i % 17) - 8)) * 0.07F;
+
+    const std::size_t outFloats = std::max(batch * rows, cols);
+    auto gW = uploadFloats(generic, f32W);
+    auto gV = uploadFloats(generic, vec);
+    auto gM = uploadFloats(generic, mat);
+    auto gOut = *generic.allocate(outFloats * sizeof(float));
+
+    auto xW = uploadFloats(x86, f32W);
+    auto xV = uploadFloats(x86, vec);
+    auto xM = uploadFloats(x86, mat);
+    auto xOut = *x86.allocate(outFloats * sizeof(float));
+
+    expect(generic.matVecF32(gOut, gW, gV, rows, cols).has_value() && x86.matVecF32(xOut, xW, xV, rows, cols).has_value(),
+        "matVecF32 parity exec");
+    auto gv = downloadFloats(generic, gOut, rows);
+    auto xv = downloadFloats(x86, xOut, rows);
+    for (std::size_t i = 0; i < rows; ++i)
+        expect(approx(gv[i], xv[i], 1e-4F), "matVecF32 parity");
+
+    expect(generic.matMatF32(gOut, gW, gM, rows, cols, batch).has_value() && x86.matMatF32(xOut, xW, xM, rows, cols, batch).has_value(),
+        "matMatF32 parity exec");
+    gv = downloadFloats(generic, gOut, batch * rows);
+    xv = downloadFloats(x86, xOut, batch * rows);
+    for (std::size_t i = 0; i < batch * rows; ++i)
+        expect(approx(gv[i], xv[i], 1e-4F), "matMatF32 parity");
+
+    // RMSNorm parity.
+    expect(generic.rmsNorm(gOut, gV, gW, cols, 1e-5F).has_value() && x86.rmsNorm(xOut, xV, xW, cols, 1e-5F).has_value(),
+        "rmsNorm parity exec");
+    gv = downloadFloats(generic, gOut, cols);
+    xv = downloadFloats(x86, xOut, cols);
+    for (std::size_t i = 0; i < cols; ++i)
+        expect(approx(gv[i], xv[i], 1e-4F), "rmsNorm parity");
+
+    // Q8_0 matVec/matMat parity.
+    std::vector<Gguf::BlockQ80> q80(rows * (cols / Gguf::q80BlockElements));
+    for (std::size_t b = 0; b < q80.size(); ++b) {
+        q80[b].d = 0x3800U; // 0.5 in fp16
+        for (std::size_t j = 0; j < Gguf::q80BlockElements; ++j)
+            q80[b].qs[j] = static_cast<std::int8_t>((static_cast<int>(b + j) % 15) - 7);
+    }
+    auto gQ8 = *generic.allocate(q80.size() * sizeof(Gguf::BlockQ80));
+    auto xQ8 = *x86.allocate(q80.size() * sizeof(Gguf::BlockQ80));
+    expect(generic.upload(gQ8, std::as_bytes(std::span(q80))).has_value()
+            && x86.upload(xQ8, std::as_bytes(std::span(q80))).has_value(),
+        "upload Q8_0 parity weights");
+    expect(generic.matVecQ80(gOut, gQ8, gV, rows, cols).has_value() && x86.matVecQ80(xOut, xQ8, xV, rows, cols).has_value(),
+        "matVecQ80 parity exec");
+    gv = downloadFloats(generic, gOut, rows);
+    xv = downloadFloats(x86, xOut, rows);
+    for (std::size_t i = 0; i < rows; ++i)
+        expect(approx(gv[i], xv[i], 1e-4F), "matVecQ80 parity");
+
+    expect(generic.matMatQ80(gOut, gQ8, gM, rows, cols, batch).has_value()
+            && x86.matMatQ80(xOut, xQ8, xM, rows, cols, batch).has_value(),
+        "matMatQ80 parity exec");
+    gv = downloadFloats(generic, gOut, batch * rows);
+    xv = downloadFloats(x86, xOut, batch * rows);
+    for (std::size_t i = 0; i < batch * rows; ++i)
+        expect(approx(gv[i], xv[i], 1e-4F), "matMatQ80 parity");
+
+    // Gated DeltaNet batch + snap parity (verifies exact column-major state layout s[i*d+j]).
+    constexpr std::size_t nh = 4;
+    constexpr std::size_t hd = 8;
+    constexpr std::size_t bsz = 3;
+    std::vector<float> qk(bsz * nh * hd, 0.1F);
+    std::vector<float> vv(bsz * nh * hd, 0.2F);
+    std::vector<float> dec(bsz * nh, 0.9F);
+    std::vector<float> bet(bsz * nh, 0.5F);
+    for (std::size_t i = 0; i < qk.size(); ++i) {
+        qk[i] = static_cast<float>((static_cast<int>(i % 7) - 3)) * 0.08F;
+        vv[i] = static_cast<float>((static_cast<int>(i % 5) - 2)) * 0.12F;
+    }
+    auto gQ = uploadFloats(generic, qk);
+    auto gK = uploadFloats(generic, qk);
+    auto gVv = uploadFloats(generic, vv);
+    auto gD = uploadFloats(generic, dec);
+    auto gB = uploadFloats(generic, bet);
+    auto gS = *generic.allocate(nh * hd * hd * sizeof(float));
+    auto gS0 = *generic.allocate(nh * hd * hd * sizeof(float));
+    auto gS1 = *generic.allocate(nh * hd * hd * sizeof(float));
+    auto gDnOut = *generic.allocate(bsz * nh * hd * sizeof(float));
+    const std::array<Compute::BufferId, 2> gSnaps { gS0, gS1 };
+
+    auto xQ = uploadFloats(x86, qk);
+    auto xK = uploadFloats(x86, qk);
+    auto xVv = uploadFloats(x86, vv);
+    auto xD = uploadFloats(x86, dec);
+    auto xB = uploadFloats(x86, bet);
+    auto xS = *x86.allocate(nh * hd * hd * sizeof(float));
+    auto xS0 = *x86.allocate(nh * hd * hd * sizeof(float));
+    auto xS1 = *x86.allocate(nh * hd * hd * sizeof(float));
+    auto xDnOut = *x86.allocate(bsz * nh * hd * sizeof(float));
+    const std::array<Compute::BufferId, 2> xSnaps { xS0, xS1 };
+
+    expect(generic.gatedDeltaNetBatchSnap(gDnOut, gS, gQ, gK, gVv, gD, gB, gSnaps, nh, hd, bsz).has_value()
+            && x86.gatedDeltaNetBatchSnap(xDnOut, xS, xQ, xK, xVv, xD, xB, xSnaps, nh, hd, bsz).has_value(),
+        "gatedDeltaNetBatchSnap parity exec");
+    gv = downloadFloats(generic, gDnOut, bsz * nh * hd);
+    xv = downloadFloats(x86, xDnOut, bsz * nh * hd);
+    for (std::size_t i = 0; i < gv.size(); ++i)
+        expect(approx(gv[i], xv[i], 1e-4F), "gatedDeltaNetBatchSnap out parity");
+    gv = downloadFloats(generic, gS0, nh * hd * hd);
+    xv = downloadFloats(x86, xS0, nh * hd * hd);
+    for (std::size_t i = 0; i < gv.size(); ++i)
+        expect(approx(gv[i], xv[i], 1e-4F), "gatedDeltaNetBatchSnap snap0 parity");
+
+    // Argmax parity (above parallel threshold 4096).
+    std::vector<float> logits(5000, -1.0F);
+    logits[3777] = 4.25F;
+    auto gL = uploadFloats(generic, logits);
+    auto xL = uploadFloats(x86, logits);
+    auto gVal = *generic.allocate(sizeof(float));
+    auto gIdx = *generic.allocate(sizeof(std::uint32_t));
+    auto xVal = *x86.allocate(sizeof(float));
+    auto xIdx = *x86.allocate(sizeof(std::uint32_t));
+    expect(generic.argmax(gVal, gIdx, gL, logits.size()).has_value()
+            && x86.argmax(xVal, xIdx, xL, logits.size()).has_value(),
+        "argmax parity exec");
+    std::uint32_t gBest = 0;
+    std::uint32_t xBest = 0;
+    expect(generic.download(gIdx, std::as_writable_bytes(std::span(&gBest, 1))).has_value()
+            && x86.download(xIdx, std::as_writable_bytes(std::span(&xBest, 1))).has_value(),
+        "argmax parity download");
+    expect(gBest == 3777U && xBest == 3777U, "argmax parity");
+
+    for (auto id : { gW, gV, gM, gOut, gQ8, gQ, gK, gVv, gD, gB, gS, gS0, gS1, gDnOut, gL, gVal, gIdx })
+        (void)generic.free(id);
+    for (auto id : { xW, xV, xM, xOut, xQ8, xQ, xK, xVv, xD, xB, xS, xS0, xS1, xDnOut, xL, xVal, xIdx })
+        (void)x86.free(id);
+    expect(generic.liveBufferCount() == 0 && x86.liveBufferCount() == 0, "profile parity cleanup");
+}
+
 } // namespace
 
 /// @brief Entry point for standalone `lib/compute` tests (`REQ-007`..`REQ-011`).
@@ -575,6 +780,8 @@ int main()
     testOnDeviceQwen35Ops();
     testFusedAndEmbeddingOps();
     testArgmaxAndBatchedPrefillOps();
+    testMtpSupportOps();
+    testKernelProfileParity();
     std::cout << "compute_tests PASSED\n";
     return EXIT_SUCCESS;
 }

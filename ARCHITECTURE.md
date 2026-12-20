@@ -31,7 +31,7 @@ The model artifacts are the **single source of truth**:
 - **Requirements, Standards & Structural Contracts**: `model/sysml/` defines types, 20 normative standard catalog items (`HeraldStandards.sysml`), requirements (`REQ-001`..`REQ-011`) linked to those standards via `@NormativeRef` and `dependency`, ports, part composition, internal flows, `satisfy` bindings, the `HandleChatCompletion` state machine, and verification objectives. **Every feature in the C++23 implementation must derive from a declared `REQ-XXX` requirement** (zero unallocated features; enforced by `tools/check_sysml.py`).
 - **Wire-Level Payload Contracts**: `model/schemas/` encodes the exact OpenAI JSON shapes using JSON Schema Draft-07 (`draft-handrews-json-schema-01`), compatible with `fastjsonschema` 2.21.2.
 - **Behavioral Proofs**: `model/tla/HeraldServer.tla` exhaustively checks safety invariants, deadlock freedom, and temporal liveness properties under both the Python BFS/SCC checker and official TLA+ TLC (`tla2tools.jar`).
-- **Implementation**: C++23 code in `lib/`, `include/herald/`, and `src/` uses **exclusively C++23 + the C++ standard library** (zero third-party C/C++ libraries), targeting portable **POSIX.1-2024** hosts via a pluggable compute-backend HAL (`lib/compute` CPU reference, `lib/opencl` 46-kernel `dlopen` OpenCL 1.2 verified on **AMD `gfx1200`**, plus planned Apple Metal M1 and optional native `gfx1200` Wave32/WMMA) with `/models/unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-Q4_K_M.gguf` as the reference/pioneer model. It derives its types, exhaustive state transitions, and boundary checks directly from the verified model, formatted with `.clang-format` (WebKit) and documented with `Doxyfile` (including `*.cl` via `EXTENSION_MAPPING = cl=C`).
+- **Implementation**: C++23 code in `lib/`, `include/herald/`, and `src/` uses **exclusively C++23 + the C++ standard library** (zero third-party C/C++ libraries), targeting portable **POSIX.1-2024** hosts via a pluggable compute-backend HAL (`lib/compute` CPU reference, `lib/opencl` 53-kernel `dlopen` OpenCL 1.2 verified on **AMD `gfx1200`**, plus planned Apple Metal M1 and optional native `gfx1200` Wave32/WMMA) with `/models/unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-Q4_K_M.gguf` as the reference/pioneer model. It derives its types, exhaustive state transitions, and boundary checks directly from the verified model, formatted with `.clang-format` (WebKit) and documented with `Doxyfile` (including `*.cl` via `EXTENSION_MAPPING = cl=C`).
 
 ---
 
@@ -225,19 +225,19 @@ The implementation uses **C++23 (`ISO/IEC 14882:2024`) and the C++ standard libr
 ### 6.2 Target Hardware Platform (`POSIX.1-2024` + Pluggable Compute HAL)
 
 - **Host (`POSIX.1-2024`, System V AMD64 ABI on primary host):** Network I/O, request lifecycle orchestration, JSON/SSE handling, `mmap`-backed GGUF weight ingestion, and `dlopen` compute runtime loading.
-- **Verified Backends:**
-  1. `lib/compute/` — Portable C++23 CPU reference backend (`Compute::CpuBackend`, oracle for GPU parity).
-  2. `lib/opencl/` — `dlopen` **OpenCL 1.2/3.0** backend embedding 46 OpenCL C 1.2 core kernels ([Kernels.cl](file:///home/jon/Documents/Code/JNUKAi/Herald/lib/opencl/src/Kernels.cl)), verified live on **AMD `gfx1200`** (RX 9060 XT) and targeting Polaris, NVIDIA Kepler, and NVIDIA Maxwell.
+- **Verified Backends (`--backend auto|opencl|cpu`, `--kernel-profile auto|generic`):**
+  1. `lib/compute/` — `kernels/generic/` (portable C++23 scalar oracle) + `kernels/generic/qwen/qwen35/` + `kernels/x86_64/generic/` (baseline x86-64 using mandatory SSE2 + `std::thread`, `benchmarks/BASELINE_X86_64.md`).
+  2. `lib/opencl/` — `dlopen` **OpenCL 1.2/3.0** backend embedding 53 modular OpenCL C 1.2 kernels organized under `kernels/generic/`, `kernels/generic/qwen/qwen35/`, and `kernels/amd/gfx1200/RDNA4.cl` (`herald_amd_gfx1200_*` Wave32 overrides + Split-K FlashDecoding + small-batch verification GEMMs), verified live on **AMD `gfx1200`** under both `generic` (`39.83 tok/s`) and `amd/gfx1200` (`80.06 tok/s`) profiles.
 - **Pending Backends (`REQ-008`):** Apple Metal backend for **Apple M1** and optional native AMD `gfx1200` Wave32 / 16×16×16 WMMA acceleration (`v_wmma_f32_16x16x16_*`, column-distributed output fragment mapping `Row = (lane / 16) * 8 + j`, `Col = lane % 16` for `j` in `0..7`).
 
 ### 6.3 Reference / Pioneer Model (`Qwen3.5-4B-Q4_K_M.gguf`)
 
 - **Path:** `/models/unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-Q4_K_M.gguf`
-- **Format & Quantization:** GGUF v3, `Q4_K_M` (~2.8 GB weights; `Q4_K`/`Q6_K` 256-element super-blocks).
-- **Architecture Implications for `ModelRunner`:** Qwen3.5-4B uses a **hybrid 3:1 Gated DeltaNet + full GQA attention** architecture alongside **MTP (Multi-Token Prediction)** auxiliary heads. Consequently, `ModelRunner` must manage both:
-  1. Fixed-size recurrent state matrices for Gated DeltaNet linear-attention layers.
+- **Format & Quantization:** GGUF v3, `Q4_K_M` (~2.8 GB weights; `Q4_K`/`Q5_K`/`Q6_K` 256-element super-blocks and `Q8_0` 32-element blocks for MTP `nextn.eh_proj.weight`).
+- **Architecture Implications for `ModelRunner`:** Qwen3.5-4B uses a **hybrid 3:1 Gated DeltaNet + full GQA attention** architecture alongside **MTP (Multi-Token Prediction)** auxiliary heads (`blk.32.*`). Consequently, `ModelRunner` manages:
+  1. Fixed-size recurrent state matrices for Gated DeltaNet linear-attention layers, with zero-copy snapshot kernels (`herald_causal_conv1d_silu_batch_snap`, `herald_gated_deltanet_batch_snap`) for speculative rollback.
   2. Standard KV caches for interleaved full-attention layers.
-  3. Optional MTP speculative draft/verify heads for multi-token generation throughput.
+  3. Implemented MTP speculative draft/verify (`--no-mtp`, `--mtp-drafts <1..3>` default `2`, `benchmarks/OPT9_MTP.md`) using exact greedy and Leviathan et al. stochastic rejection sampling.
 
 ### 6.4 Reusable Library Layout & Herald-Scoped Formal Verification (`lib/`, `REQ-010`, `REQ-011`)
 
@@ -251,11 +251,11 @@ lib/
 │   └── model/  # Standalone .tla/.cfg + .sysml scoped to REQ-001, REQ-003, REQ-004
 ├── sse/        # WHATWG HTML §9.2 text/event-stream frame encoder
 │   └── model/  # Standalone .tla/.cfg + .sysml scoped to REQ-003
-├── gguf/       # GGUF v3 binary reader & Q4_K/Q5_K/Q6_K super-block helpers
+├── gguf/       # GGUF v3 binary reader & Q4_K/Q5_K/Q6_K/Q8_0 block helpers
 │   └── model/  # Standalone .tla/.cfg + .sysml scoped to REQ-009
-├── compute/    # Compute::Backend HAL & C++23 CPU reference backend
+├── compute/    # Compute::Backend HAL, kernels/{generic,x86_64/generic} + qwen/qwen35
 │   └── model/  # Standalone .tla/.cfg + .sysml scoped to REQ-008, REQ-009
-├── opencl/     # dlopen OpenCL 1.2/3.0 backend & 46 documented Kernels.cl primitives
+├── opencl/     # dlopen OpenCL 1.2/3.0 backend & kernels/{generic,amd/gfx1200} + qwen/qwen35 (53 kernels)
 │   └── model/  # Standalone .tla/.cfg + .sysml scoped to REQ-008, REQ-009
 └── tokenizer/  # BPE tokenizer & chat template formatter
     └── model/  # Standalone .tla/.cfg + .sysml scoped to REQ-009
@@ -270,9 +270,9 @@ src/            # Herald server executable and OpenAI route orchestration
 | `lib/json/` | `REQ-001`, `REQ-002`, `REQ-004`, `REQ-005`, `REQ-006` | RFC 8259 parsing/escaping and Draft-07 keywords used by `model/schemas/*.json` (`type`, `required`, `additionalProperties`, `const`, `enum`, `anyOf`, `minimum`, `maximum`, `minLength`, `minItems`, `maxItems`) | Full Draft-07 `$ref` remote resolution, JSON Pointer/Patch, JSON5/comments |
 | `lib/http/` | `REQ-001`, `REQ-003`, `REQ-004` | HTTP/1.1 request line (`POST` / routing / `400`/`404`/`405`), `Authorization: Bearer` header extraction (`RFC 6750 §2.1`), `Content-Length`, irreversible header commit (`RFC 9112 §6`) | HTTP/2, HTTP/3, chunked trailers, TLS termination, proxies, caching |
 | `lib/sse/` | `REQ-003` | Outbound `data: {json}\n\n` framing, final chunk, and `data: [DONE]\n\n` termination (`WHATWG HTML §9.2`) | Client-side SSE parsing, `Last-Event-ID` reconnection, `event:`/`retry:` fields |
-| `lib/gguf/` | `REQ-009` | GGUF v3 header, KV metadata parsing, `mmap` bounds safety, `Q4_K`/`Q5_K`/`Q6_K` super-blocks required by `Qwen3.5-4B-Q4_K_M.gguf` | GGUF v1/v2, GGUF writing, non-`Q4_K_M` quant formats |
-| `lib/compute/` | `REQ-008`, `REQ-009` | `Compute::Backend` lifecycle, buffer handle validity, deterministic cleanup (`ComputeBackend.tla` 116 states), CPU reference ops | Vendor GPU drivers, distributed multi-node scheduling |
-| `lib/opencl/` | `REQ-008`, `REQ-009` | Runtime `dlopen` ICD loading, OpenCL C 1.2 core portability (46 kernels in `Kernels.cl`), deterministic handle release (`OpenCLBackend.tla` 18 states), CPU-oracle parity | Link-time OpenCL SDKs, OpenCL 2.0/3.0 optional extensions, vendor-specific pragmas |
+| `lib/gguf/` | `REQ-009` | GGUF v3 header, KV metadata parsing, `mmap` bounds safety, `Q4_K`/`Q5_K`/`Q6_K`/`Q8_0` blocks required by `Qwen3.5-4B-Q4_K_M.gguf` | GGUF v1/v2, GGUF writing, non-`Q4_K_M` quant formats |
+| `lib/compute/` | `REQ-008`, `REQ-009` | `Compute::Backend` lifecycle, buffer handle validity, deterministic cleanup (`ComputeBackend.tla` 116 states), `generic/` scalar oracle + `x86_64/generic` SSE2 baseline (`COMP-005`) | Vendor GPU drivers, distributed multi-node scheduling |
+| `lib/opencl/` | `REQ-008`, `REQ-009` | Runtime `dlopen` ICD loading, OpenCL C 1.2 core portability (53 kernels under `kernels/generic/`, `qwen/qwen35/`, `amd/gfx1200/`), deterministic handle release (`OpenCLBackend.tla` 18 states), CPU-oracle parity (`OCL-005`) | Link-time OpenCL SDKs, OpenCL 2.0/3.0 optional extensions, vendor-specific pragmas |
 | `lib/tokenizer/` | `REQ-009` | BPE vocabulary/merge loading, special/stop token handling, chat template rendering (`BpeTokenizer.tla` 16 states) | Tokenizer training, non-GGUF tokenizer formats |
 
 **Strict one-way dependency rule:** `include/herald/` and `src/` may include `lib/*`; sub-libraries under `lib/` may depend only on the C++23 standard library, direct OS/hardware ABIs, or sibling `lib/*` packages — never on Herald-specific headers (`include/`, `src/`). Enforced automatically by `check_library_isolation()` and `check_library_formal_verification()` in `tools/check_sysml.py`.
@@ -283,7 +283,7 @@ src/            # Herald server executable and OpenAI route orchestration
 
 | Layer | Tool / Script | What It Proves |
 |---|---|---|
-| SysML v2 & feature traceability check | `tools/check_sysml.py` | Balanced delimiters, no sketch keywords, resolved imports, full `REQ-001`..`REQ-011` definition/`satisfy`/`verify` traceability, `@NormativeRef` + `dependency` linkage to all 20 standards in `HeraldStandards.sysml`, valid 13-state / 24-transition graph, `syster` & `sysml-v2-lsp` zero-problems gate (13 `.sysml` files), `check_cpp_feature_traceability()` (incl. `*.cl`), `check_library_isolation()` (`REQ-010`, 42 files / 7 libs), and `check_library_formal_verification()` (`REQ-011`) |
+| SysML v2 & feature traceability check | `tools/check_sysml.py` | Balanced delimiters, no sketch keywords, resolved imports, full `REQ-001`..`REQ-011` definition/`satisfy`/`verify` traceability, `@NormativeRef` + `dependency` linkage to all 20 standards in `HeraldStandards.sysml`, valid 13-state / 24-transition graph, `syster` & `sysml-v2-lsp` zero-problems gate (13 `.sysml` files), `check_cpp_feature_traceability()` (74 files incl. `*.cl`), `check_library_isolation()` (`REQ-010`, 58 files / 7 libs), and `check_library_formal_verification()` (`REQ-011`) |
 | Exhaustive model checker (offline) | `tools/check_tla.py` (Python BFS + Tarjan SCC) | 1,386 distinct states, 1,782 transitions, 8/8 safety invariants, 3/3 liveness properties, 13/13 states and 7/7 HTTP statuses (`200/400/401/404/405/429/500`) reachable |
 | Official TLC model checker | `tools/check_tla.py` + `.tools/tla2tools.jar` | Independent formal proof of `HeraldServer.tla` (1,386 states) plus all 7 library models (`SSEEncoder.tla` 12, `JsonCodec.tla` 172, `HttpResponseCommit.tla` 16, `GgufLoader.tla` 57, `ComputeBackend.tla` 116, `OpenCLBackend.tla` 18, `BpeTokenizer.tla` 16 states): 0 errors, 0 deadlocks |
 | Wire & cross-artifact tests | `tools/tests/` (`pytest` + `fastjsonschema`) | Draft-07 request/response/chunk/error validation, SSE `[DONE]` wire framing, `REQ-005` usage sum, `check_sysml_hygiene`, `sysml-v2-lsp` zero-problems gate, `.cl` traceability/isolation, and exact alignment across SysML v2, TLA+, and JSON Schemas (23/23) |

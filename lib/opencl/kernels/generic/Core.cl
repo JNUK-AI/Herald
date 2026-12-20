@@ -1,0 +1,792 @@
+/// @file
+/// @brief Portable generic OpenCL C 1.2 core elementwise, norm, RoPE, KV-cache, GQA, and argmax kernels (`REQ-007`, `REQ-008`, `REQ-009`, `REQ-010`, `REQ-011`, `OCL-002`, `OCL-005`).
+
+/// @brief Computes elementwise addition `dst[i] = a[i] + b[i]` (`REQ-008`, `OCL-002`).
+/// @details Dispatched as a 1D NDRange with `global_work_size >= count` and driver-chosen local size.
+///          Out-of-range work-items exit immediately via the bounds guard.
+/// @param[out] dst Output buffer of length `count` floats.
+/// @param[in] a First input buffer of length `count` floats.
+/// @param[in] b Second input buffer of length `count` floats.
+/// @param[in] count Number of float elements to add.
+__kernel void herald_add(
+    __global float* dst,
+    __global const float* a,
+    __global const float* b,
+    uint count)
+{
+    uint i = (uint)get_global_id(0);
+    if (i < count) {
+        dst[i] = a[i] + b[i];
+    }
+}
+
+/// @brief Applies weighted RMS normalization across a single vector (`REQ-008`, `REQ-009`, `OCL-002`).
+/// @details Computes `dst[i] = x[i] * rsqrt(mean(x^2) + eps) * weight[i]`. Must be launched as a
+///          single workgroup of `256` work-items (`global=256, local=256`). Uses 256-float LDS
+///          (`shared[256]`) and a power-of-two tree reduction (`offset = 128..1`).
+/// @param[out] dst Output buffer of length `count` floats (may alias `x`).
+/// @param[in] x Input activation vector of length `count` floats.
+/// @param[in] weight Per-element scale vector of length `count` floats.
+/// @param[in] count Vector dimension (number of floats).
+/// @param[in] eps Small positive epsilon preventing division by zero.
+__kernel void herald_rms_norm(
+    __global float* dst,
+    __global const float* x,
+    __global const float* weight,
+    uint count,
+    float eps)
+{
+    uint lid = (uint)get_local_id(0);
+    // Outermost-scope LDS required by OpenCL C 1.2 for portable compilation.
+    __local float shared[256];
+
+    float sum_sq = 0.0f;
+    for (uint i = lid; i < count; i += 256u) {
+        float v = x[i];
+        sum_sq = fma(v, v, sum_sq);
+    }
+    shared[lid] = sum_sq;
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    for (uint offset = 128u; offset > 0u; offset >>= 1) {
+        if (lid < offset) {
+            shared[lid] += shared[lid + offset];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    // shared[0] holds the total sum of squares across all 256 lanes after the final barrier.
+    float inv_rms = 1.0f / sqrt(shared[0] / (float)count + eps);
+    for (uint i = lid; i < count; i += 256u) {
+        dst[i] = x[i] * inv_rms * weight[i];
+    }
+}
+
+/// @brief Computes SwiGLU elementwise activation `dst[i] = silu(gate[i]) * up[i]` (`REQ-008`, `REQ-009`, `OCL-002`).
+/// @details Dispatched as a 1D NDRange with `global_work_size >= count` and driver-chosen local size.
+///          Uses `silu(g) = g / (1 + exp(-g))`.
+/// @param[out] dst Output buffer of length `count` floats.
+/// @param[in] gate Gate projection buffer of length `count` floats.
+/// @param[in] up Up projection buffer of length `count` floats.
+/// @param[in] count Number of float elements to process.
+__kernel void herald_silu_mul(
+    __global float* dst,
+    __global const float* gate,
+    __global const float* up,
+    uint count)
+{
+    uint i = (uint)get_global_id(0);
+    if (i < count) {
+        float g = gate[i];
+        float silu = g / (1.0f + exp(-g));
+        dst[i] = silu * up[i];
+    }
+}
+
+/// @brief Computes numerically stable softmax over a single vector (`REQ-008`, `OCL-002`).
+/// @details Uses two-pass max-shifted exponentiation: first finds `max(x)` via a 64-lane tree
+///          reduction, then writes `exp(x[i] - max_val)`, reduces the sum, and scales by `1 / sum`.
+///          Must be launched as `global=64, local=64`.
+/// @param[out] dst Output probability vector of length `count` floats (may alias `x`).
+/// @param[in] x Input logit vector of length `count` floats.
+/// @param[in] count Number of elements in the vector.
+__kernel void herald_softmax(
+    __global float* dst,
+    __global const float* x,
+    uint count)
+{
+    uint lid = (uint)get_local_id(0);
+    __local float shared[64];
+
+    float local_max = -FLT_MAX;
+    for (uint i = lid; i < count; i += 64u) {
+        float v = x[i];
+        if (v > local_max) {
+            local_max = v;
+        }
+    }
+    shared[lid] = local_max;
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    for (uint offset = 32u; offset > 0u; offset >>= 1) {
+        if (lid < offset) {
+            float other = shared[lid + offset];
+            if (other > shared[lid]) {
+                shared[lid] = other;
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    float max_val = shared[0];
+    // Prevent slower lanes from reading shared[0] after faster lanes overwrite it with partial sums.
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    float local_sum = 0.0f;
+    for (uint i = lid; i < count; i += 64u) {
+        float e = exp(x[i] - max_val);
+        dst[i] = e;
+        local_sum += e;
+    }
+    shared[lid] = local_sum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    for (uint offset = 32u; offset > 0u; offset >>= 1) {
+        if (lid < offset) {
+            shared[lid] += shared[lid + offset];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    float inv_sum = 1.0f / shared[0];
+    for (uint i = lid; i < count; i += 64u) {
+        dst[i] *= inv_sum;
+    }
+}
+
+/// @brief Applies partial Rotary Position Embedding (RoPE) for a single token (`REQ-008`, `REQ-009`, `OCL-002`).
+/// @details Uses half-split NeoX pairing `(idx, idx + rotary_dim / 2)` for dimensions in
+///          `[0, rotary_dim)` and copies `[rotary_dim, head_dim)` unchanged (`Qwen3.5-4B` partial RoPE).
+///          Dispatched as a 1D NDRange of `num_heads * (head_dim - rotary_dim / 2)` work-items.
+/// @param[out] dst Output tensor of shape `[num_heads, head_dim]` floats.
+/// @param[in] src Input tensor of shape `[num_heads, head_dim]` floats.
+/// @param[in] num_heads Number of attention heads.
+/// @param[in] head_dim Elements per head.
+/// @param[in] rotary_dim Even number of rotated elements per head (`<= head_dim`).
+/// @param[in] position Zero-based token sequence position.
+/// @param[in] theta_base RoPE frequency base (e.g., `10000000.0f` for Qwen3.5).
+__kernel void herald_rope(
+    __global float* dst,
+    __global const float* src,
+    uint num_heads,
+    uint head_dim,
+    uint rotary_dim,
+    uint position,
+    float theta_base)
+{
+    uint gid = (uint)get_global_id(0);
+    uint half_rot = rotary_dim / 2u;
+    uint stride = head_dim - half_rot;
+    uint total = num_heads * stride;
+    if (gid >= total) {
+        return;
+    }
+    uint h = gid / stride;
+    uint idx = gid % stride;
+    uint head_offset = h * head_dim;
+    if (idx < half_rot) {
+        float exp_val = (float)(2u * idx) / (float)rotary_dim;
+        float angle = (float)position / pow(theta_base, exp_val);
+        float cos_a = cos(angle);
+        float sin_a = sin(angle);
+        float x0 = src[head_offset + idx];
+        float x1 = src[head_offset + half_rot + idx];
+        dst[head_offset + idx] = x0 * cos_a - x1 * sin_a;
+        dst[head_offset + half_rot + idx] = x0 * sin_a + x1 * cos_a;
+    } else {
+        // Non-rotary tail dimensions pass through untouched.
+        uint d = rotary_dim + (idx - half_rot);
+        dst[head_offset + d] = src[head_offset + d];
+    }
+}
+
+/// @brief Appends one token's K and V vectors into the KV cache at `position` (`REQ-009`, `OCL-002`).
+/// @details Writes `k_src[0..kv_dim)` and `v_src[0..kv_dim)` into row `position` of the token-major
+///          caches `[max_seq, kv_dim]`. Dispatched as a 1D NDRange of `kv_dim` work-items.
+/// @param[out] k_cache Token-major key cache buffer `[max_seq, kv_dim]`.
+/// @param[out] v_cache Token-major value cache buffer `[max_seq, kv_dim]`.
+/// @param[in] k_src Current token key vector of length `kv_dim` floats.
+/// @param[in] v_src Current token value vector of length `kv_dim` floats.
+/// @param[in] position Zero-based slot index to populate in the KV cache.
+/// @param[in] kv_dim Total key/value dimension (`num_kv_heads * head_dim`).
+__kernel void herald_kv_cache_append(
+    __global float* k_cache,
+    __global float* v_cache,
+    __global const float* k_src,
+    __global const float* v_src,
+    uint position,
+    uint kv_dim)
+{
+    uint i = (uint)get_global_id(0);
+    if (i < kv_dim) {
+        size_t offset = (size_t)position * (size_t)kv_dim + (size_t)i;
+        k_cache[offset] = k_src[i];
+        v_cache[offset] = v_src[i];
+    }
+}
+
+/// @brief Computes single-token grouped-query attention (GQA) via online softmax (`REQ-009`, `OCL-002`).
+/// @details One 64-lane workgroup handles one query head (`global = num_q_heads * 64, local = 64`).
+///          Maintains running `(max, denom, acc)` in a single pass over `t = 0..seq_len-1` without
+///          materializing attention score buffers. Uses a specialized `float4` register-resident
+///          path when `head_dim == 256` (1 `float4` per lane across 64 lanes), a tiled register path
+///          for `head_dim <= 512`, and a global-memory fallback for `head_dim > 512`.
+/// @param[out] out Output tensor of shape `[num_q_heads, head_dim]` floats.
+/// @param[in] q Query tensor of shape `[num_q_heads, head_dim]` floats.
+/// @param[in] k_cache Token-major key cache `[max_seq, num_kv_heads, head_dim]`.
+/// @param[in] v_cache Token-major value cache `[max_seq, num_kv_heads, head_dim]`.
+/// @param[in] num_q_heads Number of query heads.
+/// @param[in] num_kv_heads Number of key/value heads (divides `num_q_heads`).
+/// @param[in] head_dim Dimension of each attention head.
+/// @param[in] seq_len Number of cached tokens to attend over (`>= 1`).
+/// @param[in] scale Attention scaling factor (typically `1 / sqrt(head_dim)`).
+__kernel void herald_gqa_attention(
+    __global float* out,
+    __global const float* q,
+    __global const float* k_cache,
+    __global const float* v_cache,
+    uint num_q_heads,
+    uint num_kv_heads,
+    uint head_dim,
+    uint seq_len,
+    float scale)
+{
+    uint qh = (uint)get_group_id(0);
+    if (qh >= num_q_heads) {
+        return;
+    }
+    uint lid = (uint)get_local_id(0);
+    uint group_size = num_q_heads / num_kv_heads;
+    uint kvh = qh / group_size;
+    uint q_base = qh * head_dim;
+
+    __local float shared_dot[64];
+
+    if (head_dim == 256u) {
+        __global const float4* q4 = (__global const float4*)q;
+        __global const float4* k4 = (__global const float4*)k_cache;
+        __global const float4* v4 = (__global const float4*)v_cache;
+        uint q4_base = q_base >> 2;
+        uint stride4 = (num_kv_heads * 256u) >> 2;
+        uint kvh_off4 = (kvh * 256u) >> 2;
+
+        // 64 lanes * float4 == 256 elements: entire Q and output accumulator stay in registers.
+        float4 q_reg = q4[q4_base + lid];
+        float4 acc_reg = (float4)(0.0f);
+        float running_max = -FLT_MAX;
+        float running_denom = 0.0f;
+
+        for (uint t = 0u; t < seq_len; ++t) {
+            uint kv4_idx = t * stride4 + kvh_off4 + lid;
+            shared_dot[lid] = dot(q_reg, k4[kv4_idx]);
+            barrier(CLK_LOCAL_MEM_FENCE);
+
+            if (lid < 32u) {
+                shared_dot[lid] += shared_dot[lid + 32u];
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+            if (lid < 16u) {
+                shared_dot[lid] += shared_dot[lid + 16u];
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+            if (lid < 8u) {
+                shared_dot[lid] += shared_dot[lid + 8u];
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+            if (lid < 4u) {
+                shared_dot[lid] += shared_dot[lid + 4u];
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+            if (lid < 2u) {
+                shared_dot[lid] += shared_dot[lid + 2u];
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+
+            // Online softmax rescaling avoids overflow and eliminates a second pass over the KV cache.
+            float score = (shared_dot[0] + shared_dot[1]) * scale;
+            float new_max = (t == 0u) ? score : fmax(running_max, score);
+            float rescale = (t == 0u) ? 0.0f : exp(running_max - new_max);
+            float w = exp(score - new_max);
+            running_denom = fma(running_denom, rescale, w);
+            running_max = new_max;
+
+            acc_reg = fma(acc_reg, (float4)(rescale), (float4)(w)*v4[kv4_idx]);
+            // Guard shared_dot[] before the next token iteration overwrites it.
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+
+        ((__global float4*)out)[q4_base + lid] = acc_reg * (1.0f / running_denom);
+        return;
+    }
+
+    if (head_dim <= 512u) {
+        float q_reg[8];
+        float acc_reg[8];
+        for (uint k = 0u; k < 8u; ++k) {
+            uint d = lid + k * 64u;
+            q_reg[k] = (d < head_dim) ? q[q_base + d] : 0.0f;
+            acc_reg[k] = 0.0f;
+        }
+
+        float running_max = -FLT_MAX;
+        float running_denom = 0.0f;
+
+        for (uint t = 0u; t < seq_len; ++t) {
+            uint kv_base = (t * num_kv_heads + kvh) * head_dim;
+            float partial = 0.0f;
+            for (uint k = 0u; k < 8u; ++k) {
+                uint d = lid + k * 64u;
+                if (d < head_dim) {
+                    partial += q_reg[k] * k_cache[kv_base + d];
+                }
+            }
+            shared_dot[lid] = partial;
+            barrier(CLK_LOCAL_MEM_FENCE);
+
+            for (uint offset = 32u; offset > 0u; offset >>= 1) {
+                if (lid < offset) {
+                    shared_dot[lid] += shared_dot[lid + offset];
+                }
+                barrier(CLK_LOCAL_MEM_FENCE);
+            }
+
+            float score = shared_dot[0] * scale;
+            float new_max = (t == 0u) ? score : fmax(running_max, score);
+            float rescale = (t == 0u) ? 0.0f : exp(running_max - new_max);
+            float w = exp(score - new_max);
+            running_denom = running_denom * rescale + w;
+            running_max = new_max;
+
+            for (uint k = 0u; k < 8u; ++k) {
+                uint d = lid + k * 64u;
+                if (d < head_dim) {
+                    acc_reg[k] = acc_reg[k] * rescale + w * v_cache[kv_base + d];
+                }
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+
+        float inv_denom = 1.0f / running_denom;
+        for (uint k = 0u; k < 8u; ++k) {
+            uint d = lid + k * 64u;
+            if (d < head_dim) {
+                out[q_base + d] = acc_reg[k] * inv_denom;
+            }
+        }
+        return;
+    }
+
+    // Fallback for head_dim > 512 using workgroup-parallel reduction over global output buffer.
+    for (uint d = lid; d < head_dim; d += 64u) {
+        out[q_base + d] = 0.0f;
+    }
+    float running_max = -FLT_MAX;
+    float running_denom = 0.0f;
+    for (uint t = 0u; t < seq_len; ++t) {
+        uint kv_base = (t * num_kv_heads + kvh) * head_dim;
+        float partial = 0.0f;
+        for (uint d = lid; d < head_dim; d += 64u) {
+            partial += q[q_base + d] * k_cache[kv_base + d];
+        }
+        shared_dot[lid] = partial;
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        for (uint offset = 32u; offset > 0u; offset >>= 1) {
+            if (lid < offset) {
+                shared_dot[lid] += shared_dot[lid + offset];
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+
+        float score = shared_dot[0] * scale;
+        float new_max = (t == 0u) ? score : fmax(running_max, score);
+        float rescale = (t == 0u) ? 0.0f : exp(running_max - new_max);
+        float w = exp(score - new_max);
+        running_denom = running_denom * rescale + w;
+        running_max = new_max;
+
+        for (uint d = lid; d < head_dim; d += 64u) {
+            out[q_base + d] = out[q_base + d] * rescale + w * v_cache[kv_base + d];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    float inv_denom = 1.0f / running_denom;
+    for (uint d = lid; d < head_dim; d += 64u) {
+        out[q_base + d] *= inv_denom;
+    }
+}
+
+/// @brief Stage 1 of two-stage deterministic argmax reduction over vocabulary logits (`REQ-009`, `OCL-002`).
+/// @details Uses a grid-stride scan per 256-lane workgroup (`local = 256`, up to `64` groups).
+///          Ties break deterministically toward the **lowest** token index so greedy decoding matches
+///          the CPU oracle verbatim.
+/// @param[out] out_vals Per-workgroup maximum logit values (`num_groups` floats).
+/// @param[out] out_ids Per-workgroup winning token indices (`num_groups` uints).
+/// @param[in] x Input logit vector of length `count` floats.
+/// @param[in] count Number of logits (vocabulary size).
+__kernel void herald_argmax_stage1(
+    __global float* out_vals,
+    __global uint* out_ids,
+    __global const float* x,
+    uint count)
+{
+    uint gid = (uint)get_group_id(0);
+    uint lid = (uint)get_local_id(0);
+    uint stride = (uint)get_num_groups(0) * 256u;
+    float best_v = -FLT_MAX;
+    uint best_i = 0u;
+    for (uint i = gid * 256u + lid; i < count; i += stride) {
+        float v = x[i];
+        // Deterministic lowest-index tie-break matches CPU greedy sampling.
+        if (v > best_v || (v == best_v && i < best_i)) {
+            best_v = v;
+            best_i = i;
+        }
+    }
+    __local float sv[256];
+    __local uint si[256];
+    sv[lid] = best_v;
+    si[lid] = best_i;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint o = 128u; o > 0u; o >>= 1) {
+        if (lid < o) {
+            if (sv[lid + o] > sv[lid] || (sv[lid + o] == sv[lid] && si[lid + o] < si[lid])) {
+                sv[lid] = sv[lid + o];
+                si[lid] = si[lid + o];
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (lid == 0u) {
+        out_vals[gid] = sv[0];
+        out_ids[gid] = si[0];
+    }
+}
+
+/// @brief Stage 2 final single-workgroup reduction for on-device argmax (`REQ-009`, `OCL-002`).
+/// @details Must be launched as `global = 64, local = 64` with `stage1_count <= 64`. Preserves
+///          lowest-index deterministic tie-breaking across all stage-1 winners.
+/// @param[out] out_val Single-element buffer receiving the global maximum logit.
+/// @param[out] out_idx Single-element buffer receiving the winning token index.
+/// @param[in] stage1_vals Per-workgroup maximum values from `herald_argmax_stage1`.
+/// @param[in] stage1_ids Per-workgroup winning indices from `herald_argmax_stage1`.
+/// @param[in] stage1_count Number of valid entries in `stage1_vals`/`stage1_ids` (`<= 64`).
+__kernel void herald_argmax_stage2(
+    __global float* out_val,
+    __global uint* out_idx,
+    __global const float* stage1_vals,
+    __global const uint* stage1_ids,
+    uint stage1_count)
+{
+    uint lid = (uint)get_local_id(0);
+    __local float sv[64];
+    __local uint si[64];
+    float v = (lid < stage1_count) ? stage1_vals[lid] : -FLT_MAX;
+    uint idx = (lid < stage1_count) ? stage1_ids[lid] : 0u;
+    sv[lid] = v;
+    si[lid] = idx;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint o = 32u; o > 0u; o >>= 1) {
+        if (lid < o) {
+            if (sv[lid + o] > sv[lid] || (sv[lid + o] == sv[lid] && si[lid + o] < si[lid])) {
+                sv[lid] = sv[lid + o];
+                si[lid] = si[lid + o];
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (lid == 0u) {
+        out_val[0] = sv[0];
+        out_idx[0] = si[0];
+    }
+}
+
+/// @brief Compacts logits within `margin` of the global maximum for host-side sampling (`REQ-009`, `OCL-002`).
+/// @details Uses OpenCL C 1.2 `atomic_inc` (`§6.12.11`) to append `(value, token_id)` pairs into a
+///          small host-read buffer, avoiding a full-vocab PCIe readback during nucleus/top-K sampling.
+///          Caller must zero-initialize `out_count` before dispatch. Dispatched as 1D `count` work-items.
+/// @param[out] out_vals Compacted candidate logit buffer of capacity `max_out`.
+/// @param[out] out_ids Compacted candidate token ID buffer of capacity `max_out`.
+/// @param[in,out] out_count Atomic counter tracking total qualifying candidates (may exceed `max_out`).
+/// @param[in] x Full logit vector of length `count` floats.
+/// @param[in] max_val_buf Single-element buffer holding `max(x)` from `herald_argmax_stage2`.
+/// @param[in] count Number of logits (vocabulary size).
+/// @param[in] margin Non-negative window below `max(x)` to retain.
+/// @param[in] max_out Maximum number of entries written to `out_vals`/`out_ids`.
+__kernel void herald_filter_logits_above(
+    __global float* out_vals,
+    __global uint* out_ids,
+    __global uint* out_count,
+    __global const float* x,
+    __global const float* max_val_buf,
+    uint count,
+    float margin,
+    uint max_out)
+{
+    uint i = (uint)get_global_id(0);
+    if (i >= count) {
+        return;
+    }
+    float thresh = max_val_buf[0] - margin;
+    float v = x[i];
+    if (v >= thresh) {
+        // OpenCL C 1.2 §6.12.11 atomic_inc: bounds-guard writes while letting host detect overflow via out_count.
+        uint slot = atomic_inc(out_count);
+        if (slot < max_out) {
+            out_vals[slot] = v;
+            out_ids[slot] = i;
+        }
+    }
+}
+
+/// @brief Copies a contiguous float slice from `src[src_offset..src_offset+count)` into `dst` (`REQ-009`, `OCL-002`).
+/// @details Used to extract the final token's hidden state from a batched prefill tensor without
+///          host synchronization. Dispatched as a 1D NDRange of `count` work-items.
+/// @param[out] dst Destination buffer of length `count` floats.
+/// @param[in] src Source buffer containing at least `src_offset + count` floats.
+/// @param[in] src_offset Starting float element offset within `src`.
+/// @param[in] count Number of float elements to copy.
+__kernel void herald_copy_float_slice(
+    __global float* dst,
+    __global const float* src,
+    uint src_offset,
+    uint count)
+{
+    uint i = (uint)get_global_id(0);
+    if (i < count) {
+        dst[i] = src[(size_t)src_offset + (size_t)i];
+    }
+}
+
+// ============================================================================
+// Section 5: Decode Sequence Mixing & Split-K FlashDecoding
+
+/// @brief Applies weighted RMSNorm independently to each token row in a batch (`REQ-009`, `OCL-002`).
+/// @details Must be launched as `global = batch * 256, local = 256` (one workgroup per token row).
+/// @param[out] dst Output tensor `[batch, count]` floats (may alias `x`).
+/// @param[in] x Input tensor `[batch, count]` floats.
+/// @param[in] weight Shared per-element scale vector of length `count` floats.
+/// @param[in] count Hidden dimension length per token.
+/// @param[in] eps Small positive epsilon preventing division by zero.
+__kernel void herald_rms_norm_batch(
+    __global float* dst,
+    __global const float* x,
+    __global const float* weight,
+    uint count,
+    float eps)
+{
+    uint b = (uint)get_group_id(0);
+    uint lid = (uint)get_local_id(0);
+    size_t base = (size_t)b * (size_t)count;
+    __local float shared[256];
+    float sum_sq = 0.0f;
+    for (uint i = lid; i < count; i += 256u) {
+        float v = x[base + i];
+        sum_sq = fma(v, v, sum_sq);
+    }
+    shared[lid] = sum_sq;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint o = 128u; o > 0u; o >>= 1) {
+        if (lid < o) {
+            shared[lid] += shared[lid + o];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    float inv = 1.0f / sqrt(shared[0] / (float)count + eps);
+    for (uint i = lid; i < count; i += 256u) {
+        dst[base + i] = x[base + i] * inv * weight[i];
+    }
+}
+
+/// @brief Applies partial RoPE across a batch of contiguous token positions (`REQ-009`, `OCL-002`).
+/// @details Token `b` in `[0, batch)` uses absolute position `pos_start + b`. Dispatched as a 1D
+///          NDRange of `batch * num_heads * (head_dim - rotary_dim / 2)` work-items.
+/// @param[out] dst Output tensor `[batch, num_heads, head_dim]` floats.
+/// @param[in] src Input tensor `[batch, num_heads, head_dim]` floats.
+/// @param[in] num_heads Number of attention heads.
+/// @param[in] head_dim Elements per head.
+/// @param[in] rotary_dim Even number of rotated elements per head (`<= head_dim`).
+/// @param[in] pos_start Sequence position of token `0` in this batch.
+/// @param[in] theta_base RoPE frequency base.
+/// @param[in] batch Number of tokens in the batch.
+__kernel void herald_rope_batch(
+    __global float* dst,
+    __global const float* src,
+    uint num_heads,
+    uint head_dim,
+    uint rotary_dim,
+    uint pos_start,
+    float theta_base,
+    uint batch)
+{
+    uint gid = (uint)get_global_id(0);
+    uint half_rot = rotary_dim / 2u;
+    uint stride = head_dim - half_rot;
+    uint per_tok = num_heads * stride;
+    uint total = batch * per_tok;
+    if (gid >= total) {
+        return;
+    }
+    uint b = gid / per_tok;
+    uint rem = gid % per_tok;
+    uint h = rem / stride;
+    uint idx = rem % stride;
+    size_t head_offset = (size_t)b * (size_t)(num_heads * head_dim) + (size_t)(h * head_dim);
+    if (idx < half_rot) {
+        float exp_val = (float)(2u * idx) / (float)rotary_dim;
+        float angle = (float)(pos_start + b) / pow(theta_base, exp_val);
+        float cos_a = cos(angle);
+        float sin_a = sin(angle);
+        float x0 = src[head_offset + idx];
+        float x1 = src[head_offset + half_rot + idx];
+        dst[head_offset + idx] = x0 * cos_a - x1 * sin_a;
+        dst[head_offset + half_rot + idx] = x0 * sin_a + x1 * cos_a;
+    } else {
+        uint d = rotary_dim + (idx - half_rot);
+        dst[head_offset + d] = src[head_offset + d];
+    }
+}
+
+/// @brief Appends `batch` consecutive K and V token vectors into the KV cache (`REQ-009`, `OCL-002`).
+/// @details Dispatched as a 1D NDRange of `batch * kv_dim` work-items.
+/// @param[out] k_cache Token-major key cache `[max_seq, kv_dim]`.
+/// @param[out] v_cache Token-major value cache `[max_seq, kv_dim]`.
+/// @param[in] k_src Batch key tensor `[batch, kv_dim]` floats.
+/// @param[in] v_src Batch value tensor `[batch, kv_dim]` floats.
+/// @param[in] pos_start First destination token slot in the KV cache.
+/// @param[in] kv_dim Key/value vector length per token (`num_kv_heads * head_dim`).
+/// @param[in] batch Number of tokens to append.
+__kernel void herald_kv_cache_append_batch(
+    __global float* k_cache,
+    __global float* v_cache,
+    __global const float* k_src,
+    __global const float* v_src,
+    uint pos_start,
+    uint kv_dim,
+    uint batch)
+{
+    uint gid = (uint)get_global_id(0);
+    uint total = batch * kv_dim;
+    if (gid >= total) {
+        return;
+    }
+    size_t dst_idx = (size_t)pos_start * (size_t)kv_dim + (size_t)gid;
+    k_cache[dst_idx] = k_src[gid];
+    v_cache[dst_idx] = v_src[gid];
+}
+
+/// @brief Computes causal batched grouped-query attention (GQA) via online softmax (`REQ-009`, `OCL-002`).
+/// @details Must be launched as `global = (num_q_heads * 64, batch), local = (64, 1)`. Token `b`
+///          attends causally over KV cache entries `[0, pos_start + b + 1)`. Uses a register-resident
+///          `float4` fast path when `head_dim == 256` and a global-accumulator fallback otherwise.
+/// @param[out] out Output tensor `[batch, num_q_heads, head_dim]` floats.
+/// @param[in] q Query tensor `[batch, num_q_heads, head_dim]` floats.
+/// @param[in] k_cache Token-major key cache `[max_seq, num_kv_heads, head_dim]`.
+/// @param[in] v_cache Token-major value cache `[max_seq, num_kv_heads, head_dim]`.
+/// @param[in] num_q_heads Number of query heads.
+/// @param[in] num_kv_heads Number of key/value heads (divides `num_q_heads`).
+/// @param[in] head_dim Attention head dimension.
+/// @param[in] pos_start Sequence position of token `0` in this batch.
+/// @param[in] scale Attention scaling factor (typically `1 / sqrt(head_dim)`).
+__kernel void herald_gqa_attention_batch(
+    __global float* out,
+    __global const float* q,
+    __global const float* k_cache,
+    __global const float* v_cache,
+    uint num_q_heads,
+    uint num_kv_heads,
+    uint head_dim,
+    uint pos_start,
+    float scale)
+{
+    uint qh = (uint)get_group_id(0);
+    uint b = (uint)get_group_id(1);
+    uint lid = (uint)get_local_id(0);
+    uint group_size = num_q_heads / num_kv_heads;
+    uint kvh = qh / group_size;
+    // Causal mask: batch token b attends only to [0, pos_start + b].
+    uint seq_len = pos_start + b + 1u;
+    size_t q_base = ((size_t)b * (size_t)num_q_heads + (size_t)qh) * (size_t)head_dim;
+
+    __local float shared_dot[64];
+
+    if (head_dim == 256u) {
+        __global const float4* q4 = (__global const float4*)q;
+        __global const float4* k4 = (__global const float4*)k_cache;
+        __global const float4* v4 = (__global const float4*)v_cache;
+        size_t q4_base = q_base >> 2;
+        uint stride4 = (num_kv_heads * 256u) >> 2;
+        uint kvh_off4 = (kvh * 256u) >> 2;
+
+        float4 q_reg = q4[q4_base + lid];
+        float4 acc_reg = (float4)(0.0f);
+        float running_max = -FLT_MAX;
+        float running_denom = 0.0f;
+
+        for (uint t = 0u; t < seq_len; ++t) {
+            size_t kv4_idx = (size_t)t * (size_t)stride4 + (size_t)kvh_off4 + lid;
+            shared_dot[lid] = dot(q_reg, k4[kv4_idx]);
+            barrier(CLK_LOCAL_MEM_FENCE);
+            if (lid < 32u) {
+                shared_dot[lid] += shared_dot[lid + 32u];
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+            if (lid < 16u) {
+                shared_dot[lid] += shared_dot[lid + 16u];
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+            if (lid < 8u) {
+                shared_dot[lid] += shared_dot[lid + 8u];
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+            if (lid < 4u) {
+                shared_dot[lid] += shared_dot[lid + 4u];
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+            if (lid < 2u) {
+                shared_dot[lid] += shared_dot[lid + 2u];
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+
+            float score = (shared_dot[0] + shared_dot[1]) * scale;
+            float new_max = (t == 0u) ? score : fmax(running_max, score);
+            float rescale = (t == 0u) ? 0.0f : exp(running_max - new_max);
+            float w = exp(score - new_max);
+            running_denom = fma(running_denom, rescale, w);
+            running_max = new_max;
+            acc_reg = fma(acc_reg, (float4)(rescale), (float4)(w)*v4[kv4_idx]);
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        ((__global float4*)out)[q4_base + lid] = acc_reg * (1.0f / running_denom);
+        return;
+    }
+
+    for (uint d = lid; d < head_dim; d += 64u) {
+        out[q_base + d] = 0.0f;
+    }
+    float running_max = -FLT_MAX;
+    float running_denom = 0.0f;
+    for (uint t = 0u; t < seq_len; ++t) {
+        size_t kv_base = ((size_t)t * (size_t)num_kv_heads + (size_t)kvh) * (size_t)head_dim;
+        float partial = 0.0f;
+        for (uint d = lid; d < head_dim; d += 64u) {
+            partial = fma(q[q_base + d], k_cache[kv_base + d], partial);
+        }
+        shared_dot[lid] = partial;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (uint o = 32u; o > 0u; o >>= 1) {
+            if (lid < o) {
+                shared_dot[lid] += shared_dot[lid + o];
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        float score = shared_dot[0] * scale;
+        float new_max = (t == 0u) ? score : fmax(running_max, score);
+        float rescale = (t == 0u) ? 0.0f : exp(running_max - new_max);
+        float w = exp(score - new_max);
+        running_denom = fma(running_denom, rescale, w);
+        running_max = new_max;
+        for (uint d = lid; d < head_dim; d += 64u) {
+            out[q_base + d] = fma(out[q_base + d], rescale, w * v_cache[kv_base + d]);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    float inv_denom = 1.0f / running_denom;
+    for (uint d = lid; d < head_dim; d += 64u) {
+        out[q_base + d] *= inv_denom;
+    }
+}
+
+// ============================================================================
+// Section 8: Q8_0 MTP & Wave32 Small-Batch Verification GEMM Kernels

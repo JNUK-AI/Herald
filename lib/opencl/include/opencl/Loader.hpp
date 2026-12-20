@@ -71,6 +71,8 @@ inline constexpr ClMemFlags clMemReadWrite { 1ULL << 0 };
 inline constexpr ClPlatformInfo clPlatformName { 0x0902U };
 /// @brief OpenCL device name query constant (`CL_DEVICE_NAME`).
 inline constexpr ClDeviceInfo clDeviceName { 0x102BU };
+/// @brief OpenCL device vendor query constant (`CL_DEVICE_VENDOR`, `OCL-005`).
+inline constexpr ClDeviceInfo clDeviceVendor { 0x102CU };
 /// @brief OpenCL program build log query constant (`CL_PROGRAM_BUILD_LOG`).
 inline constexpr ClProgramBuildInfo clProgramBuildLog { 0x1183U };
 
@@ -102,6 +104,8 @@ struct ApiTable {
     ClInt (*enqueueReadBuffer)(ClCommandQueue, ClMem, ClBool, std::size_t, std::size_t, void*, ClUInt, const ClEvent*, ClEvent*) { nullptr };
     /// @brief Pointer to `clEnqueueWriteBuffer`.
     ClInt (*enqueueWriteBuffer)(ClCommandQueue, ClMem, ClBool, std::size_t, std::size_t, const void*, ClUInt, const ClEvent*, ClEvent*) { nullptr };
+    /// @brief Pointer to `clEnqueueCopyBuffer` (OpenCL 1.2 device-to-device copy).
+    ClInt (*enqueueCopyBuffer)(ClCommandQueue, ClMem, ClMem, std::size_t, std::size_t, std::size_t, ClUInt, const ClEvent*, ClEvent*) { nullptr };
     /// @brief Pointer to `clCreateProgramWithSource`.
     ClProgram (*createProgramWithSource)(ClContext, ClUInt, const char**, const std::size_t*, ClInt*) { nullptr };
     /// @brief Pointer to `clBuildProgram`.

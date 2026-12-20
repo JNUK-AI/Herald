@@ -53,6 +53,8 @@ package HeraldBlocks {
             :>> supports_opencl_dlopen = true;
             :>> primary_gpu_target = "gfx1200";
             :>> supports_metal_m1 = false;
+            :>> supports_x86_64_baseline = true;
+            :>> supports_manufacturer_model_kernels = true;
         }
         attribute pioneer_model : ModelArtifactProfile {
             :>> gguf_version = 3;
@@ -60,7 +62,7 @@ package HeraldBlocks {
             :>> reference_model_path = "/models/unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-Q4_K_M.gguf";
             :>> supports_gated_deltanet = true;
             :>> supports_full_gqa = true;
-            :>> supports_mtp = false;
+            :>> supports_mtp = true;
         }
         port request_in : ~RequestPort;
         port tokens_out : TokenStreamPort;

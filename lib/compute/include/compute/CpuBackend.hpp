@@ -4,20 +4,40 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <unordered_map>
 #include <vector>
 
 namespace Compute {
 
-/// @brief Portable C++23 CPU reference implementation of `Compute::Backend` (`REQ-007`, `REQ-008`, `REQ-009`).
-/// @details Works on any `POSIX.1-2024` host with zero external dependencies and serves as the
-///          numerical ground-truth oracle for OpenCL 1.2/3.0, Metal (M1), and optional native
-///          AMD `gfx1200` Wave32/WMMA backends.
+namespace Kernels::X8664 {
+    class ThreadPool;
+} // namespace Kernels::X8664
+
+/// @brief Runtime options controlling `CpuBackend` kernel selection and threading (`REQ-008`, `COMP-005`).
+struct CpuOptions {
+    KernelProfile profile { KernelProfile::Auto }; ///< `Auto` selects `x86_64/generic` on x86-64 hosts; `Generic` forces scalar oracle.
+    std::size_t numThreads { 0 }; ///< Worker thread count (`0` uses `std::thread::hardware_concurrency()`, clamped to `>= 1`).
+};
+
+/// @brief Portable C++23 CPU reference implementation of `Compute::Backend` (`REQ-007`, `REQ-008`, `REQ-009`, `COMP-005`).
+/// @details Works on any `POSIX.1-2024` host with zero external dependencies. Supports both the
+///          portable scalar `generic/` oracle and the multi-threaded SSE2 `x86_64/generic/` baseline.
 class CpuBackend final : public Backend {
 public:
-    /// @brief Constructs a `CpuBackend` instance.
-    /// @throws std::bad_alloc if initializing `BackendInfo` strings fails.
-    CpuBackend();
+    /// @brief Constructs a `CpuBackend` instance with the requested kernel profile and thread count.
+    /// @param[in] options Optional kernel profile and worker thread count configuration.
+    /// @throws std::bad_alloc if initializing `BackendInfo` strings or the worker pool fails.
+    explicit CpuBackend(CpuOptions options = { });
+
+    /// @brief Shuts down any worker thread pool and releases host buffers.
+    /// @throws None (noexcept).
+    ~CpuBackend() noexcept override;
+
+    CpuBackend(const CpuBackend&) = delete;
+    CpuBackend& operator=(const CpuBackend&) = delete;
+    CpuBackend(CpuBackend&&) = delete;
+    CpuBackend& operator=(CpuBackend&&) = delete;
 
     /// @brief Returns metadata describing the CPU reference backend.
     /// @return Const reference to `BackendInfo`.
@@ -360,6 +380,56 @@ public:
         std::size_t cols,
         std::size_t batch) noexcept override;
 
+    /// @copydoc Backend::copyBuffer
+    [[nodiscard]] std::expected<void, ErrorCode> copyBuffer(
+        BufferId dst,
+        BufferId src,
+        std::size_t byteSize,
+        std::size_t dstOffset = 0,
+        std::size_t srcOffset = 0) noexcept override;
+
+    /// @copydoc Backend::matVecQ80
+    [[nodiscard]] std::expected<void, ErrorCode> matVecQ80(
+        BufferId dst,
+        BufferId q80Weights,
+        BufferId vec,
+        std::size_t rows,
+        std::size_t cols) noexcept override;
+
+    /// @copydoc Backend::matMatQ80
+    [[nodiscard]] std::expected<void, ErrorCode> matMatQ80(
+        BufferId dst,
+        BufferId q80Weights,
+        BufferId mat,
+        std::size_t rows,
+        std::size_t cols,
+        std::size_t batch) noexcept override;
+
+    /// @copydoc Backend::causalConv1dSiluBatchSnap
+    [[nodiscard]] std::expected<void, ErrorCode> causalConv1dSiluBatchSnap(
+        BufferId out,
+        BufferId convState,
+        BufferId input,
+        BufferId weights,
+        std::span<const BufferId> snapBuffers,
+        std::size_t convDim,
+        std::size_t kernelSize,
+        std::size_t batch) noexcept override;
+
+    /// @copydoc Backend::gatedDeltaNetBatchSnap
+    [[nodiscard]] std::expected<void, ErrorCode> gatedDeltaNetBatchSnap(
+        BufferId out,
+        BufferId stateBuf,
+        BufferId q,
+        BufferId k,
+        BufferId v,
+        BufferId decay,
+        BufferId beta,
+        std::span<const BufferId> snapBuffers,
+        std::size_t numHeads,
+        std::size_t headDim,
+        std::size_t batch) noexcept override;
+
     /// @copydoc Backend::rmsNormBatch
     [[nodiscard]] std::expected<void, ErrorCode> rmsNormBatch(
         BufferId dst,
@@ -474,6 +544,8 @@ private:
         std::size_t requiredBytes) const noexcept;
 
     BackendInfo m_info; ///< Backend metadata.
+    bool m_useX8664 { false }; ///< `true` when dispatching `x86_64/generic` baseline kernels.
+    std::unique_ptr<Kernels::X8664::ThreadPool> m_pool; ///< Optional worker pool for `x86_64/generic` kernels.
     std::uint64_t m_nextId { 1 }; ///< Monotonic handle generator.
     std::unordered_map<std::uint64_t, std::vector<std::byte>> m_buffers; ///< Live host buffers.
 };

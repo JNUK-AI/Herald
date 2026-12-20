@@ -1,17 +1,26 @@
 #pragma once
 
 #include <string_view>
+#include <vector>
 
 namespace OpenCL {
 
-/// @brief Returns the embedded OpenCL C 1.2 kernel source implementing all 46 GPU compute kernels (`REQ-008`, `REQ-009`, `OCL-002`).
-/// @details Generated at build time from `lib/opencl/src/Kernels.cl` and uses strictly OpenCL C 1.2 core features
-///          (no vendor extensions, no `cl_khr_fp16` pragma, no subgroups, all `__local` arrays at outermost kernel scope)
-///          so kernels compile cleanly across AMD `gfx1200`, Polaris, NVIDIA Kepler, and NVIDIA Maxwell. Covers core
-///          `Compute::Backend` HAL primitives, fused decode ops, batched prefill GEMM/layer ops, on-device argmax/filtering,
-///          and Split-K FlashDecoding.
-/// @return Null-terminated string view of the OpenCL C 1.2 program source.
+/// @brief Detects the best matching hardware kernel profile from OpenCL device metadata (`REQ-008`, `OCL-005`).
+/// @details Matches `CL_DEVICE_VENDOR` and `CL_DEVICE_NAME` case-insensitively against known
+///          `manufacturer/model` optimization directories, falling back to `"generic"` otherwise.
+/// @param[in] vendor OpenCL `CL_DEVICE_VENDOR` string.
+/// @param[in] deviceName OpenCL `CL_DEVICE_NAME` string.
+/// @return Profile identifier (`"amd/gfx1200"` or `"generic"`).
 /// @throws None (noexcept).
-[[nodiscard]] std::string_view embeddedKernelSource() noexcept;
+[[nodiscard]] std::string_view detectHardwareProfile(std::string_view vendor, std::string_view deviceName) noexcept;
+
+/// @brief Returns the ordered list of embedded OpenCL C 1.2 source units for `profile` (`REQ-008`, `REQ-009`, `OCL-002`, `OCL-005`).
+/// @details Always includes `generic/Common.cl`, `generic/Core.cl`, `generic/Quant.cl`, and
+///          `generic/qwen/qwen35/Qwen35.cl`. Appends hardware-specific overrides (e.g.,
+///          `amd/gfx1200/RDNA4.cl`) when `profile` matches.
+/// @param[in] profile Profile identifier returned by `detectHardwareProfile` or `"generic"`.
+/// @return Ordered vector of OpenCL C 1.2 program source views.
+/// @throws std::bad_alloc if the returned vector fails to allocate.
+[[nodiscard]] std::vector<std::string_view> kernelSourcesForProfile(std::string_view profile);
 
 } // namespace OpenCL

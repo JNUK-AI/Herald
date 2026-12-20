@@ -41,6 +41,14 @@ package OpenCLStandards {
         :>> version = "2024";
         :>> uri = "https://www.iso.org/standard/83626.html";
     }
+
+    item AMD_RDNA4_ISA : NormativeSpecification {
+        doc /* AMD RDNA 4 (gfx1200) Instruction Set Architecture Reference Guide governing Wave32 kernel overrides. */
+        :>> identifier = "AMD RDNA4 ISA";
+        :>> title = "AMD RDNA4 Instruction Set Architecture Reference Guide";
+        :>> version = "gfx1200";
+        :>> uri = "https://gpuopen.com/amd-gpu-architecture-programming-documentation/";
+    }
 }
 
 package OpenCLTypes {
@@ -63,10 +71,11 @@ package OpenCLTypes {
     }
 
     attribute def KernelParityProfile {
-        doc /* Portability and CPU-oracle parity profile for the 46 embedded OpenCL 1.2 kernels. */
+        doc /* Portability, generic/hardware separation, and CPU-oracle parity profile for the embedded OpenCL 1.2 kernels (generic/, qwen/qwen35/, and amd/gfx1200/ overrides). */
         attribute uses_opencl12_core_only : Boolean;
         attribute covers_all_hal_ops : Boolean;
         attribute matches_cpu_oracle : Boolean;
+        attribute separates_generic_and_hw_kernels : Boolean;
     }
 
     attribute def LibraryImplementationProfile {
@@ -101,7 +110,7 @@ package OpenCLRequirements {
     }
 
     requirement def <'OCL-002'> OpenCL12KernelPortabilityRequirement {
-        doc /* All 46 embedded OpenCL kernels shall use strictly OpenCL 1.2 C99 core features (portable across gfx1200, Polaris, Kepler, and Maxwell) and match the Compute::CpuBackend oracle. */
+        doc /* All 53 embedded OpenCL kernels shall use strictly OpenCL 1.2 C99 core features (portable across gfx1200, Polaris, Kepler, and Maxwell) and match the Compute::CpuBackend oracle. */
         @NormativeRef {
             spec_name = "OpenCL 1.2 / 3.0";
             clause = "OpenCL C 1.2 kernel language";
@@ -143,10 +152,29 @@ package OpenCLRequirements {
         }
     }
 
+    requirement def <'OCL-005'> HardwareModelKernelHierarchyRequirement {
+        doc /* lib/opencl shall organize kernels into portable kernels/generic/ (including qwen/qwen35/) and separate hardware/model-specific optimization files under kernels/<manufacturer>/<model>/ (starting with kernels/amd/gfx1200/), selected dynamically via CL_DEVICE_VENDOR and CL_DEVICE_NAME with fallback to generic. */
+        @NormativeRef {
+            spec_name = "OpenCL 1.2 / 3.0";
+            clause = "CL_DEVICE_VENDOR and CL_DEVICE_NAME device identification";
+            uri = "https://registry.khronos.org/OpenCL/";
+        }
+        @NormativeRef {
+            spec_name = "AMD RDNA4 ISA";
+            clause = "Wave32 gfx1200 OpenCL C 1.2 kernel overrides";
+            uri = "https://gpuopen.com/amd-gpu-architecture-programming-documentation/";
+        }
+        subject parity : KernelParityProfile;
+        require constraint {
+            parity.separates_generic_and_hw_kernels and parity.matches_cpu_oracle
+        }
+    }
+
     dependency ocl001_standards from DynamicLoaderRequirement to POSIX_2024_Dlopen, Khronos_OpenCL_Spec;
     dependency ocl002_standards from OpenCL12KernelPortabilityRequirement to Khronos_OpenCL_Spec;
     dependency ocl003_standards from DeviceResourceSafetyRequirement to Khronos_OpenCL_Spec;
     dependency ocl004_standards from StdlibOnlyIsolationRequirement to ISO_IEC_14882_2024_Cpp23;
+    dependency ocl005_standards from HardwareModelKernelHierarchyRequirement to Khronos_OpenCL_Spec, AMD_RDNA4_ISA;
 }
 
 package OpenCLBlocks {
@@ -164,6 +192,7 @@ package OpenCLBlocks {
         assert satisfy requirement ocl002 : OpenCL12KernelPortabilityRequirement by parity_profile;
         assert satisfy requirement ocl003 : DeviceResourceSafetyRequirement by runtime_artifact;
         assert satisfy requirement ocl004 : StdlibOnlyIsolationRequirement by implementation;
+        assert satisfy requirement ocl005 : HardwareModelKernelHierarchyRequirement by parity_profile;
     }
 }
 
@@ -181,7 +210,7 @@ package OpenCLVerification {
     }
 
     verification def VerifyOCL002_OpenCL12KernelPortability {
-        doc /* Discharged by opencl_tests verifying lib/opencl/src/Kernels.cl (46 OpenCL C 1.2 kernels, Doxygen and WebKit clang-format gated) and live AMD gfx1200 CPU-oracle parity against Compute::CpuBackend. */
+        doc /* Discharged by opencl_tests verifying lib/opencl/kernels/ (53 OpenCL C 1.2 kernels across generic/, qwen/qwen35/, and amd/gfx1200/, Doxygen and WebKit clang-format gated) and live AMD gfx1200 CPU-oracle parity against Compute::CpuBackend. */
         subject backend : OpenCLComputeBackend;
         objective {
             verify ocl002 : OpenCL12KernelPortabilityRequirement;
@@ -201,6 +230,14 @@ package OpenCLVerification {
         subject backend : OpenCLComputeBackend;
         objective {
             verify ocl004 : StdlibOnlyIsolationRequirement;
+        }
+    }
+
+    verification def VerifyOCL005_HardwareModelKernelHierarchy {
+        doc /* Discharged by opencl_tests verifying detectHardwareProfile(), kernelSourcesForProfile(), and live CPU-oracle parity under both generic and amd/gfx1200 profiles. */
+        subject backend : OpenCLComputeBackend;
+        objective {
+            verify ocl005 : HardwareModelKernelHierarchyRequirement;
         }
     }
 }

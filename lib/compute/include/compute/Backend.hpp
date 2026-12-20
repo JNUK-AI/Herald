@@ -24,11 +24,18 @@ enum class BackendKind : std::uint8_t {
     NativeGfx1200 ///< Optional native AMD `gfx1200` Wave32 / 16x16x16 WMMA backend.
 };
 
+/// @brief Kernel selection policy for compute backends (`REQ-008`, `COMP-005`, `OCL-005`).
+enum class KernelProfile : std::uint8_t {
+    Auto, ///< Select the best matching hardware/model-specific kernel profile with fallback to `Generic`.
+    Generic ///< Force portable generic kernels without hardware-specific overrides.
+};
+
 /// @brief Descriptive metadata identifying a concrete `Backend` instance (`REQ-008`).
 struct BackendInfo {
     BackendKind kind { BackendKind::CpuReference }; ///< Backend target classification.
-    std::string name; ///< Short backend name (e.g., `"cpu-reference"`).
+    std::string name; ///< Short backend name (e.g., `"cpu-generic"`, `"cpu-x86_64-generic"`).
     std::string deviceName; ///< Device description string.
+    std::string kernelProfile { "generic" }; ///< Active kernel hierarchy profile (e.g., `"generic"`, `"x86_64/generic"`, `"amd/gfx1200"`).
 };
 
 /// @brief Opaque handle identifying a backend-allocated buffer (`COMP-001`).
@@ -903,6 +910,105 @@ public:
         BufferId v,
         BufferId decay,
         BufferId beta,
+        std::size_t numHeads,
+        std::size_t headDim,
+        std::size_t batch) noexcept = 0;
+
+    /// @brief Copies `byteSize` bytes device-to-device from `src[srcOffset..)` to `dst[dstOffset..)` (`REQ-009`, `COMP-001`).
+    /// @param[in] dst Destination buffer handle.
+    /// @param[in] src Source buffer handle (may alias `dst`).
+    /// @param[in] byteSize Number of bytes to copy (`> 0`).
+    /// @param[in] dstOffset Byte offset inside `dst`.
+    /// @param[in] srcOffset Byte offset inside `src`.
+    /// @return Empty expected on success, or `ErrorCode`.
+    /// @throws None (noexcept).
+    [[nodiscard]] virtual std::expected<void, ErrorCode> copyBuffer(
+        BufferId dst,
+        BufferId src,
+        std::size_t byteSize,
+        std::size_t dstOffset = 0,
+        std::size_t srcOffset = 0) noexcept = 0;
+
+    /// @brief Matrix-vector product over `Q8_0` quantized weights (`REQ-009`, `COMP-002`).
+    /// @param[in] dst Output float buffer (`rows` floats).
+    /// @param[in] q80Weights Packed `Q8_0` weights (`rows * (cols / 32)` blocks of 34 bytes).
+    /// @param[in] vec Input float buffer (`cols` floats).
+    /// @param[in] rows Number of output rows (`> 0`).
+    /// @param[in] cols Number of input columns (positive multiple of `32`).
+    /// @return Empty expected on success, or `ErrorCode`.
+    /// @throws None (noexcept).
+    [[nodiscard]] virtual std::expected<void, ErrorCode> matVecQ80(
+        BufferId dst,
+        BufferId q80Weights,
+        BufferId vec,
+        std::size_t rows,
+        std::size_t cols) noexcept = 0;
+
+    /// @brief Batched `Q8_0` matrix multiply (`REQ-009`, `COMP-002`).
+    /// @param[in] dst Output buffer (`batch * rows` floats, token-major).
+    /// @param[in] q80Weights Packed `Q8_0` weights (`rows * (cols / 32)` blocks of 34 bytes).
+    /// @param[in] mat Input activations (`batch * cols` floats, token-major).
+    /// @param[in] rows Output dimension (`> 0`).
+    /// @param[in] cols Input dimension (positive multiple of `32`).
+    /// @param[in] batch Number of tokens (`> 0`).
+    /// @return Empty expected on success, or `ErrorCode`.
+    /// @throws None (noexcept).
+    [[nodiscard]] virtual std::expected<void, ErrorCode> matMatQ80(
+        BufferId dst,
+        BufferId q80Weights,
+        BufferId mat,
+        std::size_t rows,
+        std::size_t cols,
+        std::size_t batch) noexcept = 0;
+
+    /// @brief Applies causal depthwise 1D convolution + SiLU over `batch` tokens and saves state snapshots (`REQ-009`, `COMP-003`).
+    /// @details Writes the rolling state after each token `t < batch - 1` into `snapBuffers[t]` so MTP
+    ///          verification can roll back without per-token `copyBuffer` dispatches.
+    /// @param[in] out Output buffer (`batch * convDim` floats).
+    /// @param[in,out] convState Rolling history buffer (`convDim * (kernelSize - 1)` floats).
+    /// @param[in] input Input buffer (`batch * convDim` floats).
+    /// @param[in] weights Depthwise weights (`convDim * kernelSize` floats).
+    /// @param[in] snapBuffers Up to `batch - 1` snapshot destination buffers matching `convState` size.
+    /// @param[in] convDim Number of channels (`> 0`).
+    /// @param[in] kernelSize Convolution width (`>= 2`).
+    /// @param[in] batch Number of tokens (`2 <= batch <= 4`).
+    /// @return Empty expected on success, or `ErrorCode`.
+    /// @throws None (noexcept).
+    [[nodiscard]] virtual std::expected<void, ErrorCode> causalConv1dSiluBatchSnap(
+        BufferId out,
+        BufferId convState,
+        BufferId input,
+        BufferId weights,
+        std::span<const BufferId> snapBuffers,
+        std::size_t convDim,
+        std::size_t kernelSize,
+        std::size_t batch) noexcept = 0;
+
+    /// @brief Runs `batch` sequential Gated DeltaNet steps and saves state snapshots (`REQ-009`, `COMP-003`).
+    /// @details Writes the recurrent state after each token `t < batch - 1` into `snapBuffers[t]` so MTP
+    ///          verification can roll back without per-token `copyBuffer` dispatches.
+    /// @param[in] out Output buffer (`batch * numHeads * headDim` floats).
+    /// @param[in,out] stateBuf Recurrent state (`numHeads * headDim * headDim` floats).
+    /// @param[in] q Queries (`batch * numHeads * headDim` floats).
+    /// @param[in] k Keys (`batch * numHeads * headDim` floats).
+    /// @param[in] v Values (`batch * numHeads * headDim` floats).
+    /// @param[in] decay Decay factors (`batch * numHeads` floats).
+    /// @param[in] beta Beta factors (`batch * numHeads` floats).
+    /// @param[in] snapBuffers Up to `batch - 1` snapshot destination buffers matching `stateBuf` size.
+    /// @param[in] numHeads Number of linear-attention heads (`> 0`).
+    /// @param[in] headDim Per-head state dimension (`> 0`).
+    /// @param[in] batch Number of tokens (`2 <= batch <= 4`).
+    /// @return Empty expected on success, or `ErrorCode`.
+    /// @throws None (noexcept).
+    [[nodiscard]] virtual std::expected<void, ErrorCode> gatedDeltaNetBatchSnap(
+        BufferId out,
+        BufferId stateBuf,
+        BufferId q,
+        BufferId k,
+        BufferId v,
+        BufferId decay,
+        BufferId beta,
+        std::span<const BufferId> snapBuffers,
         std::size_t numHeads,
         std::size_t headDim,
         std::size_t batch) noexcept = 0;

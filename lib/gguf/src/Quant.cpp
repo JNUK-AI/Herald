@@ -57,6 +57,13 @@ float fp16ToFloat32(std::uint16_t bits) noexcept
     return std::bit_cast<float>(sign | exp32 | (mantissa << 13));
 }
 
+void dequantizeQ80(const BlockQ80& block, std::span<float, q80BlockElements> output) noexcept
+{
+    const float d = fp16ToFloat32(block.d);
+    for (std::size_t i = 0; i < q80BlockElements; ++i)
+        output[i] = d * static_cast<float>(block.qs[i]);
+}
+
 void dequantizeQ4K(const BlockQ4K& block, std::span<float, superBlockElements> output) noexcept
 {
     const float d = fp16ToFloat32(block.d);

@@ -129,10 +129,10 @@ package GgufRequirements {
     }
 
     requirement def <'GGUF-003'> Q4KAndQ6KDequantRequirement {
-        doc /* The library shall define exact zero-padding layouts and dequantization routines for 256-element Q4_K (144-byte), Q5_K (176-byte), and Q6_K (210-byte) super-blocks. */
+        doc /* The library shall define exact zero-padding layouts and dequantization routines for 256-element Q4_K (144-byte), Q5_K (176-byte), and Q6_K (210-byte) super-blocks, plus 32-element Q8_0 (34-byte) blocks required by Qwen3.5-4B MTP (blk.32.nextn.eh_proj.weight). */
         @NormativeRef {
             spec_name = "GGUF v3";
-            clause = "K-Quant Super-Blocks (Q4_K, Q5_K, Q6_K, QK_K = 256)";
+            clause = "K-Quant Super-Blocks (Q4_K, Q5_K, Q6_K, QK_K = 256) and Q8_0 (QK8_0 = 32)";
             uri = "https://github.com/ggml-org/ggml/blob/master/docs/gguf.md";
         }
         subject quant : QuantizationSupportProfile;
@@ -202,7 +202,7 @@ package GgufVerification {
     }
 
     verification def VerifyGGUF003_Q4KAndQ6KDequant {
-        doc /* Discharged by static_assert block sizes (144/176/210 bytes) and GgufTest numerical checks for fp16ToFloat32, dequantizeQ4K, dequantizeQ5K, and dequantizeQ6K. */
+        doc /* Discharged by static_assert block sizes (144/176/210/34 bytes) and GgufTest numerical checks for fp16ToFloat32, dequantizeQ4K, dequantizeQ5K, dequantizeQ6K, and dequantizeQ80. */
         subject reader : GgufReader;
         objective {
             verify gguf003 : Q4KAndQ6KDequantRequirement;

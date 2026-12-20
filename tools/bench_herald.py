@@ -377,14 +377,22 @@ def render_markdown(report: dict[str, Any]) -> str:
     hw = report["environment"]
     mem = report["memory"]
     dec = report["derived"]
+    backend_label = hw.get("backend", "auto")
+    profile_label = hw.get("kernel_profile", "auto")
+    title_target = (
+        f"CPU (`{profile_label}`)"
+        if backend_label == "cpu"
+        else f"OpenCL (`{profile_label}`)"
+    )
     lines: list[str] = [
-        "# Herald Inference Baseline — AMD `gfx1200` (OpenCL 1.2 `dlopen`)",
+        f"# Herald Inference Baseline — {title_target}",
         "",
         f"- **Date (UTC):** {report['timestamp_utc']}",
         f"- **Git Commit:** `{hw['git_commit']}`",
         f"- **Model:** `{hw['model_path']}`",
         f"- **CPU:** {hw['cpu_model']}",
-        f"- **OpenCL Backend:** {hw['startup_lines'][0] if hw['startup_lines'] else 'unknown'}",
+        f"- **Backend / Kernel Profile:** `{backend_label}` / `{profile_label}`",
+        f"- **Endpoint:** {hw['startup_lines'][0] if hw['startup_lines'] else 'unknown'}",
         f"- **Cold Model Load Time:** `{mem['cold_load_ms']:.2f} ms` ({mem['cold_load_ms'] / 1000.0:.2f} s)",
         f"- **Host Process RSS / Peak HWM:** `{mem['proc_after_load'].get('VmRSS', 0)} MiB` / `{mem['proc_peak'].get('VmHWM', 0)} MiB`",
     ]
@@ -472,6 +480,10 @@ def main() -> int:
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="Bind/connect port.")
     parser.add_argument("--opencl-icd", default=os.environ.get("OCL_ICD_FILENAMES", ""), help="OCL_ICD_FILENAMES value.")
     parser.add_argument("--ld-library-path", default=os.environ.get("LD_LIBRARY_PATH", ""), help="LD_LIBRARY_PATH value.")
+    parser.add_argument("--backend", choices=("auto", "opencl", "cpu"), default="auto", help="Compute backend selection.")
+    parser.add_argument("--kernel-profile", choices=("auto", "generic"), default="auto", help="Kernel hierarchy selection.")
+    parser.add_argument("--no-mtp", action="store_true", help="Disable MTP speculative decoding.")
+    parser.add_argument("--mtp-drafts", type=int, choices=(1, 2, 3), default=None, help="MTP draft count (1..3).")
     parser.add_argument("--suite", choices=("baseline", "extended"), default="baseline", help="Benchmark suite size.")
     parser.add_argument("--json-out", type=Path, default=None, help="Output JSON report path.")
     parser.add_argument("--md-out", type=Path, default=None, help="Output Markdown report path.")
@@ -485,23 +497,34 @@ def main() -> int:
         return 1
 
     env = os.environ.copy()
-    if args.opencl_icd:
-        env["OCL_ICD_FILENAMES"] = args.opencl_icd
-    if args.ld_library_path:
-        env["LD_LIBRARY_PATH"] = args.ld_library_path
+    if args.backend != "cpu":
+        if args.opencl_icd:
+            env["OCL_ICD_FILENAMES"] = args.opencl_icd
+        if args.ld_library_path:
+            env["LD_LIBRARY_PATH"] = args.ld_library_path
+
+    cmd = [
+        str(args.binary),
+        "--host",
+        args.host,
+        "--port",
+        str(args.port),
+        "--model",
+        str(args.model),
+        "--backend",
+        args.backend,
+        "--kernel-profile",
+        args.kernel_profile,
+    ]
+    if args.no_mtp:
+        cmd.append("--no-mtp")
+    if args.mtp_drafts is not None:
+        cmd.extend(["--mtp-drafts", str(args.mtp_drafts)])
 
     vram_before = get_vram_snapshot()
-    print(f"Launching {args.binary} --model {args.model} on {args.host}:{args.port}...", flush=True)
+    print(f"Launching {' '.join(cmd)}...", flush=True)
     proc = subprocess.Popen(
-        [
-            str(args.binary),
-            "--host",
-            args.host,
-            "--port",
-            str(args.port),
-            "--model",
-            str(args.model),
-        ],
+        cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -644,6 +667,8 @@ def main() -> int:
             "model_path": str(args.model),
             "binary_path": str(args.binary),
             "cpu_model": get_cpu_model(),
+            "backend": args.backend,
+            "kernel_profile": args.kernel_profile,
             "suite": args.suite,
             "startup_lines": startup_lines,
         },

@@ -48,6 +48,7 @@ namespace {
             && resolveSymbol(handle, "clReleaseMemObject", api.releaseMemObject)
             && resolveSymbol(handle, "clEnqueueReadBuffer", api.enqueueReadBuffer)
             && resolveSymbol(handle, "clEnqueueWriteBuffer", api.enqueueWriteBuffer)
+            && resolveSymbol(handle, "clEnqueueCopyBuffer", api.enqueueCopyBuffer)
             && resolveSymbol(handle, "clCreateProgramWithSource", api.createProgramWithSource)
             && resolveSymbol(handle, "clBuildProgram", api.buildProgram)
             && resolveSymbol(handle, "clGetProgramBuildInfo", api.getProgramBuildInfo)

@@ -187,7 +187,7 @@ package HeraldRequirements {
     }
 
     requirement def <'REQ-008'> PortableComputePlatformRequirement {
-        doc /* The implementation shall target POSIX.1-2024 systems via a pluggable compute-backend HAL: portable C++23 CPU reference backend, dlopen OpenCL 1.2/3.0 backend (AMD gfx1200 primary host, Polaris, NVIDIA Kepler, Maxwell), Apple Metal backend (Apple M1), and optional native gfx1200 Wave32/WMMA fast path. */
+        doc /* The implementation shall target POSIX.1-2024 systems via a pluggable compute-backend HAL separating portable generic/ kernels from hardware/model-specific optimizations organized under <manufacturer>/<model>/ (including a generic x86_64/generic CPU baseline and amd/gfx1200 OpenCL overrides), covering portable C++23 CPU reference, dlopen OpenCL 1.2/3.0 (AMD gfx1200 primary host, Polaris, NVIDIA Kepler, Maxwell), Apple Metal (Apple M1), and optional native gfx1200 Wave32/WMMA fast path. */
         @NormativeRef {
             spec_name = "POSIX.1-2024";
             clause = "Portable system interfaces (sockets, mmap, dlopen)";
@@ -214,6 +214,8 @@ package HeraldRequirements {
             and platform.supports_cpu_reference
             and platform.supports_opencl_dlopen
             and platform.primary_gpu_target == "gfx1200"
+            and platform.supports_x86_64_baseline
+            and platform.supports_manufacturer_model_kernels
         }
     }
 

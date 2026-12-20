@@ -88,11 +88,11 @@ package HeraldVerification {
     }
 
     verification def VerifyREQ008_PortableComputePlatform {
-        doc /* Partially discharged: POSIX.1-2024 (sockets, mmap, dlopen), lib/compute CPU reference backend, and lib/opencl 46-kernel dlopen OpenCL 1.2 backend verified on live AMD gfx1200; Apple Metal (M1) and optional native gfx1200 Wave32/WMMA remain pending. */
+        doc /* Partially discharged: POSIX.1-2024 (sockets, mmap, dlopen), lib/compute generic/ + x86_64/generic SSE2 CPU baseline, and lib/opencl modular generic/ + qwen/qwen35/ + amd/gfx1200/ 53-kernel dlopen OpenCL 1.2 backend verified on live AMD gfx1200; Apple Metal (M1) and optional native gfx1200 Wave32/WMMA remain pending. */
         subject server : InferenceServer;
         attribute result : VerificationRecord {
             :>> verdict = "partial";
-            :>> evidence = "POSIX.1-2024 host (sockets/mmap/dlopen), lib/compute CPU reference (ComputeBackend.tla 116 states, compute_tests), and lib/opencl 46-kernel dlopen OpenCL 1.2 (OpenCLBackend.tla 18 states, live AMD gfx1200 opencl_tests, benchmarks/OPT8_FLASHDECODE.md) verified; Apple Metal (M1) and optional native gfx1200 Wave32/WMMA pending";
+            :>> evidence = "POSIX.1-2024 host (sockets/mmap/dlopen), lib/compute kernels/generic/ + kernels/x86_64/generic/ (ComputeBackend.tla 116 states, compute_tests, benchmarks/BASELINE_X86_64.md), and lib/opencl kernels/{generic,amd/gfx1200} + qwen/qwen35/ 53-kernel dlopen OpenCL 1.2 (OpenCLBackend.tla 18 states, live AMD gfx1200 opencl_tests both profiles, benchmarks/OPT9_MTP.md) verified; Apple Metal (M1) and optional native gfx1200 Wave32/WMMA pending";
         }
         objective {
             verify req008 : PortableComputePlatformRequirement;
@@ -100,11 +100,11 @@ package HeraldVerification {
     }
 
     verification def VerifyREQ009_PioneerModelQwen35GGUF {
-        doc /* Partially discharged: lib/gguf (Q4_K/Q5_K/Q6_K), lib/tokenizer, and Qwen35ModelRunner hybrid 3:1 Gated DeltaNet + full GQA + Split-K FlashDecoding verified end-to-end against Qwen3.5-4B-Q4_K_M.gguf on live gfx1200; MTP (nextn_predict_layers) speculative decoding remains pending. */
+        doc /* Discharged: lib/gguf (Q4_K/Q5_K/Q6_K/Q8_0), lib/tokenizer, and Qwen35ModelRunner hybrid 3:1 Gated DeltaNet + full GQA + Split-K FlashDecoding + blk.32 MTP speculative decoding verified end-to-end against Qwen3.5-4B-Q4_K_M.gguf on live gfx1200. */
         subject server : InferenceServer;
         attribute result : VerificationRecord {
-            :>> verdict = "partial";
-            :>> evidence = "lib/gguf (GgufLoader.tla 57 states, Q4_K/Q5_K/Q6_K), lib/tokenizer (BpeTokenizer.tla 16 states, tokenizer_tests), and Qwen35ModelRunner hybrid 3:1 Gated DeltaNet + full GQA + Split-K FlashDecoding verified against /models/unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-Q4_K_M.gguf on live gfx1200 (benchmarks/OPT8_FLASHDECODE.md); MTP (nextn_predict_layers) speculative decoding pending";
+            :>> verdict = "pass";
+            :>> evidence = "lib/gguf (GgufLoader.tla 57 states, Q4_K/Q5_K/Q6_K/Q8_0), lib/tokenizer (BpeTokenizer.tla 16 states, tokenizer_tests), and Qwen35ModelRunner hybrid 3:1 Gated DeltaNet + full GQA + Split-K FlashDecoding + blk.32 MTP speculative decoding (Q8_0 eh_proj, enorm/hnorm/shared_head_norm, zero-copy *BatchSnap recurrent rollback, exact greedy + Leviathan stochastic rejection sampling, testSyntheticQwen35MtpEquivalence, live gfx1200 55% prose acceptance, benchmarks/OPT9_MTP.md) verified against /models/unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-Q4_K_M.gguf";
         }
         objective {
             verify req009 : PioneerModelQwen35GGUFRequirement;
@@ -112,11 +112,11 @@ package HeraldVerification {
     }
 
     verification def VerifyREQ010_ReusableLibraryIsolation {
-        doc /* Discharged by check_library_isolation() across 42 files in all 7 reusable sub-libraries (lib/sse, lib/json, lib/http, lib/gguf, lib/compute, lib/opencl incl. Kernels.cl, lib/tokenizer). */
+        doc /* Discharged by check_library_isolation() across 58 files in all 7 reusable sub-libraries (lib/sse, lib/json, lib/http, lib/gguf, lib/compute incl. kernels/, lib/opencl incl. kernels/*.cl, lib/tokenizer). */
         subject server : InferenceServer;
         attribute result : VerificationRecord {
             :>> verdict = "pass";
-            :>> evidence = "check_library_isolation(): 42 lib files across 7 libraries (sse, json, http, gguf, compute, opencl incl. Kernels.cl, tokenizer) isolated with zero back-dependencies on Herald headers";
+            :>> evidence = "check_library_isolation(): 58 lib files across 7 libraries (sse, json, http, gguf, compute incl. kernels/, opencl incl. kernels/*.cl, tokenizer) isolated with zero back-dependencies on Herald headers";
         }
         objective {
             verify req010 : ReusableLibraryIsolationRequirement;

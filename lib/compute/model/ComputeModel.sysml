@@ -41,6 +41,14 @@ package ComputeStandards {
         :>> version = "Qwen3.5-4B-Q4_K_M";
         :>> uri = "https://huggingface.co/unsloth/Qwen3.5-4B-MTP-GGUF";
     }
+
+    item SysV_AMD64_ABI : NormativeSpecification {
+        doc /* System V AMD64 ABI defining baseline x86-64 hardware capabilities including mandatory SSE2. */
+        :>> identifier = "System V AMD64 ABI";
+        :>> title = "System V Application Binary Interface AMD64 Architecture Processor Supplement";
+        :>> version = "1.0";
+        :>> uri = "https://gitlab.com/x86-psABIs/x86-64-ABI";
+    }
 }
 
 package ComputeTypes {
@@ -75,6 +83,7 @@ package ComputeTypes {
         attribute supports_gated_deltanet : Boolean;
         attribute supports_gqa_attention : Boolean;
         attribute checks_shapes_and_bounds : Boolean;
+        attribute supports_x86_64_baseline : Boolean;
     }
 
     attribute def LibraryImplementationProfile {
@@ -91,7 +100,7 @@ package ComputeRequirements {
     private import ComputeStandards::*;
 
     requirement def <'COMP-001'> BufferSafetyRequirement {
-        doc /* Every buffer allocation shall have positive size, reject invalid/freed handles, and bounds-check every transfer and kernel access before execution. */
+        doc /* Every buffer allocation shall have positive size, reject invalid/freed handles, and bounds-check every transfer, device-to-device copyBuffer, and kernel access before execution. */
         @NormativeRef {
             spec_name = "ISO/IEC 14882:2024";
             clause = "Safe span/buffer bounds and defined memory access";
@@ -104,10 +113,10 @@ package ComputeRequirements {
     }
 
     requirement def <'COMP-002'> QuantizedMatVecRequirement {
-        doc /* Backends shall support matrix-vector multiplication over F32, Q4_K, Q5_K, and Q6_K super-block weights with checked dimensions. */
+        doc /* Backends shall support matrix-vector and batched matrix multiplication over F32, Q4_K, Q5_K, Q6_K super-block weights, and Q8_0 (32-element) blocks with checked dimensions. */
         @NormativeRef {
             spec_name = "GGUF v3";
-            clause = "K-Quant Super-Blocks (Q4_K, Q5_K, Q6_K, QK_K = 256)";
+            clause = "K-Quant Super-Blocks (Q4_K, Q5_K, Q6_K, QK_K = 256) and Q8_0 (QK8_0 = 32)";
             uri = "https://github.com/ggml-org/ggml/blob/master/docs/gguf.md";
         }
         subject profile : KernelDispatchProfile;
@@ -146,10 +155,29 @@ package ComputeRequirements {
         }
     }
 
+    requirement def <'COMP-005'> KernelHierarchyRequirement {
+        doc /* lib/compute shall separate portable kernels/generic/ (including qwen/qwen35/) from hardware-specific optimizations under kernels/<manufacturer>/<model>/, starting with a kernels/x86_64/generic/ baseline using mandatory SSE2 and std::thread. */
+        @NormativeRef {
+            spec_name = "ISO/IEC 14882:2024";
+            clause = "Standard library std::thread and portable scalar fallback";
+            uri = "https://www.iso.org/standard/83626.html";
+        }
+        @NormativeRef {
+            spec_name = "System V AMD64 ABI";
+            clause = "Baseline x86-64 ISA with mandatory SSE2 vector instructions";
+            uri = "https://gitlab.com/x86-psABIs/x86-64-ABI";
+        }
+        subject profile : KernelDispatchProfile;
+        require constraint {
+            profile.supports_x86_64_baseline and profile.checks_shapes_and_bounds
+        }
+    }
+
     dependency comp001_standards from BufferSafetyRequirement to ISO_IEC_14882_2024_Cpp23;
     dependency comp002_standards from QuantizedMatVecRequirement to GGUF_v3_Spec;
     dependency comp003_standards from HybridAttentionOpsRequirement to Qwen35_ModelSpec;
     dependency comp004_standards from StdlibOnlyIsolationRequirement to ISO_IEC_14882_2024_Cpp23;
+    dependency comp005_standards from KernelHierarchyRequirement to ISO_IEC_14882_2024_Cpp23, SysV_AMD64_ABI;
 }
 
 package ComputeBlocks {
@@ -167,6 +195,7 @@ package ComputeBlocks {
         assert satisfy requirement comp002 : QuantizedMatVecRequirement by dispatch_profile;
         assert satisfy requirement comp003 : HybridAttentionOpsRequirement by dispatch_profile;
         assert satisfy requirement comp004 : StdlibOnlyIsolationRequirement by implementation;
+        assert satisfy requirement comp005 : KernelHierarchyRequirement by dispatch_profile;
     }
 }
 
@@ -184,7 +213,7 @@ package ComputeVerification {
     }
 
     verification def VerifyCOMP002_QuantizedMatVec {
-        doc /* Discharged by ComputeTest verifying matVecF32, matVecQ4K, matVecQ5K, and matVecQ6K accuracy and shape validation. */
+        doc /* Discharged by ComputeTest verifying matVecF32, matVecQ4K, matVecQ5K, matVecQ6K, matVecQ80, matMatQ80, and copyBuffer accuracy and shape/bounds validation. */
         subject hal : ComputeHal;
         objective {
             verify comp002 : QuantizedMatVecRequirement;
@@ -204,6 +233,14 @@ package ComputeVerification {
         subject hal : ComputeHal;
         objective {
             verify comp004 : StdlibOnlyIsolationRequirement;
+        }
+    }
+
+    verification def VerifyCOMP005_KernelHierarchy {
+        doc /* Discharged by directory layout (lib/compute/kernels/generic/ and kernels/x86_64/generic/) and ComputeTest parity verification between Generic and x86_64/generic Auto profiles. */
+        subject hal : ComputeHal;
+        objective {
+            verify comp005 : KernelHierarchyRequirement;
         }
     }
 }

@@ -33,6 +33,12 @@ inline constexpr std::size_t maxDimensions { 4 };
 /// @brief Number of scalar weights per K-quant super-block (`QK_K`, `REQ-009`, `GGUF-003`).
 inline constexpr std::size_t superBlockElements { 256 };
 
+/// @brief Number of scalar weights per `Q8_0` legacy quantization block (`REQ-009`, `GGUF-003`).
+inline constexpr std::size_t q80BlockElements { 32 };
+
+/// @brief Encoded byte size of one `Q8_0` block (`GGUF v3 specification`, `GGUF-003`).
+inline constexpr std::size_t q80BlockBytes { 34 };
+
 /// @brief Encoded byte size of one `Q4_K` super-block (`GGUF v3 specification`, `GGUF-003`).
 inline constexpr std::size_t q4KBlockBytes { 144 };
 

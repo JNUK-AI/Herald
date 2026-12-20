@@ -23,6 +23,7 @@ namespace Herald {
 /// @brief Architectural hyperparameters parsed from a Qwen3.5 GGUF v3 header (`REQ-009`).
 struct Qwen35Config {
     std::uint32_t numLayers { 0 }; ///< Active trunk decoder blocks (excludes MTP/NextN tail layers).
+    std::uint32_t numMtpLayers { 0 }; ///< Multi-Token Prediction auxiliary layers (`qwen35.nextn_predict_layers`).
     std::uint32_t hiddenDim { 0 }; ///< Residual stream width (`qwen35.embedding_length`).
     std::uint32_t ffnDim { 0 }; ///< SwiGLU intermediate width (`qwen35.feed_forward_length`).
     std::uint32_t numQHeads { 0 }; ///< Full-attention query head count (`qwen35.attention.head_count`).
@@ -45,7 +46,15 @@ struct Qwen35RunnerOptions {
     std::size_t maxConcurrent { 1 }; ///< Maximum simultaneous requests (`429` bound).
     std::size_t maxContextTokens { 2048 }; ///< Maximum KV cache sequence length allocated per full-attn layer.
     bool enableThinking { false }; ///< Leaves `<think>\n` open when `true`; closes empty block when `false`.
+    bool enableMtp { true }; ///< Enables Multi-Token Prediction speculative decoding when weights exist (`REQ-009`).
+    std::size_t mtpDraftTokens { 2 }; ///< Speculative tokens drafted per verification step (`[1, 3]`).
     std::optional<std::uint64_t> seed { std::nullopt }; ///< Optional deterministic PRNG seed for sampling.
+};
+
+/// @brief Diagnostics summarizing MTP speculative draft acceptance for the most recent request (`REQ-009`).
+struct MtpStats {
+    std::uint64_t draftsProposed { 0 }; ///< Total speculative draft tokens proposed.
+    std::uint64_t draftsAccepted { 0 }; ///< Total speculative draft tokens accepted by the trunk verifier.
 };
 
 /// @brief Production Qwen3.5 hybrid Gated DeltaNet + full GQA `ModelRunner` over `Compute::Backend` (`REQ-005`..`REQ-009`).
@@ -97,6 +106,16 @@ public:
     /// @throws None (noexcept).
     [[nodiscard]] const Compute::BackendInfo& backendInfo() const noexcept { return m_backend->info(); }
 
+    /// @brief Reports whether the MTP speculative draft head is loaded and active (`REQ-009`).
+    /// @return `true` if `blk.<numLayers>` MTP tensors were loaded and enabled.
+    /// @throws None (noexcept).
+    [[nodiscard]] bool mtpActive() const noexcept { return m_mtp.loaded; }
+
+    /// @brief Returns draft acceptance counters from the most recent `generate`/`generateStreaming` call.
+    /// @return `MtpStats` record.
+    /// @throws None (noexcept).
+    [[nodiscard]] MtpStats lastMtpStats() const noexcept { return m_lastMtpStats; }
+
     /// @copydoc ModelRunner::tryAcquireSlot
     [[nodiscard]] bool tryAcquireSlot() noexcept override;
 
@@ -142,6 +161,8 @@ private:
         WeightTensor ssmOut; ///< DeltaNet output projection `[hiddenDim, innerSize]`.
         Compute::BufferId convState { Compute::invalidBufferId }; ///< Mutable on-device conv1d rolling window `[convDim * (convKernel - 1)]`.
         Compute::BufferId ssmState { Compute::invalidBufferId }; ///< Mutable on-device recurrent state `[timeStepRank * stateSize * stateSize]`.
+        std::array<Compute::BufferId, 3> convStateSnaps { Compute::invalidBufferId, Compute::invalidBufferId, Compute::invalidBufferId }; ///< MTP rollback snapshots for `convState`.
+        std::array<Compute::BufferId, 3> ssmStateSnaps { Compute::invalidBufferId, Compute::invalidBufferId, Compute::invalidBufferId }; ///< MTP rollback snapshots for `ssmState`.
 
         // Full GQA gated attention tensors (populated when `isRecurrent == false`).
         WeightTensor attnQ; ///< Double-width interleaved Q+gate projection `[numQHeads * headDim * 2, hiddenDim]`.
@@ -152,6 +173,28 @@ private:
         WeightTensor attnOutput; ///< Attention output projection `[hiddenDim, numQHeads * headDim]`.
         Compute::BufferId kCache { Compute::invalidBufferId }; ///< KV cache keys `[maxContextTokens, numKVHeads, headDim]`.
         Compute::BufferId vCache { Compute::invalidBufferId }; ///< KV cache values `[maxContextTokens, numKVHeads, headDim]`.
+    };
+
+    /// @brief Weights and KV cache for the Qwen3.5 NextN/MTP speculative draft layer (`blk.<numLayers>`, `REQ-009`).
+    struct MtpLayerData {
+        bool loaded { false }; ///< `true` when MTP tensors and caches are initialized.
+        WeightTensor enorm; ///< Pre-projection embedding RMSNorm `[hiddenDim]`.
+        WeightTensor hnorm; ///< Pre-projection hidden-state RMSNorm `[hiddenDim]`.
+        WeightTensor ehProj; ///< Fusion projection `[hiddenDim, 2 * hiddenDim]` (`Q8_0` on Qwen3.5-4B).
+        WeightTensor sharedHeadNorm; ///< Final RMSNorm before tied LM head `[hiddenDim]`.
+        WeightTensor attnNorm; ///< Pre-attention RMSNorm `[hiddenDim]`.
+        WeightTensor attnQ; ///< Interleaved Q+gate projection `[numQHeads * headDim * 2, hiddenDim]`.
+        WeightTensor attnK; ///< Key projection `[numKVHeads * headDim, hiddenDim]`.
+        WeightTensor attnV; ///< Value projection `[numKVHeads * headDim, hiddenDim]`.
+        WeightTensor attnQNorm; ///< Per-head query RMSNorm `[headDim]`.
+        WeightTensor attnKNorm; ///< Per-head key RMSNorm `[headDim]`.
+        WeightTensor attnOutput; ///< Attention output projection `[hiddenDim, numQHeads * headDim]`.
+        WeightTensor postAttnNorm; ///< Pre-FFN RMSNorm `[hiddenDim]`.
+        WeightTensor ffnGate; ///< SwiGLU gate projection `[ffnDim, hiddenDim]`.
+        WeightTensor ffnUp; ///< SwiGLU up projection `[ffnDim, hiddenDim]`.
+        WeightTensor ffnDown; ///< SwiGLU down projection `[hiddenDim, ffnDim]`.
+        Compute::BufferId kCache { Compute::invalidBufferId }; ///< MTP KV cache keys `[maxContextTokens, numKVHeads, headDim]`.
+        Compute::BufferId vCache { Compute::invalidBufferId }; ///< MTP KV cache values `[maxContextTokens, numKVHeads, headDim]`.
     };
 
     /// @brief Private constructor initialized by factory methods.
@@ -249,12 +292,61 @@ private:
     /// @param[in] tokenIds Prompt token IDs for this chunk.
     /// @param[in] posStart Starting sequence position index.
     /// @param[in] computeLastLogits When `true`, computes LM-head logits for the last token into `m_bufLogits`.
+    /// @param[in] computeAllNorms When `true`, applies final `output_norm` to all batch rows in `m_bufBNorm`.
     /// @return Empty expected on success, or `APIError`.
     /// @throws std::bad_alloc if internal staging fails.
     [[nodiscard]] std::expected<void, APIError> forwardBatch(
         std::span<const std::uint32_t> tokenIds,
         std::size_t posStart,
+        bool computeLastLogits,
+        bool computeAllNorms = false);
+
+    /// @brief Runs a single-token MTP draft step from `(tokenId, hPrevBuf)` (`REQ-009`).
+    /// @param[in] tokenId Token ID whose embedding is fused with `hPrevBuf`.
+    /// @param[in] hPrevBuf Device buffer holding the preceding hidden state (`hiddenDim` floats).
+    /// @param[in] mtpPos KV cache slot index inside `m_mtp.kCache`/`vCache`.
+    /// @param[in] ropePos Position index applied to MTP RoPE.
+    /// @param[in] computeLogits When `true`, projects `m_bufNorm` through `m_lmHead` into `m_bufLogits`.
+    /// @return Empty expected on success, or `APIError`.
+    /// @throws None (noexcept).
+    [[nodiscard]] std::expected<void, APIError> forwardMtpToken(
+        std::uint32_t tokenId,
+        Compute::BufferId hPrevBuf,
+        std::size_t mtpPos,
+        std::size_t ropePos,
+        bool computeLogits);
+
+    /// @brief Runs a batched MTP forward pass over `(tokenIds[i], hPrevBatchBuf[i])` pairs (`REQ-009`).
+    /// @param[in] tokenIds Token IDs for each pair.
+    /// @param[in] hPrevBatchBuf Device buffer of shape `[batch, hiddenDim]`.
+    /// @param[in] mtpPosStart First KV cache slot index in `m_mtp.kCache`/`vCache`.
+    /// @param[in] ropePosStart First RoPE position index.
+    /// @param[in] computeLastLogits When `true`, projects the last MTP output row into `m_bufLogits`.
+    /// @return Empty expected on success, or `APIError`.
+    /// @throws None (noexcept).
+    [[nodiscard]] std::expected<void, APIError> forwardMtpBatch(
+        std::span<const std::uint32_t> tokenIds,
+        Compute::BufferId hPrevBatchBuf,
+        std::size_t mtpPosStart,
+        std::size_t ropePosStart,
         bool computeLastLogits);
+
+    /// @brief Runs batched speculative verification of `[t_0, d_1, ..., d_K]` with state snapshots (`REQ-009`).
+    /// @details Leaves per-token post-`output_norm` hidden states in `m_bufBNorm` and logits in
+    ///          `m_bufVerifyLogits`. Captures recurrent state snapshots after tokens `0..batch-2`.
+    /// @param[in] tokenIds Drafted token sequence of length `2..maxMtpDrafts+1`.
+    /// @param[in] posStart Sequence position of `tokenIds[0]`.
+    /// @return Empty expected on success, or `APIError`.
+    /// @throws None (noexcept).
+    [[nodiscard]] std::expected<void, APIError> forwardBatchVerify(
+        std::span<const std::uint32_t> tokenIds,
+        std::size_t posStart);
+
+    /// @brief Restores all recurrent layers' conv1d and DeltaNet states from snapshot `snapSlot` (`REQ-009`).
+    /// @param[in] snapSlot Snapshot index in `[0, m_mtpDraftCount)`.
+    /// @return Empty expected on success, or `APIError`.
+    /// @throws None (noexcept).
+    [[nodiscard]] std::expected<void, APIError> restoreRecurrentSnapshot(std::size_t snapSlot) noexcept;
 
     /// @brief Samples the next token directly from on-device `m_bufLogits` (`REQ-009`).
     /// @details Downloads only 4 bytes for greedy decoding or `<= 4 KB` for nucleus sampling.
@@ -282,6 +374,9 @@ private:
     WeightTensor m_lmHead; ///< Explicit `output.weight` or tied `token_embd.weight`.
     WeightTensor m_outputNorm; ///< Final RMSNorm `[hiddenDim]`.
     std::vector<LayerData> m_layers; ///< Trunk decoder layers (`0..numLayers-1`).
+    MtpLayerData m_mtp { }; ///< Optional Qwen3.5 NextN/MTP draft layer (`blk.<numLayers>`).
+    std::size_t m_mtpDraftCount { 1 }; ///< Active clamped draft count in `[1, maxMtpDrafts]`.
+    MtpStats m_lastMtpStats { }; ///< Draft acceptance counters from the last request.
 
     // Reusable scratch buffers shared across layers during forwardToken().
     Compute::BufferId m_bufX { Compute::invalidBufferId }; ///< Residual stream `[hiddenDim]`.
@@ -314,8 +409,9 @@ private:
     Compute::BufferId m_bufTopIds { Compute::invalidBufferId }; ///< Filtered candidate IDs `[512]`.
     Compute::BufferId m_bufTopCount { Compute::invalidBufferId }; ///< Filtered match count `[1]`.
 
-    // Reusable batched prefill scratch buffers (`maxPrefillBatch = 64`).
+    // Reusable batched prefill scratch buffers (`maxPrefillBatch = 128`).
     static constexpr std::size_t maxPrefillBatch { 128 }; ///< Maximum prompt chunk size for GEMM prefill.
+    static constexpr std::size_t maxMtpDrafts { 3 }; ///< Maximum speculative draft tokens per verify step.
     Compute::BufferId m_bufTokenIds { Compute::invalidBufferId }; ///< Uploaded batch token IDs `[128]`.
     Compute::BufferId m_bufBX { Compute::invalidBufferId }; ///< Batched residual stream `[B * hiddenDim]`.
     Compute::BufferId m_bufBNorm { Compute::invalidBufferId }; ///< Batched normalized hidden `[B * hiddenDim]`.
@@ -338,6 +434,16 @@ private:
     Compute::BufferId m_bufBK { Compute::invalidBufferId }; ///< Batched full-attn K `[B * numKVHeads * headDim]`.
     Compute::BufferId m_bufBV { Compute::invalidBufferId }; ///< Batched full-attn V `[B * numKVHeads * headDim]`.
     Compute::BufferId m_bufBAttnOut { Compute::invalidBufferId }; ///< Batched full-attn output `[B * numQHeads * headDim]`.
+
+    // Optional MTP speculative decoding scratch buffers (`m_mtp.loaded == true`).
+    Compute::BufferId m_bufMtpLastHidden { Compute::invalidBufferId }; ///< Saved last trunk hidden state across prefill chunks `[hiddenDim]`.
+    Compute::BufferId m_bufMtpHidden { Compute::invalidBufferId }; ///< Running MTP hidden state for chained drafts `[hiddenDim]`.
+    Compute::BufferId m_bufMtpEmb { Compute::invalidBufferId }; ///< Single-token MTP embedding scratch `[hiddenDim]`.
+    Compute::BufferId m_bufMtpConcat { Compute::invalidBufferId }; ///< Single-token `[enorm(e), hnorm(h)]` `[2 * hiddenDim]`.
+    Compute::BufferId m_bufMtpBEmb { Compute::invalidBufferId }; ///< Batched MTP embedding scratch `[B * hiddenDim]`.
+    Compute::BufferId m_bufMtpBConcat { Compute::invalidBufferId }; ///< Batched `[enorm(e), hnorm(h)]` `[B * 2 * hiddenDim]`.
+    Compute::BufferId m_bufMtpBH { Compute::invalidBufferId }; ///< Pending teacher-forced trunk hidden states `[(maxMtpDrafts + 2) * hiddenDim]`.
+    Compute::BufferId m_bufVerifyLogits { Compute::invalidBufferId }; ///< Verification logits `[(maxMtpDrafts + 1) * vocabSize]`.
 };
 
 } // namespace Herald

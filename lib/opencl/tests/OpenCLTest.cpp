@@ -77,8 +77,20 @@ void testOfflineLoaderAndKernelSource()
     expect(!missing.has_value() && missing.error() == Compute::ErrorCode::NotSupported,
         "missing OpenCL ICD returns NotSupported");
 
-    const std::string_view src = OpenCL::embeddedKernelSource();
-    constexpr std::array<std::string_view, 46> requiredKernels {
+    expect(OpenCL::detectHardwareProfile("Advanced Micro Devices, Inc.", "gfx1200") == "amd/gfx1200",
+        "detectHardwareProfile matches AMD gfx1200");
+    expect(OpenCL::detectHardwareProfile("", "gfx1200") == "amd/gfx1200",
+        "detectHardwareProfile matches gfx1200 with empty vendor");
+    expect(OpenCL::detectHardwareProfile("NVIDIA Corporation", "GeForce GTX 970") == "generic",
+        "detectHardwareProfile falls back to generic for unknown GPU");
+
+    const auto genericSources = OpenCL::kernelSourcesForProfile("generic");
+    expect(genericSources.size() == 4, "generic profile returns 4 OpenCL source units");
+    std::string genericAll;
+    for (const auto s : genericSources)
+        genericAll.append(s);
+
+    constexpr std::array<std::string_view, 48> requiredGenericKernels {
         "herald_add",
         "herald_rms_norm",
         "herald_silu_mul",
@@ -88,6 +100,7 @@ void testOfflineLoaderAndKernelSource()
         "herald_matvec_q4_k",
         "herald_matvec_q5_k",
         "herald_matvec_q6_k",
+        "herald_matvec_q8_0",
         "herald_gated_deltanet_step",
         "herald_gqa_attention",
         "herald_split_interleaved",
@@ -111,6 +124,7 @@ void testOfflineLoaderAndKernelSource()
         "herald_matmat_q4_k",
         "herald_matmat_q5_k",
         "herald_matmat_q6_k",
+        "herald_matmat_q8_0",
         "herald_embedding_lookup_batch_f32",
         "herald_embedding_lookup_batch_q4_k",
         "herald_embedding_lookup_batch_q5_k",
@@ -120,29 +134,53 @@ void testOfflineLoaderAndKernelSource()
         "herald_rope_batch",
         "herald_kv_cache_append_batch",
         "herald_causal_conv1d_silu_batch",
+        "herald_causal_conv1d_silu_batch_snap",
         "herald_deltanet_prepare_batch",
         "herald_gated_deltanet_batch",
-        "herald_gqa_attention_batch",
-        "herald_gqa_splitk_stage1",
-        "herald_gqa_splitk_combine"
+        "herald_gated_deltanet_batch_snap",
+        "herald_gqa_attention_batch"
     };
-    for (const auto name : requiredKernels)
-        expect(src.find(name) != std::string_view::npos, "embedded OpenCL source contains kernel");
+    for (const auto name : requiredGenericKernels)
+        expect(genericAll.find(name) != std::string::npos, "generic OpenCL sources contain kernel");
+
+    const auto rdna4Sources = OpenCL::kernelSourcesForProfile("amd/gfx1200");
+    expect(rdna4Sources.size() == 5, "amd/gfx1200 profile returns 5 OpenCL source units");
+    constexpr std::array<std::string_view, 10> requiredRdna4Overrides {
+        "herald_amd_gfx1200_matvec_q4_k",
+        "herald_amd_gfx1200_matvec_q5_k",
+        "herald_amd_gfx1200_matvec_q6_k",
+        "herald_amd_gfx1200_matvec_q8_0",
+        "herald_amd_gfx1200_fused_swiglu_q4_k",
+        "herald_amd_gfx1200_matmat_small_q4_k",
+        "herald_amd_gfx1200_matmat_small_q5_k",
+        "herald_amd_gfx1200_matmat_small_q6_k",
+        "herald_amd_gfx1200_gqa_splitk_stage1",
+        "herald_amd_gfx1200_gqa_splitk_combine"
+    };
+    for (const auto name : requiredRdna4Overrides)
+        expect(rdna4Sources.back().find(name) != std::string_view::npos, "amd/gfx1200 OpenCL source contains override");
 }
 
-/// @brief Compares all 10 OpenCL kernels against `Compute::CpuBackend` when a live OpenCL ICD is present (`OCL-002`, `OCL-003`).
+/// @brief Compares all OpenCL kernels against `Compute::CpuBackend` when a live OpenCL ICD is present (`OCL-002`, `OCL-003`, `OCL-005`).
+/// @param[in] profile Kernel selection profile to verify (`Generic` or `Auto`).
 /// @throws None (aborts via `expect` on parity failure).
-void testLiveOracleParityIfAvailable()
+void testLiveOracleParityIfAvailable(Compute::KernelProfile profile)
 {
-    auto ocl = OpenCL::OpenCLBackend::create();
+    auto ocl = OpenCL::OpenCLBackend::create(OpenCL::DeviceSelection { .kernelProfile = profile });
     if (!ocl) {
         std::cout << "OpenCL runtime unavailable in this environment; skipping live GPU parity checks\n";
         return;
     }
 
     OpenCL::OpenCLBackend& gpu = **ocl;
-    Compute::CpuBackend cpu;
-    std::cout << "Testing live OpenCL device: " << gpu.info().deviceName << '\n';
+    if (profile == Compute::KernelProfile::Generic)
+        expect(gpu.info().kernelProfile == "generic", "Generic profile forced on OpenCLBackend");
+    else if (gpu.info().deviceName.find("gfx1200") != std::string::npos)
+        expect(gpu.info().kernelProfile == "amd/gfx1200", "Auto profile selects amd/gfx1200 on gfx1200");
+
+    Compute::CpuBackend cpu(Compute::CpuOptions { .profile = Compute::KernelProfile::Generic });
+    std::cout << "Testing live OpenCL device: " << gpu.info().deviceName
+              << " (profile=" << gpu.info().kernelProfile << ")\n";
 
     const auto checkParity = [&](const std::vector<float>& got, const std::vector<float>& ref, std::string_view label) {
         expect(got.size() == ref.size(), label);
@@ -633,7 +671,67 @@ void testLiveOracleParityIfAvailable()
         "split-k gqaAttention seq=512 ok");
     checkParity(downloadFloats(gpu, gbo, bigQ.size()), downloadFloats(cpu, cbo, bigQ.size()), "split-k gqaAttention seq=512 parity");
 
-    for (auto id : { ga, gb, gw, gd, gp, gpDst, gm, go2, gq4, gq5, gv, go1, gq6, gs, gq, gk, gv2, gdec, gbet, ggq, gkc, gvc, gbq, gbk, gbv, gbo, grx, grw, grd, gsx, gsd, ggs, ggq2, ggk, ggv, ggd, ggb, ggo, gmv, gmvo, gm4, gm5, gm6, gsi, gsi0, gsi1, ghrw, ghrd, gsmd, gka, gva, gks, gvs, gcs, gci, gcw, gco, gal, gbr, gdt, gssm, gdq, gdk, gdv, gddec, gdbet, ggrw, ggrd, garx, garr, garn, gfsg, gef, geq, gamx, gamv, gami, gfv, gfi, gfc, gbm, gboB, gf32w, gf32i, gf32o, gtid, gembB, ggqB, ggoB, gcsB, gciB, gcoB, gflK, gflV })
+    // 11. copyBuffer, matVecQ80, matMatQ80, and Wave32 small-batch Q4_K/Q5_K/Q6_K parity (batch=2,3,4).
+    const std::vector<float> zero8(8, 0.0F);
+    auto gcpDst = uploadFloats(gpu, zero8);
+    auto ccpDst = uploadFloats(cpu, zero8);
+    expect(cpu.copyBuffer(ccpDst, cflK, 4 * sizeof(float), 2 * sizeof(float), 1 * sizeof(float)).has_value()
+            && gpu.copyBuffer(gcpDst, gflK, 4 * sizeof(float), 2 * sizeof(float), 1 * sizeof(float)).has_value(),
+        "copyBuffer ok");
+    checkParity(downloadFloats(gpu, gcpDst, 8), downloadFloats(cpu, ccpDst, 8),
+        "copyBuffer offset parity");
+
+    constexpr std::size_t q8Rows = 8;
+    constexpr std::size_t q8Cols = 256;
+    std::vector<Gguf::BlockQ80> q8Mat(q8Rows * (q8Cols / 32));
+    for (std::size_t b = 0; b < q8Mat.size(); ++b) {
+        q8Mat[b].d = (b % 2 == 0) ? 0x3800U : 0x3400U;
+        for (std::size_t j = 0; j < 32; ++j)
+            q8Mat[b].qs[j] = static_cast<std::int8_t>(static_cast<int>((b * 7 + j * 3) % 21) - 10);
+    }
+    auto cq8 = *cpu.allocate(q8Mat.size() * sizeof(Gguf::BlockQ80));
+    auto gq8 = *gpu.allocate(q8Mat.size() * sizeof(Gguf::BlockQ80));
+    expect(cpu.upload(cq8, std::as_bytes(std::span(q8Mat))).has_value()
+            && gpu.upload(gq8, std::as_bytes(std::span(q8Mat))).has_value(),
+        "upload Q8_0 matrix");
+    std::vector<float> q8In(4 * q8Cols);
+    for (std::size_t i = 0; i < q8In.size(); ++i)
+        q8In[i] = 0.1F * std::sin(static_cast<float>(i) * 0.13F);
+    auto cq8In = uploadFloats(cpu, q8In), gq8In = uploadFloats(gpu, q8In);
+    auto cq8Out = *cpu.allocate(4 * q8Rows * sizeof(float)), gq8Out = *gpu.allocate(4 * q8Rows * sizeof(float));
+    expect(cpu.matVecQ80(cq8Out, cq8, cq8In, q8Rows, q8Cols).has_value()
+            && gpu.matVecQ80(gq8Out, gq8, gq8In, q8Rows, q8Cols).has_value(),
+        "matVecQ80 ok");
+    checkParity(downloadFloats(gpu, gq8Out, q8Rows), downloadFloats(cpu, cq8Out, q8Rows), "matVecQ80 parity");
+    expect(cpu.matMatQ80(cq8Out, cq8, cq8In, q8Rows, q8Cols, 3).has_value()
+            && gpu.matMatQ80(gq8Out, gq8, gq8In, q8Rows, q8Cols, 3).has_value(),
+        "matMatQ80 batch=3 ok");
+    checkParity(downloadFloats(gpu, gq8Out, 3 * q8Rows), downloadFloats(cpu, cq8Out, 3 * q8Rows), "matMatQ80 batch=3 parity");
+
+    std::vector<float> sbIn(4 * mvCols);
+    for (std::size_t i = 0; i < sbIn.size(); ++i)
+        sbIn[i] = 0.05F * std::cos(static_cast<float>(i) * 0.07F);
+    auto csbIn = uploadFloats(cpu, sbIn), gsbIn = uploadFloats(gpu, sbIn);
+    auto csbOut = *cpu.allocate(4 * mvRows * sizeof(float)), gsbOut = *gpu.allocate(4 * mvRows * sizeof(float));
+    for (std::size_t sbBatch : { std::size_t { 2 }, std::size_t { 3 }, std::size_t { 4 } }) {
+        expect(cpu.matMatQ4K(csbOut, cm4, csbIn, mvRows, mvCols, sbBatch).has_value()
+                && gpu.matMatQ4K(gsbOut, gm4, gsbIn, mvRows, mvCols, sbBatch).has_value(),
+            "small-batch matMatQ4K ok");
+        checkParity(downloadFloats(gpu, gsbOut, sbBatch * mvRows), downloadFloats(cpu, csbOut, sbBatch * mvRows),
+            "small-batch matMatQ4K parity");
+        expect(cpu.matMatQ5K(csbOut, cm5, csbIn, mvRows, mvCols, sbBatch).has_value()
+                && gpu.matMatQ5K(gsbOut, gm5, gsbIn, mvRows, mvCols, sbBatch).has_value(),
+            "small-batch matMatQ5K ok");
+        checkParity(downloadFloats(gpu, gsbOut, sbBatch * mvRows), downloadFloats(cpu, csbOut, sbBatch * mvRows),
+            "small-batch matMatQ5K parity");
+        expect(cpu.matMatQ6K(csbOut, cm6, csbIn, mvRows, mvCols, sbBatch).has_value()
+                && gpu.matMatQ6K(gsbOut, gm6, gsbIn, mvRows, mvCols, sbBatch).has_value(),
+            "small-batch matMatQ6K ok");
+        checkParity(downloadFloats(gpu, gsbOut, sbBatch * mvRows), downloadFloats(cpu, csbOut, sbBatch * mvRows),
+            "small-batch matMatQ6K parity");
+    }
+
+    for (auto id : { ga, gb, gw, gd, gp, gpDst, gm, go2, gq4, gq5, gv, go1, gq6, gs, gq, gk, gv2, gdec, gbet, ggq, gkc, gvc, gbq, gbk, gbv, gbo, grx, grw, grd, gsx, gsd, ggs, ggq2, ggk, ggv, ggd, ggb, ggo, gmv, gmvo, gm4, gm5, gm6, gsi, gsi0, gsi1, ghrw, ghrd, gsmd, gka, gva, gks, gvs, gcs, gci, gcw, gco, gal, gbr, gdt, gssm, gdq, gdk, gdv, gddec, gdbet, ggrw, ggrd, garx, garr, garn, gfsg, gef, geq, gamx, gamv, gami, gfv, gfi, gfc, gbm, gboB, gf32w, gf32i, gf32o, gtid, gembB, ggqB, ggoB, gcsB, gciB, gcoB, gflK, gflV, gcpDst, gq8, gq8In, gq8Out, gsbIn, gsbOut })
         expect(gpu.free(id).has_value(), "free gpu buffer");
     expect(gpu.liveBufferCount() == 0, "no leaked OpenCL buffers");
 }
@@ -646,7 +744,8 @@ void testLiveOracleParityIfAvailable()
 int main()
 {
     testOfflineLoaderAndKernelSource();
-    testLiveOracleParityIfAvailable();
+    testLiveOracleParityIfAvailable(Compute::KernelProfile::Generic);
+    testLiveOracleParityIfAvailable(Compute::KernelProfile::Auto);
     std::cout << "opencl_tests PASSED\n";
     return EXIT_SUCCESS;
 }

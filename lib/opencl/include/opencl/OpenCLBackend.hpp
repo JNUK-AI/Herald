@@ -13,24 +13,26 @@
 
 namespace OpenCL {
 
-/// @brief Runtime device selection options for `OpenCLBackend::create` (`REQ-008`, `OCL-001`).
+/// @brief Runtime device selection options for `OpenCLBackend::create` (`REQ-008`, `OCL-001`, `OCL-005`).
 struct DeviceSelection {
     bool preferGpu { true }; ///< Prefer `CL_DEVICE_TYPE_GPU` before falling back to all devices.
     std::size_t deviceIndex { 0 }; ///< Index into the enumerated device list.
     std::string libraryPath { }; ///< Optional explicit `libOpenCL.so` path for `dlopen`.
+    Compute::KernelProfile kernelProfile { Compute::KernelProfile::Auto }; ///< Kernel hierarchy selection (`Auto` or `Generic`).
 };
 
 /// @brief Dynamic `dlopen` OpenCL 1.2/3.0 implementation of `Compute::Backend` (`REQ-007`..`REQ-011`).
-/// @details Compiles all 46 OpenCL C 1.2 kernels at runtime (`embeddedKernelSource()`) and targets
-///          AMD `gfx1200`, Polaris, NVIDIA Kepler, and NVIDIA Maxwell without any link-time SDK.
-///          Enqueues kernels asynchronously on an in-order command queue and synchronizes on
-///          blocking host downloads, buffer frees, and destruction. Releases all device buffers,
-///          kernels, program, command queue, context, and library handle deterministically on
-///          destruction (`ClosedReleasesAllInv`, `OCL-003`).
+/// @details Compiles modular OpenCL C 1.2 kernels at runtime via `kernelSourcesForProfile()` —
+///          combining `generic/`, `generic/qwen/qwen35/`, and hardware-specific overrides such as
+///          `amd/gfx1200/RDNA4.cl` (`OCL-005`). Targets AMD `gfx1200`, Polaris, NVIDIA Kepler, and
+///          NVIDIA Maxwell without any link-time SDK. Enqueues kernels asynchronously on an in-order
+///          command queue and synchronizes on blocking host downloads, buffer frees, and destruction.
+///          Releases all device buffers, kernels, program, command queue, context, and library handle
+///          deterministically on destruction (`ClosedReleasesAllInv`, `OCL-003`).
 class OpenCLBackend final : public Compute::Backend {
 public:
-    /// @brief Loads OpenCL via `dlopen`, selects a device, and compiles all 46 kernels.
-    /// @param[in] selection Optional device selection and library path configuration.
+    /// @brief Loads OpenCL via `dlopen`, selects a device, detects its kernel profile, and compiles kernels.
+    /// @param[in] selection Optional device selection, library path, and kernel profile configuration.
     /// @return Owned `OpenCLBackend` on success, or `Compute::ErrorCode` (`NotSupported` / `BackendFailure`).
     /// @throws std::bad_alloc if internal strings or maps fail to allocate.
     [[nodiscard]] static std::expected<std::unique_ptr<OpenCLBackend>, Compute::ErrorCode> create(
@@ -470,6 +472,56 @@ public:
         std::size_t headDim,
         std::size_t batch) noexcept override;
 
+    /// @copydoc Compute::Backend::copyBuffer
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> copyBuffer(
+        Compute::BufferId dst,
+        Compute::BufferId src,
+        std::size_t byteSize,
+        std::size_t dstOffset = 0,
+        std::size_t srcOffset = 0) noexcept override;
+
+    /// @copydoc Compute::Backend::matVecQ80
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> matVecQ80(
+        Compute::BufferId dst,
+        Compute::BufferId q80Weights,
+        Compute::BufferId vec,
+        std::size_t rows,
+        std::size_t cols) noexcept override;
+
+    /// @copydoc Compute::Backend::matMatQ80
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> matMatQ80(
+        Compute::BufferId dst,
+        Compute::BufferId q80Weights,
+        Compute::BufferId mat,
+        std::size_t rows,
+        std::size_t cols,
+        std::size_t batch) noexcept override;
+
+    /// @copydoc Compute::Backend::causalConv1dSiluBatchSnap
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> causalConv1dSiluBatchSnap(
+        Compute::BufferId out,
+        Compute::BufferId convState,
+        Compute::BufferId input,
+        Compute::BufferId weights,
+        std::span<const Compute::BufferId> snapBuffers,
+        std::size_t convDim,
+        std::size_t kernelSize,
+        std::size_t batch) noexcept override;
+
+    /// @copydoc Compute::Backend::gatedDeltaNetBatchSnap
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> gatedDeltaNetBatchSnap(
+        Compute::BufferId out,
+        Compute::BufferId stateBuf,
+        Compute::BufferId q,
+        Compute::BufferId k,
+        Compute::BufferId v,
+        Compute::BufferId decay,
+        Compute::BufferId beta,
+        std::span<const Compute::BufferId> snapBuffers,
+        std::size_t numHeads,
+        std::size_t headDim,
+        std::size_t batch) noexcept override;
+
     /// @copydoc Compute::Backend::gqaAttentionBatch
     [[nodiscard]] std::expected<void, Compute::ErrorCode> gqaAttentionBatch(
         Compute::BufferId out,
@@ -593,6 +645,13 @@ private:
     ClKernel m_kGqaAttentionBatch { nullptr }; ///< `herald_gqa_attention_batch` kernel.
     ClKernel m_kGqaSplitKStage1 { nullptr }; ///< `herald_gqa_splitk_stage1` kernel.
     ClKernel m_kGqaSplitKCombine { nullptr }; ///< `herald_gqa_splitk_combine` kernel.
+    ClKernel m_kMatVecQ80 { nullptr }; ///< `herald_matvec_q8_0` kernel.
+    ClKernel m_kMatMatQ80 { nullptr }; ///< `herald_matmat_q8_0` kernel.
+    ClKernel m_kMatMatSmallQ4K { nullptr }; ///< `herald_matmat_small_q4_k` kernel.
+    ClKernel m_kMatMatSmallQ5K { nullptr }; ///< `herald_matmat_small_q5_k` kernel.
+    ClKernel m_kMatMatSmallQ6K { nullptr }; ///< `herald_matmat_small_q6_k` kernel.
+    ClKernel m_kCausalConv1dSiluBatchSnap { nullptr }; ///< `herald_causal_conv1d_silu_batch_snap` kernel.
+    ClKernel m_kGatedDeltaNetBatchSnap { nullptr }; ///< `herald_gated_deltanet_batch_snap` kernel.
     ClMem m_argmaxVals { nullptr }; ///< Internal 64-float argmax stage-1 scratch (not in `m_buffers`).
     ClMem m_argmaxIds { nullptr }; ///< Internal 64-uint32 argmax stage-1 scratch (not in `m_buffers`).
     ClMem m_gqaPartialOut { nullptr }; ///< Internal Split-K GQA partial numerator scratch (`64*16*256` floats).

@@ -7,6 +7,16 @@
 
 namespace Gguf {
 
+/// @brief Binary layout of a 32-element `Q8_0` block (`GGUF v3`, `REQ-009`, `GGUF-003`).
+/// @details Total size is strictly 34 bytes with zero padding (`2 + 32`). Used by `Qwen3.5-4B`
+///          MTP projection `blk.32.nextn.eh_proj.weight`.
+struct BlockQ80 {
+    std::uint16_t d { 0 }; ///< FP16 block scale factor.
+    std::int8_t qs[32] { }; ///< Signed 8-bit quantized weights.
+};
+
+static_assert(sizeof(BlockQ80) == q80BlockBytes, "BlockQ80 must be exactly 34 bytes");
+
 /// @brief Binary layout of a 256-element `Q4_K` super-block (`GGUF v3`, `REQ-009`, `GGUF-003`).
 /// @details Total size is strictly 144 bytes with zero padding (`2 + 2 + 12 + 128`).
 struct BlockQ4K {
@@ -47,6 +57,13 @@ static_assert(sizeof(BlockQ6K) == q6KBlockBytes, "BlockQ6K must be exactly 210 b
 /// @return Equivalent 32-bit `float`.
 /// @throws None (noexcept).
 [[nodiscard]] float fp16ToFloat32(std::uint16_t bits) noexcept;
+
+/// @brief Dequantizes one 32-element `Q8_0` block into `float` values (`REQ-009`, `GGUF-003`).
+/// @details Matches the canonical GGML `dequantize_row_q8_0` formula: `output[i] = fp16(d) * qs[i]`.
+/// @param[in] block Input 34-byte `Q8_0` block.
+/// @param[out] output Output span receiving exactly `32` dequantized floats.
+/// @throws None (noexcept).
+void dequantizeQ80(const BlockQ80& block, std::span<float, q80BlockElements> output) noexcept;
 
 /// @brief Dequantizes one 256-element `Q4_K` super-block into `float` values (`REQ-009`, `GGUF-003`).
 /// @details Matches the canonical GGML `dequantize_row_q4_K` formula using 8 sub-blocks of 32 weights.

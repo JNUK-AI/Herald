@@ -15,9 +15,9 @@ Herald/
 │   ├── sse/                           # Outbound SSE frame encoder + SSEModel.sysml / SSEEncoder.tla
 │   ├── json/                          # RFC 8259 codec + 13-keyword Draft-07 + JsonModel.sysml / JsonCodec.tla
 │   ├── http/                          # HTTP/1.1 subset + Bearer + commit writer + HttpModel.sysml / .tla
-│   ├── gguf/                          # GGUF v3 reader + mmap + Q4_K/Q5_K/Q6_K + GgufModel.sysml / GgufLoader.tla
-│   ├── compute/                       # Compute::Backend HAL + CPU reference + ComputeModel.sysml / .tla
-│   ├── opencl/                        # dlopen OpenCL 1.2/3.0 + src/Kernels.cl (46 kernels) + OpenCLModel.sysml / .tla
+│   ├── gguf/                          # GGUF v3 reader + mmap + Q4_K/Q5_K/Q6_K/Q8_0 + GgufModel.sysml / GgufLoader.tla
+│   ├── compute/                       # Compute::Backend HAL + kernels/{generic,x86_64/generic} + qwen/qwen35 + ComputeModel.sysml / .tla
+│   ├── opencl/                        # dlopen OpenCL 1.2/3.0 + kernels/{generic,amd/gfx1200} + qwen/qwen35 (53 kernels) + OpenCLModel.sysml / .tla
 │   └── tokenizer/                     # BPE tokenizer & chat template + TokenizerModel.sysml / BpeTokenizer.tla
 ├── include/herald/                    # Herald core headers (Types, Schemas, Handler, Serializer, Runner, Qwen35Runner, Server)
 ├── src/                               # Herald core implementation, POSIX TCP main.cpp, and herald_tests
@@ -74,9 +74,9 @@ Herald/
 | REQ-005 | `total_tokens = prompt + completion` | **PASS** | OpenAI API, JSON Schema Draft-07 | `UsageAccountingRequirement` | `REQ005_UsageAccountingInv` | `test_response_schema_and_req005_req006`, `herald_tests` |
 | REQ-006 | `finish_reason` enum constraint | **PASS** | OpenAI API, JSON Schema Draft-07 | `FinishReasonsRequirement` | `REQ006_FinishReasonInv` | `test_finish_reasons_aligned_across_all_artifacts`, `herald_tests` |
 | REQ-007 | C++23 + stdlib exclusively (0 third-party C/C++ deps) | **PASS** | ISO/IEC 14882:2024, POSIX.1-2024, System V AMD64 ABI | `StdlibOnlyCpp23Requirement` | Build/link audit | `CMakeLists.txt`, `clang-format` (incl. `*.cl`), `doxygen` (incl. `*.cl`), 8/8 CTest |
-| REQ-008 | Portable POSIX.1-2024 compute HAL (CPU, OpenCL 1.2/3.0, Metal M1, opt. `gfx1200` WMMA) | **PARTIAL** | POSIX.1-2024, OpenCL 1.2/3.0, AMD RDNA 4 ISA, Apple Metal | `PortableComputePlatformRequirement` | `ComputeBackend.tla` (116 states), `OpenCLBackend.tla` (18 states) | `lib/compute` + `lib/opencl` (46 kernels) verified on live `gfx1200`; Metal M1 & opt. native WMMA pending |
-| REQ-009 | Pioneer model `Qwen3.5-4B-Q4_K_M.gguf` (GGUF v3, hybrid + MTP) | **PARTIAL** | GGUF v3, Qwen3.5-4B | `PioneerModelQwen35GGUFRequirement` | `GgufLoader.tla` (57 states), `BpeTokenizer.tla` (16 states) | `gguf_tests`, `tokenizer_tests`, hybrid DeltaNet + GQA + Split-K verified on live `gfx1200`; MTP pending |
-| REQ-010 | Reusable components isolated under `lib/` (zero Herald back-deps) | **PASS** | ISO/IEC 25010:2023, ISO/IEC 14882:2024 | `ReusableLibraryIsolationRequirement` | Include boundary audit | `check_library_isolation` (42 lib files across 7 libraries) |
+| REQ-008 | Portable POSIX.1-2024 compute HAL (`generic/` + `<manufacturer>/<model>/`: `x86_64/generic`, `amd/gfx1200`, `qwen/qwen35`, Metal M1, opt. WMMA) | **PARTIAL** | POSIX.1-2024, OpenCL 1.2/3.0, AMD RDNA 4 ISA, System V AMD64 ABI, Apple Metal | `PortableComputePlatformRequirement` | `ComputeBackend.tla` (116 states), `OpenCLBackend.tla` (18 states) | `lib/compute` (`x86_64/generic` baseline, `benchmarks/BASELINE_X86_64.md`) + `lib/opencl` (`generic` + `amd/gfx1200` 53 kernels) verified live; `--backend` / `--kernel-profile` CLI; Metal M1 & opt. native WMMA pending |
+| REQ-009 | Pioneer model `Qwen3.5-4B-Q4_K_M.gguf` (GGUF v3, hybrid + MTP) | **PASS** | GGUF v3, Qwen3.5-4B | `PioneerModelQwen35GGUFRequirement` | `GgufLoader.tla` (57 states), `BpeTokenizer.tla` (16 states) | `gguf_tests` (`Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`), `tokenizer_tests`, hybrid DeltaNet + GQA + Split-K + `blk.32` MTP (`--no-mtp`, `--mtp-drafts <1..3>` default `2`, `benchmarks/OPT9_MTP.md`) verified on live `gfx1200` |
+| REQ-010 | Reusable components isolated under `lib/` (zero Herald back-deps) | **PASS** | ISO/IEC 25010:2023, ISO/IEC 14882:2024 | `ReusableLibraryIsolationRequirement` | Include boundary audit | `check_library_isolation` (58 lib files across 7 libraries) |
 | REQ-011 | Each `lib/<name>/` individually formally verified (Herald scope only) | **PASS** | IEEE Std 1012-2016, OMG SysML v2.0, TLA+ / TLC | `ScopedLibraryFormalVerificationRequirement` | 7/7 per-library `model/*.tla` + `.cfg` | `check_library_formal_verification`, `syster` & `sysml-v2-lsp` (0 problems) |
 
 ## Key Refinements Over the Initial Sketch

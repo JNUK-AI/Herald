@@ -21,12 +21,23 @@
 /// @brief Minimal POSIX.1-2017 TCP server helpers for the `herald` executable (`REQ-001`, `REQ-007`, `REQ-008`).
 namespace {
 
+/// @brief Requested compute backend selection mode (`REQ-008`).
+enum class BackendMode : std::uint8_t {
+    Auto, ///< Prefer OpenCL when available, falling back to `CpuBackend`.
+    OpenCL, ///< Require `OpenCLBackend` (fail if unavailable).
+    Cpu ///< Force `Compute::CpuBackend`.
+};
+
 /// @brief Parsed command-line options for the Herald server executable.
 struct CliOptions {
     std::string host { "127.0.0.1" }; ///< Bind IPv4 address.
     std::uint16_t port { 8080 }; ///< TCP listen port.
     std::optional<std::string> apiKey { }; ///< Optional Bearer API key (`RFC 6750`).
     std::optional<std::string> modelPath { }; ///< Optional GGUF v3 model path (`REQ-009`).
+    BackendMode backendMode { BackendMode::Auto }; ///< Compute backend selection (`REQ-008`).
+    Compute::KernelProfile kernelProfile { Compute::KernelProfile::Auto }; ///< Kernel hierarchy selection (`COMP-005`, `OCL-005`).
+    bool enableMtp { true }; ///< Enables MTP speculative decoding when weights exist (`REQ-009`).
+    std::size_t mtpDraftTokens { 2 }; ///< Speculative draft count per step (`[1, 3]`).
     bool showHelp { false }; ///< Print usage and exit cleanly when `true`.
 };
 
@@ -34,7 +45,8 @@ struct CliOptions {
 /// @throws None.
 void printUsage()
 {
-    std::cout << "Usage: herald [--host <ipv4>] [--port <port>] [--api-key <token>] [--model <gguf-path>]\n";
+    std::cout << "Usage: herald [--host <ipv4>] [--port <port>] [--api-key <token>] [--model <gguf-path>] "
+                 "[--backend auto|opencl|cpu] [--kernel-profile auto|generic] [--no-mtp] [--mtp-drafts <1..3>]\n";
 }
 
 /// @brief Parses CLI arguments into `CliOptions`.
@@ -64,6 +76,33 @@ void printUsage()
             opts.apiKey = argv[++i];
         } else if (arg == "--model" && i + 1 < argc) {
             opts.modelPath = argv[++i];
+        } else if (arg == "--backend" && i + 1 < argc) {
+            const std::string_view mode(argv[++i]);
+            if (mode == "auto")
+                opts.backendMode = BackendMode::Auto;
+            else if (mode == "opencl")
+                opts.backendMode = BackendMode::OpenCL;
+            else if (mode == "cpu")
+                opts.backendMode = BackendMode::Cpu;
+            else
+                return std::nullopt;
+        } else if (arg == "--kernel-profile" && i + 1 < argc) {
+            const std::string_view profile(argv[++i]);
+            if (profile == "auto")
+                opts.kernelProfile = Compute::KernelProfile::Auto;
+            else if (profile == "generic")
+                opts.kernelProfile = Compute::KernelProfile::Generic;
+            else
+                return std::nullopt;
+        } else if (arg == "--no-mtp") {
+            opts.enableMtp = false;
+        } else if (arg == "--mtp-drafts" && i + 1 < argc) {
+            const std::string_view draftStr(argv[++i]);
+            std::size_t drafts = 0;
+            const auto [ptr, ec] = std::from_chars(draftStr.data(), draftStr.data() + draftStr.size(), drafts);
+            if (ec != std::errc { } || ptr != draftStr.data() + draftStr.size() || drafts < 1 || drafts > 3)
+                return std::nullopt;
+            opts.mtpDraftTokens = drafts;
         } else {
             return std::nullopt;
         }
@@ -111,15 +150,31 @@ int main(int argc, char* argv[])
 
     if (opts->modelPath) {
         std::shared_ptr<Compute::Backend> backend;
-        if (auto ocl = OpenCL::OpenCLBackend::create(); ocl) {
-            std::cout << "Using OpenCL backend: " << (*ocl)->info().deviceName << '\n';
-            backend = std::shared_ptr<Compute::Backend>(std::move(*ocl));
-        } else {
-            std::cout << "OpenCL unavailable; using portable CPU reference backend\n";
-            backend = std::make_shared<Compute::CpuBackend>();
+        if (opts->backendMode != BackendMode::Cpu) {
+            const OpenCL::DeviceSelection sel { .kernelProfile = opts->kernelProfile };
+            if (auto ocl = OpenCL::OpenCLBackend::create(sel); ocl) {
+                backend = std::shared_ptr<Compute::Backend>(std::move(*ocl));
+                std::cout << "Using backend: " << backend->info().name
+                          << " (" << backend->info().deviceName
+                          << ", profile=" << backend->info().kernelProfile << ")\n";
+            } else if (opts->backendMode == BackendMode::OpenCL) {
+                std::cerr << "OpenCL backend requested (--backend opencl) but unavailable\n";
+                return EXIT_FAILURE;
+            } else {
+                std::cout << "OpenCL unavailable; falling back to CPU backend\n";
+            }
+        }
+        if (!backend) {
+            backend = std::make_shared<Compute::CpuBackend>(Compute::CpuOptions { .profile = opts->kernelProfile });
+            std::cout << "Using backend: " << backend->info().name
+                      << " (" << backend->info().deviceName
+                      << ", profile=" << backend->info().kernelProfile << ")\n";
         }
 
-        auto loaded = Herald::Qwen35ModelRunner::loadFromFile(*opts->modelPath, std::move(backend));
+        Herald::Qwen35RunnerOptions runnerOpts;
+        runnerOpts.enableMtp = opts->enableMtp;
+        runnerOpts.mtpDraftTokens = opts->mtpDraftTokens;
+        auto loaded = Herald::Qwen35ModelRunner::loadFromFile(*opts->modelPath, std::move(backend), runnerOpts);
         if (!loaded) {
             std::cerr << "Failed to load Qwen3.5 model: " << loaded.error().message << '\n';
             return EXIT_FAILURE;
@@ -127,7 +182,9 @@ int main(int argc, char* argv[])
         qwenRunner = std::move(*loaded);
         activeRunner = qwenRunner.get();
         std::cout << "Loaded Qwen3.5 GGUF v3 model (" << qwenRunner->config().numLayers
-                  << " trunk layers, vocab=" << qwenRunner->config().vocabSize << ")\n";
+                  << " trunk layers, vocab=" << qwenRunner->config().vocabSize
+                  << ", MTP=" << (qwenRunner->mtpActive() ? ("enabled (drafts=" + std::to_string(opts->mtpDraftTokens) + ")") : "disabled")
+                  << ")\n";
     }
 
     Herald::ServerConfig config;

@@ -1,5 +1,6 @@
 // REQ-001, REQ-002, REQ-003, REQ-004, REQ-005, REQ-006, REQ-007, REQ-009, REQ-010, REQ-011.
 #include "compute/CpuBackend.hpp"
+#include "gguf/Quant.hpp"
 #include "gguf/Types.hpp"
 #include "herald/InferenceServer.hpp"
 #include "herald/ModelRunner.hpp"
@@ -232,10 +233,11 @@ void appendGgufStr(std::vector<std::byte>& buf, std::string_view s)
     std::memcpy(buf.data() + old, s.data(), s.size());
 }
 
-/// @brief Builds a tiny synthetic 4-layer Qwen3.5 GGUF v3 model (3 DeltaNet + 1 GQA) for offline testing (`REQ-009`).
+/// @brief Builds a tiny synthetic 4-layer Qwen3.5 GGUF v3 model (3 DeltaNet + 1 GQA, optional MTP) for offline testing (`REQ-009`).
+/// @param[in] includeMtp When `true`, appends a `blk.4` NextN/MTP layer with `Q8_0` `eh_proj` weights.
 /// @return Complete GGUF v3 binary image.
 /// @throws std::bad_alloc if buffer allocation fails.
-std::vector<std::byte> buildSyntheticQwen35Gguf()
+std::vector<std::byte> buildSyntheticQwen35Gguf(bool includeMtp = false)
 {
     constexpr std::uint32_t layers = 4;
     constexpr std::uint32_t hidden = 16;
@@ -255,8 +257,9 @@ std::vector<std::byte> buildSyntheticQwen35Gguf()
     struct TensorSpec {
         std::string name;
         std::vector<std::uint64_t> dims;
+        Gguf::TensorType type;
         std::uint64_t offset;
-        std::vector<float> values;
+        std::vector<std::byte> bytes;
     };
 
     std::vector<TensorSpec> specs;
@@ -267,12 +270,39 @@ std::vector<std::byte> buildSyntheticQwen35Gguf()
             count *= d;
         while ((curOff % 32) != 0)
             ++curOff;
+        std::vector<float> vals(count, fillVal);
+        std::vector<std::byte> raw(count * sizeof(float));
+        std::memcpy(raw.data(), vals.data(), raw.size());
         specs.push_back(TensorSpec {
             .name = std::move(name),
             .dims = std::move(dims),
+            .type = Gguf::TensorType::F32,
             .offset = curOff,
-            .values = std::vector<float>(count, fillVal) });
+            .bytes = std::move(raw) });
         curOff += count * sizeof(float);
+    };
+    auto addQ80Tensor = [&](std::string name, std::vector<std::uint64_t> dims) {
+        std::uint64_t count = 1;
+        for (const auto d : dims)
+            count *= d;
+        while ((curOff % 32) != 0)
+            ++curOff;
+        const std::size_t nBlocks = count / 32;
+        std::vector<Gguf::BlockQ80> blocks(nBlocks);
+        for (std::size_t b = 0; b < nBlocks; ++b) {
+            blocks[b].d = 0x2400U; // ~0.0078125
+            for (std::size_t j = 0; j < 32; ++j)
+                blocks[b].qs[j] = static_cast<std::int8_t>((b + j) % 5 - 2);
+        }
+        std::vector<std::byte> raw(blocks.size() * sizeof(Gguf::BlockQ80));
+        std::memcpy(raw.data(), blocks.data(), raw.size());
+        specs.push_back(TensorSpec {
+            .name = std::move(name),
+            .dims = std::move(dims),
+            .type = Gguf::TensorType::Q8_0,
+            .offset = curOff,
+            .bytes = std::move(raw) });
+        curOff += raw.size();
     };
 
     addTensor("token_embd.weight", { hidden, vocab }, 0.05F);
@@ -302,6 +332,25 @@ std::vector<std::byte> buildSyntheticQwen35Gguf()
             addTensor(p + "attn_k_norm.weight", { headDim }, 1.0F);
             addTensor(p + "attn_output.weight", { qHeads * headDim, hidden }, 0.02F);
         }
+    }
+
+    if (includeMtp) {
+        const std::string p = "blk." + std::to_string(layers) + ".";
+        addTensor(p + "nextn.enorm.weight", { hidden }, 1.0F);
+        addTensor(p + "nextn.hnorm.weight", { hidden }, 1.0F);
+        addQ80Tensor(p + "nextn.eh_proj.weight", { hidden * 2, hidden });
+        addTensor(p + "nextn.shared_head_norm.weight", { hidden }, 1.0F);
+        addTensor(p + "attn_norm.weight", { hidden }, 1.0F);
+        addTensor(p + "post_attention_norm.weight", { hidden }, 1.0F);
+        addTensor(p + "ffn_gate.weight", { hidden, ffn }, 0.01F);
+        addTensor(p + "ffn_up.weight", { hidden, ffn }, 0.01F);
+        addTensor(p + "ffn_down.weight", { ffn, hidden }, 0.01F);
+        addTensor(p + "attn_q.weight", { hidden, qHeads * headDim * 2 }, 0.02F);
+        addTensor(p + "attn_k.weight", { hidden, kvHeads * headDim }, 0.02F);
+        addTensor(p + "attn_v.weight", { hidden, kvHeads * headDim }, 0.02F);
+        addTensor(p + "attn_q_norm.weight", { headDim }, 1.0F);
+        addTensor(p + "attn_k_norm.weight", { headDim }, 1.0F);
+        addTensor(p + "attn_output.weight", { qHeads * headDim, hidden }, 0.02F);
     }
 
     const std::vector<std::string> vocabTokens {
@@ -334,7 +383,7 @@ std::vector<std::byte> buildSyntheticQwen35Gguf()
     };
 
     kvStr("general.architecture", "qwen35");
-    kvU32("qwen35.block_count", layers);
+    kvU32("qwen35.block_count", layers + (includeMtp ? 1U : 0U));
     kvU32("qwen35.embedding_length", hidden);
     kvU32("qwen35.feed_forward_length", ffn);
     kvU32("qwen35.attention.head_count", qHeads);
@@ -357,9 +406,12 @@ std::vector<std::byte> buildSyntheticQwen35Gguf()
     for (const auto& t : vocabTokens)
         appendGgufStr(buf, t);
 
-    // Replace KV count from 17 to 19 before writing remaining 2 keys.
-    const std::uint64_t realKvCount = 19;
+    // Replace KV count from placeholder to real count before writing remaining keys.
+    const std::uint64_t realKvCount = includeMtp ? 20 : 19;
     std::memcpy(buf.data() + 16, &realKvCount, sizeof(realKvCount));
+
+    if (includeMtp)
+        kvU32("qwen35.nextn_predict_layers", 1);
 
     appendGgufStr(buf, "tokenizer.ggml.token_type");
     appendLe<std::uint32_t>(buf, static_cast<std::uint32_t>(Gguf::MetadataType::Array));
@@ -375,7 +427,7 @@ std::vector<std::byte> buildSyntheticQwen35Gguf()
         appendLe<std::uint32_t>(buf, static_cast<std::uint32_t>(s.dims.size()));
         for (const auto d : s.dims)
             appendLe<std::uint64_t>(buf, d);
-        appendLe<std::uint32_t>(buf, static_cast<std::uint32_t>(Gguf::TensorType::F32));
+        appendLe<std::uint32_t>(buf, static_cast<std::uint32_t>(s.type));
         appendLe<std::uint64_t>(buf, s.offset);
     }
 
@@ -384,7 +436,7 @@ std::vector<std::byte> buildSyntheticQwen35Gguf()
     const std::size_t dataStart = buf.size();
     buf.resize(dataStart + curOff, std::byte { 0 });
     for (const auto& s : specs)
-        std::memcpy(buf.data() + dataStart + s.offset, s.values.data(), s.values.size() * sizeof(float));
+        std::memcpy(buf.data() + dataStart + s.offset, s.bytes.data(), s.bytes.size());
 
     return buf;
 }
@@ -412,6 +464,65 @@ void testSyntheticQwen35EndToEnd()
         "synthetic Qwen3.5 matches response schema");
     runner->reset();
     expect(cpu->liveBufferCount() == 0, "synthetic Qwen3.5 frees all backend buffers");
+}
+
+/// @brief Verifies synthetic MTP speculative decoding matches non-MTP greedy output verbatim (`REQ-009`).
+/// @throws None (aborts via `expect` on failure).
+void testSyntheticQwen35MtpEquivalence()
+{
+    const auto ggufBytes = buildSyntheticQwen35Gguf(true);
+    auto cpu = std::make_shared<Compute::CpuBackend>();
+
+    auto refRunner = Herald::Qwen35ModelRunner::loadFromBuffer(
+        ggufBytes,
+        cpu,
+        Herald::Qwen35RunnerOptions { .maxConcurrent = 1, .maxContextTokens = 64, .enableThinking = false, .enableMtp = false });
+    expect(refRunner.has_value() && !(*refRunner)->mtpActive(), "load synthetic model with MTP disabled");
+
+    const Herald::ChatCompletionRequest req {
+        .model = "qwen3.5-tiny",
+        .messages = { Herald::ChatMessage { .role = Herald::MessageRole::User, .content = "hi" } },
+        .stream = false,
+        .maxTokens = 6,
+        .temperature = 0.0,
+        .topP = 1.0,
+        .stop = { }
+    };
+    const auto refOut = (*refRunner)->generate(req);
+    expect(refOut.has_value(), "baseline greedy generation succeeds");
+    std::string refText;
+    for (const auto& ev : refOut->events)
+        refText.append(ev.text);
+
+    for (std::size_t drafts : { std::size_t { 1 }, std::size_t { 2 } }) {
+        auto mtpRunner = Herald::Qwen35ModelRunner::loadFromBuffer(
+            ggufBytes,
+            cpu,
+            Herald::Qwen35RunnerOptions {
+                .maxConcurrent = 1,
+                .maxContextTokens = 64,
+                .enableThinking = false,
+                .enableMtp = true,
+                .mtpDraftTokens = drafts });
+        expect(mtpRunner.has_value() && (*mtpRunner)->mtpActive(), "load synthetic model with MTP enabled");
+        expect((*mtpRunner)->config().numMtpLayers == 1U, "synthetic model reports 1 MTP layer");
+
+        const auto mtpOut = (*mtpRunner)->generate(req);
+        expect(mtpOut.has_value(), "MTP greedy generation succeeds");
+        std::string mtpText;
+        for (const auto& ev : mtpOut->events)
+            mtpText.append(ev.text);
+
+        expect(mtpText == refText, "MTP greedy text matches non-MTP verbatim");
+        expect(mtpOut->usage.promptTokens == refOut->usage.promptTokens
+                && mtpOut->usage.completionTokens == refOut->usage.completionTokens
+                && mtpOut->usage.totalTokens == mtpOut->usage.promptTokens + mtpOut->usage.completionTokens,
+            "MTP usage accounting matches REQ-005");
+        expect((*mtpRunner)->lastMtpStats().draftsProposed > 0, "MTP proposed drafts");
+    }
+
+    refRunner->reset();
+    expect(cpu->liveBufferCount() == 0, "synthetic Qwen3.5 MTP frees all backend buffers");
 }
 
 /// @brief Runs live end-to-end `POST /v1/chat/completions` against Qwen3.5-4B on AMD `gfx1200` when available (`REQ-009`).
@@ -460,6 +571,23 @@ void testLiveQwen35PioneerIfAvailable()
     std::cout << "Live reply (" << compTok << " tok, "
               << std::chrono::duration_cast<std::chrono::milliseconds>(g1 - g0).count() << " ms): \""
               << content << "\"\n";
+
+    // Measure live MTP acceptance rate on a longer greedy completion (REQ-009).
+    const std::string longBody = R"({"model":"qwen3.5-4b","messages":[{"role":"user","content":"Explain in one concise paragraph why formal verification helps protocol servers avoid subtle bugs."}],"temperature":0.0,"max_tokens":64})";
+    const auto lg0 = std::chrono::steady_clock::now();
+    const auto lresp = server.handleRawRequest(makePostRequest(longBody));
+    const auto lg1 = std::chrono::steady_clock::now();
+    expect(lresp.status == Http::StatusCode::Ok, "live Qwen3.5-4B long HTTP 200");
+    const auto lparsed = Json::parse(extractBody(lresp.wireBytes));
+    expect(lparsed.has_value(), "live Qwen3.5-4B long valid JSON");
+    const auto lcomp = static_cast<std::uint64_t>(lparsed->find("usage")->find("completion_tokens")->asNumber());
+    const auto lms = std::chrono::duration_cast<std::chrono::milliseconds>(lg1 - lg0).count();
+    const auto stats = (*runner)->lastMtpStats();
+    const double rate = stats.draftsProposed > 0
+        ? (100.0 * static_cast<double>(stats.draftsAccepted) / static_cast<double>(stats.draftsProposed))
+        : 0.0;
+    std::cout << "Live MTP stats: " << lcomp << " tok in " << lms << " ms, drafts="
+              << stats.draftsAccepted << "/" << stats.draftsProposed << " (" << rate << "%)\n";
 }
 
 } // namespace
@@ -495,6 +623,7 @@ int main()
     testIncrementalSSESink();
     testAllErrorStatuses();
     testSyntheticQwen35EndToEnd();
+    testSyntheticQwen35MtpEquivalence();
     testLiveQwen35PioneerIfAvailable();
     std::cout << "herald_tests PASSED\n";
     return EXIT_SUCCESS;

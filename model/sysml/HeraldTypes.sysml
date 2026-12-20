@@ -145,6 +145,8 @@ package HeraldTypes {
         attribute supports_opencl_dlopen : Boolean;
         attribute primary_gpu_target : String;
         attribute supports_metal_m1 : Boolean;
+        attribute supports_x86_64_baseline : Boolean;
+        attribute supports_manufacturer_model_kernels : Boolean;
     }
 
     attribute def ModelArtifactProfile {

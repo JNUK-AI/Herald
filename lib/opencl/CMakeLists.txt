@@ -2,24 +2,43 @@ cmake_minimum_required(VERSION 3.22)
 
 # Standalone reusable dlopen OpenCL 1.2/3.0 Compute::Backend library.
 # Zero link-time OpenCL SDK dependency; loads libOpenCL.so via POSIX.1-2024 dlopen.
-# Governed by Herald REQ-007, REQ-008, REQ-009, REQ-010, and REQ-011 (library reqs OCL-001..OCL-004).
+# Organizes OpenCL C 1.2 kernels under kernels/generic/ (+ qwen/qwen35/) and kernels/<manufacturer>/<model>/.
+# Governed by Herald REQ-007, REQ-008, REQ-009, REQ-010, and REQ-011 (library reqs OCL-001..OCL-005).
 project(opencl VERSION 0.1.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-set(OPENCL_KERNELS_CL "${CMAKE_CURRENT_SOURCE_DIR}/src/Kernels.cl")
+set(OPENCL_CL_COMMON "${CMAKE_CURRENT_SOURCE_DIR}/kernels/generic/Common.cl")
+set(OPENCL_CL_CORE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/generic/Core.cl")
+set(OPENCL_CL_QUANT "${CMAKE_CURRENT_SOURCE_DIR}/kernels/generic/Quant.cl")
+set(OPENCL_CL_QWEN35 "${CMAKE_CURRENT_SOURCE_DIR}/kernels/generic/qwen/qwen35/Qwen35.cl")
+set(OPENCL_CL_AMD_GFX1200 "${CMAKE_CURRENT_SOURCE_DIR}/kernels/amd/gfx1200/RDNA4.cl")
+
+set(OPENCL_KERNEL_SPECS
+    "genericCommonSource=${OPENCL_CL_COMMON}"
+    "genericCoreSource=${OPENCL_CL_CORE}"
+    "genericQuantSource=${OPENCL_CL_QUANT}"
+    "genericQwen35Source=${OPENCL_CL_QWEN35}"
+    "amdGfx1200Source=${OPENCL_CL_AMD_GFX1200}"
+)
 set(OPENCL_EMBEDDED_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/EmbeddedKernels.hpp")
 
 add_custom_command(
     OUTPUT "${OPENCL_EMBEDDED_HEADER}"
     COMMAND ${CMAKE_COMMAND}
-        -DINPUT_FILE=${OPENCL_KERNELS_CL}
-        -DOUTPUT_FILE=${OPENCL_EMBEDDED_HEADER}
+        "-DINPUT_SPECS=${OPENCL_KERNEL_SPECS}"
+        "-DOUTPUT_FILE=${OPENCL_EMBEDDED_HEADER}"
         -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedKernels.cmake"
-    DEPENDS "${OPENCL_KERNELS_CL}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedKernels.cmake"
-    COMMENT "Embedding OpenCL C 1.2 kernels into EmbeddedKernels.hpp"
+    DEPENDS
+        "${OPENCL_CL_COMMON}"
+        "${OPENCL_CL_CORE}"
+        "${OPENCL_CL_QUANT}"
+        "${OPENCL_CL_QWEN35}"
+        "${OPENCL_CL_AMD_GFX1200}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedKernels.cmake"
+    COMMENT "Embedding modular OpenCL C 1.2 kernels into EmbeddedKernels.hpp"
     VERBATIM
 )
 
