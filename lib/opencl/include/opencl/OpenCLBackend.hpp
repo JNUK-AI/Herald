@@ -658,9 +658,13 @@ private:
     ClKernel m_kGqaSplitKCombine { nullptr }; ///< `herald_gqa_splitk_combine` kernel.
     ClKernel m_kMatVecQ80 { nullptr }; ///< `herald_matvec_q8_0` kernel.
     ClKernel m_kMatMatQ80 { nullptr }; ///< `herald_matmat_q8_0` kernel.
-    ClKernel m_kMatMatSmallQ4K { nullptr }; ///< `herald_matmat_small_q4_k` kernel.
-    ClKernel m_kMatMatSmallQ5K { nullptr }; ///< `herald_matmat_small_q5_k` kernel.
-    ClKernel m_kMatMatSmallQ6K { nullptr }; ///< `herald_matmat_small_q6_k` kernel.
+    ClKernel m_kMatMatSmallQ4K { nullptr }; ///< `herald_amd_gfx1200_matmat_small_q4_k` kernel.
+    ClKernel m_kMatMatSmallQ5K { nullptr }; ///< `herald_amd_gfx1200_matmat_small_q5_k` kernel.
+    ClKernel m_kMatMatSmallQ6K { nullptr }; ///< `herald_amd_gfx1200_matmat_small_q6_k` kernel.
+    ClKernel m_kMatMatWmmaQ4K { nullptr }; ///< `herald_amd_gfx1200_matmat_wmma_q4_k` kernel (`OCL-005`).
+    ClKernel m_kMatMatWmmaQ5K { nullptr }; ///< `herald_amd_gfx1200_matmat_wmma_q5_k` kernel (`OCL-005`).
+    ClKernel m_kMatMatWmmaQ6K { nullptr }; ///< `herald_amd_gfx1200_matmat_wmma_q6_k` kernel (`OCL-005`).
+    ClKernel m_kGatedDeltaNetBatchRDNA4 { nullptr }; ///< `herald_amd_gfx1200_gated_deltanet_batch` kernel (`OCL-005`).
     ClKernel m_kCausalConv1dSiluBatchSnap { nullptr }; ///< `herald_causal_conv1d_silu_batch_snap` kernel.
     ClKernel m_kGatedDeltaNetBatchSnap { nullptr }; ///< `herald_gated_deltanet_batch_snap` kernel.
     ClMem m_argmaxVals { nullptr }; ///< Internal 64-float argmax stage-1 scratch (not in `m_buffers`).

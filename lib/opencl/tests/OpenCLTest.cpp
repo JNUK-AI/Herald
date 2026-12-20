@@ -147,7 +147,7 @@ void testOfflineLoaderAndKernelSource()
 
     const auto rdna4Sources = OpenCL::kernelSourcesForProfile("amd/gfx1200");
     expect(rdna4Sources.size() == 5, "amd/gfx1200 profile returns 5 OpenCL source units");
-    constexpr std::array<std::string_view, 10> requiredRdna4Overrides {
+    constexpr std::array<std::string_view, 14> requiredRdna4Overrides {
         "herald_amd_gfx1200_matvec_q4_k",
         "herald_amd_gfx1200_matvec_q5_k",
         "herald_amd_gfx1200_matvec_q6_k",
@@ -156,6 +156,10 @@ void testOfflineLoaderAndKernelSource()
         "herald_amd_gfx1200_matmat_small_q4_k",
         "herald_amd_gfx1200_matmat_small_q5_k",
         "herald_amd_gfx1200_matmat_small_q6_k",
+        "herald_amd_gfx1200_matmat_wmma_q4_k",
+        "herald_amd_gfx1200_matmat_wmma_q5_k",
+        "herald_amd_gfx1200_matmat_wmma_q6_k",
+        "herald_amd_gfx1200_gated_deltanet_batch",
         "herald_amd_gfx1200_gqa_splitk_stage1",
         "herald_amd_gfx1200_gqa_splitk_combine"
     };
@@ -592,20 +596,33 @@ void testLiveOracleParityIfAvailable(Compute::KernelProfile profile)
     auto cboB = *cpu.allocate(testBatch * mvRows * sizeof(float));
     auto gboB = *gpu.allocate(testBatch * mvRows * sizeof(float));
 
+    auto checkMatMatParity = [&](const std::vector<float>& got, const std::vector<float>& ref, std::string_view label) {
+        expect(got.size() == ref.size(), label);
+        float maxRefAbs = 1.0F;
+        for (float v : ref)
+            maxRefAbs = std::max(maxRefAbs, std::abs(v));
+        // FP16 WMMA inputs on amd/gfx1200 introduce ~1e-4 relative rounding error across K=2560 reductions.
+        const float tol = (gpu.info().kernelProfile == "amd/gfx1200")
+            ? std::max(1e-3F, 5e-4F * maxRefAbs)
+            : 1e-3F;
+        for (std::size_t i = 0; i < got.size(); ++i)
+            expect(std::abs(got[i] - ref[i]) <= tol, label);
+    };
+
     expect(cpu.matMatQ4K(cboB, cm4, cbm, mvRows, mvCols, testBatch).has_value()
             && gpu.matMatQ4K(gboB, gm4, gbm, mvRows, mvCols, testBatch).has_value(),
         "matMatQ4K ok");
-    checkParity(downloadFloats(gpu, gboB, testBatch * mvRows), downloadFloats(cpu, cboB, testBatch * mvRows), "matMatQ4K batch=37 parity");
+    checkMatMatParity(downloadFloats(gpu, gboB, testBatch * mvRows), downloadFloats(cpu, cboB, testBatch * mvRows), "matMatQ4K batch=37 parity");
 
     expect(cpu.matMatQ5K(cboB, cm5, cbm, mvRows, mvCols, testBatch).has_value()
             && gpu.matMatQ5K(gboB, gm5, gbm, mvRows, mvCols, testBatch).has_value(),
         "matMatQ5K ok");
-    checkParity(downloadFloats(gpu, gboB, testBatch * mvRows), downloadFloats(cpu, cboB, testBatch * mvRows), "matMatQ5K batch=37 parity");
+    checkMatMatParity(downloadFloats(gpu, gboB, testBatch * mvRows), downloadFloats(cpu, cboB, testBatch * mvRows), "matMatQ5K batch=37 parity");
 
     expect(cpu.matMatQ6K(cboB, cm6, cbm, mvRows, mvCols, testBatch).has_value()
             && gpu.matMatQ6K(gboB, gm6, gbm, mvRows, mvCols, testBatch).has_value(),
         "matMatQ6K ok");
-    checkParity(downloadFloats(gpu, gboB, testBatch * mvRows), downloadFloats(cpu, cboB, testBatch * mvRows), "matMatQ6K batch=37 parity");
+    checkMatMatParity(downloadFloats(gpu, gboB, testBatch * mvRows), downloadFloats(cpu, cboB, testBatch * mvRows), "matMatQ6K batch=37 parity");
 
     std::vector<float> f32Mat(mvRows * 12, 0.1F);
     for (std::size_t i = 0; i < f32Mat.size(); ++i)
@@ -813,6 +830,132 @@ void testLiveOracleParityIfAvailable(Compute::KernelProfile profile)
         for (auto id : { ckS, cvS, cqS })
             (void)cpu.free(id);
         for (auto id : { gkS, gvS, gqS })
+            (void)gpu.free(id);
+    }
+
+    // Multi-tile non-aligned WMMA parity (rows=73, cols=512, batch=69) and register-resident DeltaNet batch (heads=4, dim=128, batch=17).
+    {
+        constexpr std::size_t wmRows = 73;
+        constexpr std::size_t wmCols = 512;
+        constexpr std::size_t wmBatch = 69;
+        constexpr std::size_t wmBpr = wmCols / 256;
+
+        std::vector<float> wmIn(wmBatch * wmCols);
+        for (std::size_t i = 0; i < wmIn.size(); ++i)
+            wmIn[i] = 0.05F * std::cos(static_cast<float>(i) * 0.031F);
+
+        std::vector<Gguf::BlockQ4K> wq4(wmRows * wmBpr);
+        std::vector<Gguf::BlockQ5K> wq5(wmRows * wmBpr);
+        std::vector<Gguf::BlockQ6K> wq6(wmRows * wmBpr);
+        for (std::size_t r = 0; r < wmRows; ++r) {
+            for (std::size_t blk = 0; blk < wmBpr; ++blk) {
+                const std::size_t idx = r * wmBpr + blk;
+                wq4[idx].d = 0x3800U; // 0.5
+                wq4[idx].dmin = 0x3400U; // 0.25
+                for (std::size_t s = 0; s < 12; ++s)
+                    wq4[idx].scales[s] = static_cast<std::uint8_t>(((r + blk + s) & 7U) + 1U);
+                for (std::size_t q = 0; q < 128; ++q)
+                    wq4[idx].qs[q] = static_cast<std::uint8_t>(((r * 3U + q * 5U + blk) & 0xFFU));
+
+                wq5[idx].d = 0x3800U;
+                wq5[idx].dmin = 0x3400U;
+                for (std::size_t s = 0; s < 12; ++s)
+                    wq5[idx].scales[s] = static_cast<std::uint8_t>(((r + blk + s) & 7U) + 1U);
+                for (std::size_t q = 0; q < 32; ++q)
+                    wq5[idx].qh[q] = static_cast<std::uint8_t>((r * 7U + q * 11U + blk) & 0xFFU);
+                for (std::size_t q = 0; q < 128; ++q)
+                    wq5[idx].qs[q] = static_cast<std::uint8_t>((r * 13U + q * 3U + blk) & 0xFFU);
+
+                wq6[idx].d = 0x3000U; // 0.125
+                for (std::size_t s = 0; s < 16; ++s)
+                    wq6[idx].scales[s] = static_cast<std::int8_t>(static_cast<int>((r + blk + s) % 9U) - 4);
+                for (std::size_t q = 0; q < 128; ++q)
+                    wq6[idx].ql[q] = static_cast<std::uint8_t>((r * 5U + q * 7U + blk) & 0xFFU);
+                for (std::size_t q = 0; q < 64; ++q)
+                    wq6[idx].qh[q] = static_cast<std::uint8_t>((r * 11U + q * 9U + blk) & 0xFFU);
+            }
+        }
+
+        auto cIn = uploadFloats(cpu, wmIn), gIn = uploadFloats(gpu, wmIn);
+        auto cOut = *cpu.allocate(wmBatch * wmRows * sizeof(float));
+        auto gOut = *gpu.allocate(wmBatch * wmRows * sizeof(float));
+        auto cw4 = *cpu.allocate(wq4.size() * sizeof(Gguf::BlockQ4K)), gw4 = *gpu.allocate(wq4.size() * sizeof(Gguf::BlockQ4K));
+        auto cw5 = *cpu.allocate(wq5.size() * sizeof(Gguf::BlockQ5K)), gw5 = *gpu.allocate(wq5.size() * sizeof(Gguf::BlockQ5K));
+        auto cw6 = *cpu.allocate(wq6.size() * sizeof(Gguf::BlockQ6K)), gw6 = *gpu.allocate(wq6.size() * sizeof(Gguf::BlockQ6K));
+        expect(cpu.upload(cw4, std::as_bytes(std::span(wq4))).has_value() && gpu.upload(gw4, std::as_bytes(std::span(wq4))).has_value()
+                && cpu.upload(cw5, std::as_bytes(std::span(wq5))).has_value() && gpu.upload(gw5, std::as_bytes(std::span(wq5))).has_value()
+                && cpu.upload(cw6, std::as_bytes(std::span(wq6))).has_value() && gpu.upload(gw6, std::as_bytes(std::span(wq6))).has_value(),
+            "upload multi-tile WMMA quantized matrices");
+
+        auto checkWmmaParity = [&](const std::vector<float>& got, const std::vector<float>& ref, std::string_view label) {
+            expect(got.size() == ref.size(), label);
+            float maxRefAbs = 1.0F;
+            for (float v : ref)
+                maxRefAbs = std::max(maxRefAbs, std::abs(v));
+            const float tol = std::max(1e-3F, 5e-4F * maxRefAbs);
+            for (std::size_t i = 0; i < got.size(); ++i) {
+                if (std::abs(got[i] - ref[i]) > tol) {
+                    std::cerr << label << " idx=" << i << " got=" << got[i] << " ref=" << ref[i]
+                              << " diff=" << std::abs(got[i] - ref[i]) << " tol=" << tol << '\n';
+                    expect(false, label);
+                }
+            }
+        };
+
+        expect(cpu.matMatQ4K(cOut, cw4, cIn, wmRows, wmCols, wmBatch).has_value()
+                && gpu.matMatQ4K(gOut, gw4, gIn, wmRows, wmCols, wmBatch).has_value(),
+            "multi-tile matMatQ4K ok");
+        checkWmmaParity(downloadFloats(gpu, gOut, wmBatch * wmRows), downloadFloats(cpu, cOut, wmBatch * wmRows), "multi-tile matMatQ4K parity");
+
+        expect(cpu.matMatQ5K(cOut, cw5, cIn, wmRows, wmCols, wmBatch).has_value()
+                && gpu.matMatQ5K(gOut, gw5, gIn, wmRows, wmCols, wmBatch).has_value(),
+            "multi-tile matMatQ5K ok");
+        checkWmmaParity(downloadFloats(gpu, gOut, wmBatch * wmRows), downloadFloats(cpu, cOut, wmBatch * wmRows), "multi-tile matMatQ5K parity");
+
+        expect(cpu.matMatQ6K(cOut, cw6, cIn, wmRows, wmCols, wmBatch).has_value()
+                && gpu.matMatQ6K(gOut, gw6, gIn, wmRows, wmCols, wmBatch).has_value(),
+            "multi-tile matMatQ6K ok");
+        checkWmmaParity(downloadFloats(gpu, gOut, wmBatch * wmRows), downloadFloats(cpu, cOut, wmBatch * wmRows), "multi-tile matMatQ6K parity");
+
+        for (auto id : { cIn, cOut, cw4, cw5, cw6 })
+            (void)cpu.free(id);
+        for (auto id : { gIn, gOut, gw4, gw5, gw6 })
+            (void)gpu.free(id);
+
+        constexpr std::size_t dnHeads = 4;
+        constexpr std::size_t dnDim = 128;
+        constexpr std::size_t dnBatch = 17;
+        std::vector<float> dnS(dnHeads * dnDim * dnDim);
+        std::vector<float> dnQ(dnBatch * dnHeads * dnDim);
+        std::vector<float> dnK(dnBatch * dnHeads * dnDim);
+        std::vector<float> dnV(dnBatch * dnHeads * dnDim);
+        std::vector<float> dnDec(dnBatch * dnHeads);
+        std::vector<float> dnBet(dnBatch * dnHeads);
+        for (std::size_t i = 0; i < dnS.size(); ++i)
+            dnS[i] = 0.02F * std::sin(static_cast<float>(i) * 0.017F);
+        for (std::size_t i = 0; i < dnQ.size(); ++i) {
+            dnQ[i] = 0.05F * std::sin(static_cast<float>(i) * 0.071F);
+            dnK[i] = 0.05F * std::cos(static_cast<float>(i) * 0.053F);
+            dnV[i] = 0.10F * std::sin(static_cast<float>(i) * 0.029F + 0.4F);
+        }
+        for (std::size_t i = 0; i < dnDec.size(); ++i) {
+            dnDec[i] = 0.85F + 0.1F * std::sin(static_cast<float>(i) * 0.3F);
+            dnBet[i] = 0.25F + 0.2F * std::cos(static_cast<float>(i) * 0.5F);
+        }
+        auto cdS = uploadFloats(cpu, dnS), cdQ = uploadFloats(cpu, dnQ), cdK = uploadFloats(cpu, dnK), cdV = uploadFloats(cpu, dnV);
+        auto cdD = uploadFloats(cpu, dnDec), cdB = uploadFloats(cpu, dnBet), cdO = *cpu.allocate(dnQ.size() * sizeof(float));
+        auto gdS = uploadFloats(gpu, dnS), gdQ = uploadFloats(gpu, dnQ), gdK = uploadFloats(gpu, dnK), gdV = uploadFloats(gpu, dnV);
+        auto gdD = uploadFloats(gpu, dnDec), gdB = uploadFloats(gpu, dnBet), gdO = *gpu.allocate(dnQ.size() * sizeof(float));
+
+        expect(cpu.gatedDeltaNetBatch(cdO, cdS, cdQ, cdK, cdV, cdD, cdB, dnHeads, dnDim, dnBatch).has_value()
+                && gpu.gatedDeltaNetBatch(gdO, gdS, gdQ, gdK, gdV, gdD, gdB, dnHeads, dnDim, dnBatch).has_value(),
+            "prod-dim gatedDeltaNetBatch ok");
+        checkParity(downloadFloats(gpu, gdO, dnQ.size()), downloadFloats(cpu, cdO, dnQ.size()), "prod-dim gatedDeltaNetBatch out parity");
+        checkParity(downloadFloats(gpu, gdS, dnS.size()), downloadFloats(cpu, cdS, dnS.size()), "prod-dim gatedDeltaNetBatch state parity");
+
+        for (auto id : { cdS, cdQ, cdK, cdV, cdD, cdB, cdO })
+            (void)cpu.free(id);
+        for (auto id : { gdS, gdQ, gdK, gdV, gdD, gdB, gdO })
             (void)gpu.free(id);
     }
 

@@ -123,7 +123,7 @@ package OpenCLRequirements {
     }
 
     requirement def <'OCL-002'> OpenCL12KernelPortabilityRequirement {
-        doc /* All 60 embedded OpenCL kernels (50 generic + 10 amd/gfx1200) shall use strictly OpenCL 1.2 C99 core features (portable across gfx1200, Polaris, Kepler, and Maxwell) and match the Compute::CpuBackend oracle. */
+        doc /* All 50 portable kernels under generic/ and generic/qwen/qwen35/ shall use strictly OpenCL 1.2 C99 core features (portable across gfx1200, Polaris, Kepler, and Maxwell) and match the Compute::CpuBackend oracle. */
         @NormativeRef {
             spec_name = "OpenCL 1.2 / 3.0";
             clause = "OpenCL C 1.2 kernel language";
@@ -166,7 +166,7 @@ package OpenCLRequirements {
     }
 
     requirement def <'OCL-005'> HardwareModelKernelHierarchyRequirement {
-        doc /* lib/opencl shall organize kernels into portable kernels/generic/ (including qwen/qwen35/) and separate hardware/model-specific optimization files under kernels/<manufacturer>/<model>/ (starting with kernels/amd/gfx1200/), selected dynamically via CL_DEVICE_VENDOR and CL_DEVICE_NAME with fallback to generic. */
+        doc /* lib/opencl shall organize kernels into portable kernels/generic/ (including qwen/qwen35/) and separate hardware/model-specific optimization files under kernels/<manufacturer>/<model>/ (starting with kernels/amd/gfx1200/, providing 14 overrides including Wave32 GEMV/MTP/Split-K, register-resident gated_deltanet_batch, and native RDNA 4 v_wmma_f32_16x16x16_f16 prefill GEMMs via cl_khr_fp16), selected dynamically via CL_DEVICE_VENDOR and CL_DEVICE_NAME with fallback to generic. */
         @NormativeRef {
             spec_name = "OpenCL 1.2 / 3.0";
             clause = "CL_DEVICE_VENDOR and CL_DEVICE_NAME device identification";
@@ -174,7 +174,7 @@ package OpenCLRequirements {
         }
         @NormativeRef {
             spec_name = "AMD RDNA4 ISA";
-            clause = "Wave32 gfx1200 OpenCL C 1.2 kernel overrides";
+            clause = "Wave32 gfx1200 kernel overrides, cl_khr_fp16, and 16x16x16 WMMA prefill GEMMs";
             uri = "https://gpuopen.com/amd-gpu-architecture-programming-documentation/";
         }
         subject parity : KernelParityProfile;
@@ -235,7 +235,7 @@ package OpenCLVerification {
     }
 
     verification def VerifyOCL002_OpenCL12KernelPortability {
-        doc /* Discharged by opencl_tests verifying lib/opencl/kernels/ (60 OpenCL C 1.2 kernels: 50 generic/ + qwen/qwen35/ and 10 amd/gfx1200/, including core OpenCL 1.2 quantized active KV cache F16/Q8_0/Q4_0 helpers, Doxygen and WebKit clang-format gated) and live AMD gfx1200 CPU-oracle parity against Compute::CpuBackend. */
+        doc /* Discharged by opencl_tests verifying lib/opencl/kernels/ (64 embedded kernels: 50 portable OpenCL C 1.2 generic/ + qwen/qwen35/ and 14 hardware-specialized amd/gfx1200/ overrides, Doxygen and WebKit clang-format gated) and live AMD gfx1200 CPU-oracle parity against Compute::CpuBackend. */
         @VerificationTrace {
             requirementId = "OCL-002";
             subsystem = "opencl";
@@ -292,7 +292,7 @@ package OpenCLVerification {
     }
 
     verification def VerifyOCL005_HardwareModelKernelHierarchy {
-        doc /* Discharged by opencl_tests verifying detectHardwareProfile(), kernelSourcesForProfile(), and live CPU-oracle parity under both generic and amd/gfx1200 profiles. */
+        doc /* Discharged by opencl_tests verifying detectHardwareProfile(), kernelSourcesForProfile(), and live CPU-oracle parity under both generic and amd/gfx1200 profiles (including 14 RDNA 4 overrides with native 16x16x16 WMMA prefill GEMMs and register-resident gated_deltanet_batch). */
         @VerificationTrace {
             requirementId = "OCL-005";
             subsystem = "opencl";

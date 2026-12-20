@@ -167,7 +167,7 @@ package HeraldVerification {
     }
 
     verification def VerifyREQ008_PortableComputePlatform {
-        doc /* Partially discharged: POSIX.1-2024 (sockets, mmap, dlopen), lib/compute 3-tier CPU hierarchy (generic/, fused x86_64/generic SSE2, runtime CPUID+XGETBV-dispatched amd/zen3 AVX2+FMA3+F16C) with 3-way parity, and lib/opencl modular generic/ + qwen/qwen35/ + amd/gfx1200/ 53-kernel dlopen OpenCL 1.2 backend verified on live AMD gfx1200; Apple Metal (M1) and optional native gfx1200 Wave32/WMMA remain pending. */
+        doc /* Partially discharged: POSIX.1-2024 (sockets, mmap, dlopen), lib/compute 3-tier CPU hierarchy (generic/, fused x86_64/generic SSE2, runtime CPUID+XGETBV-dispatched amd/zen3 AVX2+FMA3+F16C) with 3-way parity, and lib/opencl modular generic/ + qwen/qwen35/ + amd/gfx1200/ 64-kernel dlopen OpenCL backend (incl. native RDNA 4 16x16x16 WMMA prefill GEMMs and register-resident gated_deltanet_batch up to 2.86x faster) verified on live AMD gfx1200; Apple Metal (M1) remains pending. */
         @VerificationTrace {
             requirementId = "REQ-008";
             subsystem = "compute";
@@ -182,7 +182,7 @@ package HeraldVerification {
         subject server : InferenceServer;
         attribute result : VerificationRecord {
             :>> verdict = "partial";
-            :>> evidence = "POSIX.1-2024 host (sockets/mmap/dlopen), lib/compute kernels/{generic,x86_64/generic,amd/zen3} (ComputeBackend.tla 116 states, compute_tests 3-way parity + ThreadPool exact-once, benchmarks/OPT10_CPU_ZEN3.md: x86_64/generic 6.33 tok/s fused SSE2 vs amd/zen3 10.08 tok/s AVX2+FMA3+F16C), and lib/opencl kernels/{generic,amd/gfx1200} + qwen/qwen35/ 60-kernel dlopen OpenCL 1.2 (OpenCLBackend.tla 18 states, live AMD gfx1200 opencl_tests both profiles, benchmarks/OPT9_MTP.md) verified; Apple Metal (M1) and optional native gfx1200 Wave32/WMMA pending";
+            :>> evidence = "POSIX.1-2024 host (sockets/mmap/dlopen), lib/compute kernels/{generic,x86_64/generic,amd/zen3} (ComputeBackend.tla 116 states, compute_tests 3-way parity + ThreadPool exact-once, benchmarks/OPT10_CPU_ZEN3.md: x86_64/generic 6.33 tok/s fused SSE2 vs amd/zen3 10.08 tok/s AVX2+FMA3+F16C), and lib/opencl kernels/{generic,amd/gfx1200} + qwen/qwen35/ 64-kernel dlopen OpenCL (OpenCLBackend.tla 18 states, live AMD gfx1200 opencl_tests both profiles, benchmarks/OPT11_GFX1200_WMMA_PREFILL.md: native RDNA 4 16x16x16 WMMA + reg-resident DeltaNet 1730.3 tok/s prefill, 2.86x vs generic) verified; Apple Metal (M1) pending";
         }
         objective {
             verify req008 : PortableComputePlatformRequirement;

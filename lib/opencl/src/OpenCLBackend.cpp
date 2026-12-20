@@ -254,6 +254,10 @@ std::expected<std::unique_ptr<OpenCLBackend>, Compute::ErrorCode> OpenCLBackend:
             || !makeKernel("herald_amd_gfx1200_matmat_small_q4_k", backend->m_kMatMatSmallQ4K)
             || !makeKernel("herald_amd_gfx1200_matmat_small_q5_k", backend->m_kMatMatSmallQ5K)
             || !makeKernel("herald_amd_gfx1200_matmat_small_q6_k", backend->m_kMatMatSmallQ6K)
+            || !makeKernel("herald_amd_gfx1200_matmat_wmma_q4_k", backend->m_kMatMatWmmaQ4K)
+            || !makeKernel("herald_amd_gfx1200_matmat_wmma_q5_k", backend->m_kMatMatWmmaQ5K)
+            || !makeKernel("herald_amd_gfx1200_matmat_wmma_q6_k", backend->m_kMatMatWmmaQ6K)
+            || !makeKernel("herald_amd_gfx1200_gated_deltanet_batch", backend->m_kGatedDeltaNetBatchRDNA4)
             || !makeKernel("herald_amd_gfx1200_gqa_splitk_stage1", backend->m_kGqaSplitKStage1)
             || !makeKernel("herald_amd_gfx1200_gqa_splitk_combine", backend->m_kGqaSplitKCombine)) {
             return std::unexpected(Compute::ErrorCode::BackendFailure);
@@ -357,6 +361,10 @@ OpenCLBackend::~OpenCLBackend() noexcept
     relKernel(m_kMatMatSmallQ4K);
     relKernel(m_kMatMatSmallQ5K);
     relKernel(m_kMatMatSmallQ6K);
+    relKernel(m_kMatMatWmmaQ4K);
+    relKernel(m_kMatMatWmmaQ5K);
+    relKernel(m_kMatMatWmmaQ6K);
+    relKernel(m_kGatedDeltaNetBatchRDNA4);
     relKernel(m_kCausalConv1dSiluBatchSnap);
     relKernel(m_kGatedDeltaNetBatchSnap);
 
@@ -1742,6 +1750,17 @@ std::expected<void, Compute::ErrorCode> OpenCLBackend::matMatQ4K(
         }
         return launch1DWithLocal(m_kMatMatSmallQ4K, rows * 32, 32);
     }
+    if (m_kMatMatWmmaQ4K) {
+        if (!setArg(api, m_kMatMatWmmaQ4K, 0, *dBuf)
+            || !setArg(api, m_kMatMatWmmaQ4K, 1, *wBuf)
+            || !setArg(api, m_kMatMatWmmaQ4K, 2, *mBuf)
+            || !setArg(api, m_kMatMatWmmaQ4K, 3, r)
+            || !setArg(api, m_kMatMatWmmaQ4K, 4, c)
+            || !setArg(api, m_kMatMatWmmaQ4K, 5, b)) {
+            return std::unexpected(Compute::ErrorCode::BackendFailure);
+        }
+        return launch2DWithLocal(m_kMatMatWmmaQ4K, ((rows + 63) / 64) * 128, (batch + 63) / 64, 128, 1);
+    }
     if (!setArg(api, m_kMatMatQ4K, 0, *dBuf)
         || !setArg(api, m_kMatMatQ4K, 1, *wBuf)
         || !setArg(api, m_kMatMatQ4K, 2, *mBuf)
@@ -1796,6 +1815,17 @@ std::expected<void, Compute::ErrorCode> OpenCLBackend::matMatQ5K(
         }
         return launch1DWithLocal(m_kMatMatSmallQ5K, rows * 32, 32);
     }
+    if (m_kMatMatWmmaQ5K) {
+        if (!setArg(api, m_kMatMatWmmaQ5K, 0, *dBuf)
+            || !setArg(api, m_kMatMatWmmaQ5K, 1, *wBuf)
+            || !setArg(api, m_kMatMatWmmaQ5K, 2, *mBuf)
+            || !setArg(api, m_kMatMatWmmaQ5K, 3, r)
+            || !setArg(api, m_kMatMatWmmaQ5K, 4, c)
+            || !setArg(api, m_kMatMatWmmaQ5K, 5, b)) {
+            return std::unexpected(Compute::ErrorCode::BackendFailure);
+        }
+        return launch2DWithLocal(m_kMatMatWmmaQ5K, ((rows + 63) / 64) * 128, (batch + 63) / 64, 128, 1);
+    }
     if (!setArg(api, m_kMatMatQ5K, 0, *dBuf)
         || !setArg(api, m_kMatMatQ5K, 1, *wBuf)
         || !setArg(api, m_kMatMatQ5K, 2, *mBuf)
@@ -1849,6 +1879,17 @@ std::expected<void, Compute::ErrorCode> OpenCLBackend::matMatQ6K(
             return std::unexpected(Compute::ErrorCode::BackendFailure);
         }
         return launch1DWithLocal(m_kMatMatSmallQ6K, rows * 32, 32);
+    }
+    if (m_kMatMatWmmaQ6K) {
+        if (!setArg(api, m_kMatMatWmmaQ6K, 0, *dBuf)
+            || !setArg(api, m_kMatMatWmmaQ6K, 1, *wBuf)
+            || !setArg(api, m_kMatMatWmmaQ6K, 2, *mBuf)
+            || !setArg(api, m_kMatMatWmmaQ6K, 3, r)
+            || !setArg(api, m_kMatMatWmmaQ6K, 4, c)
+            || !setArg(api, m_kMatMatWmmaQ6K, 5, b)) {
+            return std::unexpected(Compute::ErrorCode::BackendFailure);
+        }
+        return launch2DWithLocal(m_kMatMatWmmaQ6K, ((rows + 63) / 64) * 128, (batch + 63) / 64, 128, 1);
     }
     if (!setArg(api, m_kMatMatQ6K, 0, *dBuf)
         || !setArg(api, m_kMatMatQ6K, 1, *wBuf)
@@ -2403,6 +2444,21 @@ std::expected<void, Compute::ErrorCode> OpenCLBackend::gatedDeltaNetBatch(
     const auto nh = static_cast<ClUInt>(numHeads);
     const auto hd = static_cast<ClUInt>(headDim);
     const auto ba = static_cast<ClUInt>(batch);
+    if (m_kGatedDeltaNetBatchRDNA4 && headDim == 128) {
+        if (!setArg(api, m_kGatedDeltaNetBatchRDNA4, 0, *outBuf)
+            || !setArg(api, m_kGatedDeltaNetBatchRDNA4, 1, *sBuf)
+            || !setArg(api, m_kGatedDeltaNetBatchRDNA4, 2, *qBuf)
+            || !setArg(api, m_kGatedDeltaNetBatchRDNA4, 3, *kBuf)
+            || !setArg(api, m_kGatedDeltaNetBatchRDNA4, 4, *vBuf)
+            || !setArg(api, m_kGatedDeltaNetBatchRDNA4, 5, *dBuf)
+            || !setArg(api, m_kGatedDeltaNetBatchRDNA4, 6, *bBuf)
+            || !setArg(api, m_kGatedDeltaNetBatchRDNA4, 7, nh)
+            || !setArg(api, m_kGatedDeltaNetBatchRDNA4, 8, hd)
+            || !setArg(api, m_kGatedDeltaNetBatchRDNA4, 9, ba)) {
+            return std::unexpected(Compute::ErrorCode::BackendFailure);
+        }
+        return launch1DWithLocal(m_kGatedDeltaNetBatchRDNA4, numHeads * 256, 256);
+    }
     if (!setArg(api, m_kGatedDeltaNetBatch, 0, *outBuf)
         || !setArg(api, m_kGatedDeltaNetBatch, 1, *sBuf)
         || !setArg(api, m_kGatedDeltaNetBatch, 2, *qBuf)
