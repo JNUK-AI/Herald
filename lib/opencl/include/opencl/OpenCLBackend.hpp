@@ -21,7 +21,7 @@ struct DeviceSelection {
 };
 
 /// @brief Dynamic `dlopen` OpenCL 1.2/3.0 implementation of `Compute::Backend` (`REQ-007`..`REQ-011`).
-/// @details Compiles all 24 OpenCL C 1.2 kernels at runtime (`embeddedKernelSource()`) and targets
+/// @details Compiles all 44 OpenCL C 1.2 kernels at runtime (`embeddedKernelSource()`) and targets
 ///          AMD `gfx1200`, Polaris, NVIDIA Kepler, and NVIDIA Maxwell without any link-time SDK.
 ///          Enqueues kernels asynchronously on an in-order command queue and synchronizes on
 ///          blocking host downloads, buffer frees, and destruction. Releases all device buffers,
@@ -29,7 +29,7 @@ struct DeviceSelection {
 ///          destruction (`ClosedReleasesAllInv`, `OCL-003`).
 class OpenCLBackend final : public Compute::Backend {
 public:
-    /// @brief Loads OpenCL via `dlopen`, selects a device, and compiles all 24 kernels.
+    /// @brief Loads OpenCL via `dlopen`, selects a device, and compiles all 44 kernels.
     /// @param[in] selection Optional device selection and library path configuration.
     /// @return Owned `OpenCLBackend` on success, or `Compute::ErrorCode` (`NotSupported` / `BackendFailure`).
     /// @throws std::bad_alloc if internal strings or maps fail to allocate.
@@ -292,6 +292,197 @@ public:
         std::size_t vocabSize,
         std::size_t cols) noexcept override;
 
+    /// @copydoc Compute::Backend::argmax
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> argmax(
+        Compute::BufferId outVal,
+        Compute::BufferId outIdx,
+        Compute::BufferId x,
+        std::size_t count) noexcept override;
+
+    /// @copydoc Compute::Backend::filterLogitsAbove
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> filterLogitsAbove(
+        Compute::BufferId outVals,
+        Compute::BufferId outIds,
+        Compute::BufferId outCount,
+        Compute::BufferId x,
+        Compute::BufferId maxValBuf,
+        std::size_t count,
+        float margin,
+        std::size_t maxOut) noexcept override;
+
+    /// @copydoc Compute::Backend::copyFloatSlice
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> copyFloatSlice(
+        Compute::BufferId dst,
+        Compute::BufferId src,
+        std::size_t srcOffsetElems,
+        std::size_t count) noexcept override;
+
+    /// @copydoc Compute::Backend::matMatF32
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> matMatF32(
+        Compute::BufferId dst,
+        Compute::BufferId weights,
+        Compute::BufferId mat,
+        std::size_t rows,
+        std::size_t cols,
+        std::size_t batch) noexcept override;
+
+    /// @copydoc Compute::Backend::matMatQ4K
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> matMatQ4K(
+        Compute::BufferId dst,
+        Compute::BufferId q4kWeights,
+        Compute::BufferId mat,
+        std::size_t rows,
+        std::size_t cols,
+        std::size_t batch) noexcept override;
+
+    /// @copydoc Compute::Backend::matMatQ5K
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> matMatQ5K(
+        Compute::BufferId dst,
+        Compute::BufferId q5kWeights,
+        Compute::BufferId mat,
+        std::size_t rows,
+        std::size_t cols,
+        std::size_t batch) noexcept override;
+
+    /// @copydoc Compute::Backend::matMatQ6K
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> matMatQ6K(
+        Compute::BufferId dst,
+        Compute::BufferId q6kWeights,
+        Compute::BufferId mat,
+        std::size_t rows,
+        std::size_t cols,
+        std::size_t batch) noexcept override;
+
+    /// @copydoc Compute::Backend::embeddingLookupBatchF32
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> embeddingLookupBatchF32(
+        Compute::BufferId dst,
+        Compute::BufferId weights,
+        Compute::BufferId tokenIds,
+        std::size_t vocabSize,
+        std::size_t cols,
+        std::size_t batch) noexcept override;
+
+    /// @copydoc Compute::Backend::embeddingLookupBatchQ4K
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> embeddingLookupBatchQ4K(
+        Compute::BufferId dst,
+        Compute::BufferId q4kWeights,
+        Compute::BufferId tokenIds,
+        std::size_t vocabSize,
+        std::size_t cols,
+        std::size_t batch) noexcept override;
+
+    /// @copydoc Compute::Backend::embeddingLookupBatchQ5K
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> embeddingLookupBatchQ5K(
+        Compute::BufferId dst,
+        Compute::BufferId q5kWeights,
+        Compute::BufferId tokenIds,
+        std::size_t vocabSize,
+        std::size_t cols,
+        std::size_t batch) noexcept override;
+
+    /// @copydoc Compute::Backend::embeddingLookupBatchQ6K
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> embeddingLookupBatchQ6K(
+        Compute::BufferId dst,
+        Compute::BufferId q6kWeights,
+        Compute::BufferId tokenIds,
+        std::size_t vocabSize,
+        std::size_t cols,
+        std::size_t batch) noexcept override;
+
+    /// @copydoc Compute::Backend::rmsNormBatch
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> rmsNormBatch(
+        Compute::BufferId dst,
+        Compute::BufferId x,
+        Compute::BufferId weight,
+        std::size_t count,
+        std::size_t batch,
+        float eps) noexcept override;
+
+    /// @copydoc Compute::Backend::addRmsNormBatch
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> addRmsNormBatch(
+        Compute::BufferId normOut,
+        Compute::BufferId xInOut,
+        Compute::BufferId residual,
+        Compute::BufferId weight,
+        std::size_t count,
+        std::size_t batch,
+        float eps) noexcept override;
+
+    /// @copydoc Compute::Backend::ropeBatch
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> ropeBatch(
+        Compute::BufferId dst,
+        Compute::BufferId src,
+        std::size_t numHeads,
+        std::size_t headDim,
+        std::size_t posStart,
+        float thetaBase,
+        std::size_t rotaryDim,
+        std::size_t batch) noexcept override;
+
+    /// @copydoc Compute::Backend::kvCacheAppendBatch
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> kvCacheAppendBatch(
+        Compute::BufferId kCache,
+        Compute::BufferId vCache,
+        Compute::BufferId kSrc,
+        Compute::BufferId vSrc,
+        std::size_t posStart,
+        std::size_t kvDim,
+        std::size_t batch) noexcept override;
+
+    /// @copydoc Compute::Backend::causalConv1dSiluBatch
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> causalConv1dSiluBatch(
+        Compute::BufferId out,
+        Compute::BufferId convState,
+        Compute::BufferId input,
+        Compute::BufferId weights,
+        std::size_t convDim,
+        std::size_t kernelSize,
+        std::size_t batch) noexcept override;
+
+    /// @copydoc Compute::Backend::deltaNetPrepareBatch
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> deltaNetPrepareBatch(
+        Compute::BufferId qOut,
+        Compute::BufferId kOut,
+        Compute::BufferId vOut,
+        Compute::BufferId decayOut,
+        Compute::BufferId betaOut,
+        Compute::BufferId convQkv,
+        Compute::BufferId alphaRaw,
+        Compute::BufferId betaRaw,
+        Compute::BufferId dtBias,
+        Compute::BufferId ssmA,
+        std::size_t numKHeads,
+        std::size_t numVHeads,
+        std::size_t stateDim,
+        float eps,
+        std::size_t batch) noexcept override;
+
+    /// @copydoc Compute::Backend::gatedDeltaNetBatch
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> gatedDeltaNetBatch(
+        Compute::BufferId out,
+        Compute::BufferId stateBuf,
+        Compute::BufferId q,
+        Compute::BufferId k,
+        Compute::BufferId v,
+        Compute::BufferId decay,
+        Compute::BufferId beta,
+        std::size_t numHeads,
+        std::size_t headDim,
+        std::size_t batch) noexcept override;
+
+    /// @copydoc Compute::Backend::gqaAttentionBatch
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> gqaAttentionBatch(
+        Compute::BufferId out,
+        Compute::BufferId q,
+        Compute::BufferId kCache,
+        Compute::BufferId vCache,
+        std::size_t numQHeads,
+        std::size_t numKVHeads,
+        std::size_t headDim,
+        std::size_t posStart,
+        std::size_t batch,
+        float scale) override;
+
 private:
     /// @brief Tracks a live `cl_mem` object together with its allocated byte size.
     struct BufferEntry {
@@ -336,6 +527,21 @@ private:
         std::size_t globalWorkSize,
         std::size_t localWorkSize) const noexcept;
 
+    /// @brief Enqueues a 2D kernel with explicit local workgroup dimensions asynchronously.
+    /// @param[in] kernel Compiled `cl_kernel` handle.
+    /// @param[in] global0 Global size along dimension 0.
+    /// @param[in] global1 Global size along dimension 1.
+    /// @param[in] local0 Local workgroup size along dimension 0.
+    /// @param[in] local1 Local workgroup size along dimension 1.
+    /// @return Empty expected on success, or `Compute::ErrorCode::BackendFailure`.
+    /// @throws None (noexcept).
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> launch2DWithLocal(
+        ClKernel kernel,
+        std::size_t global0,
+        std::size_t global1,
+        std::size_t local0,
+        std::size_t local1) const noexcept;
+
     Library m_lib; ///< Owned `dlopen` handle (`OCL-001`).
     ClDeviceId m_device { nullptr }; ///< Selected OpenCL device.
     ClContext m_context { nullptr }; ///< Active OpenCL context.
@@ -365,6 +571,28 @@ private:
     ClKernel m_kEmbQ4K { nullptr }; ///< `herald_embedding_lookup_q4_k` kernel.
     ClKernel m_kEmbQ5K { nullptr }; ///< `herald_embedding_lookup_q5_k` kernel.
     ClKernel m_kEmbQ6K { nullptr }; ///< `herald_embedding_lookup_q6_k` kernel.
+    ClKernel m_kArgmaxStage1 { nullptr }; ///< `herald_argmax_stage1` kernel.
+    ClKernel m_kArgmaxStage2 { nullptr }; ///< `herald_argmax_stage2` kernel.
+    ClKernel m_kFilterLogits { nullptr }; ///< `herald_filter_logits_above` kernel.
+    ClKernel m_kCopyFloatSlice { nullptr }; ///< `herald_copy_float_slice` kernel.
+    ClKernel m_kMatMatF32 { nullptr }; ///< `herald_matmat_f32` kernel.
+    ClKernel m_kMatMatQ4K { nullptr }; ///< `herald_matmat_q4_k` kernel.
+    ClKernel m_kMatMatQ5K { nullptr }; ///< `herald_matmat_q5_k` kernel.
+    ClKernel m_kMatMatQ6K { nullptr }; ///< `herald_matmat_q6_k` kernel.
+    ClKernel m_kEmbBatchF32 { nullptr }; ///< `herald_embedding_lookup_batch_f32` kernel.
+    ClKernel m_kEmbBatchQ4K { nullptr }; ///< `herald_embedding_lookup_batch_q4_k` kernel.
+    ClKernel m_kEmbBatchQ5K { nullptr }; ///< `herald_embedding_lookup_batch_q5_k` kernel.
+    ClKernel m_kEmbBatchQ6K { nullptr }; ///< `herald_embedding_lookup_batch_q6_k` kernel.
+    ClKernel m_kRmsNormBatch { nullptr }; ///< `herald_rms_norm_batch` kernel.
+    ClKernel m_kAddRmsNormBatch { nullptr }; ///< `herald_add_rms_norm_batch` kernel.
+    ClKernel m_kRopeBatch { nullptr }; ///< `herald_rope_batch` kernel.
+    ClKernel m_kKvCacheAppendBatch { nullptr }; ///< `herald_kv_cache_append_batch` kernel.
+    ClKernel m_kCausalConv1dSiluBatch { nullptr }; ///< `herald_causal_conv1d_silu_batch` kernel.
+    ClKernel m_kDeltaNetPrepareBatch { nullptr }; ///< `herald_deltanet_prepare_batch` kernel.
+    ClKernel m_kGatedDeltaNetBatch { nullptr }; ///< `herald_gated_deltanet_batch` kernel.
+    ClKernel m_kGqaAttentionBatch { nullptr }; ///< `herald_gqa_attention_batch` kernel.
+    ClMem m_argmaxVals { nullptr }; ///< Internal 64-float argmax stage-1 scratch (not in `m_buffers`).
+    ClMem m_argmaxIds { nullptr }; ///< Internal 64-uint32 argmax stage-1 scratch (not in `m_buffers`).
     Compute::BackendInfo m_info { }; ///< Backend and device metadata.
     std::string m_buildLog { }; ///< OpenCL program build log.
     std::uint64_t m_nextId { 1 }; ///< Monotonic buffer ID counter.

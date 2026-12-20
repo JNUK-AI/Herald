@@ -263,6 +263,197 @@ public:
         std::size_t vocabSize,
         std::size_t cols) noexcept override;
 
+    /// @copydoc Backend::argmax
+    [[nodiscard]] std::expected<void, ErrorCode> argmax(
+        BufferId outVal,
+        BufferId outIdx,
+        BufferId x,
+        std::size_t count) noexcept override;
+
+    /// @copydoc Backend::filterLogitsAbove
+    [[nodiscard]] std::expected<void, ErrorCode> filterLogitsAbove(
+        BufferId outVals,
+        BufferId outIds,
+        BufferId outCount,
+        BufferId x,
+        BufferId maxValBuf,
+        std::size_t count,
+        float margin,
+        std::size_t maxOut) noexcept override;
+
+    /// @copydoc Backend::copyFloatSlice
+    [[nodiscard]] std::expected<void, ErrorCode> copyFloatSlice(
+        BufferId dst,
+        BufferId src,
+        std::size_t srcOffsetElems,
+        std::size_t count) noexcept override;
+
+    /// @copydoc Backend::matMatF32
+    [[nodiscard]] std::expected<void, ErrorCode> matMatF32(
+        BufferId dst,
+        BufferId weights,
+        BufferId mat,
+        std::size_t rows,
+        std::size_t cols,
+        std::size_t batch) noexcept override;
+
+    /// @copydoc Backend::matMatQ4K
+    [[nodiscard]] std::expected<void, ErrorCode> matMatQ4K(
+        BufferId dst,
+        BufferId q4kWeights,
+        BufferId mat,
+        std::size_t rows,
+        std::size_t cols,
+        std::size_t batch) noexcept override;
+
+    /// @copydoc Backend::matMatQ5K
+    [[nodiscard]] std::expected<void, ErrorCode> matMatQ5K(
+        BufferId dst,
+        BufferId q5kWeights,
+        BufferId mat,
+        std::size_t rows,
+        std::size_t cols,
+        std::size_t batch) noexcept override;
+
+    /// @copydoc Backend::matMatQ6K
+    [[nodiscard]] std::expected<void, ErrorCode> matMatQ6K(
+        BufferId dst,
+        BufferId q6kWeights,
+        BufferId mat,
+        std::size_t rows,
+        std::size_t cols,
+        std::size_t batch) noexcept override;
+
+    /// @copydoc Backend::embeddingLookupBatchF32
+    [[nodiscard]] std::expected<void, ErrorCode> embeddingLookupBatchF32(
+        BufferId dst,
+        BufferId weights,
+        BufferId tokenIds,
+        std::size_t vocabSize,
+        std::size_t cols,
+        std::size_t batch) noexcept override;
+
+    /// @copydoc Backend::embeddingLookupBatchQ4K
+    [[nodiscard]] std::expected<void, ErrorCode> embeddingLookupBatchQ4K(
+        BufferId dst,
+        BufferId q4kWeights,
+        BufferId tokenIds,
+        std::size_t vocabSize,
+        std::size_t cols,
+        std::size_t batch) noexcept override;
+
+    /// @copydoc Backend::embeddingLookupBatchQ5K
+    [[nodiscard]] std::expected<void, ErrorCode> embeddingLookupBatchQ5K(
+        BufferId dst,
+        BufferId q5kWeights,
+        BufferId tokenIds,
+        std::size_t vocabSize,
+        std::size_t cols,
+        std::size_t batch) noexcept override;
+
+    /// @copydoc Backend::embeddingLookupBatchQ6K
+    [[nodiscard]] std::expected<void, ErrorCode> embeddingLookupBatchQ6K(
+        BufferId dst,
+        BufferId q6kWeights,
+        BufferId tokenIds,
+        std::size_t vocabSize,
+        std::size_t cols,
+        std::size_t batch) noexcept override;
+
+    /// @copydoc Backend::rmsNormBatch
+    [[nodiscard]] std::expected<void, ErrorCode> rmsNormBatch(
+        BufferId dst,
+        BufferId x,
+        BufferId weight,
+        std::size_t count,
+        std::size_t batch,
+        float eps) noexcept override;
+
+    /// @copydoc Backend::addRmsNormBatch
+    [[nodiscard]] std::expected<void, ErrorCode> addRmsNormBatch(
+        BufferId normOut,
+        BufferId xInOut,
+        BufferId residual,
+        BufferId weight,
+        std::size_t count,
+        std::size_t batch,
+        float eps) noexcept override;
+
+    /// @copydoc Backend::ropeBatch
+    [[nodiscard]] std::expected<void, ErrorCode> ropeBatch(
+        BufferId dst,
+        BufferId src,
+        std::size_t numHeads,
+        std::size_t headDim,
+        std::size_t posStart,
+        float thetaBase,
+        std::size_t rotaryDim,
+        std::size_t batch) noexcept override;
+
+    /// @copydoc Backend::kvCacheAppendBatch
+    [[nodiscard]] std::expected<void, ErrorCode> kvCacheAppendBatch(
+        BufferId kCache,
+        BufferId vCache,
+        BufferId kSrc,
+        BufferId vSrc,
+        std::size_t posStart,
+        std::size_t kvDim,
+        std::size_t batch) noexcept override;
+
+    /// @copydoc Backend::causalConv1dSiluBatch
+    [[nodiscard]] std::expected<void, ErrorCode> causalConv1dSiluBatch(
+        BufferId out,
+        BufferId convState,
+        BufferId input,
+        BufferId weights,
+        std::size_t convDim,
+        std::size_t kernelSize,
+        std::size_t batch) noexcept override;
+
+    /// @copydoc Backend::deltaNetPrepareBatch
+    [[nodiscard]] std::expected<void, ErrorCode> deltaNetPrepareBatch(
+        BufferId qOut,
+        BufferId kOut,
+        BufferId vOut,
+        BufferId decayOut,
+        BufferId betaOut,
+        BufferId convQkv,
+        BufferId alphaRaw,
+        BufferId betaRaw,
+        BufferId dtBias,
+        BufferId ssmA,
+        std::size_t numKHeads,
+        std::size_t numVHeads,
+        std::size_t stateDim,
+        float eps,
+        std::size_t batch) noexcept override;
+
+    /// @copydoc Backend::gatedDeltaNetBatch
+    [[nodiscard]] std::expected<void, ErrorCode> gatedDeltaNetBatch(
+        BufferId out,
+        BufferId stateBuf,
+        BufferId q,
+        BufferId k,
+        BufferId v,
+        BufferId decay,
+        BufferId beta,
+        std::size_t numHeads,
+        std::size_t headDim,
+        std::size_t batch) noexcept override;
+
+    /// @copydoc Backend::gqaAttentionBatch
+    [[nodiscard]] std::expected<void, ErrorCode> gqaAttentionBatch(
+        BufferId out,
+        BufferId q,
+        BufferId kCache,
+        BufferId vCache,
+        std::size_t numQHeads,
+        std::size_t numKVHeads,
+        std::size_t headDim,
+        std::size_t posStart,
+        std::size_t batch,
+        float scale) override;
+
 private:
     /// @brief Looks up a mutable buffer and verifies it holds at least `requiredBytes`.
     /// @param[in] id Buffer handle.

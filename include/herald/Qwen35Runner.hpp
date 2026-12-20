@@ -13,6 +13,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <random>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -180,6 +181,17 @@ private:
         Compute::BufferId dst,
         std::uint32_t tokenId) noexcept;
 
+    /// @brief Looks up and dequantizes `batch` token embedding rows on-device (`REQ-009`).
+    /// @param[in] dst Output float buffer (`batch * m_tokenEmbd.cols` floats).
+    /// @param[in] tokenIds Device buffer holding `batch` `std::uint32_t` token indices.
+    /// @param[in] batch Number of tokens (`> 0`).
+    /// @return Empty expected on success, or `APIError`.
+    /// @throws None (noexcept).
+    [[nodiscard]] std::expected<void, APIError> embeddingLookupBatch(
+        Compute::BufferId dst,
+        Compute::BufferId tokenIds,
+        std::size_t batch) noexcept;
+
     /// @brief Dispatches matrix-vector multiply over `F32`, `Q4_K`, `Q5_K`, or `Q6_K` weights.
     /// @param[in] dst Output float buffer (`w.rows` floats).
     /// @param[in] w Weight tensor descriptor.
@@ -190,6 +202,19 @@ private:
         Compute::BufferId dst,
         const WeightTensor& w,
         Compute::BufferId vec) noexcept;
+
+    /// @brief Dispatches batched matrix multiply over `F32`, `Q4_K`, `Q5_K`, or `Q6_K` weights.
+    /// @param[in] dst Output float buffer (`batch * w.rows` floats).
+    /// @param[in] w Weight tensor descriptor.
+    /// @param[in] mat Input float buffer (`batch * w.cols` floats).
+    /// @param[in] batch Number of tokens (`> 0`).
+    /// @return Empty expected on success, or `APIError`.
+    /// @throws None (noexcept).
+    [[nodiscard]] std::expected<void, APIError> matMat(
+        Compute::BufferId dst,
+        const WeightTensor& w,
+        Compute::BufferId mat,
+        std::size_t batch) noexcept;
 
     /// @brief Parses configuration, validates/uploads weights, and allocates scratch/state buffers.
     /// @param[in] buffer Backing GGUF v3 bytes.
@@ -203,17 +228,40 @@ private:
     [[nodiscard]] std::expected<void, APIError> resetStates();
 
     /// @brief Executes one forward step for `tokenId` at sequence position `pos`.
+    /// @details When `computeLogits == true`, logits remain on-device in `m_bufLogits` for
+    ///          `sampleNextTokenOnDevice()` (eliminating the `~1.7 ms` PCIe download).
     /// @param[in] tokenId Input vocabulary token ID.
     /// @param[in] pos Sequence position index (`< maxContextTokens`).
     /// @param[in] computeLogits When `false`, skips final RMSNorm and LM head (prefill speedup).
-    /// @param[out] outLogits Destination vector receiving `vocabSize` logits when `computeLogits == true`.
     /// @return Empty expected on success, or `APIError`.
-    /// @throws std::bad_alloc if host scratch buffers fail to allocate.
+    /// @throws None (noexcept).
     [[nodiscard]] std::expected<void, APIError> forwardToken(
         std::uint32_t tokenId,
         std::size_t pos,
-        bool computeLogits,
-        std::vector<float>& outLogits);
+        bool computeLogits);
+
+    /// @brief Executes a batched prefill chunk (`2..maxPrefillBatch` tokens) across all layers (`REQ-009`).
+    /// @param[in] tokenIds Prompt token IDs for this chunk.
+    /// @param[in] posStart Starting sequence position index.
+    /// @param[in] computeLastLogits When `true`, computes LM-head logits for the last token into `m_bufLogits`.
+    /// @return Empty expected on success, or `APIError`.
+    /// @throws std::bad_alloc if internal staging fails.
+    [[nodiscard]] std::expected<void, APIError> forwardBatch(
+        std::span<const std::uint32_t> tokenIds,
+        std::size_t posStart,
+        bool computeLastLogits);
+
+    /// @brief Samples the next token directly from on-device `m_bufLogits` (`REQ-009`).
+    /// @details Downloads only 4 bytes for greedy decoding or `<= 4 KB` for nucleus sampling.
+    /// @param[in] temperature Sampling temperature (`0.0` = greedy argmax).
+    /// @param[in] topP Nucleus probability threshold in `(0.0, 1.0]`.
+    /// @param[in,out] rng PRNG used when `temperature > 0.0`.
+    /// @return Selected token ID, or `APIError`.
+    /// @throws std::bad_alloc if fallback host download fails.
+    [[nodiscard]] std::expected<std::uint32_t, APIError> sampleNextTokenOnDevice(
+        double temperature,
+        double topP,
+        std::mt19937_64& rng);
 
     std::shared_ptr<Compute::Backend> m_backend; ///< Active compute backend (CPU or OpenCL).
     Qwen35RunnerOptions m_options; ///< Runtime limits and formatting flags.
@@ -253,6 +301,38 @@ private:
     Compute::BufferId m_bufV { Compute::invalidBufferId }; ///< Full-attn V `[numKVHeads * headDim]`.
     Compute::BufferId m_bufAttnOut { Compute::invalidBufferId }; ///< Full-attn output `[numQHeads * headDim]`.
     Compute::BufferId m_bufLogits { Compute::invalidBufferId }; ///< LM head output logits `[vocabSize]`.
+
+    // On-device logit reduction scratch buffers (avoids 1 MB/tok PCIe download).
+    Compute::BufferId m_bufArgmaxVal { Compute::invalidBufferId }; ///< Max logit scalar `[1]`.
+    Compute::BufferId m_bufArgmaxIdx { Compute::invalidBufferId }; ///< Argmax token ID scalar `[1]`.
+    Compute::BufferId m_bufTopVals { Compute::invalidBufferId }; ///< Filtered candidate logits `[512]`.
+    Compute::BufferId m_bufTopIds { Compute::invalidBufferId }; ///< Filtered candidate IDs `[512]`.
+    Compute::BufferId m_bufTopCount { Compute::invalidBufferId }; ///< Filtered match count `[1]`.
+
+    // Reusable batched prefill scratch buffers (`maxPrefillBatch = 64`).
+    static constexpr std::size_t maxPrefillBatch { 64 }; ///< Maximum prompt chunk size for GEMM prefill.
+    Compute::BufferId m_bufTokenIds { Compute::invalidBufferId }; ///< Uploaded batch token IDs `[64]`.
+    Compute::BufferId m_bufBX { Compute::invalidBufferId }; ///< Batched residual stream `[B * hiddenDim]`.
+    Compute::BufferId m_bufBNorm { Compute::invalidBufferId }; ///< Batched normalized hidden `[B * hiddenDim]`.
+    Compute::BufferId m_bufBProj { Compute::invalidBufferId }; ///< Batched output projection `[B * hiddenDim]`.
+    Compute::BufferId m_bufBFfnGate { Compute::invalidBufferId }; ///< Batched FFN gate `[B * ffnDim]`.
+    Compute::BufferId m_bufBFfnUp { Compute::invalidBufferId }; ///< Batched FFN up `[B * ffnDim]`.
+    Compute::BufferId m_bufBQkv { Compute::invalidBufferId }; ///< Batched DeltaNet QKV `[B * convDim]`.
+    Compute::BufferId m_bufBConvOut { Compute::invalidBufferId }; ///< Batched DeltaNet conv1d output `[B * convDim]`.
+    Compute::BufferId m_bufBZGate { Compute::invalidBufferId }; ///< Batched DeltaNet output gate `[B * innerSize]`.
+    Compute::BufferId m_bufBAlpha { Compute::invalidBufferId }; ///< Batched DeltaNet alpha `[B * timeStepRank]`.
+    Compute::BufferId m_bufBBeta { Compute::invalidBufferId }; ///< Batched DeltaNet beta `[B * timeStepRank]`.
+    Compute::BufferId m_bufBDecay { Compute::invalidBufferId }; ///< Batched DeltaNet decay `[B * timeStepRank]`.
+    Compute::BufferId m_bufBGdnQ { Compute::invalidBufferId }; ///< Batched tiled DeltaNet Q `[B * innerSize]`.
+    Compute::BufferId m_bufBGdnK { Compute::invalidBufferId }; ///< Batched tiled DeltaNet K `[B * innerSize]`.
+    Compute::BufferId m_bufBGdnV { Compute::invalidBufferId }; ///< Batched DeltaNet V `[B * innerSize]`.
+    Compute::BufferId m_bufBGdnOut { Compute::invalidBufferId }; ///< Batched DeltaNet output `[B * innerSize]`.
+    Compute::BufferId m_bufBQFull { Compute::invalidBufferId }; ///< Batched full-attn Q+gate `[B * numQHeads * headDim * 2]`.
+    Compute::BufferId m_bufBQ { Compute::invalidBufferId }; ///< Batched full-attn Q `[B * numQHeads * headDim]`.
+    Compute::BufferId m_bufBQGate { Compute::invalidBufferId }; ///< Batched full-attn gate `[B * numQHeads * headDim]`.
+    Compute::BufferId m_bufBK { Compute::invalidBufferId }; ///< Batched full-attn K `[B * numKVHeads * headDim]`.
+    Compute::BufferId m_bufBV { Compute::invalidBufferId }; ///< Batched full-attn V `[B * numKVHeads * headDim]`.
+    Compute::BufferId m_bufBAttnOut { Compute::invalidBufferId }; ///< Batched full-attn output `[B * numQHeads * headDim]`.
 };
 
 } // namespace Herald

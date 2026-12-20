@@ -78,7 +78,7 @@ void testOfflineLoaderAndKernelSource()
         "missing OpenCL ICD returns NotSupported");
 
     const std::string_view src = OpenCL::embeddedKernelSource();
-    constexpr std::array<std::string_view, 24> requiredKernels {
+    constexpr std::array<std::string_view, 44> requiredKernels {
         "herald_add",
         "herald_rms_norm",
         "herald_silu_mul",
@@ -102,7 +102,27 @@ void testOfflineLoaderAndKernelSource()
         "herald_embedding_lookup_f32",
         "herald_embedding_lookup_q4_k",
         "herald_embedding_lookup_q5_k",
-        "herald_embedding_lookup_q6_k"
+        "herald_embedding_lookup_q6_k",
+        "herald_argmax_stage1",
+        "herald_argmax_stage2",
+        "herald_filter_logits_above",
+        "herald_copy_float_slice",
+        "herald_matmat_f32",
+        "herald_matmat_q4_k",
+        "herald_matmat_q5_k",
+        "herald_matmat_q6_k",
+        "herald_embedding_lookup_batch_f32",
+        "herald_embedding_lookup_batch_q4_k",
+        "herald_embedding_lookup_batch_q5_k",
+        "herald_embedding_lookup_batch_q6_k",
+        "herald_rms_norm_batch",
+        "herald_add_rms_norm_batch",
+        "herald_rope_batch",
+        "herald_kv_cache_append_batch",
+        "herald_causal_conv1d_silu_batch",
+        "herald_deltanet_prepare_batch",
+        "herald_gated_deltanet_batch",
+        "herald_gqa_attention_batch"
     };
     for (const auto name : requiredKernels)
         expect(src.find(name) != std::string_view::npos, "embedded OpenCL source contains kernel");
@@ -497,7 +517,106 @@ void testLiveOracleParityIfAvailable()
         "embeddingLookupQ6K ok");
     checkParity(downloadFloats(gpu, geq, mvCols), downloadFloats(cpu, ceq, mvCols), "embeddingLookupQ6K parity");
 
-    for (auto id : { ga, gb, gw, gd, gp, gpDst, gm, go2, gq4, gq5, gv, go1, gq6, gs, gq, gk, gv2, gdec, gbet, ggq, gkc, gvc, gbq, gbk, gbv, gbo, grx, grw, grd, gsx, gsd, ggs, ggq2, ggk, ggv, ggd, ggb, ggo, gmv, gmvo, gm4, gm5, gm6, gsi, gsi0, gsi1, ghrw, ghrd, gsmd, gka, gva, gks, gvs, gcs, gci, gcw, gco, gal, gbr, gdt, gssm, gdq, gdk, gdv, gddec, gdbet, ggrw, ggrd, garx, garr, garn, gfsg, gef, geq })
+    // 9. Phase B on-device argmax, filterLogitsAbove, and batched prefill GEMMs parity (44 kernels total).
+    constexpr std::size_t amCount = 4096;
+    std::vector<float> amVec(amCount);
+    for (std::size_t i = 0; i < amCount; ++i)
+        amVec[i] = std::sin(static_cast<float>(i) * 0.13F) * 5.0F;
+    amVec[1337] = 12.5F;
+    auto camx = uploadFloats(cpu, amVec), camv = *cpu.allocate(sizeof(float)), cami = *cpu.allocate(sizeof(std::uint32_t));
+    auto gamx = uploadFloats(gpu, amVec), gamv = *gpu.allocate(sizeof(float)), gami = *gpu.allocate(sizeof(std::uint32_t));
+    expect(cpu.argmax(camv, cami, camx, amCount).has_value()
+            && gpu.argmax(gamv, gami, gamx, amCount).has_value(),
+        "argmax ok");
+    std::uint32_t cpuIdx = 0, gpuIdx = 0;
+    expect(cpu.download(cami, std::as_writable_bytes(std::span(&cpuIdx, 1))).has_value()
+            && gpu.download(gami, std::as_writable_bytes(std::span(&gpuIdx, 1))).has_value(),
+        "download argmax idx");
+    expect(cpuIdx == 1337U && gpuIdx == 1337U
+            && approx(downloadFloats(gpu, gamv, 1)[0], 12.5F),
+        "argmax parity");
+
+    auto gfv = *gpu.allocate(64 * sizeof(float)), gfi = *gpu.allocate(64 * sizeof(std::uint32_t)), gfc = *gpu.allocate(sizeof(std::uint32_t));
+    expect(gpu.filterLogitsAbove(gfv, gfi, gfc, gamx, gamv, amCount, 1.0F, 64).has_value(), "filterLogitsAbove ok");
+    std::uint32_t gfCount = 0;
+    expect(gpu.download(gfc, std::as_writable_bytes(std::span(&gfCount, 1))).has_value() && gfCount == 1U, "filterLogitsAbove count parity");
+
+    // Non-multiple tile size batch=37 for matMatF32 / Q4K / Q5K / Q6K (rows=8, cols=2560).
+    constexpr std::size_t testBatch = 37;
+    std::vector<float> bMat(testBatch * mvCols);
+    for (std::size_t i = 0; i < bMat.size(); ++i)
+        bMat[i] = 0.05F * std::cos(static_cast<float>(i) * 0.07F);
+    auto cbm = uploadFloats(cpu, bMat), gbm = uploadFloats(gpu, bMat);
+    auto cboB = *cpu.allocate(testBatch * mvRows * sizeof(float));
+    auto gboB = *gpu.allocate(testBatch * mvRows * sizeof(float));
+
+    expect(cpu.matMatQ4K(cboB, cm4, cbm, mvRows, mvCols, testBatch).has_value()
+            && gpu.matMatQ4K(gboB, gm4, gbm, mvRows, mvCols, testBatch).has_value(),
+        "matMatQ4K ok");
+    checkParity(downloadFloats(gpu, gboB, testBatch * mvRows), downloadFloats(cpu, cboB, testBatch * mvRows), "matMatQ4K batch=37 parity");
+
+    expect(cpu.matMatQ5K(cboB, cm5, cbm, mvRows, mvCols, testBatch).has_value()
+            && gpu.matMatQ5K(gboB, gm5, gbm, mvRows, mvCols, testBatch).has_value(),
+        "matMatQ5K ok");
+    checkParity(downloadFloats(gpu, gboB, testBatch * mvRows), downloadFloats(cpu, cboB, testBatch * mvRows), "matMatQ5K batch=37 parity");
+
+    expect(cpu.matMatQ6K(cboB, cm6, cbm, mvRows, mvCols, testBatch).has_value()
+            && gpu.matMatQ6K(gboB, gm6, gbm, mvRows, mvCols, testBatch).has_value(),
+        "matMatQ6K ok");
+    checkParity(downloadFloats(gpu, gboB, testBatch * mvRows), downloadFloats(cpu, cboB, testBatch * mvRows), "matMatQ6K batch=37 parity");
+
+    std::vector<float> f32Mat(mvRows * 12, 0.1F);
+    for (std::size_t i = 0; i < f32Mat.size(); ++i)
+        f32Mat[i] = 0.2F * std::sin(static_cast<float>(i) * 0.17F);
+    std::vector<float> f32In(testBatch * 12);
+    for (std::size_t i = 0; i < f32In.size(); ++i)
+        f32In[i] = 0.3F * std::cos(static_cast<float>(i) * 0.11F);
+    auto cf32w = uploadFloats(cpu, f32Mat), cf32i = uploadFloats(cpu, f32In), cf32o = *cpu.allocate(testBatch * mvRows * sizeof(float));
+    auto gf32w = uploadFloats(gpu, f32Mat), gf32i = uploadFloats(gpu, f32In), gf32o = *gpu.allocate(testBatch * mvRows * sizeof(float));
+    expect(cpu.matMatF32(cf32o, cf32w, cf32i, mvRows, 12, testBatch).has_value()
+            && gpu.matMatF32(gf32o, gf32w, gf32i, mvRows, 12, testBatch).has_value(),
+        "matMatF32 ok");
+    checkParity(downloadFloats(gpu, gf32o, testBatch * mvRows), downloadFloats(cpu, cf32o, testBatch * mvRows), "matMatF32 batch=37 parity");
+
+    // Batched embedding lookup Q6_K + rmsNormBatch + addRmsNormBatch + causalConv1dSiluBatch + gqaAttentionBatch.
+    std::vector<std::uint32_t> batchIds { 0U, 3U, 5U, 2U };
+    auto ctid = *cpu.allocate(batchIds.size() * sizeof(std::uint32_t));
+    auto gtid = *gpu.allocate(batchIds.size() * sizeof(std::uint32_t));
+    expect(cpu.upload(ctid, std::as_bytes(std::span(batchIds))).has_value()
+            && gpu.upload(gtid, std::as_bytes(std::span(batchIds))).has_value(),
+        "upload batchIds");
+    auto cembB = *cpu.allocate(4 * mvCols * sizeof(float)), gembB = *gpu.allocate(4 * mvCols * sizeof(float));
+    expect(cpu.embeddingLookupBatchQ6K(cembB, cm6, ctid, mvRows, mvCols, 4).has_value()
+            && gpu.embeddingLookupBatchQ6K(gembB, gm6, gtid, mvRows, mvCols, 4).has_value(),
+        "embeddingLookupBatchQ6K ok");
+    checkParity(downloadFloats(gpu, gembB, 4 * mvCols), downloadFloats(cpu, cembB, 4 * mvCols), "embeddingLookupBatchQ6K parity");
+
+    // Batch causal GQA parity (batch=4, posStart=2, 16 Q, 4 KV, headDim=256).
+    constexpr std::size_t gbBatch = 4;
+    constexpr std::size_t gbPos = 2;
+    std::vector<float> gbQVec(gbBatch * qwenQHeads * qwenHeadDim);
+    for (std::size_t i = 0; i < gbQVec.size(); ++i)
+        gbQVec[i] = std::sin(static_cast<float>(i) * 0.05F);
+    auto cgqB = uploadFloats(cpu, gbQVec), cgoB = *cpu.allocate(gbQVec.size() * sizeof(float));
+    auto ggqB = uploadFloats(gpu, gbQVec), ggoB = *gpu.allocate(gbQVec.size() * sizeof(float));
+    expect(cpu.gqaAttentionBatch(cgoB, cgqB, cbk, cbv, qwenQHeads, qwenKVHeads, qwenHeadDim, gbPos, gbBatch, qwenScale).has_value()
+            && gpu.gqaAttentionBatch(ggoB, ggqB, gbk, gbv, qwenQHeads, qwenKVHeads, qwenHeadDim, gbPos, gbBatch, qwenScale).has_value(),
+        "gqaAttentionBatch ok");
+    checkParity(downloadFloats(gpu, ggoB, gbQVec.size()), downloadFloats(cpu, cgoB, gbQVec.size()), "gqaAttentionBatch parity");
+
+    // Batch causalConv1dSilu parity (batch=4, convDim=8192, k=4).
+    std::vector<float> ccInB(gbBatch * qwenConvDim);
+    for (std::size_t i = 0; i < ccInB.size(); ++i)
+        ccInB[i] = 0.2F * std::sin(static_cast<float>(i) * 0.03F);
+    auto ccsB = uploadFloats(cpu, ccState), cciB = uploadFloats(cpu, ccInB), ccoB = *cpu.allocate(ccInB.size() * sizeof(float));
+    auto gcsB = uploadFloats(gpu, ccState), gciB = uploadFloats(gpu, ccInB), gcoB = *gpu.allocate(ccInB.size() * sizeof(float));
+    expect(cpu.causalConv1dSiluBatch(ccoB, ccsB, cciB, ccw, qwenConvDim, qwenConvK, gbBatch).has_value()
+            && gpu.causalConv1dSiluBatch(gcoB, gcsB, gciB, gcw, qwenConvDim, qwenConvK, gbBatch).has_value(),
+        "causalConv1dSiluBatch ok");
+    checkParity(downloadFloats(gpu, gcoB, ccInB.size()), downloadFloats(cpu, ccoB, ccInB.size()), "causalConv1dSiluBatch out parity");
+    checkParity(downloadFloats(gpu, gcsB, ccState.size()), downloadFloats(cpu, ccsB, ccState.size()), "causalConv1dSiluBatch state parity");
+
+    for (auto id : { ga, gb, gw, gd, gp, gpDst, gm, go2, gq4, gq5, gv, go1, gq6, gs, gq, gk, gv2, gdec, gbet, ggq, gkc, gvc, gbq, gbk, gbv, gbo, grx, grw, grd, gsx, gsd, ggs, ggq2, ggk, ggv, ggd, ggb, ggo, gmv, gmvo, gm4, gm5, gm6, gsi, gsi0, gsi1, ghrw, ghrd, gsmd, gka, gva, gks, gvs, gcs, gci, gcw, gco, gal, gbr, gdt, gssm, gdq, gdk, gdv, gddec, gdbet, ggrw, ggrd, garx, garr, garn, gfsg, gef, geq, gamx, gamv, gami, gfv, gfi, gfc, gbm, gboB, gf32w, gf32i, gf32o, gtid, gembB, ggqB, ggoB, gcsB, gciB, gcoB })
         expect(gpu.free(id).has_value(), "free gpu buffer");
     expect(gpu.liveBufferCount() == 0, "no leaked OpenCL buffers");
 }

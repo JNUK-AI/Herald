@@ -566,6 +566,372 @@ public:
         std::size_t tokenId,
         std::size_t vocabSize,
         std::size_t cols) noexcept = 0;
+
+    /// @brief Computes the maximum value and smallest maximizing index of `x` (`REQ-009`, `COMP-003`).
+    /// @param[in] outVal Output buffer holding 1 `float` (maximum value).
+    /// @param[in] outIdx Output buffer holding 1 `std::uint32_t` (argmax index).
+    /// @param[in] x Input float buffer (`count` floats).
+    /// @param[in] count Number of elements (`> 0`).
+    /// @return Empty expected on success, or `ErrorCode`.
+    /// @throws None (noexcept).
+    [[nodiscard]] virtual std::expected<void, ErrorCode> argmax(
+        BufferId outVal,
+        BufferId outIdx,
+        BufferId x,
+        std::size_t count) noexcept = 0;
+
+    /// @brief Collects logit entries at or above `maxValBuf[0] - margin` (`REQ-009`, `COMP-003`).
+    /// @details Writes up to `maxOut` matching `(value, id)` pairs to `outVals`/`outIds` and writes
+    ///          the total number of matches (which may exceed `maxOut`) to `outCount`.
+    /// @param[in] outVals Output float buffer (`maxOut` floats).
+    /// @param[in] outIds Output `std::uint32_t` buffer (`maxOut` elements).
+    /// @param[in] outCount Output `std::uint32_t` buffer (`1` element, total match count).
+    /// @param[in] x Input logit buffer (`count` floats).
+    /// @param[in] maxValBuf Buffer holding 1 `float` (maximum logit value).
+    /// @param[in] count Number of elements in `x` (`> 0`).
+    /// @param[in] margin Non-negative finite margin subtracted from `maxValBuf[0]`.
+    /// @param[in] maxOut Maximum number of candidate entries stored (`> 0`).
+    /// @return Empty expected on success, or `ErrorCode`.
+    /// @throws None (noexcept).
+    [[nodiscard]] virtual std::expected<void, ErrorCode> filterLogitsAbove(
+        BufferId outVals,
+        BufferId outIds,
+        BufferId outCount,
+        BufferId x,
+        BufferId maxValBuf,
+        std::size_t count,
+        float margin,
+        std::size_t maxOut) noexcept = 0;
+
+    /// @brief Copies `count` floats from `src[srcOffsetElems..)` to `dst[0..count)` (`REQ-009`, `COMP-001`).
+    /// @param[in] dst Destination float buffer (`count` floats).
+    /// @param[in] src Source float buffer (`srcOffsetElems + count` floats).
+    /// @param[in] srcOffsetElems Starting float element offset in `src`.
+    /// @param[in] count Number of floats to copy (`> 0`).
+    /// @return Empty expected on success, or `ErrorCode`.
+    /// @throws None (noexcept).
+    [[nodiscard]] virtual std::expected<void, ErrorCode> copyFloatSlice(
+        BufferId dst,
+        BufferId src,
+        std::size_t srcOffsetElems,
+        std::size_t count) noexcept = 0;
+
+    /// @brief Batched FP32 matrix multiply: `dst[t, r] = sum_c weights[r, c] * mat[t, c]` (`REQ-009`, `COMP-002`).
+    /// @param[in] dst Output buffer (`batch * rows` floats, token-major).
+    /// @param[in] weights Row-major FP32 weights (`rows * cols` floats).
+    /// @param[in] mat Input activations (`batch * cols` floats, token-major).
+    /// @param[in] rows Output dimension (`> 0`).
+    /// @param[in] cols Input dimension (`> 0`).
+    /// @param[in] batch Number of prompt tokens (`> 0`).
+    /// @return Empty expected on success, or `ErrorCode`.
+    /// @throws None (noexcept).
+    [[nodiscard]] virtual std::expected<void, ErrorCode> matMatF32(
+        BufferId dst,
+        BufferId weights,
+        BufferId mat,
+        std::size_t rows,
+        std::size_t cols,
+        std::size_t batch) noexcept = 0;
+
+    /// @brief Batched `Q4_K` matrix multiply (`REQ-009`, `COMP-002`).
+    /// @param[in] dst Output buffer (`batch * rows` floats, token-major).
+    /// @param[in] q4kWeights Packed `Q4_K` weights (`rows * (cols / 256)` blocks of 144 bytes).
+    /// @param[in] mat Input activations (`batch * cols` floats, token-major).
+    /// @param[in] rows Output dimension (`> 0`).
+    /// @param[in] cols Input dimension (positive multiple of `256`).
+    /// @param[in] batch Number of prompt tokens (`> 0`).
+    /// @return Empty expected on success, or `ErrorCode`.
+    /// @throws None (noexcept).
+    [[nodiscard]] virtual std::expected<void, ErrorCode> matMatQ4K(
+        BufferId dst,
+        BufferId q4kWeights,
+        BufferId mat,
+        std::size_t rows,
+        std::size_t cols,
+        std::size_t batch) noexcept = 0;
+
+    /// @brief Batched `Q5_K` matrix multiply (`REQ-009`, `COMP-002`).
+    /// @param[in] dst Output buffer (`batch * rows` floats, token-major).
+    /// @param[in] q5kWeights Packed `Q5_K` weights (`rows * (cols / 256)` blocks of 176 bytes).
+    /// @param[in] mat Input activations (`batch * cols` floats, token-major).
+    /// @param[in] rows Output dimension (`> 0`).
+    /// @param[in] cols Input dimension (positive multiple of `256`).
+    /// @param[in] batch Number of prompt tokens (`> 0`).
+    /// @return Empty expected on success, or `ErrorCode`.
+    /// @throws None (noexcept).
+    [[nodiscard]] virtual std::expected<void, ErrorCode> matMatQ5K(
+        BufferId dst,
+        BufferId q5kWeights,
+        BufferId mat,
+        std::size_t rows,
+        std::size_t cols,
+        std::size_t batch) noexcept = 0;
+
+    /// @brief Batched `Q6_K` matrix multiply (`REQ-009`, `COMP-002`).
+    /// @param[in] dst Output buffer (`batch * rows` floats, token-major).
+    /// @param[in] q6kWeights Packed `Q6_K` weights (`rows * (cols / 256)` blocks of 210 bytes).
+    /// @param[in] mat Input activations (`batch * cols` floats, token-major).
+    /// @param[in] rows Output dimension (`> 0`).
+    /// @param[in] cols Input dimension (positive multiple of `256`).
+    /// @param[in] batch Number of prompt tokens (`> 0`).
+    /// @return Empty expected on success, or `ErrorCode`.
+    /// @throws None (noexcept).
+    [[nodiscard]] virtual std::expected<void, ErrorCode> matMatQ6K(
+        BufferId dst,
+        BufferId q6kWeights,
+        BufferId mat,
+        std::size_t rows,
+        std::size_t cols,
+        std::size_t batch) noexcept = 0;
+
+    /// @brief Batched FP32 embedding lookup on-device (`REQ-009`, `COMP-002`).
+    /// @param[in] dst Output float buffer (`batch * cols` floats).
+    /// @param[in] weights Row-major FP32 embedding table (`vocabSize * cols` floats).
+    /// @param[in] tokenIds Device buffer of `batch` `std::uint32_t` token indices.
+    /// @param[in] vocabSize Number of rows in `weights` (`> 0`).
+    /// @param[in] cols Embedding width (`> 0`).
+    /// @param[in] batch Number of tokens (`> 0`).
+    /// @return Empty expected on success, or `ErrorCode`.
+    /// @throws None (noexcept).
+    [[nodiscard]] virtual std::expected<void, ErrorCode> embeddingLookupBatchF32(
+        BufferId dst,
+        BufferId weights,
+        BufferId tokenIds,
+        std::size_t vocabSize,
+        std::size_t cols,
+        std::size_t batch) noexcept = 0;
+
+    /// @brief Batched `Q4_K` embedding lookup on-device (`REQ-009`, `COMP-002`).
+    /// @param[in] dst Output float buffer (`batch * cols` floats).
+    /// @param[in] q4kWeights Packed `Q4_K` embedding table.
+    /// @param[in] tokenIds Device buffer of `batch` `std::uint32_t` token indices.
+    /// @param[in] vocabSize Number of rows in `q4kWeights` (`> 0`).
+    /// @param[in] cols Embedding width (positive multiple of `256`).
+    /// @param[in] batch Number of tokens (`> 0`).
+    /// @return Empty expected on success, or `ErrorCode`.
+    /// @throws None (noexcept).
+    [[nodiscard]] virtual std::expected<void, ErrorCode> embeddingLookupBatchQ4K(
+        BufferId dst,
+        BufferId q4kWeights,
+        BufferId tokenIds,
+        std::size_t vocabSize,
+        std::size_t cols,
+        std::size_t batch) noexcept = 0;
+
+    /// @brief Batched `Q5_K` embedding lookup on-device (`REQ-009`, `COMP-002`).
+    /// @param[in] dst Output float buffer (`batch * cols` floats).
+    /// @param[in] q5kWeights Packed `Q5_K` embedding table.
+    /// @param[in] tokenIds Device buffer of `batch` `std::uint32_t` token indices.
+    /// @param[in] vocabSize Number of rows in `q5kWeights` (`> 0`).
+    /// @param[in] cols Embedding width (positive multiple of `256`).
+    /// @param[in] batch Number of tokens (`> 0`).
+    /// @return Empty expected on success, or `ErrorCode`.
+    /// @throws None (noexcept).
+    [[nodiscard]] virtual std::expected<void, ErrorCode> embeddingLookupBatchQ5K(
+        BufferId dst,
+        BufferId q5kWeights,
+        BufferId tokenIds,
+        std::size_t vocabSize,
+        std::size_t cols,
+        std::size_t batch) noexcept = 0;
+
+    /// @brief Batched `Q6_K` embedding lookup on-device (`REQ-009`, `COMP-002`).
+    /// @param[in] dst Output float buffer (`batch * cols` floats).
+    /// @param[in] q6kWeights Packed `Q6_K` embedding table.
+    /// @param[in] tokenIds Device buffer of `batch` `std::uint32_t` token indices.
+    /// @param[in] vocabSize Number of rows in `q6kWeights` (`> 0`).
+    /// @param[in] cols Embedding width (positive multiple of `256`).
+    /// @param[in] batch Number of tokens (`> 0`).
+    /// @return Empty expected on success, or `ErrorCode`.
+    /// @throws None (noexcept).
+    [[nodiscard]] virtual std::expected<void, ErrorCode> embeddingLookupBatchQ6K(
+        BufferId dst,
+        BufferId q6kWeights,
+        BufferId tokenIds,
+        std::size_t vocabSize,
+        std::size_t cols,
+        std::size_t batch) noexcept = 0;
+
+    /// @brief Batched RMSNorm applied independently to each token row (`REQ-009`, `COMP-003`).
+    /// @param[in] dst Output buffer (`batch * count` floats).
+    /// @param[in] x Input buffer (`batch * count` floats).
+    /// @param[in] weight Shared scale weights (`count` floats).
+    /// @param[in] count Width of each token row (`> 0`).
+    /// @param[in] batch Number of token rows (`> 0`).
+    /// @param[in] eps Positive finite stability epsilon.
+    /// @return Empty expected on success, or `ErrorCode`.
+    /// @throws None (noexcept).
+    [[nodiscard]] virtual std::expected<void, ErrorCode> rmsNormBatch(
+        BufferId dst,
+        BufferId x,
+        BufferId weight,
+        std::size_t count,
+        std::size_t batch,
+        float eps) noexcept = 0;
+
+    /// @brief Batched fused residual add + RMSNorm across `batch` token rows (`REQ-009`, `COMP-003`).
+    /// @param[in] normOut Output normalized buffer (`batch * count` floats).
+    /// @param[in,out] xInOut Residual stream updated in place (`batch * count` floats).
+    /// @param[in] residual Residual delta buffer (`batch * count` floats).
+    /// @param[in] weight Shared scale weights (`count` floats).
+    /// @param[in] count Width of each token row (`> 0`).
+    /// @param[in] batch Number of token rows (`> 0`).
+    /// @param[in] eps Positive finite stability epsilon.
+    /// @return Empty expected on success, or `ErrorCode`.
+    /// @throws None (noexcept).
+    [[nodiscard]] virtual std::expected<void, ErrorCode> addRmsNormBatch(
+        BufferId normOut,
+        BufferId xInOut,
+        BufferId residual,
+        BufferId weight,
+        std::size_t count,
+        std::size_t batch,
+        float eps) noexcept = 0;
+
+    /// @brief Batched partial half-split NeoX RoPE with token `b` at position `posStart + b` (`REQ-009`, `COMP-003`).
+    /// @param[in] dst Output buffer (`batch * numHeads * headDim` floats).
+    /// @param[in] src Input buffer (`batch * numHeads * headDim` floats).
+    /// @param[in] numHeads Number of attention heads per token (`> 0`).
+    /// @param[in] headDim Per-head dimension (positive and even).
+    /// @param[in] posStart Sequence position of token `0` in the batch.
+    /// @param[in] thetaBase Positive finite RoPE base.
+    /// @param[in] rotaryDim Rotated prefix width (`0` means `headDim`; even and `<= headDim`).
+    /// @param[in] batch Number of tokens (`> 0`).
+    /// @return Empty expected on success, or `ErrorCode`.
+    /// @throws None (noexcept).
+    [[nodiscard]] virtual std::expected<void, ErrorCode> ropeBatch(
+        BufferId dst,
+        BufferId src,
+        std::size_t numHeads,
+        std::size_t headDim,
+        std::size_t posStart,
+        float thetaBase,
+        std::size_t rotaryDim,
+        std::size_t batch) noexcept = 0;
+
+    /// @brief Appends `batch` consecutive K/V token rows into the KV cache starting at `posStart` (`REQ-009`, `COMP-003`).
+    /// @param[in,out] kCache Key cache (`>= (posStart + batch) * kvDim` floats).
+    /// @param[in,out] vCache Value cache (`>= (posStart + batch) * kvDim` floats).
+    /// @param[in] kSrc Source keys (`batch * kvDim` floats).
+    /// @param[in] vSrc Source values (`batch * kvDim` floats).
+    /// @param[in] posStart First sequence position to write.
+    /// @param[in] kvDim Width per token (`> 0`).
+    /// @param[in] batch Number of tokens (`> 0`).
+    /// @return Empty expected on success, or `ErrorCode`.
+    /// @throws None (noexcept).
+    [[nodiscard]] virtual std::expected<void, ErrorCode> kvCacheAppendBatch(
+        BufferId kCache,
+        BufferId vCache,
+        BufferId kSrc,
+        BufferId vSrc,
+        std::size_t posStart,
+        std::size_t kvDim,
+        std::size_t batch) noexcept = 0;
+
+    /// @brief Applies causal depthwise 1D convolution + SiLU sequentially over `batch` tokens (`REQ-009`, `COMP-003`).
+    /// @param[in] out Output buffer (`batch * convDim` floats).
+    /// @param[in,out] convState Rolling history buffer (`convDim * (kernelSize - 1)` floats).
+    /// @param[in] input Input buffer (`batch * convDim` floats).
+    /// @param[in] weights Depthwise weights (`convDim * kernelSize` floats).
+    /// @param[in] convDim Number of channels (`> 0`).
+    /// @param[in] kernelSize Convolution width (`>= 2`).
+    /// @param[in] batch Number of tokens (`> 0`).
+    /// @return Empty expected on success, or `ErrorCode`.
+    /// @throws None (noexcept).
+    [[nodiscard]] virtual std::expected<void, ErrorCode> causalConv1dSiluBatch(
+        BufferId out,
+        BufferId convState,
+        BufferId input,
+        BufferId weights,
+        std::size_t convDim,
+        std::size_t kernelSize,
+        std::size_t batch) noexcept = 0;
+
+    /// @brief Prepares L2-normalized Q/K/V, decay, and beta for `batch` tokens (`REQ-009`, `COMP-003`).
+    /// @param[in] qOut Output queries (`batch * numVHeads * stateDim` floats).
+    /// @param[in] kOut Output keys (`batch * numVHeads * stateDim` floats).
+    /// @param[in] vOut Output values (`batch * numVHeads * stateDim` floats).
+    /// @param[in] decayOut Output decay factors (`batch * numVHeads` floats).
+    /// @param[in] betaOut Output beta factors (`batch * numVHeads` floats).
+    /// @param[in] convQkv Conv outputs (`batch * (2 * numKHeads + numVHeads) * stateDim` floats).
+    /// @param[in] alphaRaw Raw alpha projections (`batch * numVHeads` floats).
+    /// @param[in] betaRaw Raw beta projections (`batch * numVHeads` floats).
+    /// @param[in] dtBias Per-head bias (`numVHeads` floats).
+    /// @param[in] ssmA Per-head `-exp(A_log)` (`numVHeads` floats).
+    /// @param[in] numKHeads Number of key/query heads (`> 0`).
+    /// @param[in] numVHeads Number of value heads (`> 0`, divisible by `numKHeads`).
+    /// @param[in] stateDim Per-head state width (`> 0`).
+    /// @param[in] eps Positive finite stability epsilon.
+    /// @param[in] batch Number of tokens (`> 0`).
+    /// @return Empty expected on success, or `ErrorCode`.
+    /// @throws None (noexcept).
+    [[nodiscard]] virtual std::expected<void, ErrorCode> deltaNetPrepareBatch(
+        BufferId qOut,
+        BufferId kOut,
+        BufferId vOut,
+        BufferId decayOut,
+        BufferId betaOut,
+        BufferId convQkv,
+        BufferId alphaRaw,
+        BufferId betaRaw,
+        BufferId dtBias,
+        BufferId ssmA,
+        std::size_t numKHeads,
+        std::size_t numVHeads,
+        std::size_t stateDim,
+        float eps,
+        std::size_t batch) noexcept = 0;
+
+    /// @brief Runs `batch` sequential recurrent Gated DeltaNet steps in one dispatch (`REQ-009`, `COMP-003`).
+    /// @param[in] out Output buffer (`batch * numHeads * headDim` floats).
+    /// @param[in,out] stateBuf Recurrent state (`numHeads * headDim * headDim` floats).
+    /// @param[in] q Queries (`batch * numHeads * headDim` floats).
+    /// @param[in] k Keys (`batch * numHeads * headDim` floats).
+    /// @param[in] v Values (`batch * numHeads * headDim` floats).
+    /// @param[in] decay Decay factors (`batch * numHeads` floats).
+    /// @param[in] beta Beta factors (`batch * numHeads` floats).
+    /// @param[in] numHeads Number of linear-attention heads (`> 0`).
+    /// @param[in] headDim Per-head state dimension (`> 0`).
+    /// @param[in] batch Number of tokens (`> 0`).
+    /// @return Empty expected on success, or `ErrorCode`.
+    /// @throws None (noexcept).
+    [[nodiscard]] virtual std::expected<void, ErrorCode> gatedDeltaNetBatch(
+        BufferId out,
+        BufferId stateBuf,
+        BufferId q,
+        BufferId k,
+        BufferId v,
+        BufferId decay,
+        BufferId beta,
+        std::size_t numHeads,
+        std::size_t headDim,
+        std::size_t batch) noexcept = 0;
+
+    /// @brief Causal batched Grouped Query Attention for `batch` tokens (`REQ-009`, `COMP-003`).
+    /// @details Token `b in [0, batch)` attends causally to KV cache positions `[0, posStart + b]`.
+    /// @param[in] out Output buffer (`batch * numQHeads * headDim` floats).
+    /// @param[in] q Query buffer (`batch * numQHeads * headDim` floats).
+    /// @param[in] kCache Key cache (`>= (posStart + batch) * numKVHeads * headDim` floats).
+    /// @param[in] vCache Value cache (`>= (posStart + batch) * numKVHeads * headDim` floats).
+    /// @param[in] numQHeads Query head count (`> 0`, divisible by `numKVHeads`).
+    /// @param[in] numKVHeads KV head count (`> 0`).
+    /// @param[in] headDim Per-head dimension (`> 0`).
+    /// @param[in] posStart Sequence index of token `0` in the batch.
+    /// @param[in] batch Number of query tokens (`> 0`).
+    /// @param[in] scale Finite dot-product scale factor.
+    /// @return Empty expected on success, or `ErrorCode`.
+    /// @throws std::bad_alloc if temporary attention scratch allocation fails.
+    [[nodiscard]] virtual std::expected<void, ErrorCode> gqaAttentionBatch(
+        BufferId out,
+        BufferId q,
+        BufferId kCache,
+        BufferId vCache,
+        std::size_t numQHeads,
+        std::size_t numKVHeads,
+        std::size_t headDim,
+        std::size_t posStart,
+        std::size_t batch,
+        float scale) = 0;
 };
 
 } // namespace Compute

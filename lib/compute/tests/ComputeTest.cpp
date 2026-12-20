@@ -472,6 +472,95 @@ void testFusedAndEmbeddingOps()
     expect(cpu.liveBufferCount() == 0, "fused and embedding cleanup");
 }
 
+/// @brief Tests on-device logit reduction and batched prefill primitives (`REQ-009`, `COMP-002`, `COMP-003`).
+/// @throws None (aborts via `expect` on failure).
+void testArgmaxAndBatchedPrefillOps()
+{
+    Compute::CpuBackend cpu;
+
+    // 1. argmax + filterLogitsAbove + copyFloatSlice.
+    const auto logits = uploadFloats(cpu, { -1.0F, 3.0F, 1.5F, 3.0F, 2.0F });
+    const auto maxVal = *cpu.allocate(sizeof(float));
+    const auto maxIdx = *cpu.allocate(sizeof(std::uint32_t));
+    expect(cpu.argmax(maxVal, maxIdx, logits, 5).has_value(), "argmax succeeds");
+    std::uint32_t idxOut = 99;
+    expect(cpu.download(maxIdx, std::as_writable_bytes(std::span(&idxOut, 1))).has_value(), "download maxIdx");
+    expect(approx(downloadFloats(cpu, maxVal, 1)[0], 3.0F) && idxOut == 1U, "argmax returns smallest maximizing index");
+
+    const auto fVals = *cpu.allocate(4 * sizeof(float));
+    const auto fIds = *cpu.allocate(4 * sizeof(std::uint32_t));
+    const auto fCnt = *cpu.allocate(sizeof(std::uint32_t));
+    expect(cpu.filterLogitsAbove(fVals, fIds, fCnt, logits, maxVal, 5, 1.0F, 4).has_value(), "filterLogitsAbove succeeds");
+    std::uint32_t cntOut = 0;
+    expect(cpu.download(fCnt, std::as_writable_bytes(std::span(&cntOut, 1))).has_value(), "download filter count");
+    expect(cntOut == 3U, "filterLogitsAbove matches entries >= 2.0");
+
+    const auto sliceDst = *cpu.allocate(2 * sizeof(float));
+    expect(cpu.copyFloatSlice(sliceDst, logits, 2, 2).has_value(), "copyFloatSlice succeeds");
+    const auto sliceVec = downloadFloats(cpu, sliceDst, 2);
+    expect(approx(sliceVec[0], 1.5F) && approx(sliceVec[1], 3.0F), "copyFloatSlice values match");
+
+    // 2. matMatF32 (batch=2, rows=2, cols=3).
+    const auto f32W = uploadFloats(cpu, { 1.0F, 2.0F, 3.0F, -1.0F, 0.5F, 2.0F });
+    const auto f32M = uploadFloats(cpu, { 1.0F, 0.0F, -1.0F, 2.0F, 1.0F, 0.0F });
+    const auto f32D = *cpu.allocate(4 * sizeof(float));
+    expect(cpu.matMatF32(f32D, f32W, f32M, 2, 3, 2).has_value(), "matMatF32 succeeds");
+    const auto mmOut = downloadFloats(cpu, f32D, 4);
+    expect(approx(mmOut[0], -2.0F) && approx(mmOut[1], -3.0F) && approx(mmOut[2], 4.0F) && approx(mmOut[3], -1.5F),
+        "matMatF32 values match");
+
+    // 3. matMatQ4K / Q5K / Q6K (batch=2, rows=2, cols=256) match matVec per token.
+    Gguf::BlockQ4K q4 { };
+    q4.d = 0x3C00U;
+    q4.dmin = 0x3800U;
+    q4.scales[0] = 2;
+    q4.scales[4] = 1;
+    std::memset(q4.qs, 0x25, 32);
+    const std::vector<Gguf::BlockQ4K> q4Vec(2, q4);
+    const auto q4Buf = *cpu.allocate(q4Vec.size() * sizeof(Gguf::BlockQ4K));
+    expect(cpu.upload(q4Buf, std::as_bytes(std::span(q4Vec))).has_value(), "upload q4 batch");
+    std::vector<float> mat256(2 * 256, 0.1F);
+    mat256[256] = 0.5F;
+    const auto m256 = uploadFloats(cpu, mat256);
+    const auto d256 = *cpu.allocate(4 * sizeof(float));
+    const auto ref1 = *cpu.allocate(2 * sizeof(float));
+    expect(cpu.matMatQ4K(d256, q4Buf, m256, 2, 256, 2).has_value()
+            && cpu.matVecQ4K(ref1, q4Buf, m256, 2, 256).has_value(),
+        "matMatQ4K succeeds");
+    expect(approx(downloadFloats(cpu, d256, 4)[0], downloadFloats(cpu, ref1, 2)[0], 1e-3F), "matMatQ4K token 0 matches");
+
+    // 4. embeddingLookupBatchF32.
+    const auto tokBuf = *cpu.allocate(2 * sizeof(std::uint32_t));
+    const std::array<std::uint32_t, 2> tids { 1U, 0U };
+    expect(cpu.upload(tokBuf, std::as_bytes(std::span(tids))).has_value(), "upload tokBuf");
+    const auto embB = *cpu.allocate(6 * sizeof(float));
+    expect(cpu.embeddingLookupBatchF32(embB, f32W, tokBuf, 2, 3, 2).has_value(), "embeddingLookupBatchF32 succeeds");
+    const auto eb = downloadFloats(cpu, embB, 6);
+    expect(approx(eb[0], -1.0F) && approx(eb[3], 1.0F), "embeddingLookupBatchF32 values match");
+
+    // 5. causalConv1dSiluBatch (batch=2) matches two sequential single-step calls.
+    const auto csA = uploadFloats(cpu, { 0.5F, -0.5F, 0.25F, 0.1F });
+    const auto csB = uploadFloats(cpu, { 0.5F, -0.5F, 0.25F, 0.1F });
+    const auto cIn = uploadFloats(cpu, { 1.0F, 2.0F, -1.0F, 0.5F });
+    const auto cIn0 = uploadFloats(cpu, { 1.0F, 2.0F });
+    const auto cIn1 = uploadFloats(cpu, { -1.0F, 0.5F });
+    const auto cW = uploadFloats(cpu, { 0.2F, 0.3F, 0.4F, 0.5F, -0.2F, 0.1F });
+    const auto cOutB = *cpu.allocate(4 * sizeof(float));
+    const auto cOut0 = *cpu.allocate(2 * sizeof(float));
+    const auto cOut1 = *cpu.allocate(2 * sizeof(float));
+    expect(cpu.causalConv1dSiluBatch(cOutB, csA, cIn, cW, 2, 3, 2).has_value()
+            && cpu.causalConv1dSilu(cOut0, csB, cIn0, cW, 2, 3).has_value()
+            && cpu.causalConv1dSilu(cOut1, csB, cIn1, cW, 2, 3).has_value(),
+        "causalConv1dSiluBatch succeeds");
+    const auto cb = downloadFloats(cpu, cOutB, 4);
+    expect(approx(cb[0], downloadFloats(cpu, cOut0, 2)[0]) && approx(cb[3], downloadFloats(cpu, cOut1, 2)[1]),
+        "causalConv1dSiluBatch matches sequential");
+
+    for (auto id : { logits, maxVal, maxIdx, fVals, fIds, fCnt, sliceDst, f32W, f32M, f32D, q4Buf, m256, d256, ref1, tokBuf, embB, csA, csB, cIn, cIn0, cIn1, cW, cOutB, cOut0, cOut1 })
+        (void)cpu.free(id);
+    expect(cpu.liveBufferCount() == 0, "argmax and batched prefill cleanup");
+}
+
 } // namespace
 
 /// @brief Entry point for standalone `lib/compute` tests (`REQ-007`..`REQ-011`).
@@ -485,6 +574,7 @@ int main()
     testHybridAttentionOps();
     testOnDeviceQwen35Ops();
     testFusedAndEmbeddingOps();
+    testArgmaxAndBatchedPrefillOps();
     std::cout << "compute_tests PASSED\n";
     return EXIT_SUCCESS;
 }

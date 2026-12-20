@@ -1296,4 +1296,947 @@ std::expected<void, ErrorCode> CpuBackend::embeddingLookupQ6K(
     return { };
 }
 
+std::expected<void, ErrorCode> CpuBackend::argmax(
+    BufferId outVal,
+    BufferId outIdx,
+    BufferId x,
+    std::size_t count) noexcept
+{
+    if (count == 0)
+        return std::unexpected(ErrorCode::InvalidShape);
+    const auto xBytes = floatBytes(count);
+    if (!xBytes)
+        return std::unexpected(ErrorCode::InvalidSize);
+    auto vBuf = requireMutable(outVal, sizeof(float));
+    auto iBuf = requireMutable(outIdx, sizeof(std::uint32_t));
+    auto xBuf = requireConst(x, *xBytes);
+    if (!vBuf)
+        return std::unexpected(vBuf.error());
+    if (!iBuf)
+        return std::unexpected(iBuf.error());
+    if (!xBuf)
+        return std::unexpected(xBuf.error());
+
+    float bestVal = readFloat(**xBuf, 0);
+    std::uint32_t bestIdx = 0;
+    for (std::size_t i = 1; i < count; ++i) {
+        const float v = readFloat(**xBuf, i);
+        if (v > bestVal) {
+            bestVal = v;
+            bestIdx = static_cast<std::uint32_t>(i);
+        }
+    }
+    writeFloat(**vBuf, 0, bestVal);
+    std::memcpy((*iBuf)->data(), &bestIdx, sizeof(bestIdx));
+    return { };
+}
+
+std::expected<void, ErrorCode> CpuBackend::filterLogitsAbove(
+    BufferId outVals,
+    BufferId outIds,
+    BufferId outCount,
+    BufferId x,
+    BufferId maxValBuf,
+    std::size_t count,
+    float margin,
+    std::size_t maxOut) noexcept
+{
+    if (count == 0 || maxOut == 0)
+        return std::unexpected(ErrorCode::InvalidShape);
+    if (!std::isfinite(margin) || margin < 0.0F)
+        return std::unexpected(ErrorCode::InvalidParameter);
+    const auto xBytes = floatBytes(count);
+    const auto ovBytes = floatBytes(maxOut);
+    const auto oiBytes = checkedMul(maxOut, sizeof(std::uint32_t));
+    if (!xBytes || !ovBytes || !oiBytes)
+        return std::unexpected(ErrorCode::InvalidSize);
+
+    auto ovBuf = requireMutable(outVals, *ovBytes);
+    auto oiBuf = requireMutable(outIds, *oiBytes);
+    auto ocBuf = requireMutable(outCount, sizeof(std::uint32_t));
+    auto xBuf = requireConst(x, *xBytes);
+    auto mBuf = requireConst(maxValBuf, sizeof(float));
+    if (!ovBuf)
+        return std::unexpected(ovBuf.error());
+    if (!oiBuf)
+        return std::unexpected(oiBuf.error());
+    if (!ocBuf)
+        return std::unexpected(ocBuf.error());
+    if (!xBuf)
+        return std::unexpected(xBuf.error());
+    if (!mBuf)
+        return std::unexpected(mBuf.error());
+
+    const float thresh = readFloat(**mBuf, 0) - margin;
+    std::uint32_t found = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        const float v = readFloat(**xBuf, i);
+        if (v >= thresh) {
+            if (found < maxOut) {
+                writeFloat(**ovBuf, found, v);
+                const auto id = static_cast<std::uint32_t>(i);
+                std::memcpy((*oiBuf)->data() + found * sizeof(std::uint32_t), &id, sizeof(id));
+            }
+            ++found;
+        }
+    }
+    std::memcpy((*ocBuf)->data(), &found, sizeof(found));
+    return { };
+}
+
+std::expected<void, ErrorCode> CpuBackend::copyFloatSlice(
+    BufferId dst,
+    BufferId src,
+    std::size_t srcOffsetElems,
+    std::size_t count) noexcept
+{
+    if (count == 0)
+        return std::unexpected(ErrorCode::InvalidShape);
+    if (srcOffsetElems > std::numeric_limits<std::size_t>::max() - count)
+        return std::unexpected(ErrorCode::InvalidSize);
+    const auto dstBytes = floatBytes(count);
+    const auto srcBytes = floatBytes(srcOffsetElems + count);
+    if (!dstBytes || !srcBytes)
+        return std::unexpected(ErrorCode::InvalidSize);
+    auto dBuf = requireMutable(dst, *dstBytes);
+    auto sBuf = requireConst(src, *srcBytes);
+    if (!dBuf)
+        return std::unexpected(dBuf.error());
+    if (!sBuf)
+        return std::unexpected(sBuf.error());
+    std::memcpy((*dBuf)->data(), (*sBuf)->data() + srcOffsetElems * sizeof(float), *dstBytes);
+    return { };
+}
+
+std::expected<void, ErrorCode> CpuBackend::matMatF32(
+    BufferId dst,
+    BufferId weights,
+    BufferId mat,
+    std::size_t rows,
+    std::size_t cols,
+    std::size_t batch) noexcept
+{
+    if (rows == 0 || cols == 0 || batch == 0)
+        return std::unexpected(ErrorCode::InvalidShape);
+    const auto dstElems = checkedMul(batch, rows);
+    const auto wElems = checkedMul(rows, cols);
+    const auto mElems = checkedMul(batch, cols);
+    const auto dBytes = dstElems ? floatBytes(*dstElems) : std::nullopt;
+    const auto wBytes = wElems ? floatBytes(*wElems) : std::nullopt;
+    const auto mBytes = mElems ? floatBytes(*mElems) : std::nullopt;
+    if (!dBytes || !wBytes || !mBytes)
+        return std::unexpected(ErrorCode::InvalidSize);
+    auto dBuf = requireMutable(dst, *dBytes);
+    auto wBuf = requireConst(weights, *wBytes);
+    auto mBuf = requireConst(mat, *mBytes);
+    if (!dBuf)
+        return std::unexpected(dBuf.error());
+    if (!wBuf)
+        return std::unexpected(wBuf.error());
+    if (!mBuf)
+        return std::unexpected(mBuf.error());
+
+    for (std::size_t t = 0; t < batch; ++t) {
+        for (std::size_t r = 0; r < rows; ++r) {
+            double acc = 0.0;
+            for (std::size_t c = 0; c < cols; ++c)
+                acc += static_cast<double>(readFloat(**wBuf, r * cols + c)) * static_cast<double>(readFloat(**mBuf, t * cols + c));
+            writeFloat(**dBuf, t * rows + r, static_cast<float>(acc));
+        }
+    }
+    return { };
+}
+
+std::expected<void, ErrorCode> CpuBackend::matMatQ4K(
+    BufferId dst,
+    BufferId q4kWeights,
+    BufferId mat,
+    std::size_t rows,
+    std::size_t cols,
+    std::size_t batch) noexcept
+{
+    if (rows == 0 || cols == 0 || batch == 0 || (cols % Gguf::superBlockElements) != 0)
+        return std::unexpected(ErrorCode::InvalidShape);
+    const std::size_t bpr = cols / Gguf::superBlockElements;
+    const auto totalBlocks = checkedMul(rows, bpr);
+    const auto wBytes = totalBlocks ? checkedMul(*totalBlocks, Gguf::q4KBlockBytes) : std::nullopt;
+    const auto dstElems = checkedMul(batch, rows);
+    const auto mElems = checkedMul(batch, cols);
+    const auto dBytes = dstElems ? floatBytes(*dstElems) : std::nullopt;
+    const auto mBytes = mElems ? floatBytes(*mElems) : std::nullopt;
+    if (!wBytes || !dBytes || !mBytes)
+        return std::unexpected(ErrorCode::InvalidSize);
+    auto dBuf = requireMutable(dst, *dBytes);
+    auto wBuf = requireConst(q4kWeights, *wBytes);
+    auto mBuf = requireConst(mat, *mBytes);
+    if (!dBuf)
+        return std::unexpected(dBuf.error());
+    if (!wBuf)
+        return std::unexpected(wBuf.error());
+    if (!mBuf)
+        return std::unexpected(mBuf.error());
+
+    std::array<float, Gguf::superBlockElements> deq { };
+    for (std::size_t r = 0; r < rows; ++r) {
+        for (std::size_t b = 0; b < bpr; ++b) {
+            Gguf::BlockQ4K blk { };
+            std::memcpy(&blk, (*wBuf)->data() + (r * bpr + b) * Gguf::q4KBlockBytes, sizeof(blk));
+            Gguf::dequantizeQ4K(blk, deq);
+            const std::size_t colBase = b * Gguf::superBlockElements;
+            for (std::size_t t = 0; t < batch; ++t) {
+                double acc = (b == 0) ? 0.0 : static_cast<double>(readFloat(**dBuf, t * rows + r));
+                for (std::size_t i = 0; i < Gguf::superBlockElements; ++i)
+                    acc += static_cast<double>(deq[i]) * static_cast<double>(readFloat(**mBuf, t * cols + colBase + i));
+                writeFloat(**dBuf, t * rows + r, static_cast<float>(acc));
+            }
+        }
+    }
+    return { };
+}
+
+std::expected<void, ErrorCode> CpuBackend::matMatQ5K(
+    BufferId dst,
+    BufferId q5kWeights,
+    BufferId mat,
+    std::size_t rows,
+    std::size_t cols,
+    std::size_t batch) noexcept
+{
+    if (rows == 0 || cols == 0 || batch == 0 || (cols % Gguf::superBlockElements) != 0)
+        return std::unexpected(ErrorCode::InvalidShape);
+    const std::size_t bpr = cols / Gguf::superBlockElements;
+    const auto totalBlocks = checkedMul(rows, bpr);
+    const auto wBytes = totalBlocks ? checkedMul(*totalBlocks, Gguf::q5KBlockBytes) : std::nullopt;
+    const auto dstElems = checkedMul(batch, rows);
+    const auto mElems = checkedMul(batch, cols);
+    const auto dBytes = dstElems ? floatBytes(*dstElems) : std::nullopt;
+    const auto mBytes = mElems ? floatBytes(*mElems) : std::nullopt;
+    if (!wBytes || !dBytes || !mBytes)
+        return std::unexpected(ErrorCode::InvalidSize);
+    auto dBuf = requireMutable(dst, *dBytes);
+    auto wBuf = requireConst(q5kWeights, *wBytes);
+    auto mBuf = requireConst(mat, *mBytes);
+    if (!dBuf)
+        return std::unexpected(dBuf.error());
+    if (!wBuf)
+        return std::unexpected(wBuf.error());
+    if (!mBuf)
+        return std::unexpected(mBuf.error());
+
+    std::array<float, Gguf::superBlockElements> deq { };
+    for (std::size_t r = 0; r < rows; ++r) {
+        for (std::size_t b = 0; b < bpr; ++b) {
+            Gguf::BlockQ5K blk { };
+            std::memcpy(&blk, (*wBuf)->data() + (r * bpr + b) * Gguf::q5KBlockBytes, sizeof(blk));
+            Gguf::dequantizeQ5K(blk, deq);
+            const std::size_t colBase = b * Gguf::superBlockElements;
+            for (std::size_t t = 0; t < batch; ++t) {
+                double acc = (b == 0) ? 0.0 : static_cast<double>(readFloat(**dBuf, t * rows + r));
+                for (std::size_t i = 0; i < Gguf::superBlockElements; ++i)
+                    acc += static_cast<double>(deq[i]) * static_cast<double>(readFloat(**mBuf, t * cols + colBase + i));
+                writeFloat(**dBuf, t * rows + r, static_cast<float>(acc));
+            }
+        }
+    }
+    return { };
+}
+
+std::expected<void, ErrorCode> CpuBackend::matMatQ6K(
+    BufferId dst,
+    BufferId q6kWeights,
+    BufferId mat,
+    std::size_t rows,
+    std::size_t cols,
+    std::size_t batch) noexcept
+{
+    if (rows == 0 || cols == 0 || batch == 0 || (cols % Gguf::superBlockElements) != 0)
+        return std::unexpected(ErrorCode::InvalidShape);
+    const std::size_t bpr = cols / Gguf::superBlockElements;
+    const auto totalBlocks = checkedMul(rows, bpr);
+    const auto wBytes = totalBlocks ? checkedMul(*totalBlocks, Gguf::q6KBlockBytes) : std::nullopt;
+    const auto dstElems = checkedMul(batch, rows);
+    const auto mElems = checkedMul(batch, cols);
+    const auto dBytes = dstElems ? floatBytes(*dstElems) : std::nullopt;
+    const auto mBytes = mElems ? floatBytes(*mElems) : std::nullopt;
+    if (!wBytes || !dBytes || !mBytes)
+        return std::unexpected(ErrorCode::InvalidSize);
+    auto dBuf = requireMutable(dst, *dBytes);
+    auto wBuf = requireConst(q6kWeights, *wBytes);
+    auto mBuf = requireConst(mat, *mBytes);
+    if (!dBuf)
+        return std::unexpected(dBuf.error());
+    if (!wBuf)
+        return std::unexpected(wBuf.error());
+    if (!mBuf)
+        return std::unexpected(mBuf.error());
+
+    std::array<float, Gguf::superBlockElements> deq { };
+    for (std::size_t r = 0; r < rows; ++r) {
+        for (std::size_t b = 0; b < bpr; ++b) {
+            Gguf::BlockQ6K blk { };
+            std::memcpy(&blk, (*wBuf)->data() + (r * bpr + b) * Gguf::q6KBlockBytes, sizeof(blk));
+            Gguf::dequantizeQ6K(blk, deq);
+            const std::size_t colBase = b * Gguf::superBlockElements;
+            for (std::size_t t = 0; t < batch; ++t) {
+                double acc = (b == 0) ? 0.0 : static_cast<double>(readFloat(**dBuf, t * rows + r));
+                for (std::size_t i = 0; i < Gguf::superBlockElements; ++i)
+                    acc += static_cast<double>(deq[i]) * static_cast<double>(readFloat(**mBuf, t * cols + colBase + i));
+                writeFloat(**dBuf, t * rows + r, static_cast<float>(acc));
+            }
+        }
+    }
+    return { };
+}
+
+std::expected<void, ErrorCode> CpuBackend::embeddingLookupBatchF32(
+    BufferId dst,
+    BufferId weights,
+    BufferId tokenIds,
+    std::size_t vocabSize,
+    std::size_t cols,
+    std::size_t batch) noexcept
+{
+    if (vocabSize == 0 || cols == 0 || batch == 0)
+        return std::unexpected(ErrorCode::InvalidShape);
+    const auto dstElems = checkedMul(batch, cols);
+    const auto wElems = checkedMul(vocabSize, cols);
+    const auto dBytes = dstElems ? floatBytes(*dstElems) : std::nullopt;
+    const auto wBytes = wElems ? floatBytes(*wElems) : std::nullopt;
+    const auto tBytes = checkedMul(batch, sizeof(std::uint32_t));
+    if (!dBytes || !wBytes || !tBytes)
+        return std::unexpected(ErrorCode::InvalidSize);
+    auto dBuf = requireMutable(dst, *dBytes);
+    auto wBuf = requireConst(weights, *wBytes);
+    auto tBuf = requireConst(tokenIds, *tBytes);
+    if (!dBuf)
+        return std::unexpected(dBuf.error());
+    if (!wBuf)
+        return std::unexpected(wBuf.error());
+    if (!tBuf)
+        return std::unexpected(tBuf.error());
+
+    const std::size_t rowBytes = cols * sizeof(float);
+    for (std::size_t b = 0; b < batch; ++b) {
+        std::uint32_t tid = 0;
+        std::memcpy(&tid, (*tBuf)->data() + b * sizeof(tid), sizeof(tid));
+        if (tid >= vocabSize)
+            return std::unexpected(ErrorCode::OutOfBounds);
+        std::memcpy((*dBuf)->data() + b * rowBytes, (*wBuf)->data() + static_cast<std::size_t>(tid) * rowBytes, rowBytes);
+    }
+    return { };
+}
+
+std::expected<void, ErrorCode> CpuBackend::embeddingLookupBatchQ4K(
+    BufferId dst,
+    BufferId q4kWeights,
+    BufferId tokenIds,
+    std::size_t vocabSize,
+    std::size_t cols,
+    std::size_t batch) noexcept
+{
+    if (vocabSize == 0 || cols == 0 || batch == 0 || (cols % Gguf::superBlockElements) != 0)
+        return std::unexpected(ErrorCode::InvalidShape);
+    const std::size_t bpr = cols / Gguf::superBlockElements;
+    const auto totalBlocks = checkedMul(vocabSize, bpr);
+    const auto wBytes = totalBlocks ? checkedMul(*totalBlocks, Gguf::q4KBlockBytes) : std::nullopt;
+    const auto dstElems = checkedMul(batch, cols);
+    const auto dBytes = dstElems ? floatBytes(*dstElems) : std::nullopt;
+    const auto tBytes = checkedMul(batch, sizeof(std::uint32_t));
+    if (!wBytes || !dBytes || !tBytes)
+        return std::unexpected(ErrorCode::InvalidSize);
+    auto dBuf = requireMutable(dst, *dBytes);
+    auto wBuf = requireConst(q4kWeights, *wBytes);
+    auto tBuf = requireConst(tokenIds, *tBytes);
+    if (!dBuf)
+        return std::unexpected(dBuf.error());
+    if (!wBuf)
+        return std::unexpected(wBuf.error());
+    if (!tBuf)
+        return std::unexpected(tBuf.error());
+
+    std::array<float, Gguf::superBlockElements> deq { };
+    for (std::size_t t = 0; t < batch; ++t) {
+        std::uint32_t tid = 0;
+        std::memcpy(&tid, (*tBuf)->data() + t * sizeof(tid), sizeof(tid));
+        if (tid >= vocabSize)
+            return std::unexpected(ErrorCode::OutOfBounds);
+        for (std::size_t b = 0; b < bpr; ++b) {
+            Gguf::BlockQ4K blk { };
+            std::memcpy(&blk, (*wBuf)->data() + (static_cast<std::size_t>(tid) * bpr + b) * Gguf::q4KBlockBytes, sizeof(blk));
+            Gguf::dequantizeQ4K(blk, deq);
+            std::memcpy((*dBuf)->data() + (t * cols + b * Gguf::superBlockElements) * sizeof(float), deq.data(), deq.size() * sizeof(float));
+        }
+    }
+    return { };
+}
+
+std::expected<void, ErrorCode> CpuBackend::embeddingLookupBatchQ5K(
+    BufferId dst,
+    BufferId q5kWeights,
+    BufferId tokenIds,
+    std::size_t vocabSize,
+    std::size_t cols,
+    std::size_t batch) noexcept
+{
+    if (vocabSize == 0 || cols == 0 || batch == 0 || (cols % Gguf::superBlockElements) != 0)
+        return std::unexpected(ErrorCode::InvalidShape);
+    const std::size_t bpr = cols / Gguf::superBlockElements;
+    const auto totalBlocks = checkedMul(vocabSize, bpr);
+    const auto wBytes = totalBlocks ? checkedMul(*totalBlocks, Gguf::q5KBlockBytes) : std::nullopt;
+    const auto dstElems = checkedMul(batch, cols);
+    const auto dBytes = dstElems ? floatBytes(*dstElems) : std::nullopt;
+    const auto tBytes = checkedMul(batch, sizeof(std::uint32_t));
+    if (!wBytes || !dBytes || !tBytes)
+        return std::unexpected(ErrorCode::InvalidSize);
+    auto dBuf = requireMutable(dst, *dBytes);
+    auto wBuf = requireConst(q5kWeights, *wBytes);
+    auto tBuf = requireConst(tokenIds, *tBytes);
+    if (!dBuf)
+        return std::unexpected(dBuf.error());
+    if (!wBuf)
+        return std::unexpected(wBuf.error());
+    if (!tBuf)
+        return std::unexpected(tBuf.error());
+
+    std::array<float, Gguf::superBlockElements> deq { };
+    for (std::size_t t = 0; t < batch; ++t) {
+        std::uint32_t tid = 0;
+        std::memcpy(&tid, (*tBuf)->data() + t * sizeof(tid), sizeof(tid));
+        if (tid >= vocabSize)
+            return std::unexpected(ErrorCode::OutOfBounds);
+        for (std::size_t b = 0; b < bpr; ++b) {
+            Gguf::BlockQ5K blk { };
+            std::memcpy(&blk, (*wBuf)->data() + (static_cast<std::size_t>(tid) * bpr + b) * Gguf::q5KBlockBytes, sizeof(blk));
+            Gguf::dequantizeQ5K(blk, deq);
+            std::memcpy((*dBuf)->data() + (t * cols + b * Gguf::superBlockElements) * sizeof(float), deq.data(), deq.size() * sizeof(float));
+        }
+    }
+    return { };
+}
+
+std::expected<void, ErrorCode> CpuBackend::embeddingLookupBatchQ6K(
+    BufferId dst,
+    BufferId q6kWeights,
+    BufferId tokenIds,
+    std::size_t vocabSize,
+    std::size_t cols,
+    std::size_t batch) noexcept
+{
+    if (vocabSize == 0 || cols == 0 || batch == 0 || (cols % Gguf::superBlockElements) != 0)
+        return std::unexpected(ErrorCode::InvalidShape);
+    const std::size_t bpr = cols / Gguf::superBlockElements;
+    const auto totalBlocks = checkedMul(vocabSize, bpr);
+    const auto wBytes = totalBlocks ? checkedMul(*totalBlocks, Gguf::q6KBlockBytes) : std::nullopt;
+    const auto dstElems = checkedMul(batch, cols);
+    const auto dBytes = dstElems ? floatBytes(*dstElems) : std::nullopt;
+    const auto tBytes = checkedMul(batch, sizeof(std::uint32_t));
+    if (!wBytes || !dBytes || !tBytes)
+        return std::unexpected(ErrorCode::InvalidSize);
+    auto dBuf = requireMutable(dst, *dBytes);
+    auto wBuf = requireConst(q6kWeights, *wBytes);
+    auto tBuf = requireConst(tokenIds, *tBytes);
+    if (!dBuf)
+        return std::unexpected(dBuf.error());
+    if (!wBuf)
+        return std::unexpected(wBuf.error());
+    if (!tBuf)
+        return std::unexpected(tBuf.error());
+
+    std::array<float, Gguf::superBlockElements> deq { };
+    for (std::size_t t = 0; t < batch; ++t) {
+        std::uint32_t tid = 0;
+        std::memcpy(&tid, (*tBuf)->data() + t * sizeof(tid), sizeof(tid));
+        if (tid >= vocabSize)
+            return std::unexpected(ErrorCode::OutOfBounds);
+        for (std::size_t b = 0; b < bpr; ++b) {
+            Gguf::BlockQ6K blk { };
+            std::memcpy(&blk, (*wBuf)->data() + (static_cast<std::size_t>(tid) * bpr + b) * Gguf::q6KBlockBytes, sizeof(blk));
+            Gguf::dequantizeQ6K(blk, deq);
+            std::memcpy((*dBuf)->data() + (t * cols + b * Gguf::superBlockElements) * sizeof(float), deq.data(), deq.size() * sizeof(float));
+        }
+    }
+    return { };
+}
+
+std::expected<void, ErrorCode> CpuBackend::rmsNormBatch(
+    BufferId dst,
+    BufferId x,
+    BufferId weight,
+    std::size_t count,
+    std::size_t batch,
+    float eps) noexcept
+{
+    if (count == 0 || batch == 0)
+        return std::unexpected(ErrorCode::InvalidShape);
+    if (!std::isfinite(eps) || eps <= 0.0F)
+        return std::unexpected(ErrorCode::InvalidParameter);
+    const auto totalElems = checkedMul(batch, count);
+    const auto totalBytes = totalElems ? floatBytes(*totalElems) : std::nullopt;
+    const auto wBytes = floatBytes(count);
+    if (!totalBytes || !wBytes)
+        return std::unexpected(ErrorCode::InvalidSize);
+    auto dBuf = requireMutable(dst, *totalBytes);
+    auto xBuf = requireConst(x, *totalBytes);
+    auto wBuf = requireConst(weight, *wBytes);
+    if (!dBuf)
+        return std::unexpected(dBuf.error());
+    if (!xBuf)
+        return std::unexpected(xBuf.error());
+    if (!wBuf)
+        return std::unexpected(wBuf.error());
+
+    for (std::size_t b = 0; b < batch; ++b) {
+        const std::size_t base = b * count;
+        double sumSq = 0.0;
+        for (std::size_t i = 0; i < count; ++i) {
+            const double v = static_cast<double>(readFloat(**xBuf, base + i));
+            sumSq += v * v;
+        }
+        const float invRms = 1.0F / std::sqrt(static_cast<float>(sumSq / static_cast<double>(count)) + eps);
+        for (std::size_t i = 0; i < count; ++i)
+            writeFloat(**dBuf, base + i, readFloat(**xBuf, base + i) * invRms * readFloat(**wBuf, i));
+    }
+    return { };
+}
+
+std::expected<void, ErrorCode> CpuBackend::addRmsNormBatch(
+    BufferId normOut,
+    BufferId xInOut,
+    BufferId residual,
+    BufferId weight,
+    std::size_t count,
+    std::size_t batch,
+    float eps) noexcept
+{
+    if (count == 0 || batch == 0)
+        return std::unexpected(ErrorCode::InvalidShape);
+    if (!std::isfinite(eps) || eps <= 0.0F)
+        return std::unexpected(ErrorCode::InvalidParameter);
+    const auto totalElems = checkedMul(batch, count);
+    const auto totalBytes = totalElems ? floatBytes(*totalElems) : std::nullopt;
+    const auto wBytes = floatBytes(count);
+    if (!totalBytes || !wBytes)
+        return std::unexpected(ErrorCode::InvalidSize);
+    auto outBuf = requireMutable(normOut, *totalBytes);
+    auto xBuf = requireMutable(xInOut, *totalBytes);
+    auto rBuf = requireConst(residual, *totalBytes);
+    auto wBuf = requireConst(weight, *wBytes);
+    if (!outBuf)
+        return std::unexpected(outBuf.error());
+    if (!xBuf)
+        return std::unexpected(xBuf.error());
+    if (!rBuf)
+        return std::unexpected(rBuf.error());
+    if (!wBuf)
+        return std::unexpected(wBuf.error());
+
+    for (std::size_t b = 0; b < batch; ++b) {
+        const std::size_t base = b * count;
+        double sumSq = 0.0;
+        for (std::size_t i = 0; i < count; ++i) {
+            const float v = readFloat(**xBuf, base + i) + readFloat(**rBuf, base + i);
+            writeFloat(**xBuf, base + i, v);
+            sumSq += static_cast<double>(v) * static_cast<double>(v);
+        }
+        const float invRms = 1.0F / std::sqrt(static_cast<float>(sumSq / static_cast<double>(count)) + eps);
+        for (std::size_t i = 0; i < count; ++i)
+            writeFloat(**outBuf, base + i, readFloat(**xBuf, base + i) * invRms * readFloat(**wBuf, i));
+    }
+    return { };
+}
+
+std::expected<void, ErrorCode> CpuBackend::ropeBatch(
+    BufferId dst,
+    BufferId src,
+    std::size_t numHeads,
+    std::size_t headDim,
+    std::size_t posStart,
+    float thetaBase,
+    std::size_t rotaryDim,
+    std::size_t batch) noexcept
+{
+    const std::size_t effectiveRotary = (rotaryDim == 0) ? headDim : rotaryDim;
+    if (batch == 0 || numHeads == 0 || headDim == 0 || (headDim % 2) != 0 || effectiveRotary == 0 || effectiveRotary > headDim || (effectiveRotary % 2) != 0)
+        return std::unexpected(ErrorCode::InvalidShape);
+    if (!std::isfinite(thetaBase) || thetaBase <= 0.0F)
+        return std::unexpected(ErrorCode::InvalidParameter);
+    const auto tokElems = checkedMul(numHeads, headDim);
+    const auto totalElems = tokElems ? checkedMul(batch, *tokElems) : std::nullopt;
+    const auto bytes = totalElems ? floatBytes(*totalElems) : std::nullopt;
+    if (!bytes)
+        return std::unexpected(ErrorCode::InvalidSize);
+    auto dBuf = requireMutable(dst, *bytes);
+    auto sBuf = requireConst(src, *bytes);
+    if (!dBuf)
+        return std::unexpected(dBuf.error());
+    if (!sBuf)
+        return std::unexpected(sBuf.error());
+
+    const std::size_t half = effectiveRotary / 2;
+    const double base = static_cast<double>(thetaBase);
+    for (std::size_t b = 0; b < batch; ++b) {
+        const double pos = static_cast<double>(posStart + b);
+        const std::size_t bBase = b * *tokElems;
+        for (std::size_t h = 0; h < numHeads; ++h) {
+            const std::size_t headOffset = bBase + h * headDim;
+            for (std::size_t i = 0; i < half; ++i) {
+                const double expVal = static_cast<double>(2 * i) / static_cast<double>(effectiveRotary);
+                const double angle = pos / std::pow(base, expVal);
+                const float cosA = static_cast<float>(std::cos(angle));
+                const float sinA = static_cast<float>(std::sin(angle));
+                const float x0 = readFloat(**sBuf, headOffset + i);
+                const float x1 = readFloat(**sBuf, headOffset + half + i);
+                writeFloat(**dBuf, headOffset + i, x0 * cosA - x1 * sinA);
+                writeFloat(**dBuf, headOffset + half + i, x0 * sinA + x1 * cosA);
+            }
+            for (std::size_t i = effectiveRotary; i < headDim; ++i)
+                writeFloat(**dBuf, headOffset + i, readFloat(**sBuf, headOffset + i));
+        }
+    }
+    return { };
+}
+
+std::expected<void, ErrorCode> CpuBackend::kvCacheAppendBatch(
+    BufferId kCache,
+    BufferId vCache,
+    BufferId kSrc,
+    BufferId vSrc,
+    std::size_t posStart,
+    std::size_t kvDim,
+    std::size_t batch) noexcept
+{
+    if (kvDim == 0 || batch == 0)
+        return std::unexpected(ErrorCode::InvalidShape);
+    if (posStart > std::numeric_limits<std::size_t>::max() - batch)
+        return std::unexpected(ErrorCode::InvalidSize);
+    const auto cacheElems = checkedMul(posStart + batch, kvDim);
+    const auto srcElems = checkedMul(batch, kvDim);
+    const auto cacheBytes = cacheElems ? floatBytes(*cacheElems) : std::nullopt;
+    const auto srcBytes = srcElems ? floatBytes(*srcElems) : std::nullopt;
+    if (!cacheBytes || !srcBytes)
+        return std::unexpected(ErrorCode::InvalidSize);
+    auto kcBuf = requireMutable(kCache, *cacheBytes);
+    auto vcBuf = requireMutable(vCache, *cacheBytes);
+    auto ksBuf = requireConst(kSrc, *srcBytes);
+    auto vsBuf = requireConst(vSrc, *srcBytes);
+    if (!kcBuf)
+        return std::unexpected(kcBuf.error());
+    if (!vcBuf)
+        return std::unexpected(vcBuf.error());
+    if (!ksBuf)
+        return std::unexpected(ksBuf.error());
+    if (!vsBuf)
+        return std::unexpected(vsBuf.error());
+
+    const std::size_t byteOffset = posStart * kvDim * sizeof(float);
+    std::memcpy((*kcBuf)->data() + byteOffset, (*ksBuf)->data(), *srcBytes);
+    std::memcpy((*vcBuf)->data() + byteOffset, (*vsBuf)->data(), *srcBytes);
+    return { };
+}
+
+std::expected<void, ErrorCode> CpuBackend::causalConv1dSiluBatch(
+    BufferId out,
+    BufferId convState,
+    BufferId input,
+    BufferId weights,
+    std::size_t convDim,
+    std::size_t kernelSize,
+    std::size_t batch) noexcept
+{
+    if (convDim == 0 || kernelSize < 2 || batch == 0)
+        return std::unexpected(ErrorCode::InvalidShape);
+    const std::size_t stateWidth = kernelSize - 1;
+    const auto vecElems = checkedMul(batch, convDim);
+    const auto stateElems = checkedMul(convDim, stateWidth);
+    const auto wElems = checkedMul(convDim, kernelSize);
+    const auto vecBytes = vecElems ? floatBytes(*vecElems) : std::nullopt;
+    const auto stateBytes = stateElems ? floatBytes(*stateElems) : std::nullopt;
+    const auto wBytes = wElems ? floatBytes(*wElems) : std::nullopt;
+    if (!vecBytes || !stateBytes || !wBytes)
+        return std::unexpected(ErrorCode::InvalidSize);
+    auto outBuf = requireMutable(out, *vecBytes);
+    auto stateBuf = requireMutable(convState, *stateBytes);
+    auto inBuf = requireConst(input, *vecBytes);
+    auto wBuf = requireConst(weights, *wBytes);
+    if (!outBuf)
+        return std::unexpected(outBuf.error());
+    if (!stateBuf)
+        return std::unexpected(stateBuf.error());
+    if (!inBuf)
+        return std::unexpected(inBuf.error());
+    if (!wBuf)
+        return std::unexpected(wBuf.error());
+
+    for (std::size_t c = 0; c < convDim; ++c) {
+        const std::size_t sBase = c * stateWidth;
+        const std::size_t wBase = c * kernelSize;
+        for (std::size_t t = 0; t < batch; ++t) {
+            const float x = readFloat(**inBuf, t * convDim + c);
+            double acc = 0.0;
+            for (std::size_t k = 0; k < stateWidth; ++k)
+                acc += static_cast<double>(readFloat(**stateBuf, sBase + k)) * static_cast<double>(readFloat(**wBuf, wBase + k));
+            acc += static_cast<double>(x) * static_cast<double>(readFloat(**wBuf, wBase + stateWidth));
+            for (std::size_t k = 0; k + 1 < stateWidth; ++k)
+                writeFloat(**stateBuf, sBase + k, readFloat(**stateBuf, sBase + k + 1));
+            writeFloat(**stateBuf, sBase + stateWidth - 1, x);
+            const float val = static_cast<float>(acc);
+            writeFloat(**outBuf, t * convDim + c, val / (1.0F + std::exp(-val)));
+        }
+    }
+    return { };
+}
+
+std::expected<void, ErrorCode> CpuBackend::deltaNetPrepareBatch(
+    BufferId qOut,
+    BufferId kOut,
+    BufferId vOut,
+    BufferId decayOut,
+    BufferId betaOut,
+    BufferId convQkv,
+    BufferId alphaRaw,
+    BufferId betaRaw,
+    BufferId dtBias,
+    BufferId ssmA,
+    std::size_t numKHeads,
+    std::size_t numVHeads,
+    std::size_t stateDim,
+    float eps,
+    std::size_t batch) noexcept
+{
+    if (batch == 0 || numKHeads == 0 || numVHeads == 0 || stateDim == 0 || (numVHeads % numKHeads) != 0)
+        return std::unexpected(ErrorCode::InvalidShape);
+    if (!std::isfinite(eps) || eps <= 0.0F)
+        return std::unexpected(ErrorCode::InvalidParameter);
+    const auto kElems = checkedMul(numKHeads, stateDim);
+    const auto vElems = checkedMul(numVHeads, stateDim);
+    const auto qkvElems = (kElems && vElems && *kElems <= std::numeric_limits<std::size_t>::max() / 2 && 2 * *kElems <= std::numeric_limits<std::size_t>::max() - *vElems)
+        ? std::optional<std::size_t>(2 * *kElems + *vElems)
+        : std::nullopt;
+    const auto bvElems = vElems ? checkedMul(batch, *vElems) : std::nullopt;
+    const auto bqkvElems = qkvElems ? checkedMul(batch, *qkvElems) : std::nullopt;
+    const auto bhElems = checkedMul(batch, numVHeads);
+    const auto bvBytes = bvElems ? floatBytes(*bvElems) : std::nullopt;
+    const auto bqkvBytes = bqkvElems ? floatBytes(*bqkvElems) : std::nullopt;
+    const auto bhBytes = bhElems ? floatBytes(*bhElems) : std::nullopt;
+    const auto hBytes = floatBytes(numVHeads);
+    if (!bvBytes || !bqkvBytes || !bhBytes || !hBytes)
+        return std::unexpected(ErrorCode::InvalidSize);
+
+    auto qOutBuf = requireMutable(qOut, *bvBytes);
+    auto kOutBuf = requireMutable(kOut, *bvBytes);
+    auto vOutBuf = requireMutable(vOut, *bvBytes);
+    auto decayBuf = requireMutable(decayOut, *bhBytes);
+    auto betaOutBuf = requireMutable(betaOut, *bhBytes);
+    auto convBuf = requireConst(convQkv, *bqkvBytes);
+    auto alphaBuf = requireConst(alphaRaw, *bhBytes);
+    auto betaInBuf = requireConst(betaRaw, *bhBytes);
+    auto dtBuf = requireConst(dtBias, *hBytes);
+    auto aBuf = requireConst(ssmA, *hBytes);
+    if (!qOutBuf)
+        return std::unexpected(qOutBuf.error());
+    if (!kOutBuf)
+        return std::unexpected(kOutBuf.error());
+    if (!vOutBuf)
+        return std::unexpected(vOutBuf.error());
+    if (!decayBuf)
+        return std::unexpected(decayBuf.error());
+    if (!betaOutBuf)
+        return std::unexpected(betaOutBuf.error());
+    if (!convBuf)
+        return std::unexpected(convBuf.error());
+    if (!alphaBuf)
+        return std::unexpected(alphaBuf.error());
+    if (!betaInBuf)
+        return std::unexpected(betaInBuf.error());
+    if (!dtBuf)
+        return std::unexpected(dtBuf.error());
+    if (!aBuf)
+        return std::unexpected(aBuf.error());
+
+    const float qScale = 1.0F / std::sqrt(static_cast<float>(stateDim));
+    for (std::size_t t = 0; t < batch; ++t) {
+        const std::size_t tQkv = t * *qkvElems;
+        const std::size_t tVal = t * *vElems;
+        const std::size_t tHead = t * numVHeads;
+        for (std::size_t vh = 0; vh < numVHeads; ++vh) {
+            const std::size_t kh = vh % numKHeads;
+            const std::size_t qSrcBase = tQkv + kh * stateDim;
+            const std::size_t kSrcBase = tQkv + *kElems + kh * stateDim;
+            const std::size_t vSrcBase = tQkv + 2 * *kElems + vh * stateDim;
+            const std::size_t dstBase = tVal + vh * stateDim;
+            double qSq = 0.0;
+            double kSq = 0.0;
+            for (std::size_t d = 0; d < stateDim; ++d) {
+                const double qv = static_cast<double>(readFloat(**convBuf, qSrcBase + d));
+                const double kv = static_cast<double>(readFloat(**convBuf, kSrcBase + d));
+                qSq += qv * qv;
+                kSq += kv * kv;
+            }
+            const float qInv = qScale / std::sqrt(static_cast<float>(qSq) + eps);
+            const float kInv = 1.0F / std::sqrt(static_cast<float>(kSq) + eps);
+            for (std::size_t d = 0; d < stateDim; ++d) {
+                writeFloat(**qOutBuf, dstBase + d, readFloat(**convBuf, qSrcBase + d) * qInv);
+                writeFloat(**kOutBuf, dstBase + d, readFloat(**convBuf, kSrcBase + d) * kInv);
+                writeFloat(**vOutBuf, dstBase + d, readFloat(**convBuf, vSrcBase + d));
+            }
+            const float x = readFloat(**alphaBuf, tHead + vh) + readFloat(**dtBuf, vh);
+            const float softplus = (x > 20.0F) ? x : std::log1p(std::exp(x));
+            writeFloat(**decayBuf, tHead + vh, std::exp(readFloat(**aBuf, vh) * softplus));
+            writeFloat(**betaOutBuf, tHead + vh, 1.0F / (1.0F + std::exp(-readFloat(**betaInBuf, tHead + vh))));
+        }
+    }
+    return { };
+}
+
+std::expected<void, ErrorCode> CpuBackend::gatedDeltaNetBatch(
+    BufferId out,
+    BufferId stateBuf,
+    BufferId q,
+    BufferId k,
+    BufferId v,
+    BufferId decay,
+    BufferId beta,
+    std::size_t numHeads,
+    std::size_t headDim,
+    std::size_t batch) noexcept
+{
+    if (batch == 0 || numHeads == 0 || headDim == 0)
+        return std::unexpected(ErrorCode::InvalidShape);
+    const auto vecElems = checkedMul(numHeads, headDim);
+    const auto bVecElems = vecElems ? checkedMul(batch, *vecElems) : std::nullopt;
+    const auto stateElems = vecElems ? checkedMul(*vecElems, headDim) : std::nullopt;
+    const auto bhElems = checkedMul(batch, numHeads);
+    const auto bVecBytes = bVecElems ? floatBytes(*bVecElems) : std::nullopt;
+    const auto stateBytes = stateElems ? floatBytes(*stateElems) : std::nullopt;
+    const auto bhBytes = bhElems ? floatBytes(*bhElems) : std::nullopt;
+    if (!bVecBytes || !stateBytes || !bhBytes)
+        return std::unexpected(ErrorCode::InvalidSize);
+    auto outBuf = requireMutable(out, *bVecBytes);
+    auto sBuf = requireMutable(stateBuf, *stateBytes);
+    auto qBuf = requireConst(q, *bVecBytes);
+    auto kBuf = requireConst(k, *bVecBytes);
+    auto vBuf = requireConst(v, *bVecBytes);
+    auto dBuf = requireConst(decay, *bhBytes);
+    auto bBuf = requireConst(beta, *bhBytes);
+    if (!outBuf)
+        return std::unexpected(outBuf.error());
+    if (!sBuf)
+        return std::unexpected(sBuf.error());
+    if (!qBuf)
+        return std::unexpected(qBuf.error());
+    if (!kBuf)
+        return std::unexpected(kBuf.error());
+    if (!vBuf)
+        return std::unexpected(vBuf.error());
+    if (!dBuf)
+        return std::unexpected(dBuf.error());
+    if (!bBuf)
+        return std::unexpected(bBuf.error());
+
+    for (std::size_t t = 0; t < batch; ++t) {
+        const std::size_t tVec = t * *vecElems;
+        const std::size_t tHead = t * numHeads;
+        for (std::size_t h = 0; h < numHeads; ++h) {
+            const float g = readFloat(**dBuf, tHead + h);
+            const float bv = readFloat(**bBuf, tHead + h);
+            const std::size_t vecBase = tVec + h * headDim;
+            const std::size_t sBase = h * headDim * headDim;
+            for (std::size_t j = 0; j < headDim; ++j) {
+                double pred = 0.0;
+                for (std::size_t i = 0; i < headDim; ++i)
+                    pred += static_cast<double>(readFloat(**sBuf, sBase + i * headDim + j) * g) * static_cast<double>(readFloat(**kBuf, vecBase + i));
+                const float bErr = bv * (readFloat(**vBuf, vecBase + j) - static_cast<float>(pred));
+                double acc = 0.0;
+                for (std::size_t i = 0; i < headDim; ++i) {
+                    const std::size_t sIdx = sBase + i * headDim + j;
+                    const float sNew = readFloat(**sBuf, sIdx) * g + bErr * readFloat(**kBuf, vecBase + i);
+                    writeFloat(**sBuf, sIdx, sNew);
+                    acc += static_cast<double>(sNew) * static_cast<double>(readFloat(**qBuf, vecBase + i));
+                }
+                writeFloat(**outBuf, vecBase + j, static_cast<float>(acc));
+            }
+        }
+    }
+    return { };
+}
+
+std::expected<void, ErrorCode> CpuBackend::gqaAttentionBatch(
+    BufferId out,
+    BufferId q,
+    BufferId kCache,
+    BufferId vCache,
+    std::size_t numQHeads,
+    std::size_t numKVHeads,
+    std::size_t headDim,
+    std::size_t posStart,
+    std::size_t batch,
+    float scale)
+{
+    if (batch == 0 || numQHeads == 0 || numKVHeads == 0 || headDim == 0 || (numQHeads % numKVHeads) != 0)
+        return std::unexpected(ErrorCode::InvalidShape);
+    if (!std::isfinite(scale))
+        return std::unexpected(ErrorCode::InvalidParameter);
+    if (posStart > std::numeric_limits<std::size_t>::max() - batch)
+        return std::unexpected(ErrorCode::InvalidSize);
+    const std::size_t maxSeq = posStart + batch;
+    const auto qTokElems = checkedMul(numQHeads, headDim);
+    const auto qElems = qTokElems ? checkedMul(batch, *qTokElems) : std::nullopt;
+    const auto kvHeadDim = checkedMul(numKVHeads, headDim);
+    const auto kvElems = kvHeadDim ? checkedMul(maxSeq, *kvHeadDim) : std::nullopt;
+    const auto qBytes = qElems ? floatBytes(*qElems) : std::nullopt;
+    const auto kvBytes = kvElems ? floatBytes(*kvElems) : std::nullopt;
+    if (!qBytes || !kvBytes)
+        return std::unexpected(ErrorCode::InvalidSize);
+    auto outBuf = requireMutable(out, *qBytes);
+    auto qBuf = requireConst(q, *qBytes);
+    auto kBuf = requireConst(kCache, *kvBytes);
+    auto vBuf = requireConst(vCache, *kvBytes);
+    if (!outBuf)
+        return std::unexpected(outBuf.error());
+    if (!qBuf)
+        return std::unexpected(qBuf.error());
+    if (!kBuf)
+        return std::unexpected(kBuf.error());
+    if (!vBuf)
+        return std::unexpected(vBuf.error());
+
+    const std::size_t groupSize = numQHeads / numKVHeads;
+    std::vector<float> scores(maxSeq, 0.0F);
+    for (std::size_t b = 0; b < batch; ++b) {
+        const std::size_t seqLen = posStart + b + 1;
+        const std::size_t bBase = b * *qTokElems;
+        for (std::size_t qh = 0; qh < numQHeads; ++qh) {
+            const std::size_t kvh = qh / groupSize;
+            const std::size_t qBase = bBase + qh * headDim;
+            float maxScore = -std::numeric_limits<float>::infinity();
+            for (std::size_t t = 0; t < seqLen; ++t) {
+                const std::size_t kvBase = (t * numKVHeads + kvh) * headDim;
+                double dot = 0.0;
+                for (std::size_t d = 0; d < headDim; ++d)
+                    dot += static_cast<double>(readFloat(**qBuf, qBase + d)) * static_cast<double>(readFloat(**kBuf, kvBase + d));
+                const float s = static_cast<float>(dot) * scale;
+                scores[t] = s;
+                maxScore = std::max(maxScore, s);
+            }
+            double denom = 0.0;
+            for (std::size_t t = 0; t < seqLen; ++t) {
+                scores[t] = std::exp(scores[t] - maxScore);
+                denom += static_cast<double>(scores[t]);
+            }
+            const float invDenom = 1.0F / static_cast<float>(denom);
+            for (std::size_t t = 0; t < seqLen; ++t)
+                scores[t] *= invDenom;
+            for (std::size_t d = 0; d < headDim; ++d) {
+                double acc = 0.0;
+                for (std::size_t t = 0; t < seqLen; ++t) {
+                    const std::size_t kvBase = (t * numKVHeads + kvh) * headDim;
+                    acc += static_cast<double>(scores[t]) * static_cast<double>(readFloat(**vBuf, kvBase + d));
+                }
+                writeFloat(**outBuf, qBase + d, static_cast<float>(acc));
+            }
+        }
+    }
+    return { };
+}
+
 } // namespace Compute

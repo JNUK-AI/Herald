@@ -247,6 +247,43 @@ std::expected<void, APIError> Qwen35ModelRunner::embeddingLookup(
     return { };
 }
 
+std::expected<void, APIError> Qwen35ModelRunner::embeddingLookupBatch(
+    Compute::BufferId dst,
+    Compute::BufferId tokenIds,
+    std::size_t batch) noexcept
+{
+    std::expected<void, Compute::ErrorCode> res { };
+    switch (m_tokenEmbd.type) {
+    case Gguf::TensorType::F32:
+        res = m_backend->embeddingLookupBatchF32(dst, m_tokenEmbd.id, tokenIds, m_tokenEmbd.rows, m_tokenEmbd.cols, batch);
+        break;
+    case Gguf::TensorType::Q4_K:
+        res = m_backend->embeddingLookupBatchQ4K(dst, m_tokenEmbd.id, tokenIds, m_tokenEmbd.rows, m_tokenEmbd.cols, batch);
+        break;
+    case Gguf::TensorType::Q5_K:
+        res = m_backend->embeddingLookupBatchQ5K(dst, m_tokenEmbd.id, tokenIds, m_tokenEmbd.rows, m_tokenEmbd.cols, batch);
+        break;
+    case Gguf::TensorType::Q6_K:
+        res = m_backend->embeddingLookupBatchQ6K(dst, m_tokenEmbd.id, tokenIds, m_tokenEmbd.rows, m_tokenEmbd.cols, batch);
+        break;
+    case Gguf::TensorType::F16:
+    case Gguf::TensorType::Q4_0:
+    case Gguf::TensorType::Q4_1:
+    case Gguf::TensorType::Q5_0:
+    case Gguf::TensorType::Q5_1:
+    case Gguf::TensorType::Q8_0:
+    case Gguf::TensorType::Q8_1:
+    case Gguf::TensorType::Q2_K:
+    case Gguf::TensorType::Q3_K:
+    case Gguf::TensorType::Q8_K:
+    case Gguf::TensorType::BF16:
+        return std::unexpected(makeApiError(Http::StatusCode::InternalServerError, "Unsupported embedding format", "server_error", "unsupported_embedding"));
+    }
+    if (!res)
+        return std::unexpected(makeApiError(Http::StatusCode::InternalServerError, std::string(Compute::describeError(res.error())), "server_error", "embedding_batch_failed"));
+    return { };
+}
+
 std::expected<void, APIError> Qwen35ModelRunner::matVec(
     Compute::BufferId dst,
     const WeightTensor& w,
@@ -281,6 +318,44 @@ std::expected<void, APIError> Qwen35ModelRunner::matVec(
     }
     if (!res)
         return std::unexpected(makeApiError(Http::StatusCode::InternalServerError, std::string(Compute::describeError(res.error())), "server_error", "matvec_failed"));
+    return { };
+}
+
+std::expected<void, APIError> Qwen35ModelRunner::matMat(
+    Compute::BufferId dst,
+    const WeightTensor& w,
+    Compute::BufferId mat,
+    std::size_t batch) noexcept
+{
+    std::expected<void, Compute::ErrorCode> res { };
+    switch (w.type) {
+    case Gguf::TensorType::F32:
+        res = m_backend->matMatF32(dst, w.id, mat, w.rows, w.cols, batch);
+        break;
+    case Gguf::TensorType::Q4_K:
+        res = m_backend->matMatQ4K(dst, w.id, mat, w.rows, w.cols, batch);
+        break;
+    case Gguf::TensorType::Q5_K:
+        res = m_backend->matMatQ5K(dst, w.id, mat, w.rows, w.cols, batch);
+        break;
+    case Gguf::TensorType::Q6_K:
+        res = m_backend->matMatQ6K(dst, w.id, mat, w.rows, w.cols, batch);
+        break;
+    case Gguf::TensorType::F16:
+    case Gguf::TensorType::Q4_0:
+    case Gguf::TensorType::Q4_1:
+    case Gguf::TensorType::Q5_0:
+    case Gguf::TensorType::Q5_1:
+    case Gguf::TensorType::Q8_0:
+    case Gguf::TensorType::Q8_1:
+    case Gguf::TensorType::Q2_K:
+    case Gguf::TensorType::Q3_K:
+    case Gguf::TensorType::Q8_K:
+    case Gguf::TensorType::BF16:
+        return std::unexpected(makeApiError(Http::StatusCode::InternalServerError, "Unsupported weight format", "server_error", "unsupported_weight"));
+    }
+    if (!res)
+        return std::unexpected(makeApiError(Http::StatusCode::InternalServerError, std::string(Compute::describeError(res.error())), "server_error", "matmat_failed"));
     return { };
 }
 
@@ -476,7 +551,34 @@ std::expected<void, APIError> Qwen35ModelRunner::initialize(std::span<const std:
         || !allocF(kvDim, m_bufK)
         || !allocF(kvDim, m_bufV)
         || !allocF(qDim, m_bufAttnOut)
-        || !allocF(m_config.vocabSize, m_bufLogits)) {
+        || !allocF(m_config.vocabSize, m_bufLogits)
+        || !allocF(1, m_bufArgmaxVal)
+        || !allocF(1, m_bufArgmaxIdx)
+        || !allocF(512, m_bufTopVals)
+        || !allocF(512, m_bufTopIds)
+        || !allocF(1, m_bufTopCount)
+        || !allocF(maxPrefillBatch, m_bufTokenIds)
+        || !allocF(maxPrefillBatch * m_config.hiddenDim, m_bufBX)
+        || !allocF(maxPrefillBatch * m_config.hiddenDim, m_bufBNorm)
+        || !allocF(maxPrefillBatch * m_config.hiddenDim, m_bufBProj)
+        || !allocF(maxPrefillBatch * m_config.ffnDim, m_bufBFfnGate)
+        || !allocF(maxPrefillBatch * m_config.ffnDim, m_bufBFfnUp)
+        || !allocF(maxPrefillBatch * convDim, m_bufBQkv)
+        || !allocF(maxPrefillBatch * convDim, m_bufBConvOut)
+        || !allocF(maxPrefillBatch * valDim, m_bufBZGate)
+        || !allocF(maxPrefillBatch * m_config.ssmTimeStepRank, m_bufBAlpha)
+        || !allocF(maxPrefillBatch * m_config.ssmTimeStepRank, m_bufBBeta)
+        || !allocF(maxPrefillBatch * m_config.ssmTimeStepRank, m_bufBDecay)
+        || !allocF(maxPrefillBatch * valDim, m_bufBGdnQ)
+        || !allocF(maxPrefillBatch * valDim, m_bufBGdnK)
+        || !allocF(maxPrefillBatch * valDim, m_bufBGdnV)
+        || !allocF(maxPrefillBatch * valDim, m_bufBGdnOut)
+        || !allocF(maxPrefillBatch * qFullDim, m_bufBQFull)
+        || !allocF(maxPrefillBatch * qDim, m_bufBQ)
+        || !allocF(maxPrefillBatch * qDim, m_bufBQGate)
+        || !allocF(maxPrefillBatch * kvDim, m_bufBK)
+        || !allocF(maxPrefillBatch * kvDim, m_bufBV)
+        || !allocF(maxPrefillBatch * qDim, m_bufBAttnOut)) {
         return std::unexpected(runnerError("Failed to allocate runner scratch buffers", "scratch_alloc_failed"));
     }
 
@@ -508,8 +610,7 @@ std::expected<void, APIError> Qwen35ModelRunner::resetStates()
 std::expected<void, APIError> Qwen35ModelRunner::forwardToken(
     std::uint32_t tokenId,
     std::size_t pos,
-    bool computeLogits,
-    std::vector<float>& outLogits)
+    bool computeLogits)
 {
     const std::size_t hidden = m_config.hiddenDim;
     const std::size_t kSize = m_config.ssmConvKernel;
@@ -631,10 +732,211 @@ std::expected<void, APIError> Qwen35ModelRunner::forwardToken(
 
     if (auto ok = matVec(m_bufLogits, m_lmHead, m_bufNorm); !ok)
         return std::unexpected(ok.error());
-    outLogits.resize(m_config.vocabSize);
-    if (!m_backend->download(m_bufLogits, std::as_writable_bytes(std::span(outLogits))))
-        return std::unexpected(runnerError("Failed to download output logits"));
     return { };
+}
+
+std::expected<void, APIError> Qwen35ModelRunner::forwardBatch(
+    std::span<const std::uint32_t> tokenIds,
+    std::size_t posStart,
+    bool computeLastLogits)
+{
+    const std::size_t batch = tokenIds.size();
+    const std::size_t hidden = m_config.hiddenDim;
+    const std::size_t kSize = m_config.ssmConvKernel;
+    const std::size_t stateDim = m_config.ssmStateSize;
+    const std::size_t nKHeads = m_config.ssmGroupCount;
+    const std::size_t nVHeads = m_config.ssmTimeStepRank;
+    const std::size_t keyDim = nKHeads * stateDim;
+    const std::size_t valDim = nVHeads * stateDim;
+    const std::size_t convDim = keyDim * 2 + valDim;
+    const std::size_t qDim = static_cast<std::size_t>(m_config.numQHeads) * m_config.headDim;
+    const std::size_t kvDim = static_cast<std::size_t>(m_config.numKVHeads) * m_config.headDim;
+    const float eps = m_config.rmsEps;
+    const float attnScale = 1.0F / std::sqrt(static_cast<float>(m_config.headDim));
+
+    if (auto ok = m_backend->upload(m_bufTokenIds, std::as_bytes(tokenIds)); !ok)
+        return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+    if (auto ok = embeddingLookupBatch(m_bufBX, m_bufTokenIds, batch); !ok)
+        return std::unexpected(ok.error());
+
+    if (!m_layers.empty()) {
+        if (auto ok = m_backend->rmsNormBatch(m_bufBNorm, m_bufBX, m_layers[0].attnNorm.id, hidden, batch, eps); !ok)
+            return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+    }
+
+    for (std::size_t layerIdx = 0; layerIdx < m_layers.size(); ++layerIdx) {
+        auto& layer = m_layers[layerIdx];
+        if (layer.isRecurrent) {
+            if (auto ok = matMat(m_bufBQkv, layer.attnQkv, m_bufBNorm, batch); !ok)
+                return std::unexpected(ok.error());
+            if (auto ok = matMat(m_bufBZGate, layer.attnGate, m_bufBNorm, batch); !ok)
+                return std::unexpected(ok.error());
+            if (auto ok = matMat(m_bufBAlpha, layer.ssmAlpha, m_bufBNorm, batch); !ok)
+                return std::unexpected(ok.error());
+            if (auto ok = matMat(m_bufBBeta, layer.ssmBeta, m_bufBNorm, batch); !ok)
+                return std::unexpected(ok.error());
+
+            if (auto ok = m_backend->causalConv1dSiluBatch(m_bufBConvOut, layer.convState, m_bufBQkv, layer.ssmConv1d.id, convDim, kSize, batch); !ok)
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            if (auto ok = m_backend->deltaNetPrepareBatch(
+                    m_bufBGdnQ, m_bufBGdnK, m_bufBGdnV, m_bufBDecay, m_bufBBeta,
+                    m_bufBConvOut, m_bufBAlpha, m_bufBBeta, layer.ssmDtBias.id, layer.ssmA.id,
+                    nKHeads, nVHeads, stateDim, eps, batch);
+                !ok) {
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            }
+            if (auto ok = m_backend->gatedDeltaNetBatch(
+                    m_bufBGdnOut, layer.ssmState, m_bufBGdnQ, m_bufBGdnK, m_bufBGdnV, m_bufBDecay, m_bufBBeta, nVHeads, stateDim, batch);
+                !ok) {
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            }
+            if (auto ok = m_backend->gatedRmsNormSilu(m_bufBGdnOut, m_bufBGdnOut, layer.ssmNorm.id, m_bufBZGate, batch * nVHeads, stateDim, eps); !ok)
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+
+            if (auto ok = matMat(m_bufBProj, layer.ssmOut, m_bufBGdnOut, batch); !ok)
+                return std::unexpected(ok.error());
+        } else {
+            if (auto ok = matMat(m_bufBQFull, layer.attnQ, m_bufBNorm, batch); !ok)
+                return std::unexpected(ok.error());
+            if (auto ok = matMat(m_bufBK, layer.attnK, m_bufBNorm, batch); !ok)
+                return std::unexpected(ok.error());
+            if (auto ok = matMat(m_bufBV, layer.attnV, m_bufBNorm, batch); !ok)
+                return std::unexpected(ok.error());
+
+            const std::size_t hd = m_config.headDim;
+            if (auto ok = m_backend->splitInterleaved(m_bufBQ, m_bufBQGate, m_bufBQFull, batch * m_config.numQHeads, hd); !ok)
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            if (auto ok = m_backend->headRmsNorm(m_bufBQ, m_bufBQ, layer.attnQNorm.id, batch * m_config.numQHeads, hd, eps); !ok)
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            if (auto ok = m_backend->headRmsNorm(m_bufBK, m_bufBK, layer.attnKNorm.id, batch * m_config.numKVHeads, hd, eps); !ok)
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            if (auto ok = m_backend->ropeBatch(m_bufBQ, m_bufBQ, m_config.numQHeads, hd, posStart, m_config.ropeFreqBase, m_config.ropeDim, batch); !ok)
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            if (auto ok = m_backend->ropeBatch(m_bufBK, m_bufBK, m_config.numKVHeads, hd, posStart, m_config.ropeFreqBase, m_config.ropeDim, batch); !ok)
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            if (auto ok = m_backend->kvCacheAppendBatch(layer.kCache, layer.vCache, m_bufBK, m_bufBV, posStart, kvDim, batch); !ok)
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            if (auto ok = m_backend->gqaAttentionBatch(
+                    m_bufBAttnOut, m_bufBQ, layer.kCache, layer.vCache, m_config.numQHeads, m_config.numKVHeads, hd, posStart, batch, attnScale);
+                !ok) {
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            }
+            if (auto ok = m_backend->sigmoidMul(m_bufBAttnOut, m_bufBAttnOut, m_bufBQGate, batch * qDim); !ok)
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+
+            if (auto ok = matMat(m_bufBProj, layer.attnOutput, m_bufBAttnOut, batch); !ok)
+                return std::unexpected(ok.error());
+        }
+
+        if (auto ok = m_backend->addRmsNormBatch(m_bufBNorm, m_bufBX, m_bufBProj, layer.postAttnNorm.id, hidden, batch, eps); !ok)
+            return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+        if (auto ok = matMat(m_bufBFfnGate, layer.ffnGate, m_bufBNorm, batch); !ok)
+            return std::unexpected(ok.error());
+        if (auto ok = matMat(m_bufBFfnUp, layer.ffnUp, m_bufBNorm, batch); !ok)
+            return std::unexpected(ok.error());
+        if (auto ok = m_backend->siluMul(m_bufBFfnGate, m_bufBFfnGate, m_bufBFfnUp, batch * m_config.ffnDim); !ok)
+            return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+        if (auto ok = matMat(m_bufBProj, layer.ffnDown, m_bufBFfnGate, batch); !ok)
+            return std::unexpected(ok.error());
+
+        if (layerIdx + 1 < m_layers.size()) {
+            if (auto ok = m_backend->addRmsNormBatch(m_bufBNorm, m_bufBX, m_bufBProj, m_layers[layerIdx + 1].attnNorm.id, hidden, batch, eps); !ok)
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+        } else if (computeLastLogits) {
+            if (auto ok = m_backend->addRmsNormBatch(m_bufBNorm, m_bufBX, m_bufBProj, m_outputNorm.id, hidden, batch, eps); !ok)
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+        }
+    }
+
+    if (!computeLastLogits)
+        return { };
+
+    // Copy the last token's normalized hidden state and run LM-head GEMV into m_bufLogits.
+    if (auto ok = m_backend->copyFloatSlice(m_bufNorm, m_bufBNorm, (batch - 1) * hidden, hidden); !ok)
+        return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+    return matVec(m_bufLogits, m_lmHead, m_bufNorm);
+}
+
+std::expected<std::uint32_t, APIError> Qwen35ModelRunner::sampleNextTokenOnDevice(
+    double temperature,
+    double topP,
+    std::mt19937_64& rng)
+{
+    if (auto ok = m_backend->argmax(m_bufArgmaxVal, m_bufArgmaxIdx, m_bufLogits, m_config.vocabSize); !ok)
+        return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+
+    if (temperature <= 1e-6) {
+        std::uint32_t bestId = 0;
+        if (!m_backend->download(m_bufArgmaxIdx, std::as_writable_bytes(std::span(&bestId, 1))))
+            return std::unexpected(runnerError("Failed to download argmax token ID"));
+        return bestId;
+    }
+
+    constexpr std::size_t maxFiltered = 512;
+    const float margin = 16.0F * static_cast<float>(temperature);
+    if (auto ok = m_backend->filterLogitsAbove(
+            m_bufTopVals, m_bufTopIds, m_bufTopCount, m_bufLogits, m_bufArgmaxVal, m_config.vocabSize, margin, maxFiltered);
+        !ok) {
+        return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+    }
+
+    std::uint32_t count = 0;
+    if (!m_backend->download(m_bufTopCount, std::as_writable_bytes(std::span(&count, 1))))
+        return std::unexpected(runnerError("Failed to download filtered candidate count"));
+
+    if (count == 0 || count > maxFiltered) {
+        std::vector<float> logits(m_config.vocabSize, 0.0F);
+        if (!m_backend->download(m_bufLogits, std::as_writable_bytes(std::span(logits))))
+            return std::unexpected(runnerError("Failed to download fallback logits"));
+        return sampleNextToken(logits, temperature, topP, rng);
+    }
+
+    std::array<float, maxFiltered> vals { };
+    std::array<std::uint32_t, maxFiltered> ids { };
+    if (!m_backend->download(m_bufTopVals, std::as_writable_bytes(std::span(vals.data(), count)))
+        || !m_backend->download(m_bufTopIds, std::as_writable_bytes(std::span(ids.data(), count)))) {
+        return std::unexpected(runnerError("Failed to download filtered logit candidates"));
+    }
+
+    std::array<SampleCandidate, maxFiltered> candidates { };
+    for (std::size_t i = 0; i < count; ++i)
+        candidates[i] = SampleCandidate { .logit = vals[i], .id = ids[i] };
+
+    // Atomic append order on GPU is nondeterministic; sort deterministically by (logit desc, id asc).
+    std::sort(candidates.begin(), candidates.begin() + static_cast<std::ptrdiff_t>(count), [](const SampleCandidate& a, const SampleCandidate& b) noexcept {
+        return a.logit > b.logit || (a.logit == b.logit && a.id < b.id);
+    });
+
+    const std::size_t cap = std::min<std::size_t>(count, 256);
+    const float invTemp = 1.0F / static_cast<float>(temperature);
+    const float maxLogit = candidates[0].logit * invTemp;
+    std::array<float, 256> probs { };
+    double total = 0.0;
+    for (std::size_t i = 0; i < cap; ++i) {
+        const float p = std::exp(candidates[i].logit * invTemp - maxLogit);
+        probs[i] = p;
+        total += static_cast<double>(p);
+    }
+
+    double cumulative = 0.0;
+    std::size_t keep = 0;
+    for (std::size_t i = 0; i < cap; ++i) {
+        probs[i] = static_cast<float>(static_cast<double>(probs[i]) / total);
+        cumulative += static_cast<double>(probs[i]);
+        ++keep;
+        if (cumulative >= topP)
+            break;
+    }
+
+    std::uniform_real_distribution<double> dist(0.0, cumulative);
+    const double target = dist(rng);
+    double acc = 0.0;
+    for (std::size_t i = 0; i < keep; ++i) {
+        acc += static_cast<double>(probs[i]);
+        if (acc >= target)
+            return candidates[i].id;
+    }
+    return candidates[keep - 1].id;
 }
 
 bool Qwen35ModelRunner::tryAcquireSlot() noexcept
@@ -677,12 +979,21 @@ std::expected<ModelRunner::GenerationOutput, APIError> Qwen35ModelRunner::genera
     if (auto ok = resetStates(); !ok)
         return std::unexpected(ok.error());
 
-    std::vector<float> logits;
     std::size_t pos = 0;
-    for (std::size_t i = 0; i < promptIds.size(); ++i) {
-        const bool isLast = (i + 1 == promptIds.size());
-        if (auto ok = forwardToken(promptIds[i], pos++, isLast, logits); !ok)
-            return std::unexpected(ok.error());
+    std::size_t offset = 0;
+    while (offset < promptIds.size()) {
+        const std::size_t remaining = promptIds.size() - offset;
+        const std::size_t chunk = std::min(remaining, maxPrefillBatch);
+        const bool isLast = (offset + chunk == promptIds.size());
+        if (chunk == 1) {
+            if (auto ok = forwardToken(promptIds[offset], pos, isLast); !ok)
+                return std::unexpected(ok.error());
+        } else {
+            if (auto ok = forwardBatch(std::span<const std::uint32_t>(promptIds.data() + offset, chunk), pos, isLast); !ok)
+                return std::unexpected(ok.error());
+        }
+        offset += chunk;
+        pos += chunk;
     }
 
     const std::uint64_t defaultMax = 256;
@@ -697,7 +1008,10 @@ std::expected<ModelRunner::GenerationOutput, APIError> Qwen35ModelRunner::genera
     FinishReason reason = FinishReason::Length;
 
     for (std::uint64_t step = 0; step < maxGen && pos < m_options.maxContextTokens; ++step) {
-        const std::uint32_t nextId = sampleNextToken(logits, temperature, topP, rng);
+        const auto sampled = sampleNextTokenOnDevice(temperature, topP, rng);
+        if (!sampled)
+            return std::unexpected(sampled.error());
+        const std::uint32_t nextId = *sampled;
         ++completionTokens;
 
         if (m_tokenizer->isStopToken(nextId)) {
@@ -733,7 +1047,7 @@ std::expected<ModelRunner::GenerationOutput, APIError> Qwen35ModelRunner::genera
         }
 
         if (step + 1 < maxGen && pos < m_options.maxContextTokens) {
-            if (auto ok = forwardToken(nextId, pos++, true, logits); !ok)
+            if (auto ok = forwardToken(nextId, pos++, true); !ok)
                 return std::unexpected(ok.error());
         }
     }
