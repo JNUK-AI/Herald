@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "$REPO_ROOT"
+
+cleanup() {
+    rm -rf "$REPO_ROOT/build"
+}
+trap cleanup EXIT
+
+echo "[pre-commit] 1/3 Running Herald formal verification suite..."
+python3 tools/verify_all.py
+
+if [ -d lib ] || [ -d include ] || [ -d src ]; then
+    CPP_FILES="$(find lib include src -type f \( -name '*.h' -o -name '*.hpp' -o -name '*.cpp' -o -name '*.cc' \) 2>/dev/null || true)"
+    if [ -n "$CPP_FILES" ]; then
+        echo "[pre-commit] 2/3 Checking WebKit C++23 formatting..."
+        # shellcheck disable=SC2086
+        clang-format --dry-run --Werror $CPP_FILES
+    else
+        echo "[pre-commit] 2/3 No C++ files yet; skipping clang-format."
+    fi
+else
+    echo "[pre-commit] 2/3 No C++ directories yet; skipping clang-format."
+fi
+
+echo "[pre-commit] 3/3 Running strict Doxygen check..."
+mkdir -p build/docs
+doxygen Doxyfile >/dev/null
+
+echo "[pre-commit] All checks passed."

@@ -49,7 +49,10 @@ AGENTS.md         # This file
 Required verification commands (run inside the repository root):
 
 ```bash
-# Formal model, TLC, JSON Schema, and traceability gate (must pass on every change)
+# Install the automated pre-commit hook (runs verify_all.py, clang-format, doxygen)
+python3 tools/install_hooks.py
+
+# Formal model (with .tools/sysml.library), TLC, JSON Schema, and traceability gate
 python3 tools/verify_all.py
 
 # C++23 formatting gate (once lib/, include/, and src/ exist)
@@ -269,7 +272,7 @@ Before concluding any task or creating a commit:
 
 1. Model changes (if any) are reflected across `model/sysml/`, `model/schemas/`, and `model/tla/`, and every requirement links to `model/sysml/HeraldStandards.sysml` via `@NormativeRef` and `dependency`.
 2. Every implemented feature in `lib/`, `include/`, and `src/` traces to a declared `REQ-XXX` in `model/sysml/HeraldRequirements.sysml` (zero unallocated features); reusable sub-libraries under `lib/<name>/` have zero back-dependencies on Herald-specific headers (`REQ-010`) and carry their own formal model under `lib/<name>/model/` scoped strictly to Herald's requirements (`REQ-011`).
-3. `python3 tools/verify_all.py` passes (SysML v2 + `syster` with 0 parse errors / 0 errors / 0 warnings, Python BFS/SCC, TLC, `pytest`).
+3. `python3 tools/verify_all.py` passes (SysML v2 + `syster --stdlib-path .tools/sysml.library` with 0 Herald parse/semantic errors / 0 warnings, Python BFS/SCC, TLC, `pytest`), and the installed `.git/hooks/pre-commit` hook runs cleanly on commit.
 4. Any C++ code uses **exclusively C++23 + the C++ standard library** (plus direct OS/hardware ABIs for `x86-64` and AMD `gfx1200`; zero third-party C/C++ libraries), passes `clang-format --dry-run --Werror` (WebKit style), and passes `doxygen Doxyfile` with zero warnings.
 5. Public types, constants, and method implementations have complete Doxygen blocks (`@brief`, `@details`, `@param`, `@tparam`, `@return`, `@throws`) and high-value inline spec citations.
 6. Git commit follows Conventional Commits 1.0.0 with `Refs: REQ-00X` trailers where applicable, and `git status` shows no untracked build/tool artifacts.

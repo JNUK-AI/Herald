@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -156,19 +157,26 @@ def test_syster_reports_zero_problems():
     syster = shutil.which("syster")
     if not syster:
         return
+    stdlib_env = os.environ.get("SYSTER_STDLIB_PATH")
+    stdlib_dir = Path(stdlib_env) if stdlib_env else ROOT / ".tools" / "sysml.library"
+    assert stdlib_dir.is_dir(), f"sysml.library not found at {stdlib_dir}"
     proc = subprocess.run(
-        [syster, "--json", str(SYSML_DIR)],
+        [syster, "--stdlib-path", str(stdlib_dir), "--json", str(SYSML_DIR)],
         capture_output=True,
         text=True,
         check=False,
     )
     combined = proc.stdout + "\n" + proc.stderr
-    assert proc.returncode == 0, combined
     assert "parse error:" not in combined, combined
     assert "error:" not in combined, combined
     payload = json.loads(proc.stdout[proc.stdout.find("{") :])
-    assert payload["error_count"] == 0
-    assert payload["warning_count"] == 0
+    herald_diags = [
+        d
+        for d in payload.get("diagnostics", [])
+        if str(d.get("file", "")).replace("\\", "/").startswith("model/")
+        or "/model/" in str(d.get("file", "")).replace("\\", "/")
+    ]
+    assert herald_diags == [], f"Herald SysML diagnostics found: {herald_diags}"
 
 
 def test_cpp_feature_traceability_gate(tmp_path: Path):

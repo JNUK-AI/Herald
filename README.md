@@ -30,6 +30,9 @@ Herald/
     ├── check_sysml.py                 # Static SysML v2 structure & traceability checker
     ├── check_tla.py                   # Exhaustive Python BFS/SCC checker + TLC runner
     ├── verify_all.py                  # Runs the full verification pipeline
+    ├── install_hooks.py               # Installs tracked Git pre-commit hook
+    ├── hooks/
+    │   └── pre-commit                 # Runs verify_all.py, clang-format, and Doxygen
     └── tests/
         ├── test_schemas.py            # Draft-07 schema, usage, and SSE wire tests
         └── test_model_traceability.py # Cross-artifact consistency checks
@@ -75,6 +78,14 @@ Herald/
 
 ## Running Verification
 
+Install the Git pre-commit hook (enforces `verify_all.py`, `clang-format`, and strict `doxygen` on every commit):
+
+```bash
+python3 tools/install_hooks.py
+```
+
+Run the suite manually:
+
 ```bash
 python3 tools/verify_all.py
 ```
@@ -87,10 +98,13 @@ python3 tools/check_tla.py
 python3 -m pytest -v tools/tests
 ```
 
-To also run the official TLA+ TLC model checker, place `tla2tools.jar` at `.tools/tla2tools.jar` (or pass `--tlc-jar <path>`):
+To also run the official TLA+ TLC model checker, place `tla2tools.jar` at `.tools/tla2tools.jar` (or pass `--tlc-jar <path>`), and place the SysML v2 standard library at `.tools/sysml.library` (or set `SYSTER_STDLIB_PATH`):
 
 ```bash
 mkdir -p .tools
 curl -fL -o .tools/tla2tools.jar https://github.com/tlaplus/tlaplus/releases/latest/download/tla2tools.jar
-python3 tools/check_tla.py
+curl -fL -o .tools/syster-base.tar.gz https://github.com/jade-codes/syster-base/archive/refs/heads/main.tar.gz
+tar -xzf .tools/syster-base.tar.gz -C .tools --strip-components=1 syster-base-main/sysml.library
+rm -f .tools/syster-base.tar.gz
+python3 tools/verify_all.py
 ```

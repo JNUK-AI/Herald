@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -12,6 +13,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SYSML_DIR = ROOT / "model" / "sysml"
+DEFAULT_STDLIB_DIR = ROOT / ".tools" / "sysml.library"
 EXPECTED_REQS = {f"REQ-{i:03d}" for i in range(1, 12)}
 CPP_EXTENSIONS = {".h", ".hpp", ".cpp", ".cc"}
 FORBIDDEN_PATTERNS = [
@@ -269,8 +271,15 @@ def check_with_syster() -> tuple[list[str], int | None]:
     if not syster:
         return [], None
 
+    stdlib_env = os.environ.get("SYSTER_STDLIB_PATH")
+    stdlib_dir = Path(stdlib_env) if stdlib_env else DEFAULT_STDLIB_DIR
+    if not stdlib_dir.is_dir():
+        return [
+            f"syster: sysml.library not found at {stdlib_dir}; refusing to skip semantic checks"
+        ], None
+
     proc = subprocess.run(
-        [syster, "--json", str(SYSML_DIR)],
+        [syster, "--stdlib-path", str(stdlib_dir), "--json", str(SYSML_DIR)],
         capture_output=True,
         text=True,
         check=False,
@@ -293,15 +302,21 @@ def check_with_syster() -> tuple[list[str], int | None]:
             errors.append(f"syster: invalid JSON output: {exc}")
         else:
             symbol_count = payload.get("symbol_count")
-            err_count = payload.get("error_count", 0)
-            warn_count = payload.get("warning_count", 0)
-            if err_count or warn_count:
+            diagnostics = payload.get("diagnostics", [])
+            herald_diags: list[dict] = []
+            for diag in diagnostics:
+                dfile = str(diag.get("file", "")).replace("\\", "/")
+                if dfile.startswith("model/") or "/model/" in dfile:
+                    herald_diags.append(diag)
+            for diag in herald_diags:
                 errors.append(
-                    f"syster: reported {err_count} error(s), {warn_count} warning(s)"
+                    f"syster: {diag.get('file')}:{diag.get('line')}:{diag.get('col')} "
+                    f"[{diag.get('severity')}] {diag.get('code', '')} {diag.get('message')}"
                 )
-
-    if proc.returncode != 0 and not errors:
-        errors.append(f"syster: exited with status {proc.returncode}")
+            # Fail only on Herald diagnostics (upstream sysml.library ShapeItems.sysml
+            # has known E0001 refs inside syster 0.5.1-alpha's own resolver).
+            if not herald_diags and proc.returncode != 0 and not diagnostics:
+                errors.append(f"syster: exited with status {proc.returncode}")
 
     return errors, symbol_count
 
