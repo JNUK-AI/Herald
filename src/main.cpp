@@ -19,6 +19,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 /// @brief Minimal CLI parsing and signal wiring for the `herald` executable (`REQ-001`, `REQ-007`, `REQ-008`).
 namespace {
@@ -68,6 +69,8 @@ struct CliOptions {
     int keepAliveTimeoutMs { 5000 }; ///< Idle wait between keep-alive requests in milliseconds (`REQ-017`).
     std::size_t maxKeepAliveRequests { 64 }; ///< Maximum sequential requests per persistent connection (`REQ-017`).
     bool logRequests { true }; ///< Emit compact JSON access log lines to `stderr` (`REQ-018`).
+    std::optional<std::size_t> gpuMoeLayers { std::nullopt }; ///< Offloaded MoE layers (`std::nullopt` = auto, `REQ-008`, `REQ-019`).
+    std::optional<std::size_t> maxGpus { std::nullopt }; ///< Maximum OpenCL GPUs to use (`std::nullopt` = auto, `REQ-008`, `REQ-019`).
     bool showHelp { false }; ///< Print usage and exit cleanly when `true`.
 };
 
@@ -80,7 +83,7 @@ void printUsage()
                  "[--max-context <64..262144>] [--enable-thinking] [--kv-cache-type f16|q8_0|q4_0|f32] [--prefix-cache-type f16|q8_0|q4_0|f32] "
                  "[--prefix-cache-slots <0..64>] [--no-prefix-cache] [--max-connections <n>] [--max-queued <0..64>] "
                  "[--queue-timeout-ms <0..600000>] [--read-timeout-ms <ms>] [--cors-origin <origin>] "
-                 "[--keep-alive-timeout-ms <0..600000>] [--max-keep-alive-requests <1..1024>] [--log-requests|--no-log-requests] [--no-mtp] [--mtp-drafts <1..3>]\n";
+                 "[--keep-alive-timeout-ms <0..600000>] [--max-keep-alive-requests <1..1024>] [--gpus auto|N] [--gpu-moe-layers auto|N] [--log-requests|--no-log-requests] [--no-mtp] [--mtp-drafts <1..3>]\n";
 }
 
 /// @brief Parses CLI arguments into `CliOptions`.
@@ -225,6 +228,28 @@ void printUsage()
             if (ec != std::errc { } || ptr != valStr.data() + valStr.size() || maxKa < 1 || maxKa > 1024)
                 return std::nullopt;
             opts.maxKeepAliveRequests = maxKa;
+        } else if (arg == "--gpus" && i + 1 < argc) {
+            const std::string_view valStr(argv[++i]);
+            if (valStr == "auto") {
+                opts.maxGpus = std::nullopt;
+            } else {
+                std::size_t count = 0;
+                const auto [ptr, ec] = std::from_chars(valStr.data(), valStr.data() + valStr.size(), count);
+                if (ec != std::errc { } || ptr != valStr.data() + valStr.size() || count < 1 || count > 16)
+                    return std::nullopt;
+                opts.maxGpus = count;
+            }
+        } else if (arg == "--gpu-moe-layers" && i + 1 < argc) {
+            const std::string_view valStr(argv[++i]);
+            if (valStr == "auto") {
+                opts.gpuMoeLayers = std::nullopt;
+            } else {
+                std::size_t count = 0;
+                const auto [ptr, ec] = std::from_chars(valStr.data(), valStr.data() + valStr.size(), count);
+                if (ec != std::errc { } || ptr != valStr.data() + valStr.size() || count > 256)
+                    return std::nullopt;
+                opts.gpuMoeLayers = count;
+            }
         } else if (arg == "--log-requests") {
             opts.logRequests = true;
         } else if (arg == "--no-log-requests") {
@@ -276,34 +301,7 @@ int main(int argc, char* argv[])
     Herald::ModelRunner* activeRunner = &deterministicRunner;
 
     if (opts->modelPath) {
-        std::shared_ptr<Compute::Backend> backend;
-        if (opts->backendMode != BackendMode::Cpu) {
-            const OpenCL::DeviceSelection sel {
-                .kernelProfile = opts->kernelProfile,
-                .profileOverride = opts->kernelProfileOverride
-            };
-            if (auto ocl = OpenCL::OpenCLBackend::create(sel); ocl) {
-                backend = std::shared_ptr<Compute::Backend>(std::move(*ocl));
-                std::cout << "Using backend: " << backend->info().name
-                          << " (" << backend->info().deviceName
-                          << ", profile=" << backend->info().kernelProfile << ")\n";
-            } else if (opts->backendMode == BackendMode::OpenCL) {
-                std::cerr << "OpenCL backend requested (--backend opencl) but unavailable\n";
-                return EXIT_FAILURE;
-            } else {
-                std::cout << "OpenCL unavailable; falling back to CPU backend\n";
-            }
-        }
-        if (!backend) {
-            backend = std::make_shared<Compute::CpuBackend>(Compute::CpuOptions {
-                .profile = opts->kernelProfile,
-                .profileOverride = opts->kernelProfileOverride });
-            std::cout << "Using backend: " << backend->info().name
-                      << " (" << backend->info().deviceName
-                      << ", profile=" << backend->info().kernelProfile << ")\n";
-        }
-
-        // Detect GGUF architecture before dispatching runner (REQ-019).
+        // Detect GGUF architecture before dispatching runner and sizing OpenCL device count (REQ-019).
         std::string arch;
         if (auto probeMap = Gguf::MappedFile::openReadOnly(*opts->modelPath); probeMap) {
             if (auto probeView = Gguf::FileView::parse(probeMap->bytes()); probeView) {
@@ -312,13 +310,70 @@ int main(int argc, char* argv[])
             }
         }
 
+        std::vector<std::shared_ptr<Compute::Backend>> backends;
+        if (opts->backendMode != BackendMode::Cpu) {
+            const OpenCL::DeviceSelection probeSel {
+                .kernelProfile = opts->kernelProfile,
+                .profileOverride = opts->kernelProfileOverride
+            };
+            const std::size_t availGpus = OpenCL::OpenCLBackend::enumerateDeviceCount(probeSel);
+            const std::size_t maxForArch = (arch == "qwen4exp") ? (opts->maxGpus.value_or(availGpus)) : 1;
+            const std::size_t targetGpus = std::min(availGpus, maxForArch);
+            for (std::size_t d = 0; d < targetGpus; ++d) {
+                const OpenCL::DeviceSelection sel {
+                    .deviceIndex = d,
+                    .kernelProfile = opts->kernelProfile,
+                    .profileOverride = opts->kernelProfileOverride
+                };
+                if (auto ocl = OpenCL::OpenCLBackend::create(sel); ocl) {
+                    auto b = std::shared_ptr<Compute::Backend>(std::move(*ocl));
+                    if (arch == "qwen4exp" && targetGpus > 1) {
+                        std::cout << "Using backend[" << d << "]: " << b->info().name
+                                  << " (" << b->info().deviceName
+                                  << ", profile=" << b->info().kernelProfile << ")\n";
+                    } else {
+                        std::cout << "Using backend: " << b->info().name
+                                  << " (" << b->info().deviceName
+                                  << ", profile=" << b->info().kernelProfile << ")\n";
+                    }
+                    backends.push_back(std::move(b));
+                } else if (d == 0 && opts->backendMode == BackendMode::OpenCL) {
+                    std::cerr << "OpenCL backend requested (--backend opencl) but unavailable\n";
+                    return EXIT_FAILURE;
+                } else {
+                    break;
+                }
+            }
+            if (backends.empty()) {
+                if (opts->backendMode == BackendMode::OpenCL) {
+                    std::cerr << "OpenCL backend requested (--backend opencl) but unavailable\n";
+                    return EXIT_FAILURE;
+                }
+                std::cout << "OpenCL unavailable; falling back to CPU backend\n";
+            }
+        }
+        if (backends.empty()) {
+            auto cpu = std::make_shared<Compute::CpuBackend>(Compute::CpuOptions {
+                .profile = opts->kernelProfile,
+                .profileOverride = opts->kernelProfileOverride });
+            std::cout << "Using backend: " << cpu->info().name
+                      << " (" << cpu->info().deviceName
+                      << ", profile=" << cpu->info().kernelProfile << ")\n";
+            backends.push_back(std::move(cpu));
+        }
+        std::shared_ptr<Compute::Backend> backend = backends.front();
+
         if (arch == "qwen4exp") {
             Herald::Qwen4ExpRunnerOptions q4Opts;
             q4Opts.maxQueued = opts->maxQueued;
             q4Opts.queueTimeoutMs = opts->queueTimeoutMs;
             q4Opts.maxContextTokens = opts->maxContextTokens;
             q4Opts.enableThinking = opts->enableThinking;
-            auto loaded = Herald::Qwen4ExpModelRunner::loadFromFile(*opts->modelPath, std::move(backend), q4Opts);
+            q4Opts.kvCacheType = opts->kvCacheType;
+            q4Opts.prefixCacheSlots = opts->prefixCacheSlots;
+            q4Opts.prefixCachePrecision = opts->prefixCachePrecision;
+            q4Opts.gpuMoeLayers = opts->gpuMoeLayers;
+            auto loaded = Herald::Qwen4ExpModelRunner::loadFromFile(*opts->modelPath, std::move(backends), q4Opts);
             if (!loaded) {
                 std::cerr << "Failed to load Qwen4Exp model: " << loaded.error().message << '\n';
                 return EXIT_FAILURE;
@@ -330,13 +385,51 @@ int main(int argc, char* argv[])
                 if (hasPle)
                     ++pleCount;
             }
+            std::string splitStr;
+            const auto& counts = qwen4Runner->perDeviceLayerCounts();
+            for (std::size_t d = 0; d < counts.size(); ++d) {
+                if (d > 0)
+                    splitStr.push_back('+');
+                splitStr.append(std::to_string(counts[d]));
+            }
+            const std::string_view pcName = [&]() noexcept -> std::string_view {
+                switch (opts->prefixCachePrecision) {
+                case Herald::PrefixCachePrecision::F32:
+                    return "f32";
+                case Herald::PrefixCachePrecision::F16:
+                    return "f16";
+                case Herald::PrefixCachePrecision::Q8_0:
+                    return "q8_0";
+                case Herald::PrefixCachePrecision::Q4_0:
+                    return "q4_0";
+                }
+                return "f16";
+            }();
+            const std::string_view kvName = [&]() noexcept -> std::string_view {
+                switch (opts->kvCacheType) {
+                case Compute::KvCacheType::F32:
+                    return "f32";
+                case Compute::KvCacheType::F16:
+                    return "f16";
+                case Compute::KvCacheType::Q8_0:
+                    return "q8_0";
+                case Compute::KvCacheType::Q4_0:
+                    return "q4_0";
+                }
+                return "f16";
+            }();
             std::cout << "Loaded Qwen4Exp GGUF v3 model (" << qwen4Runner->config().numLayers
-                      << " trunk layers, hc=" << qwen4Runner->config().hcCount
+                      << " trunk layers, gpus=" << qwen4Runner->deviceCount()
+                      << " [" << splitStr
+                      << "], hc=" << qwen4Runner->config().hcCount
                       << ", experts=" << qwen4Runner->config().expertCount
                       << "/top-" << qwen4Runner->config().expertUsedCount
                       << ", ple_layers=" << pleCount
+                      << ", gpu_moe_layers=" << qwen4Runner->gpuMoeLayerCount() << '/' << qwen4Runner->config().numLayers
                       << ", vocab=" << qwen4Runner->config().vocabSize
                       << ", max_ctx=" << opts->maxContextTokens
+                      << ", kv_cache=" << kvName
+                      << ", prefix_cache=" << (opts->prefixCacheSlots > 0 ? (std::to_string(opts->prefixCacheSlots) + "x" + std::string(pcName)) : "disabled")
                       << ", queue=" << opts->maxQueued << "@" << opts->queueTimeoutMs << "ms)\n";
         } else {
             Herald::Qwen35RunnerOptions runnerOpts;

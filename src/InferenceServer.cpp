@@ -857,9 +857,17 @@ HandledResponse InferenceServer::handleRawRequestWithSink(
     if (m_config.logRequests || m_config.accessLogSink || (m_config.logErrors && isError)) {
         const double durationMs = static_cast<double>(durationUs) / 1000.0;
         const double durationSec = static_cast<double>(durationUs) / 1e6;
-        const double tokPerSec = (logCompletionTokens > 0 && durationSec > 0.0)
-            ? (static_cast<double>(logCompletionTokens) / durationSec)
+        // REQ-018: separate prefill (TTFT) and decode throughput so long prompts do not mask decode speed.
+        const double prefillTokPerSec = (ttftUs && *ttftUs > 0 && logPromptTokens > 0)
+            ? (static_cast<double>(logPromptTokens) / (static_cast<double>(*ttftUs) / 1e6))
             : 0.0;
+        double decodeTokPerSec = 0.0;
+        if (ttftUs && durationUs > *ttftUs && logCompletionTokens > 0) {
+            const std::uint64_t decodeTokens = (logCompletionTokens > 1) ? (logCompletionTokens - 1) : logCompletionTokens;
+            decodeTokPerSec = static_cast<double>(decodeTokens) / (static_cast<double>(durationUs - *ttftUs) / 1e6);
+        } else if (logCompletionTokens > 0 && durationSec > 0.0) {
+            decodeTokPerSec = static_cast<double>(logCompletionTokens) / durationSec;
+        }
         std::string_view logPath = "/";
         if (parsedHttpOk) {
             logPath = httpReq.target;
@@ -879,7 +887,9 @@ HandledResponse InferenceServer::handleRawRequestWithSink(
             logObj.emplace_back("ttft_ms", Json::Value(nullptr));
         logObj.emplace_back("prompt_tokens", Json::Value(static_cast<std::int64_t>(logPromptTokens)));
         logObj.emplace_back("completion_tokens", Json::Value(static_cast<std::int64_t>(logCompletionTokens)));
-        logObj.emplace_back("tokens_per_sec", Json::Value(std::isfinite(tokPerSec) ? tokPerSec : 0.0));
+        logObj.emplace_back("prefill_tokens_per_sec", Json::Value(std::isfinite(prefillTokPerSec) ? prefillTokPerSec : 0.0));
+        logObj.emplace_back("decode_tokens_per_sec", Json::Value(std::isfinite(decodeTokPerSec) ? decodeTokPerSec : 0.0));
+        logObj.emplace_back("tokens_per_sec", Json::Value(std::isfinite(decodeTokPerSec) ? decodeTokPerSec : 0.0));
         if (isError) {
             // REQ-004, REQ-018: include structured diagnostic context on all 4xx/5xx responses.
             logObj.emplace_back("error_stage", Json::Value(errorStage));

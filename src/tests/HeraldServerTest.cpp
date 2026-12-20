@@ -1899,7 +1899,8 @@ void testOperationalTelemetry()
         const auto parsed = Json::parse(line);
         expect(parsed.has_value() && parsed->isObject(), "access log parses as RFC 8259 JSON object");
         expect(parsed->find("method") && parsed->find("path") && parsed->find("status")
-                && parsed->find("duration_ms") && parsed->find("tokens_per_sec"),
+                && parsed->find("duration_ms") && parsed->find("prefill_tokens_per_sec")
+                && parsed->find("decode_tokens_per_sec") && parsed->find("tokens_per_sec"),
             "access log contains required telemetry fields");
     }
     const auto nsLog = Json::parse(logs[3]);
@@ -2166,7 +2167,7 @@ void testQwen4ExpSyntheticForward()
         cpu,
         Herald::Qwen4ExpRunnerOptions {
             .maxConcurrent = 1,
-            .maxContextTokens = 32,
+            .maxContextTokens = 128,
             .enableThinking = false,
             .moeThreads = 1 });
     expect(runner.has_value(), "load synthetic qwen4exp GGUF");
@@ -2183,8 +2184,75 @@ void testQwen4ExpSyntheticForward()
     expect(parsed.has_value(), "synthetic qwen4exp valid JSON");
     expect(Json::validate(*parsed, Herald::chatCompletionResponseSchema()).has_value(),
         "synthetic qwen4exp matches response schema");
+    // Follow-up turn sharing the first turn prefix must hit the prefix state cache.
+    const std::string body2 = R"({"model":"qwen4exp-tiny","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"ok"},{"role":"user","content":"hi"}],"temperature":0.0,"max_tokens":4})";
+    const auto resp2 = server.handleRawRequest(makePostRequest(body2));
+    expect(resp2.status == Http::StatusCode::Ok, "synthetic qwen4exp follow-up HTTP 200");
+    const auto tel = (*runner)->telemetrySnapshot();
+    expect(tel.prefixCacheHits >= 1 && tel.prefixCacheTokensReused > 0, "synthetic qwen4exp prefix cache hit");
     runner->reset();
     expect(cpu->liveBufferCount() == 0, "synthetic qwen4exp frees all backend buffers");
+
+    // Verify batched prefill (maxPrefillBatch=64) matches token-by-token (maxPrefillBatch=1) greedy output (REQ-008, REQ-019).
+    {
+        auto cpuUnbatched = std::make_shared<Compute::CpuBackend>();
+        auto unbatchedRunner = Herald::Qwen4ExpModelRunner::loadFromBuffer(
+            ggufBytes,
+            cpuUnbatched,
+            Herald::Qwen4ExpRunnerOptions {
+                .maxConcurrent = 1,
+                .maxContextTokens = 128,
+                .enableThinking = false,
+                .maxPrefillBatch = 1,
+                .moeThreads = 1 });
+        expect(unbatchedRunner.has_value(), "load synthetic qwen4exp unbatched");
+        Herald::InferenceServer unbatchedServer(**unbatchedRunner);
+        const auto unbatchedResp = unbatchedServer.handleRawRequest(makePostRequest(body));
+        expect(unbatchedResp.status == Http::StatusCode::Ok, "unbatched qwen4exp HTTP 200");
+        const auto batchedJson = Json::parse(extractBody(resp.wireBytes));
+        const auto unbatchedJson = Json::parse(extractBody(unbatchedResp.wireBytes));
+        expect(batchedJson.has_value() && unbatchedJson.has_value(), "batched/unbatched JSON parse");
+        const auto& bContent = batchedJson->find("choices")->asArray()[0].find("message")->find("content")->asString();
+        const auto& uContent = unbatchedJson->find("choices")->asArray()[0].find("message")->find("content")->asString();
+        expect(bContent == uContent, "batched prefill matches unbatched greedy output");
+        unbatchedRunner->reset();
+        expect(cpuUnbatched->liveBufferCount() == 0, "unbatched qwen4exp frees all buffers");
+    }
+
+    // Verify 2-device pipeline-parallel execution matches single-device greedy output (REQ-008, REQ-019).
+    const std::string_view singleBody = extractBody(resp.wireBytes);
+    for (const std::size_t moeOpt : { std::size_t { 0 }, std::size_t { 2 } }) {
+        auto cpu0 = std::make_shared<Compute::CpuBackend>();
+        auto cpu1 = std::make_shared<Compute::CpuBackend>();
+        auto dualRunner = Herald::Qwen4ExpModelRunner::loadFromBuffer(
+            ggufBytes,
+            std::vector<std::shared_ptr<Compute::Backend>> { cpu0, cpu1 },
+            Herald::Qwen4ExpRunnerOptions {
+                .maxConcurrent = 1,
+                .maxContextTokens = 128,
+                .enableThinking = false,
+                .gpuMoeLayers = moeOpt,
+                .moeThreads = 1 });
+        expect(dualRunner.has_value(), "load synthetic qwen4exp across 2 devices");
+        expect((*dualRunner)->deviceCount() == 2U, "dual runner reports 2 devices");
+        const auto& counts = (*dualRunner)->perDeviceLayerCounts();
+        expect(counts.size() == 2U && counts[0] + counts[1] == 2U, "dual runner layer counts sum to numLayers");
+
+        Herald::InferenceServer dualServer(**dualRunner);
+        const auto dualResp = dualServer.handleRawRequest(makePostRequest(body));
+        expect(dualResp.status == Http::StatusCode::Ok, "dual-device qwen4exp HTTP 200");
+        const auto singleJson = Json::parse(singleBody);
+        const auto dualJson = Json::parse(extractBody(dualResp.wireBytes));
+        expect(singleJson.has_value() && dualJson.has_value(), "dual-device JSON parse");
+        const auto* sChoices = singleJson->find("choices");
+        const auto* dChoices = dualJson->find("choices");
+        expect(sChoices != nullptr && dChoices != nullptr, "choices present");
+        const auto& sContent = sChoices->asArray()[0].find("message")->find("content")->asString();
+        const auto& dContent = dChoices->asArray()[0].find("message")->find("content")->asString();
+        expect(sContent == dContent, "dual-device qwen4exp matches single-device greedy output");
+        dualRunner->reset();
+        expect(cpu0->liveBufferCount() == 0 && cpu1->liveBufferCount() == 0, "dual-device qwen4exp frees all buffers");
+    }
 
     // Verify Qwen4 native chat template formatting (reasoning effort + <tools> + assistant thinking history).
     Herald::ChatCompletionRequest q4Req;

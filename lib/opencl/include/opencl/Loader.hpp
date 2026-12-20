@@ -69,6 +69,8 @@ inline constexpr ClDeviceType clDeviceTypeAll { 0xFFFFFFFFULL };
 inline constexpr ClMemFlags clMemReadWrite { 1ULL << 0 };
 /// @brief OpenCL platform name query constant (`CL_PLATFORM_NAME`).
 inline constexpr ClPlatformInfo clPlatformName { 0x0902U };
+/// @brief OpenCL device global memory size query constant (`CL_DEVICE_GLOBAL_MEM_SIZE`).
+inline constexpr ClDeviceInfo clDeviceGlobalMemSize { 0x101FU };
 /// @brief OpenCL device name query constant (`CL_DEVICE_NAME`).
 inline constexpr ClDeviceInfo clDeviceName { 0x102BU };
 /// @brief OpenCL device vendor query constant (`CL_DEVICE_VENDOR`, `OCL-005`).

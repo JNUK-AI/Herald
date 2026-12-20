@@ -1,5 +1,6 @@
 // REQ-007, REQ-008, REQ-009, REQ-010, REQ-011 / COMP-001, COMP-002, COMP-003, COMP-005.
 #include "compute/CpuBackend.hpp"
+#include "compute/HostQuant.hpp"
 
 #include "amd/zen3/Zen3Kernels.hpp"
 #include "amd/zen3/qwen/qwen35/Zen3Qwen35Kernels.hpp"
@@ -2382,6 +2383,659 @@ std::expected<void, ErrorCode> CpuBackend::gatedDeltaNetBatchSnap(
     case CpuKernelTier::Generic:
         Kernels::Generic::Qwen35::gatedDeltaNetBatchSnap(**oB, **sB, **snap0, snap1Ptr, snap2Ptr, **qB, **kB, **vB, **dB, **bB, numHeads, headDim, batch);
         break;
+    }
+    return { };
+}
+
+float dotQuantizedRow(
+    const std::byte* src,
+    Gguf::TensorType type,
+    const float* vec,
+    std::size_t cols) noexcept
+{
+    if (!src || !vec || cols == 0)
+        return 0.0F;
+    static const bool useZen3 = Kernels::Amd::Zen3::isAvailable();
+    if (useZen3) {
+        switch (type) {
+        case Gguf::TensorType::F32:
+            return Kernels::Amd::Zen3::dotRowF32(src, vec, cols);
+        case Gguf::TensorType::Q4_K:
+            return Kernels::Amd::Zen3::dotRowQ4K(src, vec, cols);
+        case Gguf::TensorType::Q5_K:
+            return Kernels::Amd::Zen3::dotRowQ5K(src, vec, cols);
+        case Gguf::TensorType::Q6_K:
+            return Kernels::Amd::Zen3::dotRowQ6K(src, vec, cols);
+        case Gguf::TensorType::Q8_0:
+            return Kernels::Amd::Zen3::dotRowQ80(src, vec, cols);
+        case Gguf::TensorType::IQ4_XS:
+            return Kernels::Amd::Zen3::dotRowIQ4XS(src, vec, cols);
+        case Gguf::TensorType::F16:
+        case Gguf::TensorType::BF16:
+        case Gguf::TensorType::Q4_0:
+        case Gguf::TensorType::Q4_1:
+        case Gguf::TensorType::Q5_0:
+        case Gguf::TensorType::Q5_1:
+        case Gguf::TensorType::Q8_1:
+        case Gguf::TensorType::Q2_K:
+        case Gguf::TensorType::Q3_K:
+        case Gguf::TensorType::Q8_K:
+        case Gguf::TensorType::IQ4_NL:
+            break;
+        }
+    }
+
+    float acc = 0.0F;
+    switch (type) {
+    case Gguf::TensorType::F32:
+        for (std::size_t i = 0; i < cols; ++i) {
+            float w = 0.0F;
+            std::memcpy(&w, src + i * 4, 4);
+            acc += w * vec[i];
+        }
+        return acc;
+    case Gguf::TensorType::F16:
+        for (std::size_t i = 0; i < cols; ++i) {
+            std::uint16_t bits = 0;
+            std::memcpy(&bits, src + i * 2, 2);
+            acc += Gguf::fp16ToFloat32(bits) * vec[i];
+        }
+        return acc;
+    case Gguf::TensorType::BF16:
+        for (std::size_t i = 0; i < cols; ++i) {
+            std::uint16_t bits = 0;
+            std::memcpy(&bits, src + i * 2, 2);
+            acc += Gguf::bf16ToFloat32(bits) * vec[i];
+        }
+        return acc;
+    case Gguf::TensorType::Q8_0: {
+        const std::size_t blocks = cols / Gguf::q80BlockElements;
+        float tmp[Gguf::q80BlockElements] { };
+        for (std::size_t b = 0; b < blocks; ++b) {
+            Gguf::BlockQ80 blk { };
+            std::memcpy(&blk, src + b * Gguf::q80BlockBytes, sizeof(blk));
+            Gguf::dequantizeQ80(blk, std::span<float, Gguf::q80BlockElements>(tmp, Gguf::q80BlockElements));
+            for (std::size_t i = 0; i < Gguf::q80BlockElements; ++i)
+                acc += tmp[i] * vec[b * Gguf::q80BlockElements + i];
+        }
+        return acc;
+    }
+    case Gguf::TensorType::IQ4_XS: {
+        const std::size_t blocks = cols / Gguf::iq4XsBlockElements;
+        float tmp[Gguf::iq4XsBlockElements] { };
+        for (std::size_t b = 0; b < blocks; ++b) {
+            Gguf::BlockIQ4XS blk { };
+            std::memcpy(&blk, src + b * Gguf::iq4XsBlockBytes, sizeof(blk));
+            Gguf::dequantizeIQ4XS(blk, std::span<float, Gguf::iq4XsBlockElements>(tmp, Gguf::iq4XsBlockElements));
+            for (std::size_t i = 0; i < Gguf::iq4XsBlockElements; ++i)
+                acc += tmp[i] * vec[b * Gguf::iq4XsBlockElements + i];
+        }
+        return acc;
+    }
+    case Gguf::TensorType::Q4_K: {
+        const std::size_t blocks = cols / Gguf::superBlockElements;
+        float tmp[Gguf::superBlockElements] { };
+        for (std::size_t b = 0; b < blocks; ++b) {
+            Gguf::BlockQ4K blk { };
+            std::memcpy(&blk, src + b * Gguf::q4KBlockBytes, sizeof(blk));
+            Gguf::dequantizeQ4K(blk, std::span<float, Gguf::superBlockElements>(tmp, Gguf::superBlockElements));
+            for (std::size_t i = 0; i < Gguf::superBlockElements; ++i)
+                acc += tmp[i] * vec[b * Gguf::superBlockElements + i];
+        }
+        return acc;
+    }
+    case Gguf::TensorType::Q5_K: {
+        const std::size_t blocks = cols / Gguf::superBlockElements;
+        float tmp[Gguf::superBlockElements] { };
+        for (std::size_t b = 0; b < blocks; ++b) {
+            Gguf::BlockQ5K blk { };
+            std::memcpy(&blk, src + b * Gguf::q5KBlockBytes, sizeof(blk));
+            Gguf::dequantizeQ5K(blk, std::span<float, Gguf::superBlockElements>(tmp, Gguf::superBlockElements));
+            for (std::size_t i = 0; i < Gguf::superBlockElements; ++i)
+                acc += tmp[i] * vec[b * Gguf::superBlockElements + i];
+        }
+        return acc;
+    }
+    case Gguf::TensorType::Q6_K: {
+        const std::size_t blocks = cols / Gguf::superBlockElements;
+        float tmp[Gguf::superBlockElements] { };
+        for (std::size_t b = 0; b < blocks; ++b) {
+            Gguf::BlockQ6K blk { };
+            std::memcpy(&blk, src + b * Gguf::q6KBlockBytes, sizeof(blk));
+            Gguf::dequantizeQ6K(blk, std::span<float, Gguf::superBlockElements>(tmp, Gguf::superBlockElements));
+            for (std::size_t i = 0; i < Gguf::superBlockElements; ++i)
+                acc += tmp[i] * vec[b * Gguf::superBlockElements + i];
+        }
+        return acc;
+    }
+    case Gguf::TensorType::Q4_0:
+    case Gguf::TensorType::Q4_1:
+    case Gguf::TensorType::Q5_0:
+    case Gguf::TensorType::Q5_1:
+    case Gguf::TensorType::Q8_1:
+    case Gguf::TensorType::Q2_K:
+    case Gguf::TensorType::Q3_K:
+    case Gguf::TensorType::Q8_K:
+    case Gguf::TensorType::IQ4_NL:
+        return 0.0F;
+    }
+    return 0.0F;
+}
+
+std::expected<void, ErrorCode> CpuBackend::groupedRmsNorm(
+    BufferId dst,
+    BufferId x,
+    BufferId weight,
+    std::size_t groups,
+    std::size_t groupSize,
+    bool weightBroadcast,
+    float eps,
+    std::size_t weightGroups) noexcept
+{
+    if (groups == 0 || groupSize == 0)
+        return std::unexpected(ErrorCode::InvalidShape);
+    if (!std::isfinite(eps) || eps <= 0.0F)
+        return std::unexpected(ErrorCode::InvalidParameter);
+    const std::size_t wrapGroups = (weightGroups > 0) ? weightGroups : groups;
+    const auto elems = checkedMul(groups, groupSize);
+    const auto wElems = checkedMul(weightBroadcast ? 1 : wrapGroups, groupSize);
+    const auto bytes = elems ? floatBytes(*elems) : std::nullopt;
+    const auto wBytes = wElems ? floatBytes(*wElems) : std::nullopt;
+    if (!bytes || !wBytes)
+        return std::unexpected(ErrorCode::InvalidSize);
+    auto dB = requireMutable(dst, *bytes);
+    auto xB = requireConst(x, *bytes);
+    auto wB = requireConst(weight, *wBytes);
+    if (!dB)
+        return std::unexpected(dB.error());
+    if (!xB)
+        return std::unexpected(xB.error());
+    if (!wB)
+        return std::unexpected(wB.error());
+
+    auto* outP = reinterpret_cast<float*>((*dB)->data());
+    const auto* xP = reinterpret_cast<const float*>((*xB)->data());
+    const auto* wP = reinterpret_cast<const float*>((*wB)->data());
+    for (std::size_t g = 0; g < groups; ++g) {
+        const std::size_t base = g * groupSize;
+        const std::size_t wBase = weightBroadcast ? 0 : ((g % wrapGroups) * groupSize);
+        float sumSq = 0.0F;
+        for (std::size_t i = 0; i < groupSize; ++i)
+            sumSq += xP[base + i] * xP[base + i];
+        const float inv = 1.0F / std::sqrt(sumSq / static_cast<float>(groupSize) + eps);
+        for (std::size_t i = 0; i < groupSize; ++i)
+            outP[base + i] = xP[base + i] * inv * wP[wBase + i];
+    }
+    return { };
+}
+
+std::expected<void, ErrorCode> CpuBackend::copyFloatSliceBatch(
+    BufferId dst,
+    BufferId src,
+    std::size_t srcStride,
+    std::size_t srcOffset,
+    std::size_t sliceLen,
+    std::size_t batch) noexcept
+{
+    if (sliceLen == 0 || batch == 0 || srcOffset + sliceLen > srcStride)
+        return std::unexpected(ErrorCode::InvalidShape);
+    const auto dBytes = floatBytes(batch * sliceLen);
+    const auto sBytes = floatBytes(batch * srcStride);
+    if (!dBytes || !sBytes)
+        return std::unexpected(ErrorCode::InvalidSize);
+    auto dB = requireMutable(dst, *dBytes);
+    auto sB = requireConst(src, *sBytes);
+    if (!dB)
+        return std::unexpected(dB.error());
+    if (!sB)
+        return std::unexpected(sB.error());
+    auto* outP = reinterpret_cast<float*>((*dB)->data());
+    const auto* srcP = reinterpret_cast<const float*>((*sB)->data());
+    for (std::size_t t = 0; t < batch; ++t)
+        std::memcpy(outP + t * sliceLen, srcP + t * srcStride + srcOffset, sliceLen * sizeof(float));
+    return { };
+}
+
+std::expected<void, ErrorCode> CpuBackend::hcActivateLo(
+    BufferId loInject,
+    std::size_t loDim,
+    std::size_t hcCount,
+    std::size_t batch) noexcept
+{
+    if (loDim == 0 || hcCount == 0 || batch == 0)
+        return std::unexpected(ErrorCode::InvalidShape);
+    const std::size_t stride = loDim + hcCount;
+    const auto bytes = floatBytes(batch * stride);
+    if (!bytes)
+        return std::unexpected(ErrorCode::InvalidSize);
+    auto buf = requireMutable(loInject, *bytes);
+    if (!buf)
+        return std::unexpected(buf.error());
+    auto* p = reinterpret_cast<float*>((*buf)->data());
+    const float invHc = 1.0F / static_cast<float>(hcCount);
+    for (std::size_t t = 0; t < batch; ++t) {
+        float* row = p + t * stride;
+        for (std::size_t i = 0; i < loDim; ++i) {
+            const float v = row[i] * invHc;
+            row[i] = v / (1.0F + std::exp(-v));
+        }
+        for (std::size_t s = 0; s < hcCount; ++s)
+            row[loDim + s] *= invHc;
+    }
+    return { };
+}
+
+std::expected<void, ErrorCode> CpuBackend::hcCombineStreams(
+    BufferId mixedOut,
+    BufferId xn,
+    BufferId gate,
+    std::size_t hcCount,
+    std::size_t hiddenDim,
+    std::size_t batch) noexcept
+{
+    if (hcCount == 0 || hiddenDim == 0 || batch == 0)
+        return std::unexpected(ErrorCode::InvalidShape);
+    const auto hcElems = checkedMul(hcCount, hiddenDim);
+    const auto hcBytes = hcElems ? floatBytes(batch * *hcElems) : std::nullopt;
+    const auto hBytes = floatBytes(batch * hiddenDim);
+    if (!hcBytes || !hBytes)
+        return std::unexpected(ErrorCode::InvalidSize);
+    auto mB = requireMutable(mixedOut, *hBytes);
+    auto xB = requireConst(xn, *hcBytes);
+    auto gB = requireConst(gate, *hcBytes);
+    if (!mB)
+        return std::unexpected(mB.error());
+    if (!xB)
+        return std::unexpected(xB.error());
+    if (!gB)
+        return std::unexpected(gB.error());
+    auto* outP = reinterpret_cast<float*>((*mB)->data());
+    const auto* xP = reinterpret_cast<const float*>((*xB)->data());
+    const auto* gP = reinterpret_cast<const float*>((*gB)->data());
+    const float invHc = 1.0F / static_cast<float>(hcCount);
+    for (std::size_t t = 0; t < batch; ++t) {
+        const std::size_t base = t * *hcElems;
+        float* mRow = outP + t * hiddenDim;
+        for (std::size_t d = 0; d < hiddenDim; ++d) {
+            float acc = 0.0F;
+            for (std::size_t s = 0; s < hcCount; ++s) {
+                const std::size_t idx = base + s * hiddenDim + d;
+                acc += xP[idx] / (1.0F + std::exp(-gP[idx]));
+            }
+            mRow[d] = acc * invHc;
+        }
+    }
+    return { };
+}
+
+std::expected<void, ErrorCode> CpuBackend::hcResidualInject(
+    BufferId resHc,
+    BufferId blockOut,
+    BufferId loInject,
+    std::size_t loDim,
+    std::size_t hcCount,
+    std::size_t hiddenDim,
+    std::size_t batch) noexcept
+{
+    if (hcCount == 0 || hiddenDim == 0 || batch == 0)
+        return std::unexpected(ErrorCode::InvalidShape);
+    const auto hcElems = checkedMul(hcCount, hiddenDim);
+    const std::size_t loStride = loDim + hcCount;
+    const auto hcBytes = hcElems ? floatBytes(batch * *hcElems) : std::nullopt;
+    const auto hBytes = floatBytes(batch * hiddenDim);
+    const auto loBytes = floatBytes(batch * loStride);
+    if (!hcBytes || !hBytes || !loBytes)
+        return std::unexpected(ErrorCode::InvalidSize);
+    auto rB = requireMutable(resHc, *hcBytes);
+    auto bB = requireConst(blockOut, *hBytes);
+    auto lB = requireConst(loInject, *loBytes);
+    if (!rB)
+        return std::unexpected(rB.error());
+    if (!bB)
+        return std::unexpected(bB.error());
+    if (!lB)
+        return std::unexpected(lB.error());
+    auto* rP = reinterpret_cast<float*>((*rB)->data());
+    const auto* bP = reinterpret_cast<const float*>((*bB)->data());
+    const auto* lP = reinterpret_cast<const float*>((*lB)->data());
+    for (std::size_t t = 0; t < batch; ++t) {
+        float* rRow = rP + t * *hcElems;
+        const float* bRow = bP + t * hiddenDim;
+        const float* lRow = lP + t * loStride;
+        for (std::size_t s = 0; s < hcCount; ++s) {
+            const float w = 2.0F / (1.0F + std::exp(-lRow[loDim + s]));
+            const std::size_t base = s * hiddenDim;
+            for (std::size_t d = 0; d < hiddenDim; ++d)
+                rRow[base + d] += w * bRow[d];
+        }
+    }
+    return { };
+}
+
+std::expected<void, ErrorCode> CpuBackend::moeTopKRouter(
+    BufferId expertIdsOut,
+    BufferId expertWeightsOut,
+    BufferId routerLogits,
+    std::size_t numExperts,
+    std::size_t topK,
+    std::size_t batch) noexcept
+{
+    if (numExperts == 0 || topK == 0 || topK > numExperts || topK > 16 || batch == 0)
+        return std::unexpected(ErrorCode::InvalidShape);
+    const auto idBytes = checkedMul(batch * topK, sizeof(std::uint32_t));
+    const auto wBytes = floatBytes(batch * topK);
+    const auto lBytes = floatBytes(batch * numExperts);
+    if (!idBytes || !wBytes || !lBytes)
+        return std::unexpected(ErrorCode::InvalidSize);
+    auto iB = requireMutable(expertIdsOut, *idBytes);
+    auto wB = requireMutable(expertWeightsOut, *wBytes);
+    auto lB = requireConst(routerLogits, *lBytes);
+    if (!iB)
+        return std::unexpected(iB.error());
+    if (!wB)
+        return std::unexpected(wB.error());
+    if (!lB)
+        return std::unexpected(lB.error());
+
+    auto* idsAll = reinterpret_cast<std::uint32_t*>((*iB)->data());
+    auto* wAll = reinterpret_cast<float*>((*wB)->data());
+    const auto* lAll = reinterpret_cast<const float*>((*lB)->data());
+    for (std::size_t t = 0; t < batch; ++t) {
+        auto* idsP = idsAll + t * topK;
+        auto* wP = wAll + t * topK;
+        const auto* lP = lAll + t * numExperts;
+        float maxLogit = lP[0];
+        for (std::size_t e = 1; e < numExperts; ++e)
+            maxLogit = std::max(maxLogit, lP[e]);
+        float sumExp = 0.0F;
+        for (std::size_t e = 0; e < numExperts; ++e)
+            sumExp += std::exp(lP[e] - maxLogit);
+        const float invSum = (sumExp > 0.0F) ? (1.0F / sumExp) : 0.0F;
+
+        float topSum = 0.0F;
+        for (std::size_t k = 0; k < topK; ++k) {
+            std::uint32_t bestIdx = 0;
+            float bestProb = -1.0F;
+            for (std::size_t e = 0; e < numExperts; ++e) {
+                bool used = false;
+                for (std::size_t p = 0; p < k; ++p) {
+                    if (idsP[p] == static_cast<std::uint32_t>(e)) {
+                        used = true;
+                        break;
+                    }
+                }
+                if (used)
+                    continue;
+                const float prob = std::exp(lP[e] - maxLogit) * invSum;
+                if (prob > bestProb) {
+                    bestProb = prob;
+                    bestIdx = static_cast<std::uint32_t>(e);
+                }
+            }
+            idsP[k] = bestIdx;
+            wP[k] = bestProb;
+            topSum += bestProb;
+        }
+        const float invTop = (topSum > 0.0F) ? (1.0F / topSum) : 0.0F;
+        for (std::size_t k = 0; k < topK; ++k)
+            wP[k] *= invTop;
+    }
+    return { };
+}
+
+std::expected<void, ErrorCode> CpuBackend::moeMatVec(
+    BufferId dst,
+    BufferId weights,
+    Gguf::TensorType weightType,
+    BufferId x,
+    BufferId expertIds,
+    std::size_t rows,
+    std::size_t cols,
+    std::size_t activeCount,
+    bool xStrided,
+    std::size_t xGroupSize) noexcept
+{
+    if (rows == 0 || cols == 0 || activeCount == 0)
+        return std::unexpected(ErrorCode::InvalidShape);
+    std::size_t blockElems = 1;
+    std::size_t blockBytes = 4;
+    switch (weightType) {
+    case Gguf::TensorType::F32:
+        blockElems = 1;
+        blockBytes = 4;
+        break;
+    case Gguf::TensorType::Q8_0:
+        blockElems = Gguf::q80BlockElements;
+        blockBytes = Gguf::q80BlockBytes;
+        break;
+    case Gguf::TensorType::Q4_K:
+        blockElems = Gguf::superBlockElements;
+        blockBytes = Gguf::q4KBlockBytes;
+        break;
+    case Gguf::TensorType::Q5_K:
+        blockElems = Gguf::superBlockElements;
+        blockBytes = Gguf::q5KBlockBytes;
+        break;
+    case Gguf::TensorType::Q6_K:
+        blockElems = Gguf::superBlockElements;
+        blockBytes = Gguf::q6KBlockBytes;
+        break;
+    case Gguf::TensorType::IQ4_XS:
+        blockElems = Gguf::iq4XsBlockElements;
+        blockBytes = Gguf::iq4XsBlockBytes;
+        break;
+    case Gguf::TensorType::F16:
+    case Gguf::TensorType::BF16:
+    case Gguf::TensorType::Q4_0:
+    case Gguf::TensorType::Q4_1:
+    case Gguf::TensorType::Q5_0:
+    case Gguf::TensorType::Q5_1:
+    case Gguf::TensorType::Q8_1:
+    case Gguf::TensorType::Q2_K:
+    case Gguf::TensorType::Q3_K:
+    case Gguf::TensorType::Q8_K:
+    case Gguf::TensorType::IQ4_NL:
+        return std::unexpected(ErrorCode::NotSupported);
+    }
+    if ((cols % blockElems) != 0)
+        return std::unexpected(ErrorCode::InvalidShape);
+    const std::size_t groupSize = (xGroupSize > 0) ? xGroupSize : (xStrided ? 1 : activeCount);
+    const std::size_t xTokens = (activeCount + groupSize - 1) / groupSize;
+    const std::size_t rowBytes = (cols / blockElems) * blockBytes;
+    const auto dBytes = floatBytes(activeCount * rows);
+    const auto xBytes = floatBytes(xTokens * cols);
+    const auto idBytes = checkedMul(activeCount, sizeof(std::uint32_t));
+    if (!dBytes || !xBytes || !idBytes)
+        return std::unexpected(ErrorCode::InvalidSize);
+    auto dB = requireMutable(dst, *dBytes);
+    auto wB = requireConst(weights, rowBytes * rows);
+    auto xB = requireConst(x, *xBytes);
+    auto iB = requireConst(expertIds, *idBytes);
+    if (!dB)
+        return std::unexpected(dB.error());
+    if (!wB)
+        return std::unexpected(wB.error());
+    if (!xB)
+        return std::unexpected(xB.error());
+    if (!iB)
+        return std::unexpected(iB.error());
+
+    auto* outP = reinterpret_cast<float*>((*dB)->data());
+    const auto* wData = (*wB)->data();
+    const std::size_t wSize = (*wB)->size();
+    const auto* xP = reinterpret_cast<const float*>((*xB)->data());
+    const auto* idsP = reinterpret_cast<const std::uint32_t*>((*iB)->data());
+    const std::size_t expertBytes = rows * rowBytes;
+
+    for (std::size_t k = 0; k < activeCount; ++k) {
+        const std::size_t e = idsP[k];
+        if ((e + 1) * expertBytes > wSize)
+            return std::unexpected(ErrorCode::OutOfBounds);
+        const std::byte* eBase = wData + e * expertBytes;
+        const float* xSlice = xP + (k / groupSize) * cols;
+        float* oSlice = outP + k * rows;
+        for (std::size_t r = 0; r < rows; ++r)
+            oSlice[r] = dotQuantizedRow(eBase + r * rowBytes, weightType, xSlice, cols);
+    }
+    return { };
+}
+
+std::expected<void, ErrorCode> CpuBackend::moeWeightedCombine(
+    BufferId dst,
+    BufferId expertOuts,
+    BufferId expertWeights,
+    BufferId sharedOut,
+    BufferId sharedGateLogit,
+    std::size_t hiddenDim,
+    std::size_t topK,
+    std::size_t batch) noexcept
+{
+    if (hiddenDim == 0 || topK == 0 || batch == 0)
+        return std::unexpected(ErrorCode::InvalidShape);
+    const auto hBytes = floatBytes(batch * hiddenDim);
+    const auto eBytes = floatBytes(batch * topK * hiddenDim);
+    const auto wBytes = floatBytes(batch * topK);
+    const auto gBytes = floatBytes(batch);
+    if (!hBytes || !eBytes || !wBytes || !gBytes)
+        return std::unexpected(ErrorCode::InvalidSize);
+    auto dB = requireMutable(dst, *hBytes);
+    auto eoB = requireConst(expertOuts, *eBytes);
+    auto ewB = requireConst(expertWeights, *wBytes);
+    auto sB = requireConst(sharedOut, *hBytes);
+    auto sgB = requireConst(sharedGateLogit, *gBytes);
+    if (!dB)
+        return std::unexpected(dB.error());
+    if (!eoB)
+        return std::unexpected(eoB.error());
+    if (!ewB)
+        return std::unexpected(ewB.error());
+    if (!sB)
+        return std::unexpected(sB.error());
+    if (!sgB)
+        return std::unexpected(sgB.error());
+
+    auto* outP = reinterpret_cast<float*>((*dB)->data());
+    const auto* eoP = reinterpret_cast<const float*>((*eoB)->data());
+    const auto* ewP = reinterpret_cast<const float*>((*ewB)->data());
+    const auto* sP = reinterpret_cast<const float*>((*sB)->data());
+    const auto* sgP = reinterpret_cast<const float*>((*sgB)->data());
+
+    for (std::size_t t = 0; t < batch; ++t) {
+        const float shScale = 1.0F / (1.0F + std::exp(-sgP[t]));
+        const std::size_t hBase = t * hiddenDim;
+        const std::size_t wBase = t * topK;
+        for (std::size_t d = 0; d < hiddenDim; ++d) {
+            float acc = sP[hBase + d] * shScale;
+            for (std::size_t k = 0; k < topK; ++k)
+                acc += eoP[(wBase + k) * hiddenDim + d] * ewP[wBase + k];
+            outP[hBase + d] = acc;
+        }
+    }
+    return { };
+}
+
+std::expected<void, ErrorCode> CpuBackend::moeFusedSwiGlu(
+    BufferId dst,
+    BufferId gateWeights,
+    BufferId upWeights,
+    Gguf::TensorType weightType,
+    BufferId x,
+    BufferId expertIds,
+    std::size_t rows,
+    std::size_t cols,
+    std::size_t activeCount,
+    std::size_t topK) noexcept
+{
+    if (rows == 0 || cols == 0 || activeCount == 0)
+        return std::unexpected(ErrorCode::InvalidShape);
+    std::size_t blockElems = 1;
+    std::size_t blockBytes = 4;
+    switch (weightType) {
+    case Gguf::TensorType::F32:
+        blockElems = 1;
+        blockBytes = 4;
+        break;
+    case Gguf::TensorType::Q8_0:
+        blockElems = Gguf::q80BlockElements;
+        blockBytes = Gguf::q80BlockBytes;
+        break;
+    case Gguf::TensorType::Q4_K:
+        blockElems = Gguf::superBlockElements;
+        blockBytes = Gguf::q4KBlockBytes;
+        break;
+    case Gguf::TensorType::Q5_K:
+        blockElems = Gguf::superBlockElements;
+        blockBytes = Gguf::q5KBlockBytes;
+        break;
+    case Gguf::TensorType::Q6_K:
+        blockElems = Gguf::superBlockElements;
+        blockBytes = Gguf::q6KBlockBytes;
+        break;
+    case Gguf::TensorType::IQ4_XS:
+        blockElems = Gguf::iq4XsBlockElements;
+        blockBytes = Gguf::iq4XsBlockBytes;
+        break;
+    case Gguf::TensorType::F16:
+    case Gguf::TensorType::BF16:
+    case Gguf::TensorType::Q4_0:
+    case Gguf::TensorType::Q4_1:
+    case Gguf::TensorType::Q5_0:
+    case Gguf::TensorType::Q5_1:
+    case Gguf::TensorType::Q8_1:
+    case Gguf::TensorType::Q2_K:
+    case Gguf::TensorType::Q3_K:
+    case Gguf::TensorType::Q8_K:
+    case Gguf::TensorType::IQ4_NL:
+        return std::unexpected(ErrorCode::NotSupported);
+    }
+    if ((cols % blockElems) != 0)
+        return std::unexpected(ErrorCode::InvalidShape);
+    const std::size_t rowBytes = (cols / blockElems) * blockBytes;
+    const std::size_t effTopK = (topK > 0) ? topK : activeCount;
+    const std::size_t xTokens = (activeCount + effTopK - 1) / effTopK;
+    const auto dBytes = floatBytes(activeCount * rows);
+    const auto xBytes = floatBytes(xTokens * cols);
+    const auto idBytes = checkedMul(activeCount, sizeof(std::uint32_t));
+    if (!dBytes || !xBytes || !idBytes)
+        return std::unexpected(ErrorCode::InvalidSize);
+    auto dB = requireMutable(dst, *dBytes);
+    auto gB = requireConst(gateWeights, 1);
+    auto uB = requireConst(upWeights, 1);
+    auto xB = requireConst(x, *xBytes);
+    auto iB = requireConst(expertIds, *idBytes);
+    if (!dB)
+        return std::unexpected(dB.error());
+    if (!gB)
+        return std::unexpected(gB.error());
+    if (!uB)
+        return std::unexpected(uB.error());
+    if (!xB)
+        return std::unexpected(xB.error());
+    if (!iB)
+        return std::unexpected(iB.error());
+
+    auto* outP = reinterpret_cast<float*>((*dB)->data());
+    const std::byte* gData = (*gB)->data();
+    const std::size_t gSize = (*gB)->size();
+    const std::byte* uData = (*uB)->data();
+    const std::size_t uSize = (*uB)->size();
+    const auto* xP = reinterpret_cast<const float*>((*xB)->data());
+    const auto* idsP = reinterpret_cast<const std::uint32_t*>((*iB)->data());
+    const std::size_t expertBytes = rows * rowBytes;
+
+    for (std::size_t k = 0; k < activeCount; ++k) {
+        const std::size_t e = idsP[k];
+        if ((e + 1) * expertBytes > gSize || (e + 1) * expertBytes > uSize)
+            return std::unexpected(ErrorCode::OutOfBounds);
+        const std::byte* gBase = gData + e * expertBytes;
+        const std::byte* uBase = uData + e * expertBytes;
+        const float* xSlice = xP + (k / effTopK) * cols;
+        float* oSlice = outP + k * rows;
+        for (std::size_t r = 0; r < rows; ++r) {
+            const float g = dotQuantizedRow(gBase + r * rowBytes, weightType, xSlice, cols);
+            const float u = dotQuantizedRow(uBase + r * rowBytes, weightType, xSlice, cols);
+            oSlice[r] = (g / (1.0F + std::exp(-g))) * u;
+        }
     }
     return { };
 }

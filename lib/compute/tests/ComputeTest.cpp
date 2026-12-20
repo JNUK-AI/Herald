@@ -2,6 +2,7 @@
 #include "amd/zen3/Zen3Kernels.hpp"
 #include "compute/Backend.hpp"
 #include "compute/CpuBackend.hpp"
+#include "compute/HostQuant.hpp"
 #include "gguf/Quant.hpp"
 #include "gguf/Types.hpp"
 #include "x86_64/generic/ThreadPool.hpp"
@@ -1045,6 +1046,106 @@ void testQuantizedKvCacheParity()
     expect(cpu.liveBufferCount() == 0, "quantized KV cache test cleanup");
 }
 
+/// @brief Verifies `Compute::dotQuantizedRow` matches scalar reference dequantization (`COMP-002`, `COMP-005`).
+/// @throws None (aborts via `expect` on failure).
+void testHostQuantDot()
+{
+    constexpr std::size_t cols = 256;
+    std::vector<float> vec(cols, 0.0F);
+    for (std::size_t i = 0; i < cols; ++i)
+        vec[i] = std::sin(static_cast<float>(i) * 0.17F) * 0.5F;
+
+    auto refDot = [&](const float* w) noexcept -> float {
+        float acc = 0.0F;
+        for (std::size_t i = 0; i < cols; ++i)
+            acc += w[i] * vec[i];
+        return acc;
+    };
+
+    // F32
+    expect(approx(Compute::dotQuantizedRow(reinterpret_cast<const std::byte*>(vec.data()), Gguf::TensorType::F32, vec.data(), cols), refDot(vec.data()), 1e-4F), "dotQuantizedRow F32");
+
+    // F16
+    std::vector<std::uint16_t> f16(cols);
+    std::vector<float> f16Ref(cols);
+    for (std::size_t i = 0; i < cols; ++i) {
+        f16[i] = Gguf::float32ToFp16(vec[i]);
+        f16Ref[i] = Gguf::fp16ToFloat32(f16[i]);
+    }
+    expect(approx(Compute::dotQuantizedRow(reinterpret_cast<const std::byte*>(f16.data()), Gguf::TensorType::F16, vec.data(), cols), refDot(f16Ref.data()), 1e-3F), "dotQuantizedRow F16");
+
+    // BF16
+    std::vector<std::uint16_t> bf16(cols);
+    std::vector<float> bf16Ref(cols);
+    for (std::size_t i = 0; i < cols; ++i) {
+        std::uint32_t bits = 0;
+        std::memcpy(&bits, &vec[i], 4);
+        bf16[i] = static_cast<std::uint16_t>(bits >> 16);
+        bf16Ref[i] = Gguf::bf16ToFloat32(bf16[i]);
+    }
+    expect(approx(Compute::dotQuantizedRow(reinterpret_cast<const std::byte*>(bf16.data()), Gguf::TensorType::BF16, vec.data(), cols), refDot(bf16Ref.data()), 1e-3F), "dotQuantizedRow BF16");
+
+    // Q8_0
+    std::vector<Gguf::BlockQ80> q8(cols / 32);
+    std::vector<float> q8Ref(cols);
+    for (std::size_t b = 0; b < q8.size(); ++b) {
+        Gguf::quantizeQ80(std::span<const float, 32>(vec.data() + b * 32, 32), q8[b]);
+        Gguf::dequantizeQ80(q8[b], std::span<float, 32>(q8Ref.data() + b * 32, 32));
+    }
+    expect(approx(Compute::dotQuantizedRow(reinterpret_cast<const std::byte*>(q8.data()), Gguf::TensorType::Q8_0, vec.data(), cols), refDot(q8Ref.data()), 1e-3F), "dotQuantizedRow Q8_0");
+
+    // Q4_K
+    Gguf::BlockQ4K q4k { };
+    q4k.d = Gguf::float32ToFp16(0.05F);
+    q4k.dmin = Gguf::float32ToFp16(0.01F);
+    for (std::size_t i = 0; i < 12; ++i)
+        q4k.scales[i] = static_cast<std::uint8_t>((i * 7 + 3) & 0x3FU);
+    for (std::size_t i = 0; i < 128; ++i)
+        q4k.qs[i] = static_cast<std::uint8_t>((i * 13 + 5) & 0xFFU);
+    std::vector<float> q4kRef(cols);
+    Gguf::dequantizeQ4K(q4k, std::span<float, 256>(q4kRef.data(), 256));
+    expect(approx(Compute::dotQuantizedRow(reinterpret_cast<const std::byte*>(&q4k), Gguf::TensorType::Q4_K, vec.data(), cols), refDot(q4kRef.data()), 1e-3F), "dotQuantizedRow Q4_K");
+
+    // Q5_K
+    Gguf::BlockQ5K q5k { };
+    q5k.d = Gguf::float32ToFp16(0.04F);
+    q5k.dmin = Gguf::float32ToFp16(0.01F);
+    for (std::size_t i = 0; i < 12; ++i)
+        q5k.scales[i] = static_cast<std::uint8_t>((i * 5 + 11) & 0x3FU);
+    for (std::size_t i = 0; i < 32; ++i)
+        q5k.qh[i] = static_cast<std::uint8_t>((i * 17 + 1) & 0xFFU);
+    for (std::size_t i = 0; i < 128; ++i)
+        q5k.qs[i] = static_cast<std::uint8_t>((i * 11 + 9) & 0xFFU);
+    std::vector<float> q5kRef(cols);
+    Gguf::dequantizeQ5K(q5k, std::span<float, 256>(q5kRef.data(), 256));
+    expect(approx(Compute::dotQuantizedRow(reinterpret_cast<const std::byte*>(&q5k), Gguf::TensorType::Q5_K, vec.data(), cols), refDot(q5kRef.data()), 1e-3F), "dotQuantizedRow Q5_K");
+
+    // Q6_K
+    Gguf::BlockQ6K q6k { };
+    q6k.d = Gguf::float32ToFp16(0.02F);
+    for (std::size_t i = 0; i < 128; ++i)
+        q6k.ql[i] = static_cast<std::uint8_t>((i * 9 + 7) & 0xFFU);
+    for (std::size_t i = 0; i < 64; ++i)
+        q6k.qh[i] = static_cast<std::uint8_t>((i * 19 + 3) & 0xFFU);
+    for (std::size_t i = 0; i < 16; ++i)
+        q6k.scales[i] = static_cast<std::int8_t>(static_cast<int>(i) - 8);
+    std::vector<float> q6kRef(cols);
+    Gguf::dequantizeQ6K(q6k, std::span<float, 256>(q6kRef.data(), 256));
+    expect(approx(Compute::dotQuantizedRow(reinterpret_cast<const std::byte*>(&q6k), Gguf::TensorType::Q6_K, vec.data(), cols), refDot(q6kRef.data()), 1e-3F), "dotQuantizedRow Q6_K");
+
+    // IQ4_XS
+    Gguf::BlockIQ4XS iq4 { };
+    iq4.d = Gguf::float32ToFp16(0.01F);
+    iq4.scalesH = 0x5A3CU;
+    for (std::size_t i = 0; i < 4; ++i)
+        iq4.scalesL[i] = static_cast<std::uint8_t>((i * 23 + 0x12U) & 0xFFU);
+    for (std::size_t i = 0; i < 128; ++i)
+        iq4.qs[i] = static_cast<std::uint8_t>((i * 31 + 0x45U) & 0xFFU);
+    std::vector<float> iq4Ref(cols);
+    Gguf::dequantizeIQ4XS(iq4, std::span<float, 256>(iq4Ref.data(), 256));
+    expect(approx(Compute::dotQuantizedRow(reinterpret_cast<const std::byte*>(&iq4), Gguf::TensorType::IQ4_XS, vec.data(), cols), refDot(iq4Ref.data()), 1e-3F), "dotQuantizedRow IQ4_XS");
+}
+
 } // namespace
 
 /// @brief Entry point for standalone `lib/compute` tests (`REQ-007`..`REQ-011`).
@@ -1063,6 +1164,7 @@ int main()
     testThreadPoolExactOnce();
     testKernelProfileParity();
     testQuantizedKvCacheParity();
+    testHostQuantDot();
     std::cout << "compute_tests PASSED\n";
     return EXIT_SUCCESS;
 }

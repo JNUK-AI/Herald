@@ -407,6 +407,37 @@ namespace {
         std::size_t blocksPerRow; ///< Blocks per row (unused for F32).
     };
 
+    /// @brief Fused AVX2+FMA3+F16C `IQ4_XS` super-block dot product via `PSHUFB` LUT lookup.
+    /// @param[in] blk `IQ4_XS` super-block (136 bytes).
+    /// @param[in] v Activation slice of 256 floats.
+    /// @return Block dot product.
+    /// @throws None (noexcept).
+    [[nodiscard]] inline float dotBlockIQ4XSAvx2(const Gguf::BlockIQ4XS& blk, const float* v) noexcept
+    {
+        const float d = f16ToF32(blk.d);
+        const __m128i lut = _mm_loadu_si128(reinterpret_cast<const __m128i*>(Gguf::iq4NlValues.data()));
+        const __m128i mask0F = _mm_set1_epi8(0x0F);
+        float acc = 0.0F;
+
+        for (std::size_t ib = 0; ib < 8; ++ib) {
+            const int ls = static_cast<int>(((blk.scalesL[ib / 2] >> (4 * (ib % 2))) & 0x0FU) | (((blk.scalesH >> (2 * ib)) & 3U) << 4));
+            const float dl = d * static_cast<float>(ls - 32);
+            const __m128i qBytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk.qs + ib * 16));
+            const __m128i loIdx = _mm_and_si128(qBytes, mask0F);
+            const __m128i hiIdx = _mm_and_si128(_mm_srli_epi16(qBytes, 4), mask0F);
+            const __m128i loVals = _mm_shuffle_epi8(lut, loIdx);
+            const __m128i hiVals = _mm_shuffle_epi8(lut, hiIdx);
+
+            const float* vb = v + ib * 32;
+            __m256 bsum = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(loVals)), _mm256_loadu_ps(vb + 0));
+            bsum = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(loVals, 8))), _mm256_loadu_ps(vb + 8), bsum);
+            bsum = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hiVals)), _mm256_loadu_ps(vb + 16), bsum);
+            bsum = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hiVals, 8))), _mm256_loadu_ps(vb + 24), bsum);
+            acc += dl * hsum256Ps(bsum);
+        }
+        return acc;
+    }
+
     /// @brief Context passed to row-parallel fused Q4_K SwiGLU.
     struct FusedSwiGluCtx {
         float* dst; ///< Output pointer.
@@ -1111,6 +1142,71 @@ std::uint32_t argmax(X8664::ThreadPool& pool, const std::vector<std::byte>& logi
     return X8664::argmax(pool, logits, count);
 }
 
+float dotRowF32(const std::byte* src, const float* vec, std::size_t cols) noexcept
+{
+    return dotF32Avx2(reinterpret_cast<const float*>(src), vec, cols);
+}
+
+float dotRowQ4K(const std::byte* src, const float* vec, std::size_t cols) noexcept
+{
+    const std::size_t blocks = cols / Gguf::superBlockElements;
+    float acc = 0.0F;
+    for (std::size_t b = 0; b < blocks; ++b) {
+        Gguf::BlockQ4K blk { };
+        std::memcpy(&blk, src + b * Gguf::q4KBlockBytes, sizeof(blk));
+        acc += dotBlockQ4KAvx2(blk, vec + b * Gguf::superBlockElements);
+    }
+    return acc;
+}
+
+float dotRowQ5K(const std::byte* src, const float* vec, std::size_t cols) noexcept
+{
+    const std::size_t blocks = cols / Gguf::superBlockElements;
+    float acc = 0.0F;
+    for (std::size_t b = 0; b < blocks; ++b) {
+        Gguf::BlockQ5K blk { };
+        std::memcpy(&blk, src + b * Gguf::q5KBlockBytes, sizeof(blk));
+        acc += dotBlockQ5KAvx2(blk, vec + b * Gguf::superBlockElements);
+    }
+    return acc;
+}
+
+float dotRowQ6K(const std::byte* src, const float* vec, std::size_t cols) noexcept
+{
+    const std::size_t blocks = cols / Gguf::superBlockElements;
+    float acc = 0.0F;
+    for (std::size_t b = 0; b < blocks; ++b) {
+        Gguf::BlockQ6K blk { };
+        std::memcpy(&blk, src + b * Gguf::q6KBlockBytes, sizeof(blk));
+        acc += dotBlockQ6KAvx2(blk, vec + b * Gguf::superBlockElements);
+    }
+    return acc;
+}
+
+float dotRowQ80(const std::byte* src, const float* vec, std::size_t cols) noexcept
+{
+    const std::size_t blocks = cols / Gguf::q80BlockElements;
+    float acc = 0.0F;
+    for (std::size_t b = 0; b < blocks; ++b) {
+        Gguf::BlockQ80 blk { };
+        std::memcpy(&blk, src + b * Gguf::q80BlockBytes, sizeof(blk));
+        acc += dotBlockQ80Avx2(blk, vec + b * Gguf::q80BlockElements);
+    }
+    return acc;
+}
+
+float dotRowIQ4XS(const std::byte* src, const float* vec, std::size_t cols) noexcept
+{
+    const std::size_t blocks = cols / Gguf::iq4XsBlockElements;
+    float acc = 0.0F;
+    for (std::size_t b = 0; b < blocks; ++b) {
+        Gguf::BlockIQ4XS blk { };
+        std::memcpy(&blk, src + b * Gguf::iq4XsBlockBytes, sizeof(blk));
+        acc += dotBlockIQ4XSAvx2(blk, vec + b * Gguf::iq4XsBlockElements);
+    }
+    return acc;
+}
+
 #else
 
 void matVecF32(X8664::ThreadPool& pool, std::vector<std::byte>& dst, const std::vector<std::byte>& weights, const std::vector<std::byte>& vec, std::size_t rows, std::size_t cols) noexcept
@@ -1177,6 +1273,12 @@ std::uint32_t argmax(X8664::ThreadPool& pool, const std::vector<std::byte>& logi
 {
     return X8664::argmax(pool, logits, count);
 }
+float dotRowF32(const std::byte*, const float*, std::size_t) noexcept { return 0.0F; }
+float dotRowQ4K(const std::byte*, const float*, std::size_t) noexcept { return 0.0F; }
+float dotRowQ5K(const std::byte*, const float*, std::size_t) noexcept { return 0.0F; }
+float dotRowQ6K(const std::byte*, const float*, std::size_t) noexcept { return 0.0F; }
+float dotRowQ80(const std::byte*, const float*, std::size_t) noexcept { return 0.0F; }
+float dotRowIQ4XS(const std::byte*, const float*, std::size_t) noexcept { return 0.0F; }
 
 #endif
 

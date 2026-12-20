@@ -997,3 +997,332 @@ __kernel void herald_gqa_attention_batch(
 
 // ============================================================================
 // Section 8: Q8_0 MTP & Wave32 Small-Batch Verification GEMM Kernels
+
+/// @brief Computes grouped RMSNorm over `groups` independent streams (`REQ-019`, `OCL-002`).
+/// @details One 128-lane workgroup processes one stream (`global = groups * 128, local = 128`).
+/// @param[out] dst Output buffer `[groups * group_size]` floats.
+/// @param[in] x Input buffer `[groups * group_size]` floats.
+/// @param[in] weight Gamma vector (`group_size` if `weight_broadcast != 0`, else `weight_groups * group_size`).
+/// @param[in] group_size Elements per stream.
+/// @param[in] weight_broadcast Non-zero to broadcast `weight[0..group_size)` across streams.
+/// @param[in] weight_groups Number of weight groups to wrap across batched tokens (`hc_count`).
+/// @param[in] eps Positive stability epsilon.
+__kernel void herald_grouped_rms_norm(
+    __global float* dst,
+    __global const float* x,
+    __global const float* weight,
+    uint group_size,
+    uint weight_broadcast,
+    uint weight_groups,
+    float eps)
+{
+    uint g = (uint)get_group_id(0);
+    uint lid = (uint)get_local_id(0);
+    uint base = g * group_size;
+    float sum_sq = 0.0f;
+    for (uint i = lid; i < group_size; i += 128u) {
+        float v = x[base + i];
+        sum_sq = fma(v, v, sum_sq);
+    }
+    __local float partial[128];
+    partial[lid] = sum_sq;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint offset = 64u; offset > 0u; offset >>= 1) {
+        if (lid < offset) {
+            partial[lid] += partial[lid + offset];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    float inv = rsqrt(partial[0] / (float)group_size + eps);
+    uint w_base = (weight_broadcast != 0u) ? 0u : ((g % weight_groups) * group_size);
+    for (uint i = lid; i < group_size; i += 128u) {
+        dst[base + i] = x[base + i] * inv * weight[w_base + i];
+    }
+}
+
+/// @brief Copies a contiguous slice from each row of a token-major matrix (`REQ-008`, `REQ-019`, `OCL-002`).
+/// @param[out] dst Output buffer `[batch, slice_len]` floats.
+/// @param[in] src Input token-major matrix `[batch, src_stride]` floats.
+/// @param[in] src_stride Elements per token row in `src`.
+/// @param[in] src_offset Starting column offset within each row.
+/// @param[in] slice_len Number of floats copied per token.
+/// @param[in] batch Number of tokens.
+__kernel void herald_copy_float_slice_batch(
+    __global float* dst,
+    __global const float* src,
+    uint src_stride,
+    uint src_offset,
+    uint slice_len,
+    uint batch)
+{
+    uint gid = (uint)get_global_id(0);
+    uint total = batch * slice_len;
+    if (gid >= total) {
+        return;
+    }
+    uint t = gid / slice_len;
+    uint c = gid - t * slice_len;
+    dst[gid] = src[(size_t)t * (size_t)src_stride + src_offset + c];
+}
+
+/// @brief Applies in-place Hyper-Connection bottleneck activation across a batch (`REQ-019`, `OCL-002`).
+/// @param[in,out] lo_inject Buffer holding `batch * (lo_dim + hc_count)` floats.
+/// @param[in] lo_dim Low-rank bottleneck width.
+/// @param[in] hc_count Number of residual streams.
+/// @param[in] batch Number of tokens.
+__kernel void herald_hc_activate_lo(
+    __global float* lo_inject,
+    uint lo_dim,
+    uint hc_count,
+    uint batch)
+{
+    uint idx = (uint)get_global_id(0);
+    uint stride = lo_dim + hc_count;
+    uint total = batch * stride;
+    if (idx >= total) {
+        return;
+    }
+    uint local_idx = idx % stride;
+    float v = lo_inject[idx] / (float)hc_count;
+    if (local_idx < lo_dim) {
+        lo_inject[idx] = v / (1.0f + exp(-v));
+    } else {
+        lo_inject[idx] = v;
+    }
+}
+
+/// @brief Combines `hc_count` gated Hyper-Connection streams into hidden vectors across a batch (`REQ-019`, `OCL-002`).
+/// @param[out] mixed_out Output matrix `[batch, hidden_dim]` floats.
+/// @param[in] xn Grouped-normed streams `[batch, hc_count * hidden_dim]` floats.
+/// @param[in] gate Gate logits `[batch, hc_count * hidden_dim]` floats.
+/// @param[in] hc_count Number of residual streams.
+/// @param[in] hidden_dim Per-stream width.
+/// @param[in] batch Number of tokens.
+__kernel void herald_hc_combine_streams(
+    __global float* mixed_out,
+    __global const float* xn,
+    __global const float* gate,
+    uint hc_count,
+    uint hidden_dim,
+    uint batch)
+{
+    uint gid = (uint)get_global_id(0);
+    uint total = batch * hidden_dim;
+    if (gid >= total) {
+        return;
+    }
+    uint t = gid / hidden_dim;
+    uint d = gid - t * hidden_dim;
+    uint base = t * hc_count * hidden_dim;
+    float acc = 0.0f;
+    for (uint s = 0u; s < hc_count; ++s) {
+        uint idx = base + s * hidden_dim + d;
+        acc += xn[idx] / (1.0f + exp(-gate[idx]));
+    }
+    mixed_out[gid] = acc / (float)hc_count;
+}
+
+/// @brief Injects sublayer outputs back into `hc_count` Hyper-Connection residual streams across a batch (`REQ-019`, `OCL-002`).
+/// @param[in,out] res_hc Residual streams `[batch, hc_count * hidden_dim]` floats.
+/// @param[in] block_out Sublayer outputs `[batch, hidden_dim]` floats.
+/// @param[in] lo_inject Bottleneck + inject logits `[batch, lo_dim + hc_count]` floats.
+/// @param[in] lo_dim Offset to inject scalars inside each token's `lo_inject` slice.
+/// @param[in] hc_count Number of residual streams.
+/// @param[in] hidden_dim Per-stream width.
+/// @param[in] batch Number of tokens.
+__kernel void herald_hc_residual_inject(
+    __global float* res_hc,
+    __global const float* block_out,
+    __global const float* lo_inject,
+    uint lo_dim,
+    uint hc_count,
+    uint hidden_dim,
+    uint batch)
+{
+    uint gid = (uint)get_global_id(0);
+    uint hc_dim = hc_count * hidden_dim;
+    uint total = batch * hc_dim;
+    if (gid >= total) {
+        return;
+    }
+    uint t = gid / hc_dim;
+    uint rem = gid - t * hc_dim;
+    uint s = rem / hidden_dim;
+    uint d = rem - s * hidden_dim;
+    uint lo_base = t * (lo_dim + hc_count);
+    float w = 2.0f / (1.0f + exp(-lo_inject[lo_base + lo_dim + s]));
+    res_hc[gid] = fma(w, block_out[t * hidden_dim + d], res_hc[gid]);
+}
+
+/// @brief Softmax + top-K expert selection + renormalization on device (`REQ-019`, `OCL-002`).
+/// @details Must be launched as `global = (256, batch), local = (256, 1)`.
+///          Uses parallel 256-lane LDS argmax reductions for `num_experts <= 256` (matching
+///          `Qwen4-35B-A3B`) with deterministic lower-index tie breaking.
+/// @param[out] expert_ids Output `uint` indices `[batch, top_k]`.
+/// @param[out] expert_weights Output normalized weights `[batch, top_k]`.
+/// @param[in] router_logits Input router logits `[batch, num_experts]`.
+/// @param[in] num_experts Total expert count.
+/// @param[in] top_k Active experts selected (`1 <= top_k <= 16`).
+__kernel void herald_moe_topk_router(
+    __global uint* expert_ids,
+    __global float* expert_weights,
+    __global const float* router_logits,
+    uint num_experts,
+    uint top_k)
+{
+    uint lid = (uint)get_local_id(0);
+    uint t = (uint)get_group_id(1);
+    __global const float* r_in = router_logits + (size_t)t * (size_t)num_experts;
+    __global uint* id_out = expert_ids + (size_t)t * (size_t)top_k;
+    __global float* w_out = expert_weights + (size_t)t * (size_t)top_k;
+
+    __local float lval[256];
+    __local uint lidx[256];
+    __local float probs[256];
+    float my_max = -INFINITY;
+    for (uint e = lid; e < num_experts; e += 256u) {
+        float v = r_in[e];
+        if (v > my_max) {
+            my_max = v;
+        }
+    }
+    lval[lid] = my_max;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint off = 128u; off > 0u; off >>= 1) {
+        if (lid < off && lval[lid + off] > lval[lid]) {
+            lval[lid] = lval[lid + off];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    float max_val = lval[0];
+
+    float my_sum = 0.0f;
+    for (uint e = lid; e < num_experts; e += 256u) {
+        float ev = exp(r_in[e] - max_val);
+        my_sum += ev;
+        if (num_experts <= 256u) {
+            probs[e] = ev;
+        }
+    }
+    lval[lid] = my_sum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint off = 128u; off > 0u; off >>= 1) {
+        if (lid < off) {
+            lval[lid] += lval[lid + off];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    float inv_sum = (lval[0] > 0.0f) ? (1.0f / lval[0]) : 0.0f;
+
+    if (num_experts <= 256u) {
+        if (lid < num_experts) {
+            probs[lid] *= inv_sum;
+        } else {
+            probs[lid] = -1.0f;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (uint k = 0u; k < top_k; ++k) {
+            lval[lid] = probs[lid];
+            lidx[lid] = lid;
+            barrier(CLK_LOCAL_MEM_FENCE);
+            for (uint off = 128u; off > 0u; off >>= 1) {
+                if (lid < off) {
+                    float rv = lval[lid + off];
+                    uint ri = lidx[lid + off];
+                    float lv = lval[lid];
+                    uint li = lidx[lid];
+                    if (rv > lv || (rv == lv && ri < li)) {
+                        lval[lid] = rv;
+                        lidx[lid] = ri;
+                    }
+                }
+                barrier(CLK_LOCAL_MEM_FENCE);
+            }
+            if (lid == 0u) {
+                uint best_i = lidx[0];
+                id_out[k] = best_i;
+                w_out[k] = lval[0];
+                probs[best_i] = -1.0f;
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        if (lid == 0u) {
+            float top_sum = 0.0f;
+            for (uint k = 0u; k < top_k; ++k) {
+                top_sum += w_out[k];
+            }
+            float inv_top = (top_sum > 0.0f) ? (1.0f / top_sum) : 0.0f;
+            for (uint k = 0u; k < top_k; ++k) {
+                w_out[k] *= inv_top;
+            }
+        }
+        return;
+    }
+
+    if (lid == 0u) {
+        float top_sum = 0.0f;
+        for (uint k = 0u; k < top_k; ++k) {
+            uint best_idx = 0u;
+            float best_prob = -1.0f;
+            for (uint e = 0u; e < num_experts; ++e) {
+                uint used = 0u;
+                for (uint p = 0u; p < k; ++p) {
+                    if (id_out[p] == e) {
+                        used = 1u;
+                        break;
+                    }
+                }
+                if (used != 0u) {
+                    continue;
+                }
+                float prob = exp(r_in[e] - max_val) * inv_sum;
+                if (prob > best_prob) {
+                    best_prob = prob;
+                    best_idx = e;
+                }
+            }
+            id_out[k] = best_idx;
+            w_out[k] = best_prob;
+            top_sum += best_prob;
+        }
+        float inv_top = (top_sum > 0.0f) ? (1.0f / top_sum) : 0.0f;
+        for (uint k = 0u; k < top_k; ++k) {
+            w_out[k] *= inv_top;
+        }
+    }
+}
+
+/// @brief Combines weighted routed expert outputs with the sigmoid-gated shared expert across a batch (`REQ-019`, `OCL-002`).
+/// @param[out] dst Output matrix `[batch, hidden_dim]` floats.
+/// @param[in] expert_outs Stacked expert outputs `[batch * top_k, hidden_dim]` floats.
+/// @param[in] expert_weights Normalized routing weights `[batch, top_k]` floats.
+/// @param[in] shared_out Shared expert outputs `[batch, hidden_dim]` floats.
+/// @param[in] shared_gate_logit Shared expert gate logits `[batch]` floats.
+/// @param[in] hidden_dim Hidden dimension length.
+/// @param[in] top_k Active expert count per token.
+/// @param[in] batch Number of tokens.
+__kernel void herald_moe_weighted_combine(
+    __global float* dst,
+    __global const float* expert_outs,
+    __global const float* expert_weights,
+    __global const float* shared_out,
+    __global const float* shared_gate_logit,
+    uint hidden_dim,
+    uint top_k,
+    uint batch)
+{
+    uint gid = (uint)get_global_id(0);
+    uint total = batch * hidden_dim;
+    if (gid >= total) {
+        return;
+    }
+    uint t = gid / hidden_dim;
+    uint d = gid - t * hidden_dim;
+    float sh_scale = 1.0f / (1.0f + exp(-shared_gate_logit[t]));
+    float acc = shared_out[gid] * sh_scale;
+    uint w_base = t * top_k;
+    for (uint k = 0u; k < top_k; ++k) {
+        acc = fma(expert_outs[(w_base + k) * hidden_dim + d], expert_weights[w_base + k], acc);
+    }
+    dst[gid] = acc;
+}

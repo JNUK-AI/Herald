@@ -540,6 +540,98 @@ public:
         float scale,
         KvCacheType kvType = KvCacheType::F32) override;
 
+    /// @copydoc Backend::copyFloatSliceBatch
+    [[nodiscard]] std::expected<void, ErrorCode> copyFloatSliceBatch(
+        BufferId dst,
+        BufferId src,
+        std::size_t srcStride,
+        std::size_t srcOffset,
+        std::size_t sliceLen,
+        std::size_t batch) noexcept override;
+
+    /// @copydoc Backend::groupedRmsNorm
+    [[nodiscard]] std::expected<void, ErrorCode> groupedRmsNorm(
+        BufferId dst,
+        BufferId x,
+        BufferId weight,
+        std::size_t groups,
+        std::size_t groupSize,
+        bool weightBroadcast,
+        float eps,
+        std::size_t weightGroups = 0) noexcept override;
+
+    /// @copydoc Backend::hcActivateLo
+    [[nodiscard]] std::expected<void, ErrorCode> hcActivateLo(
+        BufferId loInject,
+        std::size_t loDim,
+        std::size_t hcCount,
+        std::size_t batch = 1) noexcept override;
+
+    /// @copydoc Backend::hcCombineStreams
+    [[nodiscard]] std::expected<void, ErrorCode> hcCombineStreams(
+        BufferId mixedOut,
+        BufferId xn,
+        BufferId gate,
+        std::size_t hcCount,
+        std::size_t hiddenDim,
+        std::size_t batch = 1) noexcept override;
+
+    /// @copydoc Backend::hcResidualInject
+    [[nodiscard]] std::expected<void, ErrorCode> hcResidualInject(
+        BufferId resHc,
+        BufferId blockOut,
+        BufferId loInject,
+        std::size_t loDim,
+        std::size_t hcCount,
+        std::size_t hiddenDim,
+        std::size_t batch = 1) noexcept override;
+
+    /// @copydoc Backend::moeTopKRouter
+    [[nodiscard]] std::expected<void, ErrorCode> moeTopKRouter(
+        BufferId expertIdsOut,
+        BufferId expertWeightsOut,
+        BufferId routerLogits,
+        std::size_t numExperts,
+        std::size_t topK,
+        std::size_t batch = 1) noexcept override;
+
+    /// @copydoc Backend::moeMatVec
+    [[nodiscard]] std::expected<void, ErrorCode> moeMatVec(
+        BufferId dst,
+        BufferId weights,
+        Gguf::TensorType weightType,
+        BufferId x,
+        BufferId expertIds,
+        std::size_t rows,
+        std::size_t cols,
+        std::size_t activeCount,
+        bool xStrided,
+        std::size_t xGroupSize = 0) noexcept override;
+
+    /// @copydoc Backend::moeWeightedCombine
+    [[nodiscard]] std::expected<void, ErrorCode> moeWeightedCombine(
+        BufferId dst,
+        BufferId expertOuts,
+        BufferId expertWeights,
+        BufferId sharedOut,
+        BufferId sharedGateLogit,
+        std::size_t hiddenDim,
+        std::size_t topK,
+        std::size_t batch = 1) noexcept override;
+
+    /// @copydoc Backend::moeFusedSwiGlu
+    [[nodiscard]] std::expected<void, ErrorCode> moeFusedSwiGlu(
+        BufferId dst,
+        BufferId gateWeights,
+        BufferId upWeights,
+        Gguf::TensorType weightType,
+        BufferId x,
+        BufferId expertIds,
+        std::size_t rows,
+        std::size_t cols,
+        std::size_t activeCount,
+        std::size_t topK = 0) noexcept override;
+
 private:
     /// @brief Looks up a mutable buffer and verifies it holds at least `requiredBytes`.
     /// @param[in] id Buffer handle.

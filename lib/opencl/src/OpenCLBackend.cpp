@@ -97,6 +97,24 @@ namespace {
 
 } // namespace
 
+std::size_t OpenCLBackend::enumerateDeviceCount(const DeviceSelection& selection) noexcept
+{
+    try {
+        auto lib = Library::load(selection.libraryPath);
+        if (!lib)
+            return 0;
+        const auto& api = lib->api();
+        std::vector<ClDeviceId> devices;
+        if (selection.preferGpu)
+            devices = collectDevices(api, clDeviceTypeGpu);
+        if (devices.empty())
+            devices = collectDevices(api, clDeviceTypeAll);
+        return devices.size();
+    } catch (...) {
+        return 0;
+    }
+}
+
 std::expected<std::unique_ptr<OpenCLBackend>, Compute::ErrorCode> OpenCLBackend::create(
     const DeviceSelection& selection)
 {
@@ -128,6 +146,9 @@ std::expected<std::unique_ptr<OpenCLBackend>, Compute::ErrorCode> OpenCLBackend:
 
     const std::string deviceVendor = queryDeviceString(bApi, backend->m_device, clDeviceVendor);
     const std::string deviceName = queryDeviceString(bApi, backend->m_device, clDeviceName);
+    std::uint64_t globalMem = 0;
+    if (bApi.getDeviceInfo(backend->m_device, clDeviceGlobalMemSize, sizeof(globalMem), &globalMem, nullptr) == clSuccess)
+        backend->m_globalMemBytes = static_cast<std::size_t>(globalMem);
     const std::string_view activeProfile = (selection.kernelProfile == Compute::KernelProfile::Generic
                                                || selection.profileOverride == "generic")
         ? std::string_view { "generic" }
@@ -230,7 +251,23 @@ std::expected<std::unique_ptr<OpenCLBackend>, Compute::ErrorCode> OpenCLBackend:
         || !makeKernel("herald_matvec_q8_0", backend->m_kMatVecQ80)
         || !makeKernel("herald_matmat_q8_0", backend->m_kMatMatQ80)
         || !makeKernel("herald_causal_conv1d_silu_batch_snap", backend->m_kCausalConv1dSiluBatchSnap)
-        || !makeKernel("herald_gated_deltanet_batch_snap", backend->m_kGatedDeltaNetBatchSnap)) {
+        || !makeKernel("herald_gated_deltanet_batch_snap", backend->m_kGatedDeltaNetBatchSnap)
+        || !makeKernel("herald_grouped_rms_norm", backend->m_kGroupedRmsNorm)
+        || !makeKernel("herald_hc_activate_lo", backend->m_kHcActivateLo)
+        || !makeKernel("herald_hc_combine_streams", backend->m_kHcCombineStreams)
+        || !makeKernel("herald_hc_residual_inject", backend->m_kHcResidualInject)
+        || !makeKernel("herald_moe_topk_router", backend->m_kMoeTopKRouter)
+        || !makeKernel("herald_moe_weighted_combine", backend->m_kMoeWeightedCombine)
+        || !makeKernel("herald_moe_matvec_f32", backend->m_kMoeMatVecF32)
+        || !makeKernel("herald_moe_matvec_q4_k", backend->m_kMoeMatVecQ4K)
+        || !makeKernel("herald_moe_matvec_q5_k", backend->m_kMoeMatVecQ5K)
+        || !makeKernel("herald_moe_matvec_q6_k", backend->m_kMoeMatVecQ6K)
+        || !makeKernel("herald_moe_matvec_q8_0", backend->m_kMoeMatVecQ80)
+        || !makeKernel("herald_moe_matvec_iq4_xs", backend->m_kMoeMatVecIQ4XS)
+        || !makeKernel("herald_moe_fused_swiglu_q4_k", backend->m_kMoeFusedSwiGluQ4K)
+        || !makeKernel("herald_moe_fused_swiglu_q5_k", backend->m_kMoeFusedSwiGluQ5K)
+        || !makeKernel("herald_moe_fused_swiglu_iq4_xs", backend->m_kMoeFusedSwiGluIQ4XS)
+        || !makeKernel("herald_copy_float_slice_batch", backend->m_kCopyFloatSliceBatch)) {
         return std::unexpected(Compute::ErrorCode::BackendFailure);
     }
 
@@ -259,7 +296,16 @@ std::expected<std::unique_ptr<OpenCLBackend>, Compute::ErrorCode> OpenCLBackend:
             || !makeKernel("herald_amd_gfx1200_matmat_wmma_q6_k", backend->m_kMatMatWmmaQ6K)
             || !makeKernel("herald_amd_gfx1200_gated_deltanet_batch", backend->m_kGatedDeltaNetBatchRDNA4)
             || !makeKernel("herald_amd_gfx1200_gqa_splitk_stage1", backend->m_kGqaSplitKStage1)
-            || !makeKernel("herald_amd_gfx1200_gqa_splitk_combine", backend->m_kGqaSplitKCombine)) {
+            || !makeKernel("herald_amd_gfx1200_gqa_splitk_combine", backend->m_kGqaSplitKCombine)
+            || !overrideKernel("herald_amd_gfx1200_moe_matvec_q4_k", backend->m_kMoeMatVecQ4K)
+            || !overrideKernel("herald_amd_gfx1200_moe_matvec_q5_k", backend->m_kMoeMatVecQ5K)
+            || !overrideKernel("herald_amd_gfx1200_moe_matvec_q6_k", backend->m_kMoeMatVecQ6K)
+            || !overrideKernel("herald_amd_gfx1200_moe_matvec_q8_0", backend->m_kMoeMatVecQ80)
+            || !overrideKernel("herald_amd_gfx1200_moe_matvec_iq4_xs", backend->m_kMoeMatVecIQ4XS)
+            || !overrideKernel("herald_amd_gfx1200_moe_fused_swiglu_q4_k", backend->m_kMoeFusedSwiGluQ4K)
+            || !overrideKernel("herald_amd_gfx1200_moe_fused_swiglu_q5_k", backend->m_kMoeFusedSwiGluQ5K)
+            || !overrideKernel("herald_amd_gfx1200_moe_fused_swiglu_iq4_xs", backend->m_kMoeFusedSwiGluIQ4XS)
+            || !makeKernel("herald_amd_gfx1200_matmat_wmma_q8_0", backend->m_kMatMatWmmaQ80)) {
             return std::unexpected(Compute::ErrorCode::BackendFailure);
         }
     }
@@ -367,6 +413,23 @@ OpenCLBackend::~OpenCLBackend() noexcept
     relKernel(m_kGatedDeltaNetBatchRDNA4);
     relKernel(m_kCausalConv1dSiluBatchSnap);
     relKernel(m_kGatedDeltaNetBatchSnap);
+    relKernel(m_kGroupedRmsNorm);
+    relKernel(m_kHcActivateLo);
+    relKernel(m_kHcCombineStreams);
+    relKernel(m_kHcResidualInject);
+    relKernel(m_kMoeTopKRouter);
+    relKernel(m_kMoeWeightedCombine);
+    relKernel(m_kMoeMatVecF32);
+    relKernel(m_kMoeMatVecQ4K);
+    relKernel(m_kMoeMatVecQ5K);
+    relKernel(m_kMoeMatVecQ6K);
+    relKernel(m_kMoeMatVecQ80);
+    relKernel(m_kMoeMatVecIQ4XS);
+    relKernel(m_kMoeFusedSwiGluQ4K);
+    relKernel(m_kMoeFusedSwiGluQ5K);
+    relKernel(m_kMoeFusedSwiGluIQ4XS);
+    relKernel(m_kCopyFloatSliceBatch);
+    relKernel(m_kMatMatWmmaQ80);
 
     if (m_argmaxVals && api.releaseMemObject)
         (void)api.releaseMemObject(m_argmaxVals);
@@ -2634,6 +2697,17 @@ std::expected<void, Compute::ErrorCode> OpenCLBackend::matMatQ80(
     const auto r = static_cast<ClUInt>(rows);
     const auto c = static_cast<ClUInt>(cols);
     const auto b = static_cast<ClUInt>(batch);
+    if (m_kMatMatWmmaQ80 && batch >= 16 && (cols % 64) == 0) {
+        if (!setArg(api, m_kMatMatWmmaQ80, 0, *dBuf)
+            || !setArg(api, m_kMatMatWmmaQ80, 1, *wBuf)
+            || !setArg(api, m_kMatMatWmmaQ80, 2, *mBuf)
+            || !setArg(api, m_kMatMatWmmaQ80, 3, r)
+            || !setArg(api, m_kMatMatWmmaQ80, 4, c)
+            || !setArg(api, m_kMatMatWmmaQ80, 5, b)) {
+            return std::unexpected(Compute::ErrorCode::BackendFailure);
+        }
+        return launch2DWithLocal(m_kMatMatWmmaQ80, ((rows + 63) / 64) * 128, (batch + 63) / 64, 128, 1);
+    }
     if (!setArg(api, m_kMatMatQ80, 0, *dBuf)
         || !setArg(api, m_kMatMatQ80, 1, *wBuf)
         || !setArg(api, m_kMatMatQ80, 2, *mBuf)
@@ -2770,6 +2844,420 @@ std::expected<void, Compute::ErrorCode> OpenCLBackend::gatedDeltaNetBatchSnap(
         return std::unexpected(Compute::ErrorCode::BackendFailure);
     }
     return launch1DWithLocal(m_kGatedDeltaNetBatchSnap, numHeads * 128, 128);
+}
+
+std::expected<void, Compute::ErrorCode> OpenCLBackend::groupedRmsNorm(
+    Compute::BufferId dst,
+    Compute::BufferId x,
+    Compute::BufferId weight,
+    std::size_t groups,
+    std::size_t groupSize,
+    bool weightBroadcast,
+    float eps,
+    std::size_t weightGroups) noexcept
+{
+    if (groups == 0 || groupSize == 0)
+        return std::unexpected(Compute::ErrorCode::InvalidShape);
+    if (!std::isfinite(eps) || eps <= 0.0F)
+        return std::unexpected(Compute::ErrorCode::InvalidParameter);
+    const std::size_t wrapGroups = (weightGroups > 0) ? weightGroups : groups;
+    const std::size_t bytes = groups * groupSize * sizeof(float);
+    const std::size_t wBytes = (weightBroadcast ? groupSize : (wrapGroups * groupSize)) * sizeof(float);
+    auto dB = requireBuffer(dst, bytes);
+    auto xB = requireBuffer(x, bytes);
+    auto wB = requireBuffer(weight, wBytes);
+    if (!dB)
+        return std::unexpected(dB.error());
+    if (!xB)
+        return std::unexpected(xB.error());
+    if (!wB)
+        return std::unexpected(wB.error());
+    const auto& api = m_lib.api();
+    const auto gs = static_cast<ClUInt>(groupSize);
+    const auto bc = static_cast<ClUInt>(weightBroadcast ? 1U : 0U);
+    const auto wg = static_cast<ClUInt>(wrapGroups);
+    if (!setArg(api, m_kGroupedRmsNorm, 0, *dB)
+        || !setArg(api, m_kGroupedRmsNorm, 1, *xB)
+        || !setArg(api, m_kGroupedRmsNorm, 2, *wB)
+        || !setArg(api, m_kGroupedRmsNorm, 3, gs)
+        || !setArg(api, m_kGroupedRmsNorm, 4, bc)
+        || !setArg(api, m_kGroupedRmsNorm, 5, wg)
+        || !setArg(api, m_kGroupedRmsNorm, 6, eps)) {
+        return std::unexpected(Compute::ErrorCode::BackendFailure);
+    }
+    return launch1DWithLocal(m_kGroupedRmsNorm, groups * 128, 128);
+}
+
+std::expected<void, Compute::ErrorCode> OpenCLBackend::copyFloatSliceBatch(
+    Compute::BufferId dst,
+    Compute::BufferId src,
+    std::size_t srcStride,
+    std::size_t srcOffset,
+    std::size_t sliceLen,
+    std::size_t batch) noexcept
+{
+    if (sliceLen == 0 || batch == 0 || srcOffset + sliceLen > srcStride)
+        return std::unexpected(Compute::ErrorCode::InvalidShape);
+    auto dB = requireBuffer(dst, batch * sliceLen * sizeof(float));
+    auto sB = requireBuffer(src, batch * srcStride * sizeof(float));
+    if (!dB)
+        return std::unexpected(dB.error());
+    if (!sB)
+        return std::unexpected(sB.error());
+    const auto& api = m_lib.api();
+    const auto ss = static_cast<ClUInt>(srcStride);
+    const auto so = static_cast<ClUInt>(srcOffset);
+    const auto sl = static_cast<ClUInt>(sliceLen);
+    const auto bU = static_cast<ClUInt>(batch);
+    if (!setArg(api, m_kCopyFloatSliceBatch, 0, *dB)
+        || !setArg(api, m_kCopyFloatSliceBatch, 1, *sB)
+        || !setArg(api, m_kCopyFloatSliceBatch, 2, ss)
+        || !setArg(api, m_kCopyFloatSliceBatch, 3, so)
+        || !setArg(api, m_kCopyFloatSliceBatch, 4, sl)
+        || !setArg(api, m_kCopyFloatSliceBatch, 5, bU)) {
+        return std::unexpected(Compute::ErrorCode::BackendFailure);
+    }
+    return launch1D(m_kCopyFloatSliceBatch, batch * sliceLen);
+}
+
+std::expected<void, Compute::ErrorCode> OpenCLBackend::hcActivateLo(
+    Compute::BufferId loInject,
+    std::size_t loDim,
+    std::size_t hcCount,
+    std::size_t batch) noexcept
+{
+    if (loDim == 0 || hcCount == 0 || batch == 0)
+        return std::unexpected(Compute::ErrorCode::InvalidShape);
+    const std::size_t total = batch * (loDim + hcCount);
+    auto buf = requireBuffer(loInject, total * sizeof(float));
+    if (!buf)
+        return std::unexpected(buf.error());
+    const auto& api = m_lib.api();
+    const auto ld = static_cast<ClUInt>(loDim);
+    const auto hc = static_cast<ClUInt>(hcCount);
+    const auto bU = static_cast<ClUInt>(batch);
+    if (!setArg(api, m_kHcActivateLo, 0, *buf)
+        || !setArg(api, m_kHcActivateLo, 1, ld)
+        || !setArg(api, m_kHcActivateLo, 2, hc)
+        || !setArg(api, m_kHcActivateLo, 3, bU)) {
+        return std::unexpected(Compute::ErrorCode::BackendFailure);
+    }
+    return launch1D(m_kHcActivateLo, total);
+}
+
+std::expected<void, Compute::ErrorCode> OpenCLBackend::hcCombineStreams(
+    Compute::BufferId mixedOut,
+    Compute::BufferId xn,
+    Compute::BufferId gate,
+    std::size_t hcCount,
+    std::size_t hiddenDim,
+    std::size_t batch) noexcept
+{
+    if (hcCount == 0 || hiddenDim == 0 || batch == 0)
+        return std::unexpected(Compute::ErrorCode::InvalidShape);
+    const std::size_t hcBytes = batch * hcCount * hiddenDim * sizeof(float);
+    const std::size_t hBytes = batch * hiddenDim * sizeof(float);
+    auto mB = requireBuffer(mixedOut, hBytes);
+    auto xB = requireBuffer(xn, hcBytes);
+    auto gB = requireBuffer(gate, hcBytes);
+    if (!mB)
+        return std::unexpected(mB.error());
+    if (!xB)
+        return std::unexpected(xB.error());
+    if (!gB)
+        return std::unexpected(gB.error());
+    const auto& api = m_lib.api();
+    const auto hc = static_cast<ClUInt>(hcCount);
+    const auto hd = static_cast<ClUInt>(hiddenDim);
+    const auto bU = static_cast<ClUInt>(batch);
+    if (!setArg(api, m_kHcCombineStreams, 0, *mB)
+        || !setArg(api, m_kHcCombineStreams, 1, *xB)
+        || !setArg(api, m_kHcCombineStreams, 2, *gB)
+        || !setArg(api, m_kHcCombineStreams, 3, hc)
+        || !setArg(api, m_kHcCombineStreams, 4, hd)
+        || !setArg(api, m_kHcCombineStreams, 5, bU)) {
+        return std::unexpected(Compute::ErrorCode::BackendFailure);
+    }
+    return launch1D(m_kHcCombineStreams, batch * hiddenDim);
+}
+
+std::expected<void, Compute::ErrorCode> OpenCLBackend::hcResidualInject(
+    Compute::BufferId resHc,
+    Compute::BufferId blockOut,
+    Compute::BufferId loInject,
+    std::size_t loDim,
+    std::size_t hcCount,
+    std::size_t hiddenDim,
+    std::size_t batch) noexcept
+{
+    if (hcCount == 0 || hiddenDim == 0 || batch == 0)
+        return std::unexpected(Compute::ErrorCode::InvalidShape);
+    const std::size_t total = batch * hcCount * hiddenDim;
+    auto rB = requireBuffer(resHc, total * sizeof(float));
+    auto bB = requireBuffer(blockOut, batch * hiddenDim * sizeof(float));
+    auto lB = requireBuffer(loInject, batch * (loDim + hcCount) * sizeof(float));
+    if (!rB)
+        return std::unexpected(rB.error());
+    if (!bB)
+        return std::unexpected(bB.error());
+    if (!lB)
+        return std::unexpected(lB.error());
+    const auto& api = m_lib.api();
+    const auto ld = static_cast<ClUInt>(loDim);
+    const auto hc = static_cast<ClUInt>(hcCount);
+    const auto hd = static_cast<ClUInt>(hiddenDim);
+    const auto bU = static_cast<ClUInt>(batch);
+    if (!setArg(api, m_kHcResidualInject, 0, *rB)
+        || !setArg(api, m_kHcResidualInject, 1, *bB)
+        || !setArg(api, m_kHcResidualInject, 2, *lB)
+        || !setArg(api, m_kHcResidualInject, 3, ld)
+        || !setArg(api, m_kHcResidualInject, 4, hc)
+        || !setArg(api, m_kHcResidualInject, 5, hd)
+        || !setArg(api, m_kHcResidualInject, 6, bU)) {
+        return std::unexpected(Compute::ErrorCode::BackendFailure);
+    }
+    return launch1D(m_kHcResidualInject, total);
+}
+
+std::expected<void, Compute::ErrorCode> OpenCLBackend::moeTopKRouter(
+    Compute::BufferId expertIdsOut,
+    Compute::BufferId expertWeightsOut,
+    Compute::BufferId routerLogits,
+    std::size_t numExperts,
+    std::size_t topK,
+    std::size_t batch) noexcept
+{
+    if (numExperts == 0 || topK == 0 || topK > numExperts || topK > 16 || batch == 0)
+        return std::unexpected(Compute::ErrorCode::InvalidShape);
+    auto iB = requireBuffer(expertIdsOut, batch * topK * sizeof(std::uint32_t));
+    auto wB = requireBuffer(expertWeightsOut, batch * topK * sizeof(float));
+    auto lB = requireBuffer(routerLogits, batch * numExperts * sizeof(float));
+    if (!iB)
+        return std::unexpected(iB.error());
+    if (!wB)
+        return std::unexpected(wB.error());
+    if (!lB)
+        return std::unexpected(lB.error());
+    const auto& api = m_lib.api();
+    const auto ne = static_cast<ClUInt>(numExperts);
+    const auto tk = static_cast<ClUInt>(topK);
+    if (!setArg(api, m_kMoeTopKRouter, 0, *iB)
+        || !setArg(api, m_kMoeTopKRouter, 1, *wB)
+        || !setArg(api, m_kMoeTopKRouter, 2, *lB)
+        || !setArg(api, m_kMoeTopKRouter, 3, ne)
+        || !setArg(api, m_kMoeTopKRouter, 4, tk)) {
+        return std::unexpected(Compute::ErrorCode::BackendFailure);
+    }
+    return launch2DWithLocal(m_kMoeTopKRouter, 256, batch, 256, 1);
+}
+
+std::expected<void, Compute::ErrorCode> OpenCLBackend::moeMatVec(
+    Compute::BufferId dst,
+    Compute::BufferId weights,
+    Gguf::TensorType weightType,
+    Compute::BufferId x,
+    Compute::BufferId expertIds,
+    std::size_t rows,
+    std::size_t cols,
+    std::size_t activeCount,
+    bool xStrided,
+    std::size_t xGroupSize) noexcept
+{
+    if (rows == 0 || cols == 0 || activeCount == 0)
+        return std::unexpected(Compute::ErrorCode::InvalidShape);
+    ClKernel kernel = nullptr;
+    std::size_t blockElems = 1;
+    switch (weightType) {
+    case Gguf::TensorType::F32:
+        kernel = m_kMoeMatVecF32;
+        blockElems = 1;
+        break;
+    case Gguf::TensorType::Q4_K:
+        kernel = m_kMoeMatVecQ4K;
+        blockElems = 256;
+        break;
+    case Gguf::TensorType::Q5_K:
+        kernel = m_kMoeMatVecQ5K;
+        blockElems = 256;
+        break;
+    case Gguf::TensorType::Q6_K:
+        kernel = m_kMoeMatVecQ6K;
+        blockElems = 256;
+        break;
+    case Gguf::TensorType::Q8_0:
+        kernel = m_kMoeMatVecQ80;
+        blockElems = 32;
+        break;
+    case Gguf::TensorType::IQ4_XS:
+        kernel = m_kMoeMatVecIQ4XS;
+        blockElems = 256;
+        break;
+    case Gguf::TensorType::F16:
+    case Gguf::TensorType::BF16:
+    case Gguf::TensorType::Q4_0:
+    case Gguf::TensorType::Q4_1:
+    case Gguf::TensorType::Q5_0:
+    case Gguf::TensorType::Q5_1:
+    case Gguf::TensorType::Q8_1:
+    case Gguf::TensorType::Q2_K:
+    case Gguf::TensorType::Q3_K:
+    case Gguf::TensorType::Q8_K:
+    case Gguf::TensorType::IQ4_NL:
+        return std::unexpected(Compute::ErrorCode::NotSupported);
+    }
+    if ((cols % blockElems) != 0)
+        return std::unexpected(Compute::ErrorCode::InvalidShape);
+    const std::size_t groupSize = (xGroupSize > 0) ? xGroupSize : (xStrided ? 1 : activeCount);
+    const std::size_t xTokens = (activeCount + groupSize - 1) / groupSize;
+    auto dB = requireBuffer(dst, activeCount * rows * sizeof(float));
+    auto wB = requireBuffer(weights, 1);
+    auto xB = requireBuffer(x, xTokens * cols * sizeof(float));
+    auto iB = requireBuffer(expertIds, activeCount * sizeof(std::uint32_t));
+    if (!dB)
+        return std::unexpected(dB.error());
+    if (!wB)
+        return std::unexpected(wB.error());
+    if (!xB)
+        return std::unexpected(xB.error());
+    if (!iB)
+        return std::unexpected(iB.error());
+
+    const auto& api = m_lib.api();
+    const auto rU = static_cast<ClUInt>(rows);
+    const auto cU = static_cast<ClUInt>(cols);
+    const auto gsU = static_cast<ClUInt>(groupSize);
+    if (!setArg(api, kernel, 0, *dB)
+        || !setArg(api, kernel, 1, *wB)
+        || !setArg(api, kernel, 2, *xB)
+        || !setArg(api, kernel, 3, *iB)
+        || !setArg(api, kernel, 4, rU)
+        || !setArg(api, kernel, 5, cU)
+        || !setArg(api, kernel, 6, gsU)) {
+        return std::unexpected(Compute::ErrorCode::BackendFailure);
+    }
+    return launch2DWithLocal(kernel, rows * 32, activeCount, 32, 1);
+}
+
+std::expected<void, Compute::ErrorCode> OpenCLBackend::moeWeightedCombine(
+    Compute::BufferId dst,
+    Compute::BufferId expertOuts,
+    Compute::BufferId expertWeights,
+    Compute::BufferId sharedOut,
+    Compute::BufferId sharedGateLogit,
+    std::size_t hiddenDim,
+    std::size_t topK,
+    std::size_t batch) noexcept
+{
+    if (hiddenDim == 0 || topK == 0 || batch == 0)
+        return std::unexpected(Compute::ErrorCode::InvalidShape);
+    auto dB = requireBuffer(dst, batch * hiddenDim * sizeof(float));
+    auto eoB = requireBuffer(expertOuts, batch * topK * hiddenDim * sizeof(float));
+    auto ewB = requireBuffer(expertWeights, batch * topK * sizeof(float));
+    auto sB = requireBuffer(sharedOut, batch * hiddenDim * sizeof(float));
+    auto sgB = requireBuffer(sharedGateLogit, batch * sizeof(float));
+    if (!dB)
+        return std::unexpected(dB.error());
+    if (!eoB)
+        return std::unexpected(eoB.error());
+    if (!ewB)
+        return std::unexpected(ewB.error());
+    if (!sB)
+        return std::unexpected(sB.error());
+    if (!sgB)
+        return std::unexpected(sgB.error());
+    const auto& api = m_lib.api();
+    const auto hd = static_cast<ClUInt>(hiddenDim);
+    const auto tk = static_cast<ClUInt>(topK);
+    const auto bU = static_cast<ClUInt>(batch);
+    if (!setArg(api, m_kMoeWeightedCombine, 0, *dB)
+        || !setArg(api, m_kMoeWeightedCombine, 1, *eoB)
+        || !setArg(api, m_kMoeWeightedCombine, 2, *ewB)
+        || !setArg(api, m_kMoeWeightedCombine, 3, *sB)
+        || !setArg(api, m_kMoeWeightedCombine, 4, *sgB)
+        || !setArg(api, m_kMoeWeightedCombine, 5, hd)
+        || !setArg(api, m_kMoeWeightedCombine, 6, tk)
+        || !setArg(api, m_kMoeWeightedCombine, 7, bU)) {
+        return std::unexpected(Compute::ErrorCode::BackendFailure);
+    }
+    return launch1D(m_kMoeWeightedCombine, batch * hiddenDim);
+}
+
+std::expected<void, Compute::ErrorCode> OpenCLBackend::moeFusedSwiGlu(
+    Compute::BufferId dst,
+    Compute::BufferId gateWeights,
+    Compute::BufferId upWeights,
+    Gguf::TensorType weightType,
+    Compute::BufferId x,
+    Compute::BufferId expertIds,
+    std::size_t rows,
+    std::size_t cols,
+    std::size_t activeCount,
+    std::size_t topK) noexcept
+{
+    if (rows == 0 || cols == 0 || activeCount == 0)
+        return std::unexpected(Compute::ErrorCode::InvalidShape);
+    ClKernel kernel = nullptr;
+    switch (weightType) {
+    case Gguf::TensorType::Q4_K:
+        kernel = m_kMoeFusedSwiGluQ4K;
+        break;
+    case Gguf::TensorType::Q5_K:
+        kernel = m_kMoeFusedSwiGluQ5K;
+        break;
+    case Gguf::TensorType::IQ4_XS:
+        kernel = m_kMoeFusedSwiGluIQ4XS;
+        break;
+    case Gguf::TensorType::F32:
+    case Gguf::TensorType::F16:
+    case Gguf::TensorType::BF16:
+    case Gguf::TensorType::Q4_0:
+    case Gguf::TensorType::Q4_1:
+    case Gguf::TensorType::Q5_0:
+    case Gguf::TensorType::Q5_1:
+    case Gguf::TensorType::Q8_0:
+    case Gguf::TensorType::Q8_1:
+    case Gguf::TensorType::Q2_K:
+    case Gguf::TensorType::Q3_K:
+    case Gguf::TensorType::Q6_K:
+    case Gguf::TensorType::Q8_K:
+    case Gguf::TensorType::IQ4_NL:
+        return std::unexpected(Compute::ErrorCode::NotSupported);
+    }
+    if ((cols % 256) != 0)
+        return std::unexpected(Compute::ErrorCode::InvalidShape);
+    const std::size_t effTopK = (topK > 0) ? topK : activeCount;
+    const std::size_t xTokens = (activeCount + effTopK - 1) / effTopK;
+    auto dB = requireBuffer(dst, activeCount * rows * sizeof(float));
+    auto gB = requireBuffer(gateWeights, 1);
+    auto uB = requireBuffer(upWeights, 1);
+    auto xB = requireBuffer(x, xTokens * cols * sizeof(float));
+    auto iB = requireBuffer(expertIds, activeCount * sizeof(std::uint32_t));
+    if (!dB)
+        return std::unexpected(dB.error());
+    if (!gB)
+        return std::unexpected(gB.error());
+    if (!uB)
+        return std::unexpected(uB.error());
+    if (!xB)
+        return std::unexpected(xB.error());
+    if (!iB)
+        return std::unexpected(iB.error());
+
+    const auto& api = m_lib.api();
+    const auto rU = static_cast<ClUInt>(rows);
+    const auto cU = static_cast<ClUInt>(cols);
+    const auto tkU = static_cast<ClUInt>(effTopK);
+    if (!setArg(api, kernel, 0, *dB)
+        || !setArg(api, kernel, 1, *gB)
+        || !setArg(api, kernel, 2, *uB)
+        || !setArg(api, kernel, 3, *xB)
+        || !setArg(api, kernel, 4, *iB)
+        || !setArg(api, kernel, 5, rU)
+        || !setArg(api, kernel, 6, cU)
+        || !setArg(api, kernel, 7, tkU)) {
+        return std::unexpected(Compute::ErrorCode::BackendFailure);
+    }
+    return launch2DWithLocal(kernel, rows * 32, activeCount, 32, 1);
 }
 
 } // namespace OpenCL

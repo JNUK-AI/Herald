@@ -214,4 +214,52 @@ void gqaAttentionBatch(X8664::ThreadPool& pool, std::vector<std::byte>& out, con
 /// @throws None (noexcept).
 [[nodiscard]] std::uint32_t argmax(X8664::ThreadPool& pool, const std::vector<std::byte>& logits, std::size_t count) noexcept;
 
+/// @brief Fused AVX2+FMA3 F32 single-row dot product (`COMP-002`, `COMP-005`).
+/// @param[in] src Encoded F32 row bytes.
+/// @param[in] vec Input FP32 activation vector.
+/// @param[in] cols Inner dimension length.
+/// @return Dot product scalar.
+/// @throws None (noexcept).
+[[nodiscard]] float dotRowF32(const std::byte* src, const float* vec, std::size_t cols) noexcept;
+
+/// @brief Fused AVX2+FMA3+F16C `Q4_K` single-row dot product (`COMP-002`, `COMP-005`).
+/// @param[in] src Encoded `Q4_K` row bytes.
+/// @param[in] vec Input FP32 activation vector.
+/// @param[in] cols Inner dimension length (multiple of 256).
+/// @return Dot product scalar.
+/// @throws None (noexcept).
+[[nodiscard]] float dotRowQ4K(const std::byte* src, const float* vec, std::size_t cols) noexcept;
+
+/// @brief Fused AVX2+FMA3+F16C `Q5_K` single-row dot product (`COMP-002`, `COMP-005`).
+/// @param[in] src Encoded `Q5_K` row bytes.
+/// @param[in] vec Input FP32 activation vector.
+/// @param[in] cols Inner dimension length (multiple of 256).
+/// @return Dot product scalar.
+/// @throws None (noexcept).
+[[nodiscard]] float dotRowQ5K(const std::byte* src, const float* vec, std::size_t cols) noexcept;
+
+/// @brief Fused AVX2+FMA3+F16C `Q6_K` single-row dot product (`COMP-002`, `COMP-005`).
+/// @param[in] src Encoded `Q6_K` row bytes.
+/// @param[in] vec Input FP32 activation vector.
+/// @param[in] cols Inner dimension length (multiple of 256).
+/// @return Dot product scalar.
+/// @throws None (noexcept).
+[[nodiscard]] float dotRowQ6K(const std::byte* src, const float* vec, std::size_t cols) noexcept;
+
+/// @brief Fused AVX2+FMA3+F16C `Q8_0` single-row dot product (`COMP-002`, `COMP-005`).
+/// @param[in] src Encoded `Q8_0` row bytes.
+/// @param[in] vec Input FP32 activation vector.
+/// @param[in] cols Inner dimension length (multiple of 32).
+/// @return Dot product scalar.
+/// @throws None (noexcept).
+[[nodiscard]] float dotRowQ80(const std::byte* src, const float* vec, std::size_t cols) noexcept;
+
+/// @brief Fused AVX2+FMA3+F16C `IQ4_XS` single-row dot product (`COMP-002`, `COMP-005`).
+/// @param[in] src Encoded `IQ4_XS` row bytes.
+/// @param[in] vec Input FP32 activation vector.
+/// @param[in] cols Inner dimension length (multiple of 256).
+/// @return Dot product scalar.
+/// @throws None (noexcept).
+[[nodiscard]] float dotRowIQ4XS(const std::byte* src, const float* vec, std::size_t cols) noexcept;
+
 } // namespace Compute::Kernels::Amd::Zen3

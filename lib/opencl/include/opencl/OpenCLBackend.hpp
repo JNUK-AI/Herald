@@ -39,6 +39,14 @@ public:
     [[nodiscard]] static std::expected<std::unique_ptr<OpenCLBackend>, Compute::ErrorCode> create(
         const DeviceSelection& selection = { });
 
+    /// @brief Counts available OpenCL devices matching `selection` without creating contexts (`REQ-008`, `OCL-001`).
+    /// @details Uses `clDeviceTypeGpu` when `selection.preferGpu` is set, falling back to `clDeviceTypeAll`
+    ///          if no GPU devices are present. Returns `0` when the OpenCL ICD cannot be loaded or on error.
+    /// @param[in] selection Device selection hints (`preferGpu` and optional `libraryPath`).
+    /// @return Number of enumerated OpenCL devices (`0` if unavailable).
+    /// @throws None (noexcept).
+    [[nodiscard]] static std::size_t enumerateDeviceCount(const DeviceSelection& selection = { }) noexcept;
+
     /// @brief Releases all live buffers, kernels, program, queue, context, and `dlopen` handle (`OCL-003`).
     /// @throws None (noexcept).
     ~OpenCLBackend() noexcept override;
@@ -54,6 +62,9 @@ public:
 
     /// @copydoc Compute::Backend::info
     [[nodiscard]] const Compute::BackendInfo& info() const noexcept override { return m_info; }
+
+    /// @copydoc Compute::Backend::deviceGlobalMemBytes
+    [[nodiscard]] std::size_t deviceGlobalMemBytes() const noexcept override { return m_globalMemBytes; }
 
     /// @brief Returns the count of currently live device buffers (leak check helper).
     /// @return Number of live `cl_mem` allocations.
@@ -544,6 +555,98 @@ public:
         float scale,
         Compute::KvCacheType kvType = Compute::KvCacheType::F32) override;
 
+    /// @copydoc Compute::Backend::copyFloatSliceBatch
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> copyFloatSliceBatch(
+        Compute::BufferId dst,
+        Compute::BufferId src,
+        std::size_t srcStride,
+        std::size_t srcOffset,
+        std::size_t sliceLen,
+        std::size_t batch) noexcept override;
+
+    /// @copydoc Compute::Backend::groupedRmsNorm
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> groupedRmsNorm(
+        Compute::BufferId dst,
+        Compute::BufferId x,
+        Compute::BufferId weight,
+        std::size_t groups,
+        std::size_t groupSize,
+        bool weightBroadcast,
+        float eps,
+        std::size_t weightGroups = 0) noexcept override;
+
+    /// @copydoc Compute::Backend::hcActivateLo
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> hcActivateLo(
+        Compute::BufferId loInject,
+        std::size_t loDim,
+        std::size_t hcCount,
+        std::size_t batch = 1) noexcept override;
+
+    /// @copydoc Compute::Backend::hcCombineStreams
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> hcCombineStreams(
+        Compute::BufferId mixedOut,
+        Compute::BufferId xn,
+        Compute::BufferId gate,
+        std::size_t hcCount,
+        std::size_t hiddenDim,
+        std::size_t batch = 1) noexcept override;
+
+    /// @copydoc Compute::Backend::hcResidualInject
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> hcResidualInject(
+        Compute::BufferId resHc,
+        Compute::BufferId blockOut,
+        Compute::BufferId loInject,
+        std::size_t loDim,
+        std::size_t hcCount,
+        std::size_t hiddenDim,
+        std::size_t batch = 1) noexcept override;
+
+    /// @copydoc Compute::Backend::moeTopKRouter
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> moeTopKRouter(
+        Compute::BufferId expertIdsOut,
+        Compute::BufferId expertWeightsOut,
+        Compute::BufferId routerLogits,
+        std::size_t numExperts,
+        std::size_t topK,
+        std::size_t batch = 1) noexcept override;
+
+    /// @copydoc Compute::Backend::moeMatVec
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> moeMatVec(
+        Compute::BufferId dst,
+        Compute::BufferId weights,
+        Gguf::TensorType weightType,
+        Compute::BufferId x,
+        Compute::BufferId expertIds,
+        std::size_t rows,
+        std::size_t cols,
+        std::size_t activeCount,
+        bool xStrided,
+        std::size_t xGroupSize = 0) noexcept override;
+
+    /// @copydoc Compute::Backend::moeWeightedCombine
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> moeWeightedCombine(
+        Compute::BufferId dst,
+        Compute::BufferId expertOuts,
+        Compute::BufferId expertWeights,
+        Compute::BufferId sharedOut,
+        Compute::BufferId sharedGateLogit,
+        std::size_t hiddenDim,
+        std::size_t topK,
+        std::size_t batch = 1) noexcept override;
+
+    /// @copydoc Compute::Backend::moeFusedSwiGlu
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> moeFusedSwiGlu(
+        Compute::BufferId dst,
+        Compute::BufferId gateWeights,
+        Compute::BufferId upWeights,
+        Gguf::TensorType weightType,
+        Compute::BufferId x,
+        Compute::BufferId expertIds,
+        std::size_t rows,
+        std::size_t cols,
+        std::size_t activeCount,
+        std::size_t topK = 0) noexcept override;
+
 private:
     /// @brief Tracks a live `cl_mem` object together with its allocated byte size.
     struct BufferEntry {
@@ -667,6 +770,24 @@ private:
     ClKernel m_kGatedDeltaNetBatchRDNA4 { nullptr }; ///< `herald_amd_gfx1200_gated_deltanet_batch` kernel (`OCL-005`).
     ClKernel m_kCausalConv1dSiluBatchSnap { nullptr }; ///< `herald_causal_conv1d_silu_batch_snap` kernel.
     ClKernel m_kGatedDeltaNetBatchSnap { nullptr }; ///< `herald_gated_deltanet_batch_snap` kernel.
+    ClKernel m_kGroupedRmsNorm { nullptr }; ///< `herald_grouped_rms_norm` kernel (`REQ-019`).
+    ClKernel m_kHcActivateLo { nullptr }; ///< `herald_hc_activate_lo` kernel (`REQ-019`).
+    ClKernel m_kHcCombineStreams { nullptr }; ///< `herald_hc_combine_streams` kernel (`REQ-019`).
+    ClKernel m_kHcResidualInject { nullptr }; ///< `herald_hc_residual_inject` kernel (`REQ-019`).
+    ClKernel m_kMoeTopKRouter { nullptr }; ///< `herald_moe_topk_router` kernel (`REQ-019`).
+    ClKernel m_kMoeWeightedCombine { nullptr }; ///< `herald_moe_weighted_combine` kernel (`REQ-019`).
+    ClKernel m_kMoeMatVecF32 { nullptr }; ///< `herald_moe_matvec_f32` kernel (`REQ-019`).
+    ClKernel m_kMoeMatVecQ4K { nullptr }; ///< `herald_moe_matvec_q4_k` kernel (`REQ-019`).
+    ClKernel m_kMoeMatVecQ5K { nullptr }; ///< `herald_moe_matvec_q5_k` kernel (`REQ-019`).
+    ClKernel m_kMoeMatVecQ6K { nullptr }; ///< `herald_moe_matvec_q6_k` kernel (`REQ-019`).
+    ClKernel m_kMoeMatVecQ80 { nullptr }; ///< `herald_moe_matvec_q8_0` kernel (`REQ-019`).
+    ClKernel m_kMoeMatVecIQ4XS { nullptr }; ///< `herald_moe_matvec_iq4_xs` kernel (`REQ-019`).
+    ClKernel m_kMoeFusedSwiGluQ4K { nullptr }; ///< `herald_moe_fused_swiglu_q4_k` kernel (`REQ-019`).
+    ClKernel m_kMoeFusedSwiGluQ5K { nullptr }; ///< `herald_moe_fused_swiglu_q5_k` kernel (`REQ-019`).
+    ClKernel m_kMoeFusedSwiGluIQ4XS { nullptr }; ///< `herald_moe_fused_swiglu_iq4_xs` kernel (`REQ-019`).
+    ClKernel m_kCopyFloatSliceBatch { nullptr }; ///< `herald_copy_float_slice_batch` kernel (`REQ-008`, `REQ-019`).
+    ClKernel m_kMatMatWmmaQ80 { nullptr }; ///< `herald_amd_gfx1200_matmat_wmma_q8_0` kernel (`REQ-008`, `REQ-019`).
+    std::size_t m_globalMemBytes { 0 }; ///< Queried `CL_DEVICE_GLOBAL_MEM_SIZE` in bytes.
     ClMem m_argmaxVals { nullptr }; ///< Internal 64-float argmax stage-1 scratch (not in `m_buffers`).
     ClMem m_argmaxIds { nullptr }; ///< Internal 64-uint32 argmax stage-1 scratch (not in `m_buffers`).
     ClMem m_gqaPartialOut { nullptr }; ///< Internal Split-K GQA partial numerator scratch (`64*16*256` floats).

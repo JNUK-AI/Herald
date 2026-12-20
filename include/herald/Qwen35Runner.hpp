@@ -45,16 +45,6 @@ struct Qwen35Config {
     std::uint32_t contextLength { 0 }; ///< Native training context length from GGUF metadata (`0` if unspecified).
 };
 
-/// @brief Host storage precision for cached hybrid prefix snapshots (`REQ-009`, `GGUF-003`).
-/// @details Trades host RAM footprint against numerical reconstruction fidelity across
-///          shared system prompts and multi-turn conversation prefixes.
-enum class PrefixCachePrecision : std::uint8_t {
-    F32, ///< Uncompressed IEEE-754 binary32 (bit-exact parity, 4.0 bytes/elem).
-    F16, ///< IEEE-754 binary16 (default, 2.0 bytes/elem, 2.0x compression).
-    Q8_0, ///< 32-element `Q8_0` blocks (~1.06 bytes/elem, 3.76x compression).
-    Q4_0 ///< 32-element `Q4_0` blocks (~0.56 bytes/elem, 7.11x compression).
-};
-
 /// @brief Runtime options configuring `Qwen35ModelRunner` (`REQ-005`, `REQ-006`, `REQ-008`, `REQ-009`).
 struct Qwen35RunnerOptions {
     std::size_t maxConcurrent { 1 }; ///< Maximum simultaneous requests (`429` bound).

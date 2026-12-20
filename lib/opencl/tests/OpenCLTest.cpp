@@ -76,6 +76,11 @@ void testOfflineLoaderAndKernelSource()
         .libraryPath = "/nonexistent/libOpenCL.so.99" });
     expect(!missing.has_value() && missing.error() == Compute::ErrorCode::NotSupported,
         "missing OpenCL ICD returns NotSupported");
+    expect(OpenCL::OpenCLBackend::enumerateDeviceCount(OpenCL::DeviceSelection {
+               .preferGpu = true,
+               .libraryPath = "/nonexistent/libOpenCL.so.99" })
+            == 0,
+        "enumerateDeviceCount returns 0 for missing OpenCL ICD");
 
     expect(OpenCL::detectHardwareProfile("Advanced Micro Devices, Inc.", "gfx1200") == "amd/gfx1200",
         "detectHardwareProfile matches AMD gfx1200");
@@ -90,7 +95,7 @@ void testOfflineLoaderAndKernelSource()
     for (const auto s : genericSources)
         genericAll.append(s);
 
-    constexpr std::array<std::string_view, 50> requiredGenericKernels {
+    constexpr std::array<std::string_view, 66> requiredGenericKernels {
         "herald_add",
         "herald_rms_norm",
         "herald_silu_mul",
@@ -140,14 +145,30 @@ void testOfflineLoaderAndKernelSource()
         "herald_deltanet_prepare_batch",
         "herald_gated_deltanet_batch",
         "herald_gated_deltanet_batch_snap",
-        "herald_gqa_attention_batch"
+        "herald_gqa_attention_batch",
+        "herald_grouped_rms_norm",
+        "herald_hc_activate_lo",
+        "herald_hc_combine_streams",
+        "herald_hc_residual_inject",
+        "herald_moe_topk_router",
+        "herald_moe_weighted_combine",
+        "herald_moe_matvec_f32",
+        "herald_moe_matvec_q4_k",
+        "herald_moe_matvec_q5_k",
+        "herald_moe_matvec_q6_k",
+        "herald_moe_matvec_q8_0",
+        "herald_moe_matvec_iq4_xs",
+        "herald_moe_fused_swiglu_q4_k",
+        "herald_moe_fused_swiglu_q5_k",
+        "herald_moe_fused_swiglu_iq4_xs",
+        "herald_copy_float_slice_batch"
     };
     for (const auto name : requiredGenericKernels)
         expect(genericAll.find(name) != std::string::npos, "generic OpenCL sources contain kernel");
 
     const auto rdna4Sources = OpenCL::kernelSourcesForProfile("amd/gfx1200");
     expect(rdna4Sources.size() == 5, "amd/gfx1200 profile returns 5 OpenCL source units");
-    constexpr std::array<std::string_view, 14> requiredRdna4Overrides {
+    constexpr std::array<std::string_view, 23> requiredRdna4Overrides {
         "herald_amd_gfx1200_matvec_q4_k",
         "herald_amd_gfx1200_matvec_q5_k",
         "herald_amd_gfx1200_matvec_q6_k",
@@ -161,7 +182,16 @@ void testOfflineLoaderAndKernelSource()
         "herald_amd_gfx1200_matmat_wmma_q6_k",
         "herald_amd_gfx1200_gated_deltanet_batch",
         "herald_amd_gfx1200_gqa_splitk_stage1",
-        "herald_amd_gfx1200_gqa_splitk_combine"
+        "herald_amd_gfx1200_gqa_splitk_combine",
+        "herald_amd_gfx1200_moe_matvec_q4_k",
+        "herald_amd_gfx1200_moe_matvec_q5_k",
+        "herald_amd_gfx1200_moe_matvec_q6_k",
+        "herald_amd_gfx1200_moe_matvec_q8_0",
+        "herald_amd_gfx1200_moe_matvec_iq4_xs",
+        "herald_amd_gfx1200_moe_fused_swiglu_q4_k",
+        "herald_amd_gfx1200_moe_fused_swiglu_q5_k",
+        "herald_amd_gfx1200_moe_fused_swiglu_iq4_xs",
+        "herald_amd_gfx1200_matmat_wmma_q8_0"
     };
     for (const auto name : requiredRdna4Overrides)
         expect(rdna4Sources.back().find(name) != std::string_view::npos, "amd/gfx1200 OpenCL source contains override");
@@ -917,6 +947,26 @@ void testLiveOracleParityIfAvailable(Compute::KernelProfile profile)
             "multi-tile matMatQ6K ok");
         checkWmmaParity(downloadFloats(gpu, gOut, wmBatch * wmRows), downloadFloats(cpu, cOut, wmBatch * wmRows), "multi-tile matMatQ6K parity");
 
+        std::vector<Gguf::BlockQ80> wq8(wmRows * (wmCols / 32));
+        for (std::size_t r = 0; r < wmRows; ++r) {
+            for (std::size_t blk = 0; blk < wmCols / 32; ++blk) {
+                const std::size_t idx = r * (wmCols / 32) + blk;
+                wq8[idx].d = 0x3000U; // 0.125
+                for (std::size_t q = 0; q < 32; ++q)
+                    wq8[idx].qs[q] = static_cast<std::int8_t>(static_cast<int>((r * 3U + blk * 7U + q * 5U) % 29U) - 14);
+            }
+        }
+        auto cw8 = *cpu.allocate(wq8.size() * sizeof(Gguf::BlockQ80)), gw8 = *gpu.allocate(wq8.size() * sizeof(Gguf::BlockQ80));
+        expect(cpu.upload(cw8, std::as_bytes(std::span(wq8))).has_value()
+                && gpu.upload(gw8, std::as_bytes(std::span(wq8))).has_value(),
+            "upload multi-tile WMMA Q8_0 matrix");
+        expect(cpu.matMatQ80(cOut, cw8, cIn, wmRows, wmCols, wmBatch).has_value()
+                && gpu.matMatQ80(gOut, gw8, gIn, wmRows, wmCols, wmBatch).has_value(),
+            "multi-tile matMatQ80 ok");
+        checkWmmaParity(downloadFloats(gpu, gOut, wmBatch * wmRows), downloadFloats(cpu, cOut, wmBatch * wmRows), "multi-tile matMatQ80 parity");
+        (void)cpu.free(cw8);
+        (void)gpu.free(gw8);
+
         for (auto id : { cIn, cOut, cw4, cw5, cw6 })
             (void)cpu.free(id);
         for (auto id : { gIn, gOut, gw4, gw5, gw6 })
@@ -959,7 +1009,329 @@ void testLiveOracleParityIfAvailable(Compute::KernelProfile profile)
             (void)gpu.free(id);
     }
 
+    // Qwen4Exp Hyper-Connection & Sparse MoE kernel parity (REQ-019, OCL-002).
+    {
+        constexpr std::size_t hcCount = 4;
+        constexpr std::size_t hidden = 64;
+        constexpr std::size_t loDim = 16;
+        std::vector<float> hcX(hcCount * hidden);
+        std::vector<float> hcW(hidden);
+        std::vector<float> hcGate(hcCount * hidden);
+        std::vector<float> hcLo(loDim + hcCount);
+        std::vector<float> blockOut(hidden);
+        for (std::size_t i = 0; i < hcX.size(); ++i) {
+            hcX[i] = 0.3F * std::sin(static_cast<float>(i) * 0.11F);
+            hcGate[i] = 0.4F * std::cos(static_cast<float>(i) * 0.07F);
+        }
+        for (std::size_t i = 0; i < hidden; ++i) {
+            hcW[i] = 0.8F + 0.1F * std::sin(static_cast<float>(i) * 0.19F);
+            blockOut[i] = 0.25F * std::cos(static_cast<float>(i) * 0.13F);
+        }
+        for (std::size_t i = 0; i < hcLo.size(); ++i)
+            hcLo[i] = 0.6F * std::sin(static_cast<float>(i) * 0.23F) - 0.1F;
+
+        auto cX = uploadFloats(cpu, hcX), cW = uploadFloats(cpu, hcW), cGate = uploadFloats(cpu, hcGate);
+        auto cXn = *cpu.allocate(hcX.size() * sizeof(float));
+        auto cLo = uploadFloats(cpu, hcLo), cMix = *cpu.allocate(hidden * sizeof(float));
+        auto cRes = uploadFloats(cpu, hcX), cBlk = uploadFloats(cpu, blockOut);
+
+        auto gX = uploadFloats(gpu, hcX), gW = uploadFloats(gpu, hcW), gGate = uploadFloats(gpu, hcGate);
+        auto gXn = *gpu.allocate(hcX.size() * sizeof(float));
+        auto gLo = uploadFloats(gpu, hcLo), gMix = *gpu.allocate(hidden * sizeof(float));
+        auto gRes = uploadFloats(gpu, hcX), gBlk = uploadFloats(gpu, blockOut);
+
+        expect(cpu.groupedRmsNorm(cXn, cX, cW, hcCount, hidden, true, 1e-6F).has_value()
+                && gpu.groupedRmsNorm(gXn, gX, gW, hcCount, hidden, true, 1e-6F).has_value(),
+            "groupedRmsNorm ok");
+        checkParity(downloadFloats(gpu, gXn, hcX.size()), downloadFloats(cpu, cXn, hcX.size()), "groupedRmsNorm parity");
+
+        expect(cpu.hcActivateLo(cLo, loDim, hcCount).has_value()
+                && gpu.hcActivateLo(gLo, loDim, hcCount).has_value(),
+            "hcActivateLo ok");
+        checkParity(downloadFloats(gpu, gLo, hcLo.size()), downloadFloats(cpu, cLo, hcLo.size()), "hcActivateLo parity");
+
+        expect(cpu.hcCombineStreams(cMix, cXn, cGate, hcCount, hidden).has_value()
+                && gpu.hcCombineStreams(gMix, gXn, gGate, hcCount, hidden).has_value(),
+            "hcCombineStreams ok");
+        checkParity(downloadFloats(gpu, gMix, hidden), downloadFloats(cpu, cMix, hidden), "hcCombineStreams parity");
+
+        expect(cpu.hcResidualInject(cRes, cBlk, cLo, loDim, hcCount, hidden).has_value()
+                && gpu.hcResidualInject(gRes, gBlk, gLo, loDim, hcCount, hidden).has_value(),
+            "hcResidualInject ok");
+        checkParity(downloadFloats(gpu, gRes, hcX.size()), downloadFloats(cpu, cRes, hcX.size()), "hcResidualInject parity");
+
+        for (auto id : { cX, cW, cGate, cXn, cLo, cMix, cRes, cBlk })
+            (void)cpu.free(id);
+        for (auto id : { gX, gW, gGate, gXn, gLo, gMix, gRes, gBlk })
+            (void)gpu.free(id);
+
+        // Sparse MoE router + weighted combine + matvec across all 6 weight types.
+        constexpr std::size_t numExperts = 8;
+        constexpr std::size_t topK = 3;
+        constexpr std::size_t moeRows = 16;
+        constexpr std::size_t moeCols = 256;
+        std::vector<float> routerLogits(numExperts);
+        for (std::size_t i = 0; i < numExperts; ++i)
+            routerLogits[i] = 0.5F * std::sin(static_cast<float>(i) * 1.13F + 0.2F) + 0.05F * static_cast<float>(i);
+
+        auto cLogits = uploadFloats(cpu, routerLogits), gLogits = uploadFloats(gpu, routerLogits);
+        auto cIds = *cpu.allocate(topK * sizeof(std::uint32_t)), gIds = *gpu.allocate(topK * sizeof(std::uint32_t));
+        auto cWts = *cpu.allocate(topK * sizeof(float)), gWts = *gpu.allocate(topK * sizeof(float));
+
+        expect(cpu.moeTopKRouter(cIds, cWts, cLogits, numExperts, topK).has_value()
+                && gpu.moeTopKRouter(gIds, gWts, gLogits, numExperts, topK).has_value(),
+            "moeTopKRouter ok");
+        std::vector<std::uint32_t> cpuIds(topK, 0U), gpuIds(topK, 0U);
+        expect(cpu.download(cIds, std::as_writable_bytes(std::span(cpuIds))).has_value()
+                && gpu.download(gIds, std::as_writable_bytes(std::span(gpuIds))).has_value(),
+            "download router ids");
+        for (std::size_t k = 0; k < topK; ++k)
+            expect(gpuIds[k] == cpuIds[k], "moeTopKRouter id parity");
+        checkParity(downloadFloats(gpu, gWts, topK), downloadFloats(cpu, cWts, topK), "moeTopKRouter weight parity");
+
+        std::vector<float> moeX(moeCols);
+        std::vector<float> moeXStrided(topK * moeCols);
+        for (std::size_t i = 0; i < moeCols; ++i)
+            moeX[i] = 0.1F * std::cos(static_cast<float>(i) * 0.09F);
+        for (std::size_t i = 0; i < moeXStrided.size(); ++i)
+            moeXStrided[i] = 0.1F * std::sin(static_cast<float>(i) * 0.05F);
+        auto cMx = uploadFloats(cpu, moeX), gMx = uploadFloats(gpu, moeX);
+        auto cMxs = uploadFloats(cpu, moeXStrided), gMxs = uploadFloats(gpu, moeXStrided);
+        auto cMout = *cpu.allocate(topK * moeRows * sizeof(float)), gMout = *gpu.allocate(topK * moeRows * sizeof(float));
+
+        auto testMoeType = [&](Gguf::TensorType type, std::span<const std::byte> bytes, bool strided, std::string_view label) {
+            auto cw = *cpu.allocate(bytes.size()), gw = *gpu.allocate(bytes.size());
+            expect(cpu.upload(cw, bytes).has_value() && gpu.upload(gw, bytes).has_value(), label);
+            expect(cpu.moeMatVec(cMout, cw, type, strided ? cMxs : cMx, cIds, moeRows, moeCols, topK, strided).has_value()
+                    && gpu.moeMatVec(gMout, gw, type, strided ? gMxs : gMx, gIds, moeRows, moeCols, topK, strided).has_value(),
+                label);
+            const auto got = downloadFloats(gpu, gMout, topK * moeRows);
+            const auto ref = downloadFloats(cpu, cMout, topK * moeRows);
+            for (std::size_t i = 0; i < got.size(); ++i) {
+                const float tol = std::max(1e-3F, 1e-4F * std::abs(ref[i]));
+                if (std::abs(got[i] - ref[i]) > tol) {
+                    std::cerr << label << " idx=" << i << " got=" << got[i] << " ref=" << ref[i]
+                              << " diff=" << std::abs(got[i] - ref[i]) << " tol=" << tol << '\n';
+                    expect(false, label);
+                }
+            }
+            (void)cpu.free(cw);
+            (void)gpu.free(gw);
+        };
+
+        std::vector<float> mf32(numExperts * moeRows * moeCols);
+        for (std::size_t i = 0; i < mf32.size(); ++i)
+            mf32[i] = 0.05F * std::sin(static_cast<float>(i) * 0.031F);
+        testMoeType(Gguf::TensorType::F32, std::as_bytes(std::span(mf32)), false, "moeMatVec F32 parity");
+
+        constexpr std::size_t qkBlocks = numExperts * moeRows * (moeCols / 256);
+        constexpr std::size_t q8Blocks = numExperts * moeRows * (moeCols / 32);
+        std::vector<Gguf::BlockQ4K> mq4(qkBlocks);
+        std::vector<Gguf::BlockQ5K> mq5(qkBlocks);
+        std::vector<Gguf::BlockQ6K> mq6(qkBlocks);
+        std::vector<Gguf::BlockIQ4XS> miq4(qkBlocks);
+        std::vector<Gguf::BlockQ80> mq8(q8Blocks);
+        for (std::size_t b = 0; b < qkBlocks; ++b) {
+            mq4[b].d = 0x3800U;
+            mq4[b].dmin = 0x3400U;
+            mq5[b].d = 0x3800U;
+            mq5[b].dmin = 0x3400U;
+            mq6[b].d = 0x3000U;
+            miq4[b].d = 0x3000U;
+            miq4[b].scalesH = static_cast<std::uint16_t>(b & 0xFFFFU);
+            for (std::size_t s = 0; s < 4; ++s)
+                miq4[b].scalesL[s] = static_cast<std::uint8_t>(((b + s * 3U) & 0xFFU));
+            for (std::size_t s = 0; s < 12; ++s) {
+                mq4[b].scales[s] = static_cast<std::uint8_t>(((b + s) & 7U) + 1U);
+                mq5[b].scales[s] = static_cast<std::uint8_t>(((b + s) & 7U) + 1U);
+            }
+            for (std::size_t s = 0; s < 16; ++s)
+                mq6[b].scales[s] = static_cast<std::int8_t>(static_cast<int>((b + s) % 9U) - 4);
+            for (std::size_t q = 0; q < 32; ++q)
+                mq5[b].qh[q] = static_cast<std::uint8_t>((b * 7U + q * 11U) & 0xFFU);
+            for (std::size_t q = 0; q < 64; ++q)
+                mq6[b].qh[q] = static_cast<std::uint8_t>((b * 11U + q * 9U) & 0xFFU);
+            for (std::size_t q = 0; q < 128; ++q) {
+                mq4[b].qs[q] = static_cast<std::uint8_t>((b * 3U + q * 5U) & 0xFFU);
+                mq5[b].qs[q] = static_cast<std::uint8_t>((b * 13U + q * 3U) & 0xFFU);
+                mq6[b].ql[q] = static_cast<std::uint8_t>((b * 5U + q * 7U) & 0xFFU);
+                miq4[b].qs[q] = static_cast<std::uint8_t>((b * 9U + q * 11U) & 0xFFU);
+            }
+        }
+        for (std::size_t b = 0; b < q8Blocks; ++b) {
+            mq8[b].d = 0x3000U;
+            for (std::size_t q = 0; q < 32; ++q)
+                mq8[b].qs[q] = static_cast<std::int8_t>(static_cast<int>((b * 5U + q * 3U) % 17U) - 8);
+        }
+        testMoeType(Gguf::TensorType::Q4_K, std::as_bytes(std::span(mq4)), false, "moeMatVec Q4_K parity");
+        testMoeType(Gguf::TensorType::Q5_K, std::as_bytes(std::span(mq5)), false, "moeMatVec Q5_K parity");
+        testMoeType(Gguf::TensorType::Q6_K, std::as_bytes(std::span(mq6)), true, "moeMatVec Q6_K strided parity");
+        testMoeType(Gguf::TensorType::Q8_0, std::as_bytes(std::span(mq8)), false, "moeMatVec Q8_0 parity");
+        testMoeType(Gguf::TensorType::IQ4_XS, std::as_bytes(std::span(miq4)), true, "moeMatVec IQ4_XS strided parity");
+
+        std::vector<float> sharedOut(moeRows);
+        for (std::size_t i = 0; i < moeRows; ++i)
+            sharedOut[i] = 0.2F * std::cos(static_cast<float>(i) * 0.37F);
+        std::vector<float> sharedGate { 0.35F };
+        auto cShared = uploadFloats(cpu, sharedOut), gShared = uploadFloats(gpu, sharedOut);
+        auto cSGate = uploadFloats(cpu, sharedGate), gSGate = uploadFloats(gpu, sharedGate);
+        auto cComb = *cpu.allocate(moeRows * sizeof(float)), gComb = *gpu.allocate(moeRows * sizeof(float));
+
+        expect(cpu.moeWeightedCombine(cComb, cMout, cWts, cShared, cSGate, moeRows, topK).has_value()
+                && gpu.moeWeightedCombine(gComb, gMout, gWts, gShared, gSGate, moeRows, topK).has_value(),
+            "moeWeightedCombine ok");
+        checkParity(downloadFloats(gpu, gComb, moeRows), downloadFloats(cpu, cComb, moeRows), "moeWeightedCombine parity");
+
+        auto testMoeFused = [&](Gguf::TensorType type, std::span<const std::byte> bytes, std::string_view label) {
+            auto cg = *cpu.allocate(bytes.size()), cu = *cpu.allocate(bytes.size());
+            auto gg = *gpu.allocate(bytes.size()), gu = *gpu.allocate(bytes.size());
+            expect(cpu.upload(cg, bytes).has_value() && cpu.upload(cu, bytes).has_value()
+                    && gpu.upload(gg, bytes).has_value() && gpu.upload(gu, bytes).has_value(),
+                label);
+            expect(cpu.moeFusedSwiGlu(cMout, cg, cu, type, cMx, cIds, moeRows, moeCols, topK).has_value()
+                    && gpu.moeFusedSwiGlu(gMout, gg, gu, type, gMx, gIds, moeRows, moeCols, topK).has_value(),
+                label);
+            const auto got = downloadFloats(gpu, gMout, topK * moeRows);
+            const auto ref = downloadFloats(cpu, cMout, topK * moeRows);
+            for (std::size_t i = 0; i < got.size(); ++i) {
+                const float tol = std::max(1e-3F, 1e-4F * std::abs(ref[i]));
+                if (std::abs(got[i] - ref[i]) > tol) {
+                    std::cerr << label << " idx=" << i << " got=" << got[i] << " ref=" << ref[i]
+                              << " diff=" << std::abs(got[i] - ref[i]) << " tol=" << tol << '\n';
+                    expect(false, label);
+                }
+            }
+            (void)cpu.free(cg);
+            (void)cpu.free(cu);
+            (void)gpu.free(gg);
+            (void)gpu.free(gu);
+        };
+        testMoeFused(Gguf::TensorType::Q4_K, std::as_bytes(std::span(mq4)), "moeFusedSwiGlu Q4_K parity");
+        testMoeFused(Gguf::TensorType::Q5_K, std::as_bytes(std::span(mq5)), "moeFusedSwiGlu Q5_K parity");
+        testMoeFused(Gguf::TensorType::IQ4_XS, std::as_bytes(std::span(miq4)), "moeFusedSwiGlu IQ4_XS parity");
+
+        // Production-dimension router parity (256 experts, top-8, batch=4).
+        {
+            constexpr std::size_t prodExp = 256;
+            constexpr std::size_t prodTopK = 8;
+            constexpr std::size_t prodBatch = 4;
+            std::vector<float> pLogits(prodBatch * prodExp);
+            for (std::size_t i = 0; i < pLogits.size(); ++i)
+                pLogits[i] = 1.5F * std::sin(static_cast<float>(i) * 0.73F) + 0.002F * static_cast<float>(i % prodExp);
+            auto cPL = uploadFloats(cpu, pLogits), gPL = uploadFloats(gpu, pLogits);
+            auto cPI = *cpu.allocate(prodBatch * prodTopK * sizeof(std::uint32_t)), gPI = *gpu.allocate(prodBatch * prodTopK * sizeof(std::uint32_t));
+            auto cPW = *cpu.allocate(prodBatch * prodTopK * sizeof(float)), gPW = *gpu.allocate(prodBatch * prodTopK * sizeof(float));
+            expect(cpu.moeTopKRouter(cPI, cPW, cPL, prodExp, prodTopK, prodBatch).has_value()
+                    && gpu.moeTopKRouter(gPI, gPW, gPL, prodExp, prodTopK, prodBatch).has_value(),
+                "prod moeTopKRouter 256/8 batch=4 ok");
+            std::vector<std::uint32_t> cpIds(prodBatch * prodTopK, 0U), gpIds(prodBatch * prodTopK, 0U);
+            expect(cpu.download(cPI, std::as_writable_bytes(std::span(cpIds))).has_value()
+                    && gpu.download(gPI, std::as_writable_bytes(std::span(gpIds))).has_value(),
+                "download prod router ids");
+            for (std::size_t k = 0; k < cpIds.size(); ++k)
+                expect(gpIds[k] == cpIds[k], "prod moeTopKRouter 256/8 batch=4 id parity");
+            checkParity(downloadFloats(gpu, gPW, prodBatch * prodTopK), downloadFloats(cpu, cPW, prodBatch * prodTopK), "prod moeTopKRouter 256/8 batch=4 weight parity");
+            for (auto id : { cPL, cPI, cPW })
+                (void)cpu.free(id);
+            for (auto id : { gPL, gPI, gPW })
+                (void)gpu.free(id);
+        }
+
+        // Batched copyFloatSliceBatch & batched HC parity (batch=4).
+        {
+            constexpr std::size_t bN = 4;
+            constexpr std::size_t bStride = 16;
+            constexpr std::size_t bOff = 5;
+            constexpr std::size_t bLen = 7;
+            std::vector<float> sData(bN * bStride);
+            for (std::size_t i = 0; i < sData.size(); ++i)
+                sData[i] = static_cast<float>(i) * 0.25F - 3.0F;
+            auto cSrc = uploadFloats(cpu, sData), gSrc = uploadFloats(gpu, sData);
+            auto cSl = *cpu.allocate(bN * bLen * sizeof(float)), gSl = *gpu.allocate(bN * bLen * sizeof(float));
+            expect(cpu.copyFloatSliceBatch(cSl, cSrc, bStride, bOff, bLen, bN).has_value()
+                    && gpu.copyFloatSliceBatch(gSl, gSrc, bStride, bOff, bLen, bN).has_value(),
+                "copyFloatSliceBatch ok");
+            checkParity(downloadFloats(gpu, gSl, bN * bLen), downloadFloats(cpu, cSl, bN * bLen), "copyFloatSliceBatch parity");
+            (void)cpu.free(cSrc);
+            (void)cpu.free(cSl);
+            (void)gpu.free(gSrc);
+            (void)gpu.free(gSl);
+
+            std::vector<float> bHcX(bN * hcCount * hidden), bHcW(hcCount * hidden), bHcGate(bN * hcCount * hidden);
+            std::vector<float> bHcLo(bN * (loDim + hcCount)), bBlkOut(bN * hidden);
+            for (std::size_t i = 0; i < bHcX.size(); ++i) {
+                bHcX[i] = 0.25F * std::sin(static_cast<float>(i) * 0.17F);
+                bHcGate[i] = 0.3F * std::cos(static_cast<float>(i) * 0.09F);
+            }
+            for (std::size_t i = 0; i < bHcW.size(); ++i)
+                bHcW[i] = 0.7F + 0.15F * std::sin(static_cast<float>(i) * 0.21F);
+            for (std::size_t i = 0; i < bHcLo.size(); ++i)
+                bHcLo[i] = 0.5F * std::sin(static_cast<float>(i) * 0.29F) - 0.1F;
+            for (std::size_t i = 0; i < bBlkOut.size(); ++i)
+                bBlkOut[i] = 0.2F * std::cos(static_cast<float>(i) * 0.13F);
+            auto cBX = uploadFloats(cpu, bHcX), cBW = uploadFloats(cpu, bHcW), cBG = uploadFloats(cpu, bHcGate);
+            auto cBXn = *cpu.allocate(bHcX.size() * sizeof(float)), cBL = uploadFloats(cpu, bHcLo);
+            auto cBM = *cpu.allocate(bN * hidden * sizeof(float)), cBR = uploadFloats(cpu, bHcX), cBB = uploadFloats(cpu, bBlkOut);
+            auto gBX = uploadFloats(gpu, bHcX), gBW = uploadFloats(gpu, bHcW), gBG = uploadFloats(gpu, bHcGate);
+            auto gBXn = *gpu.allocate(bHcX.size() * sizeof(float)), gBL = uploadFloats(gpu, bHcLo);
+            auto gBM = *gpu.allocate(bN * hidden * sizeof(float)), gBR = uploadFloats(gpu, bHcX), gBB = uploadFloats(gpu, bBlkOut);
+            expect(cpu.groupedRmsNorm(cBXn, cBX, cBW, bN * hcCount, hidden, false, 1e-6F, hcCount).has_value()
+                    && gpu.groupedRmsNorm(gBXn, gBX, gBW, bN * hcCount, hidden, false, 1e-6F, hcCount).has_value(),
+                "batched groupedRmsNorm ok");
+            checkParity(downloadFloats(gpu, gBXn, bHcX.size()), downloadFloats(cpu, cBXn, bHcX.size()), "batched groupedRmsNorm parity");
+            expect(cpu.hcActivateLo(cBL, loDim, hcCount, bN).has_value() && gpu.hcActivateLo(gBL, loDim, hcCount, bN).has_value(),
+                "batched hcActivateLo ok");
+            checkParity(downloadFloats(gpu, gBL, bHcLo.size()), downloadFloats(cpu, cBL, bHcLo.size()), "batched hcActivateLo parity");
+            expect(cpu.hcCombineStreams(cBM, cBXn, cBG, hcCount, hidden, bN).has_value()
+                    && gpu.hcCombineStreams(gBM, gBXn, gBG, hcCount, hidden, bN).has_value(),
+                "batched hcCombineStreams ok");
+            checkParity(downloadFloats(gpu, gBM, bN * hidden), downloadFloats(cpu, cBM, bN * hidden), "batched hcCombineStreams parity");
+            expect(cpu.hcResidualInject(cBR, cBB, cBL, loDim, hcCount, hidden, bN).has_value()
+                    && gpu.hcResidualInject(gBR, gBB, gBL, loDim, hcCount, hidden, bN).has_value(),
+                "batched hcResidualInject ok");
+            checkParity(downloadFloats(gpu, gBR, bHcX.size()), downloadFloats(cpu, cBR, bHcX.size()), "batched hcResidualInject parity");
+            for (auto id : { cBX, cBW, cBG, cBXn, cBL, cBM, cBR, cBB })
+                (void)cpu.free(id);
+            for (auto id : { gBX, gBW, gBG, gBXn, gBL, gBM, gBR, gBB })
+                (void)gpu.free(id);
+        }
+
+        for (auto id : { cLogits, cIds, cWts, cMx, cMxs, cMout, cShared, cSGate, cComb })
+            (void)cpu.free(id);
+        for (auto id : { gLogits, gIds, gWts, gMx, gMxs, gMout, gShared, gSGate, gComb })
+            (void)gpu.free(id);
+    }
+
     expect(gpu.liveBufferCount() == 0, "no leaked OpenCL buffers");
+}
+
+/// @brief Verifies simultaneous dual-GPU initialization and basic compute parity when >= 2 GPUs exist (`REQ-008`, `OCL-001`, `OCL-003`).
+/// @throws None (aborts via `expect` on assertion failure).
+void testMultiDeviceIfAvailable()
+{
+    const std::size_t count = OpenCL::OpenCLBackend::enumerateDeviceCount();
+    if (count < 2)
+        return;
+
+    auto dev0Res = OpenCL::OpenCLBackend::create(OpenCL::DeviceSelection { .deviceIndex = 0 });
+    auto dev1Res = OpenCL::OpenCLBackend::create(OpenCL::DeviceSelection { .deviceIndex = 1 });
+    expect(dev0Res.has_value() && dev1Res.has_value(), "open two concurrent OpenCL devices");
+    auto& dev0 = **dev0Res;
+    auto& dev1 = **dev1Res;
+
+    const std::vector<float> a { 1.0F, 2.0F, 3.0F, 4.0F };
+    const std::vector<float> b { 10.0F, 20.0F, 30.0F, 40.0F };
+    auto ga = uploadFloats(dev1, a);
+    auto gb = uploadFloats(dev1, b);
+    auto gd = *dev1.allocate(a.size() * sizeof(float));
+    expect(dev1.add(gd, ga, gb, a.size()).has_value(), "device 1 add ok");
+    const auto got = downloadFloats(dev1, gd, a.size());
+    for (std::size_t i = 0; i < a.size(); ++i)
+        expect(approx(got[i], a[i] + b[i]), "device 1 add parity");
+    (void)dev1.free(ga);
+    (void)dev1.free(gb);
+    (void)dev1.free(gd);
+    expect(dev0.liveBufferCount() == 0 && dev1.liveBufferCount() == 0, "no leaked buffers across dual OpenCL devices");
 }
 
 } // namespace
@@ -972,6 +1344,7 @@ int main()
     testOfflineLoaderAndKernelSource();
     testLiveOracleParityIfAvailable(Compute::KernelProfile::Generic);
     testLiveOracleParityIfAvailable(Compute::KernelProfile::Auto);
+    testMultiDeviceIfAvailable();
     std::cout << "opencl_tests PASSED\n";
     return EXIT_SUCCESS;
 }

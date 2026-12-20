@@ -78,6 +78,16 @@ inline constexpr std::uint64_t minMaxTokens { 1 };
 /// @brief Maximum permitted number of stop sequences (`REQ-004`, `chat_completion_request.schema.json`).
 inline constexpr std::size_t maxStopSequences { 4 };
 
+/// @brief Host storage precision for cached hybrid prefix snapshots (`REQ-009`, `REQ-019`, `GGUF-003`).
+/// @details Trades host RAM footprint against numerical reconstruction fidelity across
+///          shared system prompts and multi-turn conversation prefixes.
+enum class PrefixCachePrecision : std::uint8_t {
+    F32, ///< Uncompressed IEEE-754 binary32 (bit-exact parity, 4.0 bytes/elem).
+    F16, ///< IEEE-754 binary16 (default, 2.0 bytes/elem, 2.0x compression).
+    Q8_0, ///< 32-element `Q8_0` blocks (~1.06 bytes/elem, 3.76x compression).
+    Q4_0 ///< 32-element `Q4_0` blocks (~0.56 bytes/elem, 7.11x compression).
+};
+
 /// @brief Role assigned to a chat message (`HeraldTypes::MessageRole`).
 enum class MessageRole : std::uint8_t {
     System, ///< System instruction message.

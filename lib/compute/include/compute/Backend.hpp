@@ -1,5 +1,7 @@
 #pragma once
 
+#include "gguf/Types.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -144,6 +146,11 @@ public:
     /// @return Const reference to `BackendInfo`.
     /// @throws None (noexcept).
     [[nodiscard]] virtual const BackendInfo& info() const noexcept = 0;
+
+    /// @brief Returns total device global memory in bytes (`0` if unknown or host-only, `REQ-008`, `REQ-019`).
+    /// @return Global memory capacity in bytes.
+    /// @throws None (noexcept).
+    [[nodiscard]] virtual std::size_t deviceGlobalMemBytes() const noexcept { return 0; }
 
     /// @brief Allocates a device/host buffer of `byteSize` bytes (`COMP-001`).
     /// @param[in] byteSize Positive allocation size in bytes.
@@ -1087,6 +1094,192 @@ public:
         std::size_t batch,
         float scale,
         KvCacheType kvType = KvCacheType::F32) = 0;
+
+    /// @brief Copies a contiguous slice from each row of a token-major matrix (`REQ-008`, `REQ-019`).
+    /// @param[in] dst Output buffer (`batch * sliceLen` floats).
+    /// @param[in] src Input token-major buffer (`batch * srcStride` floats).
+    /// @param[in] srcStride Elements per token row in `src`.
+    /// @param[in] srcOffset Starting column offset within each row.
+    /// @param[in] sliceLen Number of floats copied per token.
+    /// @param[in] batch Number of tokens (`> 0`).
+    /// @return Empty expected on success, or `ErrorCode`.
+    /// @throws None (noexcept).
+    [[nodiscard]] virtual std::expected<void, ErrorCode> copyFloatSliceBatch(
+        BufferId dst,
+        BufferId src,
+        std::size_t srcStride,
+        std::size_t srcOffset,
+        std::size_t sliceLen,
+        std::size_t batch) noexcept = 0;
+
+    /// @brief Computes grouped RMSNorm over `groups` independent vectors of length `groupSize` (`REQ-019`).
+    /// @param[in] dst Output buffer (`groups * groupSize` floats).
+    /// @param[in] x Input buffer (`groups * groupSize` floats).
+    /// @param[in] weight Gamma vector (`groupSize` floats when `weightBroadcast`, else `weightGroups * groupSize`).
+    /// @param[in] groups Total groups/streams (`batch * hcCount`, `> 0`).
+    /// @param[in] groupSize Elements per group (`> 0`).
+    /// @param[in] weightBroadcast `true` to broadcast `weight[0..groupSize)` across all groups.
+    /// @param[in] eps Positive stability epsilon.
+    /// @param[in] weightGroups Weight group wrap count (`0` defaults to `groups`).
+    /// @return Empty expected on success, or `ErrorCode`.
+    /// @throws None (noexcept).
+    [[nodiscard]] virtual std::expected<void, ErrorCode> groupedRmsNorm(
+        BufferId dst,
+        BufferId x,
+        BufferId weight,
+        std::size_t groups,
+        std::size_t groupSize,
+        bool weightBroadcast,
+        float eps,
+        std::size_t weightGroups = 0) noexcept = 0;
+
+    /// @brief Applies in-place Hyper-Connection bottleneck activation (`REQ-019`).
+    /// @details Computes `loInject[i] = silu(loInject[i] / hcCount)` for `i < loDim` and
+    ///          `loInject[loDim + s] /= hcCount` for `s < hcCount` across `batch` tokens.
+    /// @param[in,out] loInject Buffer holding `batch * (loDim + hcCount)` floats.
+    /// @param[in] loDim Low-rank bottleneck width (`> 0`).
+    /// @param[in] hcCount Number of residual streams (`> 0`).
+    /// @param[in] batch Number of tokens (`> 0`).
+    /// @return Empty expected on success, or `ErrorCode`.
+    /// @throws None (noexcept).
+    [[nodiscard]] virtual std::expected<void, ErrorCode> hcActivateLo(
+        BufferId loInject,
+        std::size_t loDim,
+        std::size_t hcCount,
+        std::size_t batch = 1) noexcept = 0;
+
+    /// @brief Combines `hcCount` gated Hyper-Connection streams into hidden vectors (`REQ-019`).
+    /// @details Computes `mixedOut[t*h + d] = (1/hcCount) * sum_s xn[(t*hc+s)*h + d] * sigmoid(gate[(t*hc+s)*h + d])`.
+    /// @param[in] mixedOut Output buffer (`batch * hiddenDim` floats).
+    /// @param[in] xn Grouped-normed input buffer (`batch * hcCount * hiddenDim` floats).
+    /// @param[in] gate Gate logits buffer (`batch * hcCount * hiddenDim` floats).
+    /// @param[in] hcCount Number of residual streams (`> 0`).
+    /// @param[in] hiddenDim Per-stream width (`> 0`).
+    /// @param[in] batch Number of tokens (`> 0`).
+    /// @return Empty expected on success, or `ErrorCode`.
+    /// @throws None (noexcept).
+    [[nodiscard]] virtual std::expected<void, ErrorCode> hcCombineStreams(
+        BufferId mixedOut,
+        BufferId xn,
+        BufferId gate,
+        std::size_t hcCount,
+        std::size_t hiddenDim,
+        std::size_t batch = 1) noexcept = 0;
+
+    /// @brief Injects sublayer outputs back into `hcCount` Hyper-Connection residual streams (`REQ-019`).
+    /// @details Computes `resHc[(t*hc+s)*h + d] += 2 * sigmoid(loInject[t*(loDim+hc) + loDim + s]) * blockOut[t*h + d]`.
+    /// @param[in,out] resHc Residual streams buffer (`batch * hcCount * hiddenDim` floats).
+    /// @param[in] blockOut Sublayer output vectors (`batch * hiddenDim` floats).
+    /// @param[in] loInject Bottleneck + inject logits buffer (`batch * (loDim + hcCount)` floats).
+    /// @param[in] loDim Offset to the `hcCount` inject scalars inside each token slice.
+    /// @param[in] hcCount Number of residual streams (`> 0`).
+    /// @param[in] hiddenDim Per-stream width (`> 0`).
+    /// @param[in] batch Number of tokens (`> 0`).
+    /// @return Empty expected on success, or `ErrorCode`.
+    /// @throws None (noexcept).
+    [[nodiscard]] virtual std::expected<void, ErrorCode> hcResidualInject(
+        BufferId resHc,
+        BufferId blockOut,
+        BufferId loInject,
+        std::size_t loDim,
+        std::size_t hcCount,
+        std::size_t hiddenDim,
+        std::size_t batch = 1) noexcept = 0;
+
+    /// @brief Softmax + top-K expert selection + renormalization for Sparse MoE routing (`REQ-019`).
+    /// @param[in] expertIdsOut Output `uint32_t` buffer (`batch * topK` IDs).
+    /// @param[in] expertWeightsOut Output `float` buffer (`batch * topK` normalized weights).
+    /// @param[in] routerLogits Input router logits (`batch * numExperts` floats).
+    /// @param[in] numExperts Total expert count (`> 0`).
+    /// @param[in] topK Number of active experts selected (`1 <= topK <= numExperts`, `<= 16`).
+    /// @param[in] batch Number of tokens (`> 0`).
+    /// @return Empty expected on success, or `ErrorCode`.
+    /// @throws None (noexcept).
+    [[nodiscard]] virtual std::expected<void, ErrorCode> moeTopKRouter(
+        BufferId expertIdsOut,
+        BufferId expertWeightsOut,
+        BufferId routerLogits,
+        std::size_t numExperts,
+        std::size_t topK,
+        std::size_t batch = 1) noexcept = 0;
+
+    /// @brief Executes `activeCount` expert-indexed matrix-vector products in a single dispatch (`REQ-019`).
+    /// @details For each `k in [0, activeCount)`, selects expert `e = expertIds[k]` and multiplies
+    ///          matrix `weights[e]` (`[rows, cols]`) by `x + (k / groupSize) * cols`, where
+    ///          `groupSize = (xGroupSize > 0) ? xGroupSize : (xStrided ? 1 : activeCount)`.
+    /// @param[in] dst Output buffer (`activeCount * rows` floats).
+    /// @param[in] weights Contiguous 3D expert weight tensor (`>= max(e)+1` slices of `[rows, cols]`).
+    /// @param[in] weightType Storage format (`F32`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `IQ4_XS`).
+    /// @param[in] x Input activation buffer (`ceil(activeCount / groupSize) * cols` floats).
+    /// @param[in] expertIds Device `uint32_t` buffer of `activeCount` expert indices.
+    /// @param[in] rows Output row count per expert.
+    /// @param[in] cols Inner dimension length per expert.
+    /// @param[in] activeCount Total active expert slots (`batch * topK`).
+    /// @param[in] xStrided Legacy single-token stride flag (`true` => groupSize 1, `false` => groupSize `activeCount`).
+    /// @param[in] xGroupSize Optional explicit group size (`topK` for batched shared-input `x[batch, cols]`).
+    /// @return Empty expected on success, or `ErrorCode`.
+    /// @throws None (noexcept).
+    [[nodiscard]] virtual std::expected<void, ErrorCode> moeMatVec(
+        BufferId dst,
+        BufferId weights,
+        Gguf::TensorType weightType,
+        BufferId x,
+        BufferId expertIds,
+        std::size_t rows,
+        std::size_t cols,
+        std::size_t activeCount,
+        bool xStrided,
+        std::size_t xGroupSize = 0) noexcept = 0;
+
+    /// @brief Combines weighted routed expert outputs with the sigmoid-gated shared expert (`REQ-019`).
+    /// @details Computes `dst[t*h + d] = sharedOut[t*h + d] * sigmoid(sharedGateLogit[t]) + sum_k expertOuts[(t*topK+k)*h + d] * expertWeights[t*topK + k]`.
+    /// @param[in] dst Output buffer (`batch * hiddenDim` floats).
+    /// @param[in] expertOuts Stacked active expert outputs (`batch * topK * hiddenDim` floats).
+    /// @param[in] expertWeights Normalized top-K routing weights (`batch * topK` floats).
+    /// @param[in] sharedOut Shared expert outputs (`batch * hiddenDim` floats).
+    /// @param[in] sharedGateLogit Shared expert gate logits (`batch` floats).
+    /// @param[in] hiddenDim Output vector length (`> 0`).
+    /// @param[in] topK Number of active experts per token (`> 0`).
+    /// @param[in] batch Number of tokens (`> 0`).
+    /// @return Empty expected on success, or `ErrorCode`.
+    /// @throws None (noexcept).
+    [[nodiscard]] virtual std::expected<void, ErrorCode> moeWeightedCombine(
+        BufferId dst,
+        BufferId expertOuts,
+        BufferId expertWeights,
+        BufferId sharedOut,
+        BufferId sharedGateLogit,
+        std::size_t hiddenDim,
+        std::size_t topK,
+        std::size_t batch = 1) noexcept = 0;
+
+    /// @brief Executes fused expert-indexed SwiGLU projection `silu(gate * x) * (up * x)` (`REQ-008`, `REQ-019`).
+    /// @details Reuses input activation loads across gate and up matrices and eliminates one kernel
+    ///          dispatch and intermediate global memory round-trip. Backends may return `NotSupported`
+    ///          for quantization formats without a fused kernel so callers fall back cleanly.
+    /// @param[in] dst Output buffer (`activeCount * rows` floats).
+    /// @param[in] gateWeights Contiguous 3D expert gate tensor (`[rows, cols]` per expert).
+    /// @param[in] upWeights Contiguous 3D expert up tensor (`[rows, cols]` per expert).
+    /// @param[in] weightType Shared storage format (`Q4_K`, `Q5_K`, `IQ4_XS`).
+    /// @param[in] x Input activation buffer (`ceil(activeCount / effectiveTopK) * cols` floats).
+    /// @param[in] expertIds Device `uint32_t` buffer of `activeCount` expert indices.
+    /// @param[in] rows Output row count per expert.
+    /// @param[in] cols Inner dimension length per expert.
+    /// @param[in] activeCount Total active expert slots (`batch * topK`).
+    /// @param[in] topK Experts per token (`0` defaults to `activeCount`, single-token).
+    /// @return Empty expected on success, or `ErrorCode` (`NotSupported` when unsupported).
+    /// @throws None (noexcept).
+    [[nodiscard]] virtual std::expected<void, ErrorCode> moeFusedSwiGlu(
+        BufferId dst,
+        BufferId gateWeights,
+        BufferId upWeights,
+        Gguf::TensorType weightType,
+        BufferId x,
+        BufferId expertIds,
+        std::size_t rows,
+        std::size_t cols,
+        std::size_t activeCount,
+        std::size_t topK = 0) noexcept = 0;
 };
 
 } // namespace Compute
