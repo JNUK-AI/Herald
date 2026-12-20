@@ -12,3 +12,4 @@ include(CTest)
 
 add_subdirectory(lib/sse)
 add_subdirectory(lib/json)
+add_subdirectory(lib/http)

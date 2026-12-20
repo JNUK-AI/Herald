@@ -1,0 +1,293 @@
+// REQ-001, REQ-004, REQ-007, REQ-010, REQ-011 / HTTP-001, HTTP-002.
+#include "http/Parser.hpp"
+
+#include <charconv>
+#include <optional>
+#include <system_error>
+#include <utility>
+
+namespace Http {
+
+namespace {
+
+    /// @brief Trims leading and trailing optional whitespace (`SP` / `HTAB`, `RFC 9110 §5.6.3`).
+    /// @details Preserves internal whitespace inside header field values.
+    /// @param[in] value Raw header field value slice.
+    /// @return Trimmed view.
+    /// @throws None (noexcept).
+    [[nodiscard]] std::string_view trimOws(std::string_view value) noexcept
+    {
+        while (!value.empty() && (value.front() == ' ' || value.front() == '\t'))
+            value.remove_prefix(1);
+        while (!value.empty() && (value.back() == ' ' || value.back() == '\t'))
+            value.remove_suffix(1);
+        return value;
+    }
+
+    /// @brief Validates whether `ch` is an RFC 9110 §5.6.2 HTTP `tchar` token character.
+    /// @details Used for request method tokens and header field names.
+    /// @param[in] ch Input byte.
+    /// @return `true` if `ch` is a valid `tchar`, otherwise `false`.
+    /// @throws None (noexcept).
+    [[nodiscard]] bool isTokenChar(unsigned char ch) noexcept
+    {
+        if ((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z'))
+            return true;
+        switch (ch) {
+        case '!':
+        case '#':
+        case '$':
+        case '%':
+        case '&':
+        case '\'':
+        case '*':
+        case '+':
+        case '-':
+        case '.':
+        case '^':
+        case '_':
+        case '`':
+        case '|':
+        case '~':
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    /// @brief Checks whether a string is a non-empty RFC 9110 §5.6.2 `token`.
+    /// @details Rejects empty strings and any byte failing `isTokenChar`.
+    /// @param[in] value Candidate token view.
+    /// @return `true` if valid token, otherwise `false`.
+    /// @throws None (noexcept).
+    [[nodiscard]] bool isValidToken(std::string_view value) noexcept
+    {
+        if (value.empty())
+            return false;
+        for (const char ch : value) {
+            if (!isTokenChar(static_cast<unsigned char>(ch)))
+                return false;
+        }
+        return true;
+    }
+
+    /// @brief Checks whether a Bearer token conforms to `RFC 6750 §2.1` `b64token` syntax.
+    /// @details Allows `[A-Za-z0-9\-._~+/]+` followed by zero or more trailing `=` padding characters.
+    /// @param[in] token Candidate Bearer token.
+    /// @return `true` if valid `b64token`, otherwise `false`.
+    /// @throws None (noexcept).
+    [[nodiscard]] bool isValidB64Token(std::string_view token) noexcept
+    {
+        if (token.empty())
+            return false;
+        bool seenPadding = false;
+        bool seenBodyChar = false;
+        for (const char rawCh : token) {
+            const unsigned char ch = static_cast<unsigned char>(rawCh);
+            if (ch == '=') {
+                if (!seenBodyChar)
+                    return false;
+                seenPadding = true;
+                continue;
+            }
+            if (seenPadding)
+                return false;
+            const bool isAlphaNum = (ch >= '0' && ch <= '9')
+                || (ch >= 'a' && ch <= 'z')
+                || (ch >= 'A' && ch <= 'Z');
+            const bool isPunct = ch == '-' || ch == '.' || ch == '_' || ch == '~' || ch == '+' || ch == '/';
+            if (!isAlphaNum && !isPunct)
+                return false;
+            seenBodyChar = true;
+        }
+        return seenBodyChar;
+    }
+
+    /// @brief Parses a non-negative decimal `Content-Length` value (`RFC 9112 §6.3`).
+    /// @details Rejects leading signs, whitespace, non-digits, and `std::size_t` overflow.
+    /// @param[in] value Trimmed `Content-Length` header value.
+    /// @return Parsed byte count, or `std::nullopt` if invalid.
+    /// @throws None (noexcept).
+    [[nodiscard]] std::optional<std::size_t> parseContentLength(std::string_view value) noexcept
+    {
+        if (value.empty())
+            return std::nullopt;
+        for (const char ch : value) {
+            if (ch < '0' || ch > '9')
+                return std::nullopt;
+        }
+        std::size_t length = 0;
+        const auto [ptr, ec] = std::from_chars(value.data(), value.data() + value.size(), length);
+        if (ec != std::errc { } || ptr != value.data() + value.size())
+            return std::nullopt;
+        return length;
+    }
+
+} // namespace
+
+std::expected<Request, ParseErrorCode> parseRequest(
+    std::string_view raw,
+    std::size_t maxHeaders,
+    std::size_t maxBody)
+{
+    const std::size_t headerEnd = raw.find("\r\n\r\n");
+    if (headerEnd == std::string_view::npos) {
+        if (raw.size() > maxHeaders)
+            return std::unexpected(ParseErrorCode::HeaderSectionTooLarge);
+        return std::unexpected(ParseErrorCode::Incomplete);
+    }
+
+    if (headerEnd > maxHeaders)
+        return std::unexpected(ParseErrorCode::HeaderSectionTooLarge);
+
+    const std::string_view head = raw.substr(0, headerEnd);
+    const std::size_t firstLineEnd = head.find("\r\n");
+    const std::string_view requestLine = (firstLineEnd == std::string_view::npos) ? head : head.substr(0, firstLineEnd);
+
+    // Request line: METHOD SP request-target SP HTTP-version (RFC 9112 §3).
+    const std::size_t sp1 = requestLine.find(' ');
+    if (sp1 == std::string_view::npos || sp1 == 0)
+        return std::unexpected(ParseErrorCode::MalformedRequestLine);
+    const std::size_t sp2 = requestLine.find(' ', sp1 + 1);
+    if (sp2 == std::string_view::npos || sp2 == sp1 + 1)
+        return std::unexpected(ParseErrorCode::MalformedRequestLine);
+    if (requestLine.find(' ', sp2 + 1) != std::string_view::npos)
+        return std::unexpected(ParseErrorCode::MalformedRequestLine);
+
+    const std::string_view methodToken = requestLine.substr(0, sp1);
+    const std::string_view targetToken = requestLine.substr(sp1 + 1, sp2 - sp1 - 1);
+    const std::string_view versionToken = requestLine.substr(sp2 + 1);
+
+    if (!isValidToken(methodToken) || targetToken.empty())
+        return std::unexpected(ParseErrorCode::MalformedRequestLine);
+    if (versionToken != "HTTP/1.1")
+        return std::unexpected(ParseErrorCode::UnsupportedHttpVersion);
+
+    Request req;
+    req.method = parseMethod(methodToken);
+    req.target = std::string(targetToken);
+    req.version = std::string(versionToken);
+
+    std::optional<std::size_t> contentLength;
+    if (firstLineEnd != std::string_view::npos) {
+        std::size_t pos = firstLineEnd + 2;
+        while (pos < head.size()) {
+            const std::size_t lineEnd = head.find("\r\n", pos);
+            const std::string_view line = (lineEnd == std::string_view::npos)
+                ? head.substr(pos)
+                : head.substr(pos, lineEnd - pos);
+
+            // Reject bare CR or LF inside a header line (RFC 9112 §2.2).
+            if (line.find_first_of("\r\n") != std::string_view::npos)
+                return std::unexpected(ParseErrorCode::MalformedHeader);
+
+            const std::size_t colon = line.find(':');
+            if (colon == std::string_view::npos || colon == 0)
+                return std::unexpected(ParseErrorCode::MalformedHeader);
+
+            const std::string_view name = line.substr(0, colon);
+            if (!isValidToken(name))
+                return std::unexpected(ParseErrorCode::MalformedHeader);
+
+            const std::string_view value = trimOws(line.substr(colon + 1));
+
+            if (equalsIgnoreCaseAscii(name, "Transfer-Encoding"))
+                return std::unexpected(ParseErrorCode::UnsupportedTransferEncoding);
+
+            if (equalsIgnoreCaseAscii(name, "Content-Length")) {
+                const auto parsedLen = parseContentLength(value);
+                if (!parsedLen)
+                    return std::unexpected(ParseErrorCode::InvalidContentLength);
+                if (contentLength && *contentLength != *parsedLen)
+                    return std::unexpected(ParseErrorCode::ConflictingContentLength);
+                contentLength = *parsedLen;
+            }
+
+            req.headers.push_back(Header {
+                .name = std::string(name),
+                .value = std::string(value) });
+
+            if (lineEnd == std::string_view::npos)
+                break;
+            pos = lineEnd + 2;
+        }
+    }
+
+    const std::size_t bodyLen = contentLength.value_or(0);
+    if (bodyLen > maxBody)
+        return std::unexpected(ParseErrorCode::BodyTooLarge);
+
+    const std::size_t bodyStart = headerEnd + 4;
+    if (raw.size() - bodyStart < bodyLen)
+        return std::unexpected(ParseErrorCode::Incomplete);
+
+    req.body = std::string(raw.substr(bodyStart, bodyLen));
+    return req;
+}
+
+std::expected<std::string_view, BearerErrorCode> extractBearerToken(const Request& request) noexcept
+{
+    const auto authHeader = request.findHeader("Authorization");
+    if (!authHeader)
+        return std::unexpected(BearerErrorCode::MissingHeader);
+
+    const std::size_t space = authHeader->find(' ');
+    if (space == std::string_view::npos)
+        return std::unexpected(BearerErrorCode::InvalidScheme);
+
+    const std::string_view scheme = authHeader->substr(0, space);
+    if (!equalsIgnoreCaseAscii(scheme, "Bearer"))
+        return std::unexpected(BearerErrorCode::InvalidScheme);
+
+    const std::string_view token = trimOws(authHeader->substr(space + 1));
+    if (token.empty())
+        return std::unexpected(BearerErrorCode::EmptyToken);
+    if (!isValidB64Token(token))
+        return std::unexpected(BearerErrorCode::InvalidTokenCharacter);
+
+    return token;
+}
+
+std::string_view describeParseError(ParseErrorCode code) noexcept
+{
+    // Exhaustive switch without default: (-Werror=switch enforces coverage, ISO/IEC 14882:2024).
+    switch (code) {
+    case ParseErrorCode::Incomplete:
+        return "Incomplete HTTP/1.1 request";
+    case ParseErrorCode::MalformedRequestLine:
+        return "Malformed HTTP/1.1 request line";
+    case ParseErrorCode::UnsupportedHttpVersion:
+        return "Unsupported HTTP version (expected HTTP/1.1)";
+    case ParseErrorCode::MalformedHeader:
+        return "Malformed HTTP header field";
+    case ParseErrorCode::HeaderSectionTooLarge:
+        return "HTTP header section exceeded maximum size";
+    case ParseErrorCode::InvalidContentLength:
+        return "Invalid Content-Length header value";
+    case ParseErrorCode::ConflictingContentLength:
+        return "Conflicting duplicate Content-Length headers";
+    case ParseErrorCode::BodyTooLarge:
+        return "HTTP request body exceeded maximum size";
+    case ParseErrorCode::UnsupportedTransferEncoding:
+        return "Transfer-Encoding is not supported";
+    }
+    std::unreachable();
+}
+
+std::string_view describeBearerError(BearerErrorCode code) noexcept
+{
+    // Exhaustive switch without default: (-Werror=switch enforces coverage, ISO/IEC 14882:2024).
+    switch (code) {
+    case BearerErrorCode::MissingHeader:
+        return "Missing Authorization header";
+    case BearerErrorCode::InvalidScheme:
+        return "Authorization scheme must be Bearer";
+    case BearerErrorCode::EmptyToken:
+        return "Bearer token must not be empty";
+    case BearerErrorCode::InvalidTokenCharacter:
+        return "Bearer token contains invalid RFC 6750 characters";
+    }
+    std::unreachable();
+}
+
+} // namespace Http
