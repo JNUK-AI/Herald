@@ -261,3 +261,109 @@ def test_library_formal_verification_gate(tmp_path: Path):
     errs, count = check_sysml.check_library_formal_verification(declared, lib)
     assert any("missing sibling TLC config" in e for e in errs)
     assert any("governing Herald REQ-XXX scope" in e for e in errs)
+
+
+def test_library_sysml_normative_grounding_gate(tmp_path: Path):
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    sysml_file = model_dir / "Lib.sysml"
+
+    sysml_file.write_text(
+        """
+package LibStandards {
+    private import ScalarValues::*;
+    item def NormativeSpecification {
+        attribute identifier : String;
+        attribute title : String;
+        attribute version : String;
+        attribute uri : String;
+    }
+    metadata def NormativeRef {
+        attribute spec_name : String;
+        attribute clause : String;
+        attribute uri : String;
+    }
+    item SpecA : NormativeSpecification {
+        :>> identifier = "Spec A";
+        :>> title = "Title A";
+        :>> version = "1.0";
+        :>> uri = "https://example.org/spec-a";
+    }
+}
+package LibReqs {
+    private import LibStandards::*;
+    requirement def <'LIB-001'> SampleReq {
+        @NormativeRef {
+            spec_name = "Spec A";
+            clause = "§1";
+            uri = "https://example.org/spec-a#s1";
+        }
+    }
+    dependency lib001_std from SampleReq to SpecA;
+}
+""",
+        encoding="utf-8",
+    )
+    assert check_sysml._check_library_sysml_normative_grounding(model_dir, [sysml_file]) == []
+
+    # Missing @NormativeRef, missing dependency, and unreferenced NormativeSpecification.
+    sysml_file.write_text(
+        """
+package LibStandards {
+    item SpecA : NormativeSpecification {
+        :>> identifier = "Spec A";
+    }
+}
+package LibReqs {
+    requirement def <'LIB-001'> SampleReq {
+        doc /* Missing @NormativeRef and dependency. */
+    }
+}
+""",
+        encoding="utf-8",
+    )
+    errs = check_sysml._check_library_sysml_normative_grounding(model_dir, [sysml_file])
+    assert any("missing @NormativeRef" in e for e in errs)
+    assert any("missing dependency link" in e for e in errs)
+    assert any("unreferenced NormativeSpecification" in e for e in errs)
+
+
+def test_sysml_hygiene_gate(tmp_path: Path):
+    bad = tmp_path / "Bad.sysml"
+    bad.write_text(
+        """
+package BadPkg {
+    private import ScalarValues::*;
+    item def SomeItem {
+        attribute label : String;
+    }
+    part def Holder {
+        doc /* Holder doc. */
+        attribute x : SomeItem;
+        attribute state : Boolean;
+        satisfy requirement req001 : SomeReq by x;
+    }
+}
+package EmptyImportPkg {
+    private import ScalarValues::*;
+    enum def Mode {
+        doc /* Mode doc. */
+        enum a;
+    }
+}
+""",
+        encoding="utf-8",
+    )
+    errs = check_sysml.check_sysml_hygiene([bad])
+    assert any("metaclass mismatch" in e and "SomeItem" in e for e in errs)
+    assert any("reserved SysML v2 keyword 'state'" in e for e in errs)
+    assert any("EmptyImportPkg" in e and "unused 'private import ScalarValues::*'" in e for e in errs)
+    assert any("satisfy-without-assert" in e for e in errs)
+    assert any("missing-doc" in e and "SomeItem" in e for e in errs)
+
+    top_level_files = sorted(SYSML_DIR.glob("*.sysml"))
+    assert check_sysml.check_sysml_hygiene(top_level_files) == []
+
+    sse_files = sorted((ROOT / "lib" / "sse" / "model").glob("*.sysml"))
+    assert sse_files
+    assert check_sysml.check_sysml_hygiene(sse_files) == []

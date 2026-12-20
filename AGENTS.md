@@ -31,6 +31,16 @@ The formal artifacts under `model/` are the **normative source of truth**:
 
 `tools/check_sysml.py` and `tools/tests/test_model_traceability.py` enforce this rule automatically and reject unlinked requirements or unreferenced catalog entries.
 
+**Zero SysML v2 Problems Law (Project-Wide Convention):** Every `.sysml` model in the repository (`model/sysml/` and every `lib/<name>/model/`) **must** have **0 parse errors, 0 semantic errors, and 0 warnings**:
+
+1. Zero `syster --stdlib-path .tools/sysml.library` diagnostics on any project `.sysml` file.
+2. Strict metaclass typing: `item` usages must be typed by `item def`, and `attribute` usages must be typed by `attribute def`, `enum def`, or scalar types (never mismatched).
+3. No SysML v2 reserved keywords (`state`, `frame`, `standard`, `message`, `done`) used as bare feature, subject, attribute, or item identifiers.
+4. No unused `private import` statements (e.g., `ScalarValues::*` when no scalar type is referenced in the package).
+5. Every `requirement def` linked via both `@NormativeRef` and `dependency` to a `NormativeSpecification` item.
+
+`tools/check_sysml.py` (`check_sysml_hygiene`) and `tools/tests/test_model_traceability.py` enforce these rules automatically across both top-level and per-library SysML v2 models.
+
 ---
 
 ## 2. Repository Map & Verification Gate
@@ -272,7 +282,7 @@ Before concluding any task or creating a commit:
 
 1. Model changes (if any) are reflected across `model/sysml/`, `model/schemas/`, and `model/tla/`, and every requirement links to `model/sysml/HeraldStandards.sysml` via `@NormativeRef` and `dependency`.
 2. Every implemented feature in `lib/`, `include/`, and `src/` traces to a declared `REQ-XXX` in `model/sysml/HeraldRequirements.sysml` (zero unallocated features); reusable sub-libraries under `lib/<name>/` have zero back-dependencies on Herald-specific headers (`REQ-010`) and carry their own formal model under `lib/<name>/model/` scoped strictly to Herald's requirements (`REQ-011`).
-3. `python3 tools/verify_all.py` passes (SysML v2 + `syster --stdlib-path .tools/sysml.library` with 0 Herald parse/semantic errors / 0 warnings, Python BFS/SCC, TLC, `pytest`), and the installed `.git/hooks/pre-commit` hook runs cleanly on commit.
+3. `python3 tools/verify_all.py` passes (SysML v2 + `syster --stdlib-path .tools/sysml.library` + `check_sysml_hygiene` with 0 parse/semantic/hygiene errors / 0 warnings across **all** `.sysml` models in `model/sysml/` and `lib/*/model/`, Python BFS/SCC, TLC on top-level and per-library models, `pytest`), and the installed `.git/hooks/pre-commit` hook runs cleanly on commit.
 4. Any C++ code uses **exclusively C++23 + the C++ standard library** (plus direct OS/hardware ABIs for `x86-64` and AMD `gfx1200`; zero third-party C/C++ libraries), passes `clang-format --dry-run --Werror` (WebKit style), and passes `doxygen Doxyfile` with zero warnings.
 5. Public types, constants, and method implementations have complete Doxygen blocks (`@brief`, `@details`, `@param`, `@tparam`, `@return`, `@throws`) and high-value inline spec citations.
 6. Git commit follows Conventional Commits 1.0.0 with `Refs: REQ-00X` trailers where applicable, and `git status` shows no untracked build/tool artifacts.

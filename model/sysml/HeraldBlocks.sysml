@@ -3,31 +3,38 @@ package HeraldBlocks {
     private import HeraldRequirements::*;
 
     port def HttpPort {
+        doc /* Bidirectional HTTP request/response port. */
         in item request : HttpRequest;
         out item response : HttpResponse;
     }
 
     port def RequestPort {
+        doc /* Outbound parsed ChatCompletionRequest port. */
         out item chat_request : ChatCompletionRequest;
     }
 
     port def TokenStreamPort {
+        doc /* Outbound token event stream port. */
         out item token_event : TokenEvent;
     }
 
     port def TokenUsagePort {
+        doc /* Outbound token accounting summary port. */
         out attribute usage : TokenUsage;
     }
 
     port def ResponsePort {
+        doc /* Outbound non-streaming ChatCompletionResponse port. */
         out item chat_response : ChatCompletionResponse;
     }
 
     port def EventStreamPort {
+        doc /* Outbound Server-Sent Events frame stream port. */
         out item sse_frame : SSEFrame;
     }
 
     port def ErrorPort {
+        doc /* Outbound APIError envelope port. */
         out item error : APIError;
     }
 
@@ -80,16 +87,16 @@ package HeraldBlocks {
         flow of TokenUsage from model_runner.usage_out.usage to serializer.usage_in.usage;
         flow of TokenEvent from model_runner.tokens_out.token_event to sse_encoder.tokens_in.token_event;
 
-        satisfy requirement req001 : AcceptPostRequirement by req_handler.http_in.request;
-        satisfy requirement req002 : ResponseSchemaRequirement by http.response;
-        satisfy requirement req003 : StreamSSERequirement by http.response;
-        satisfy requirement req004 : ErrorSchemaRequirement by req_handler.error_out.error;
-        satisfy requirement req005 : UsageAccountingRequirement by model_runner.usage_out.usage;
-        satisfy requirement req006 : FinishReasonsRequirement by serializer.response_out.chat_response.choices;
-        satisfy requirement req007 : StdlibOnlyCpp23Requirement by implementation;
-        satisfy requirement req008 : TargetPlatformGfx1200Requirement by model_runner.platform;
-        satisfy requirement req009 : PioneerModelQwen35GGUFRequirement by model_runner.pioneer_model;
-        satisfy requirement req010 : ReusableLibraryIsolationRequirement by reusable_libraries;
-        satisfy requirement req011 : ScopedLibraryFormalVerificationRequirement by library_verification;
+        assert satisfy requirement req001 : AcceptPostRequirement by req_handler.http_in.request;
+        assert satisfy requirement req002 : ResponseSchemaRequirement by http.response;
+        assert satisfy requirement req003 : StreamSSERequirement by http.response;
+        assert satisfy requirement req004 : ErrorSchemaRequirement by req_handler.error_out.error;
+        assert satisfy requirement req005 : UsageAccountingRequirement by model_runner.usage_out.usage;
+        assert satisfy requirement req006 : FinishReasonsRequirement by serializer.response_out.chat_response.choices;
+        assert satisfy requirement req007 : StdlibOnlyCpp23Requirement by implementation;
+        assert satisfy requirement req008 : TargetPlatformGfx1200Requirement by model_runner.platform;
+        assert satisfy requirement req009 : PioneerModelQwen35GGUFRequirement by model_runner.pioneer_model;
+        assert satisfy requirement req010 : ReusableLibraryIsolationRequirement by reusable_libraries;
+        assert satisfy requirement req011 : ScopedLibraryFormalVerificationRequirement by library_verification;
     }
 }

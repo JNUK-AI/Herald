@@ -2,6 +2,7 @@ package HeraldTypes {
     private import ScalarValues::*;
 
     enum def MessageRole {
+        doc /* Role assigned to a chat message in OpenAI Chat Completions requests and responses. */
         enum system;
         enum user;
         enum assistant;
@@ -9,6 +10,7 @@ package HeraldTypes {
     }
 
     enum def FinishReason {
+        doc /* Terminal reason why generation stopped for a completion choice (REQ-006). */
         enum stop;
         enum length;
         enum content_filter;
@@ -17,6 +19,7 @@ package HeraldTypes {
     }
 
     enum def HttpMethod {
+        doc /* HTTP request method parsed from the HTTP/1.1 request line (REQ-001). */
         enum GET;
         enum POST;
         enum PUT;
@@ -25,23 +28,27 @@ package HeraldTypes {
     }
 
     enum def SSEFrameKind {
+        doc /* Classification of outbound Server-Sent Events frames (REQ-003). */
         enum chunk;
         enum final_chunk;
         enum done_marker;
     }
 
     attribute def TokenUsage {
+        doc /* Token accounting record for non-streaming responses (REQ-005). */
         attribute prompt_tokens : Natural;
         attribute completion_tokens : Natural;
         attribute total_tokens : Natural;
     }
 
     item def ChatMessage {
+        doc /* Single role-attributed message entry in a chat conversation. */
         attribute role : MessageRole;
         attribute content : String;
     }
 
     item def Choice {
+        doc /* Single completion choice item in a non-streaming response. Maps child 'chat_message' to JSON field "message". */
         attribute index : Natural;
         doc /* Maps to JSON field "message". */
         item chat_message : ChatMessage;
@@ -49,6 +56,7 @@ package HeraldTypes {
     }
 
     item def ChoiceDelta {
+        doc /* Incremental choice delta payload carried by an SSE streaming chunk (REQ-003). */
         attribute index : Natural;
         attribute role : MessageRole[0..1];
         attribute content : String[0..1];
@@ -56,6 +64,7 @@ package HeraldTypes {
     }
 
     item def ChatCompletionRequest {
+        doc /* Validated request payload accepted on POST /v1/chat/completions (REQ-001). */
         attribute model : String;
         item messages : ChatMessage[1..*];
         attribute stream : Boolean = false;
@@ -66,6 +75,7 @@ package HeraldTypes {
     }
 
     item def ChatCompletionResponse {
+        doc /* Non-streaming HTTP 200 Chat Completions response object (REQ-002). */
         attribute id : String;
         attribute object : String = "chat.completion";
         attribute created : Natural;
@@ -75,6 +85,7 @@ package HeraldTypes {
     }
 
     item def ChatCompletionChunk {
+        doc /* Streaming Chat Completions chunk object carried inside SSE data frames (REQ-003). */
         attribute id : String;
         attribute object : String = "chat.completion.chunk";
         attribute created : Natural;
@@ -83,18 +94,20 @@ package HeraldTypes {
     }
 
     item def TokenEvent {
+        doc /* Internal token event emitted by ModelRunner to serializers and SSEEncoder. */
         attribute text : String;
         attribute is_final : Boolean;
         attribute finish_reason : FinishReason[0..1];
     }
 
     item def SSEFrame {
+        doc /* Internal representation of an encoded outbound SSE frame (REQ-003). */
         attribute kind : SSEFrameKind;
         attribute raw_payload : String;
     }
 
     item def APIError {
-        doc /* Maps to JSON field "error.message". */
+        doc /* OpenAI-compatible error envelope mapped to HTTP 400/401/404/405/429/500 (REQ-004). Maps child 'error_message' to JSON field "error.message". */
         attribute error_message : String;
         attribute error_type : String;
         attribute code : String[0..1];
@@ -102,6 +115,7 @@ package HeraldTypes {
     }
 
     item def HttpRequest {
+        doc /* Parsed inbound HTTP/1.1 request passed to RequestHandler (REQ-001). */
         attribute method : HttpMethod;
         attribute path : String;
         attribute auth_header : String[0..1];
@@ -109,6 +123,7 @@ package HeraldTypes {
     }
 
     item def HttpResponse {
+        doc /* Outbound HTTP/1.1 response carrying status, media type, body, and schema flag. */
         attribute status : Natural;
         attribute content_type : String;
         attribute raw_body : String;

@@ -402,7 +402,12 @@ def run_python_checker() -> int:
     return 0
 
 
-def run_tlc(tlc_jar: Path) -> int:
+def run_tlc(
+    tlc_jar: Path,
+    tla_file: Path = TLA_FILE,
+    cfg_file: Path = CFG_FILE,
+    metadir: Path | None = None,
+) -> int:
     java = shutil.which("java")
     if not java:
         print("WARNING: java not found; skipping TLC execution.")
@@ -411,6 +416,7 @@ def run_tlc(tlc_jar: Path) -> int:
         print(f"INFO: TLC jar not found at {tlc_jar}; skipping TLC execution (Python verifier ran).")
         return 0
 
+    meta = metadir if metadir is not None else Path("/tmp/tlc_herald")
     cmd = [
         java,
         "-XX:+UseParallelGC",
@@ -421,10 +427,10 @@ def run_tlc(tlc_jar: Path) -> int:
         "auto",
         "-cleanup",
         "-metadir",
-        "/tmp/tlc_herald",
+        str(meta),
         "-config",
-        str(CFG_FILE),
-        str(TLA_FILE),
+        str(cfg_file),
+        str(tla_file),
     ]
     print(f"Running TLC: {' '.join(cmd)}")
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
@@ -447,6 +453,24 @@ def run_tlc(tlc_jar: Path) -> int:
     return 0
 
 
+def run_library_tlc(tlc_jar: Path) -> int:
+    lib_dir = ROOT / "lib"
+    if not lib_dir.exists():
+        return 0
+    tla_files = sorted(lib_dir.glob("*/model/*.tla"))
+    for tla_file in tla_files:
+        cfg_file = tla_file.with_suffix(".cfg")
+        if not cfg_file.exists():
+            print(f"TLC model checking FAILED: missing sibling config {cfg_file}")
+            return 1
+        sublib = tla_file.parents[1].name
+        metadir = Path(f"/tmp/tlc_herald_lib_{sublib}_{tla_file.stem}")
+        rc = run_tlc(tlc_jar, tla_file, cfg_file, metadir)
+        if rc != 0:
+            return rc
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Verify Herald TLA+ model.")
     parser.add_argument("--tlc-jar", type=Path, default=DEFAULT_TLC_JAR, help="Path to tla2tools.jar")
@@ -457,7 +481,10 @@ def main() -> int:
     if rc != 0:
         return rc
     if not args.skip_tlc:
-        return run_tlc(args.tlc_jar)
+        rc = run_tlc(args.tlc_jar)
+        if rc != 0:
+            return rc
+        return run_library_tlc(args.tlc_jar)
     return 0
 
 

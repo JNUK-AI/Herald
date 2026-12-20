@@ -386,6 +386,234 @@ def check_library_isolation(lib_dir: Path | None = None) -> tuple[list[str], int
     return errors, checked
 
 
+def _check_library_sysml_normative_grounding(
+    model_dir: Path, sysml_files: list[Path]
+) -> list[str]:
+    """Ensure every requirement in a library's SysML v2 model has @NormativeRef and dependency links."""
+    errors: list[str] = []
+    combined = "\n".join(
+        strip_comments(path.read_text(encoding="utf-8")) for path in sysml_files
+    )
+    catalog = set(
+        re.findall(
+            r"\bitem\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*NormativeSpecification\s*\{",
+            combined,
+        )
+    )
+    req_blocks = extract_brace_blocks(
+        combined,
+        r"\brequirement\s+def\s+<'([^']+)'>\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{",
+    )
+    if not req_blocks:
+        return errors
+
+    dep_map: dict[str, list[str]] = {}
+    for src, targets_raw in re.findall(
+        r"\bdependency\s+[A-Za-z_][A-Za-z0-9_]*\s+from\s+([A-Za-z_][A-Za-z0-9_]*)\s+to\s+([^;]+);",
+        combined,
+    ):
+        targets = [t.strip() for t in targets_raw.split(",") if t.strip()]
+        for target in targets:
+            if target not in catalog:
+                errors.append(
+                    f"{model_dir}: dependency from '{src}' references unknown NormativeSpecification '{target}'"
+                )
+        dep_map.setdefault(src, []).extend(targets)
+
+    referenced_standards: set[str] = set()
+    for match, body in req_blocks:
+        req_id, req_name = match.group(1), match.group(2)
+        citations = extract_brace_blocks(body, r"@NormativeRef\s*\{")
+        if not citations:
+            errors.append(
+                f"{model_dir}: {req_id} ({req_name}) missing @NormativeRef citation annotation"
+            )
+        for _, cbody in citations:
+            for field in ("spec_name", "clause", "uri"):
+                fmatch = re.search(rf'\b{field}\s*=\s*"([^"]+)"', cbody)
+                if not fmatch or not fmatch.group(1).strip():
+                    errors.append(
+                        f"{model_dir}: {req_id} ({req_name}) @NormativeRef missing non-empty '{field}'"
+                    )
+                elif field == "uri" and not fmatch.group(1).startswith("https://"):
+                    errors.append(
+                        f"{model_dir}: {req_id} ({req_name}) @NormativeRef uri must start with 'https://'"
+                    )
+
+        targets = dep_map.get(req_name, [])
+        if not targets:
+            errors.append(
+                f"{model_dir}: {req_id} ({req_name}) missing dependency link to NormativeSpecification"
+            )
+        referenced_standards.update(targets)
+
+    unused = sorted(catalog - referenced_standards)
+    if unused:
+        errors.append(
+            f"{model_dir}: unreferenced NormativeSpecification catalog item(s): {unused}"
+        )
+    return errors
+
+
+def _check_library_dir_with_syster(model_dir: Path) -> list[str]:
+    """Run syster on a library's model/ directory when syster is available."""
+    syster = shutil.which("syster")
+    if not syster:
+        return []
+
+    stdlib_env = os.environ.get("SYSTER_STDLIB_PATH")
+    stdlib_dir = Path(stdlib_env) if stdlib_env else DEFAULT_STDLIB_DIR
+    if not stdlib_dir.is_dir():
+        return [
+            f"syster: sysml.library not found at {stdlib_dir}; refusing to skip semantic checks for {model_dir}"
+        ]
+
+    proc = subprocess.run(
+        [syster, "--stdlib-path", str(stdlib_dir), "--json", str(model_dir)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    errors: list[str] = []
+    combined = proc.stdout + "\n" + proc.stderr
+    for line in combined.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("parse error:") or stripped.startswith("error:"):
+            errors.append(f"syster ({model_dir}): {stripped}")
+
+    json_start = proc.stdout.find("{")
+    if json_start == -1:
+        errors.append(f"syster ({model_dir}): missing JSON summary output")
+        return errors
+
+    try:
+        payload = json.loads(proc.stdout[json_start:])
+    except json.JSONDecodeError as exc:
+        errors.append(f"syster ({model_dir}): invalid JSON output: {exc}")
+        return errors
+
+    model_dir_str = str(model_dir.resolve()).replace("\\", "/")
+    try:
+        rel_model_dir = str(model_dir.resolve().relative_to(ROOT)).replace("\\", "/")
+    except ValueError:
+        rel_model_dir = ""
+
+    lib_diags: list[dict] = []
+    for diag in payload.get("diagnostics", []):
+        dfile = str(diag.get("file", "")).replace("\\", "/")
+        if (
+            dfile.startswith(model_dir_str)
+            or (rel_model_dir and dfile.startswith(rel_model_dir))
+            or "/model/" in dfile
+        ):
+            lib_diags.append(diag)
+
+    for diag in lib_diags:
+        errors.append(
+            f"syster ({model_dir}): {diag.get('file')}:{diag.get('line')}:{diag.get('col')} "
+            f"[{diag.get('severity')}] {diag.get('code', '')} {diag.get('message')}"
+        )
+    if not lib_diags and proc.returncode != 0 and not payload.get("diagnostics"):
+        errors.append(f"syster ({model_dir}): exited with status {proc.returncode}")
+    return errors
+
+
+SCALAR_VALUE_TYPES = (
+    "Boolean",
+    "String",
+    "Integer",
+    "Natural",
+    "Positive",
+    "Real",
+    "Complex",
+    "Rational",
+)
+RESERVED_FEATURE_NAMES = ("state", "frame", "standard", "message", "done")
+
+
+def check_sysml_hygiene(files: list[Path]) -> list[str]:
+    """Enforce project-wide Zero SysML v2 Problems hygiene rules on a set of .sysml files."""
+    errors: list[str] = []
+    cleaned_files: list[tuple[Path, str]] = []
+    item_defs: set[str] = set()
+    attr_defs: set[str] = set()
+    def_header_pattern = re.compile(
+        r"\b(?:enum|item|attribute|port|part|state|requirement|verification|metadata)\s+def\s+(?:<'[^']+'>\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\{"
+    )
+
+    for path in files:
+        raw_text = path.read_text(encoding="utf-8")
+        # Check missing-doc on raw text because strip_comments removes `/* ... */` inside `doc /* ... */`.
+        for def_match, def_body in extract_brace_blocks(raw_text, def_header_pattern.pattern):
+            def_name = def_match.group(1)
+            if not re.search(r"\bdoc\s*/\*", def_body):
+                errors.append(
+                    f"{path.name}: missing-doc — definition '{def_name}' has no 'doc /* ... */' documentation"
+                )
+
+        cleaned = strip_comments(raw_text)
+        cleaned_files.append((path, cleaned))
+        errors.extend(check_delimiters(path, cleaned))
+        for regex, desc in FORBIDDEN_PATTERNS:
+            if regex.search(cleaned):
+                errors.append(f"{path.name}: forbidden {desc}")
+        item_defs.update(
+            re.findall(r"\bitem\s+def\s+([A-Za-z_][A-Za-z0-9_]*)\b", cleaned)
+        )
+        attr_defs.update(
+            re.findall(r"\battribute\s+def\s+([A-Za-z_][A-Za-z0-9_]*)\b", cleaned)
+        )
+
+    reserved_pattern = re.compile(
+        r"\b(?:in\s+|out\s+)?(?:attribute|item|subject)\s+("
+        + "|".join(RESERVED_FEATURE_NAMES)
+        + r")\s*:"
+    )
+    attr_usage_pattern = re.compile(
+        r"\b(?:in\s+|out\s+)?attribute\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*~?([A-Za-z_][A-Za-z0-9_]*)"
+    )
+    item_usage_pattern = re.compile(
+        r"\b(?:in\s+|out\s+)?item\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*~?([A-Za-z_][A-Za-z0-9_]*)"
+    )
+    scalar_type_pattern = re.compile(r"\b(?:" + "|".join(SCALAR_VALUE_TYPES) + r")\b")
+    satisfy_pattern = re.compile(r"\bsatisfy\s+requirement\s+([A-Za-z_][A-Za-z0-9_]*)")
+
+    for path, cleaned in cleaned_files:
+        for match in reserved_pattern.finditer(cleaned):
+            errors.append(
+                f"{path.name}: reserved SysML v2 keyword '{match.group(1)}' used as feature/subject identifier"
+            )
+        for match in satisfy_pattern.finditer(cleaned):
+            prefix = cleaned[: match.start()].rstrip()
+            if not re.search(r"\bassert$", prefix):
+                errors.append(
+                    f"{path.name}: satisfy-without-assert — 'satisfy requirement {match.group(1)}' must be preceded by 'assert' (SysML 8.2.2.21.2)"
+                )
+        for match in attr_usage_pattern.finditer(cleaned):
+            usage_name, type_name = match.group(1), match.group(2)
+            if type_name in item_defs:
+                errors.append(
+                    f"{path.name}: metaclass mismatch — attribute '{usage_name}' cannot be typed by item def '{type_name}' (use 'item')"
+                )
+        for match in item_usage_pattern.finditer(cleaned):
+            usage_name, type_name = match.group(1), match.group(2)
+            if type_name in attr_defs:
+                errors.append(
+                    f"{path.name}: metaclass mismatch — item '{usage_name}' cannot be typed by attribute def '{type_name}' (use 'attribute')"
+                )
+        for pkg_match, pkg_body in extract_brace_blocks(
+            cleaned, r"\bpackage\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{"
+        ):
+            pkg_name = pkg_match.group(1)
+            if re.search(r"\bprivate\s+import\s+ScalarValues::\*\s*;", pkg_body):
+                if not scalar_type_pattern.search(pkg_body):
+                    errors.append(
+                        f"{path.name}: package '{pkg_name}' has unused 'private import ScalarValues::*'"
+                    )
+
+    return errors
+
+
 def check_library_formal_verification(
     declared_reqs: set[str], lib_dir: Path | None = None
 ) -> tuple[list[str], int]:
@@ -435,6 +663,10 @@ def check_library_formal_verification(
                 errors.append(
                     f"{mfile}: REQ-011 violation — cites undeclared requirement(s): {unknown}"
                 )
+        if sysml_files:
+            errors.extend(check_sysml_hygiene(sysml_files))
+            errors.extend(_check_library_sysml_normative_grounding(model_dir, sysml_files))
+            errors.extend(_check_library_dir_with_syster(model_dir))
     return errors, checked
 
 
@@ -445,6 +677,7 @@ def main() -> int:
         return 1
 
     packages, errors = parse_packages(files)
+    errors.extend(check_sysml_hygiene(files))
     errors.extend(check_imports(packages))
     req_errors, declared_reqs = check_requirements_traceability(packages)
     errors.extend(req_errors)

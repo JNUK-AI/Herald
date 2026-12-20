@@ -6,8 +6,8 @@ PROJECT_BRIEF          = "Formally-verified OpenAI-compatible GGUF inference ser
 OUTPUT_DIRECTORY       = build/docs
 CREATE_SUBDIRS         = NO
 
-# Append `lib include src` once C++23 source directories are introduced.
-INPUT                  = README.md ARCHITECTURE.md
+# Append `include src` once those C++23 source directories are introduced.
+INPUT                  = README.md ARCHITECTURE.md lib
 FILE_PATTERNS          = *.h *.hpp *.cpp *.cc *.md
 RECURSIVE              = YES
 USE_MDFILE_AS_MAINPAGE = README.md
