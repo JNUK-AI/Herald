@@ -40,12 +40,12 @@ Herald/
 
 ## Documentation & Conventions
 
-- **[ARCHITECTURE.md](file:///home/jon/Documents/Code/JNUKAi/Herald/ARCHITECTURE.md)** — Structural/behavioral diagrams, normative standards table (RFC 9110/9112/6750/6585/8259, WHATWG HTML §9.2, OpenAI API, OMG SysML v2.0, GGUF v3, AMD RDNA 4 ISA, ISO/IEC 14882:2024), formal invariants, and C++23 derivation rules.
-- **[AGENTS.md](file:///home/jon/Documents/Code/JNUKAi/Herald/AGENTS.md)** — Model-first & **Requirement-Derived Implementation** laws (every feature traces to a declared `REQ-XXX`), Conventional Commits 1.0.0 rules, WebKit C++23 style, mandatory Doxygen tag rules (`@brief`, `@details`, `@param`, `@tparam`, `@return`, `@throws`), and inline specification citation standards.
+- **[ARCHITECTURE.md](file:///home/jon/Documents/Code/JNUKAi/Herald/ARCHITECTURE.md)**, Structural/behavioral diagrams, normative standards table (RFC 9110/9112/6750/6585/8259, WHATWG HTML §9.2, OpenAI API, OMG SysML v2.0, GGUF v3, AMD RDNA 4 ISA, ISO/IEC 14882:2024), formal invariants, and C++23 derivation rules.
+- **[AGENTS.md](file:///home/jon/Documents/Code/JNUKAi/Herald/AGENTS.md)**, Model-first & **Requirement-Derived Implementation** laws (every feature traces to a declared `REQ-XXX`), Conventional Commits 1.0.0 rules, WebKit C++23 style, mandatory Doxygen tag rules (`@brief`, `@details`, `@param`, `@tparam`, `@return`, `@throws`), and inline specification citation standards.
 
 ## Target Implementation & Platform
 
-- **Language & Dependencies:** C++23 (`ISO/IEC 14882:2024`) and the C++ standard library **exclusively** — zero third-party C/C++ libraries.
+- **Language & Dependencies:** C++23 (`ISO/IEC 14882:2024`) and the C++ standard library **exclusively**, with zero third-party C/C++ libraries.
 - **Target Hardware:** `x86-64` (Linux, System V AMD64 ABI) + **AMD `gfx1200` (RDNA 4)** (Wave32, 16×16×16 WMMA).
 - **Reference / Pioneer Model:** `/models/unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-Q4_K_M.gguf` (GGUF v3, `Q4_K_M`, hybrid Gated DeltaNet + full GQA attention + MTP).
 - **Reusable Libraries (`REQ-010`, `REQ-011`):** Project-agnostic components (e.g., `lib/json/`, `lib/http/`, `lib/sse/`, `lib/gguf/`) live in self-contained sub-libraries under `lib/` with zero back-dependencies on Herald-specific code, and each carries its own formal model under `lib/<name>/model/` scoped strictly to Herald's requirements.
@@ -108,3 +108,7 @@ tar -xzf .tools/syster-base.tar.gz -C .tools --strip-components=1 syster-base-ma
 rm -f .tools/syster-base.tar.gz
 python3 tools/verify_all.py
 ```
+
+## Why Herald?
+
+The name continues the Royal Navy ship naming theme across the other projects and refers to HMS *Herald*, a name carried by five Royal Navy ships. ([HMS Herald](https://en.wikipedia.org/wiki/HMS_Herald)) It also fits the server's role: a herald brings back news, while Herald accepts a conversation and returns the model's answer.
