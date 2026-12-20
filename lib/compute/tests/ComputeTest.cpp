@@ -263,6 +263,127 @@ void testHybridAttentionOps()
     expect(cpu.liveBufferCount() == 0, "attention cleanup");
 }
 
+/// @brief Tests the 7 on-device Qwen3.5 fusion/utility primitives (`REQ-009`, `COMP-003`).
+/// @throws None (aborts via `expect` on failure).
+void testOnDeviceQwen35Ops()
+{
+    Compute::CpuBackend cpu;
+
+    // 1. splitInterleaved: 2 groups x halfWidth=2 => [g0_a0, g0_a1, g0_b0, g0_b1, g1_a0, g1_a1, g1_b0, g1_b1].
+    const auto interleaved = uploadFloats(cpu, { 1.0F, 2.0F, 10.0F, 20.0F, 3.0F, 4.0F, 30.0F, 40.0F });
+    const auto firstOut = *cpu.allocate(4 * sizeof(float));
+    const auto secondOut = *cpu.allocate(4 * sizeof(float));
+    expect(cpu.splitInterleaved(firstOut, secondOut, interleaved, 2, 2).has_value(), "splitInterleaved succeeds");
+    const auto firstVec = downloadFloats(cpu, firstOut, 4);
+    const auto secondVec = downloadFloats(cpu, secondOut, 4);
+    expect(approx(firstVec[0], 1.0F) && approx(firstVec[3], 4.0F) && approx(secondVec[0], 10.0F) && approx(secondVec[3], 40.0F),
+        "splitInterleaved values match");
+
+    // 2. headRmsNorm: 2 heads x headDim=2.
+    const auto hSrc = uploadFloats(cpu, { 3.0F, 4.0F, 1.0F, 0.0F });
+    const auto hW = uploadFloats(cpu, { 2.0F, 1.0F });
+    const auto hDst = *cpu.allocate(4 * sizeof(float));
+    expect(cpu.headRmsNorm(hDst, hSrc, hW, 2, 2, 1e-6F).has_value(), "headRmsNorm succeeds");
+    const auto hOut = downloadFloats(cpu, hDst, 4);
+    const float rms0 = std::sqrt((9.0F + 16.0F) / 2.0F + 1e-6F);
+    const float rms1 = std::sqrt(0.5F + 1e-6F);
+    expect(approx(hOut[0], (3.0F / rms0) * 2.0F) && approx(hOut[2], (1.0F / rms1) * 2.0F), "headRmsNorm values match");
+
+    // 3. sigmoidMul: a * sigmoid(gate).
+    const auto smDst = *cpu.allocate(4 * sizeof(float));
+    expect(cpu.sigmoidMul(smDst, firstOut, secondOut, 4).has_value(), "sigmoidMul succeeds");
+    const auto smVec = downloadFloats(cpu, smDst, 4);
+    expect(approx(smVec[0], 1.0F / (1.0F + std::exp(-10.0F))), "sigmoidMul value matches");
+
+    // 4. kvCacheAppend at position 1.
+    const auto kCache = uploadFloats(cpu, { 0.0F, 0.0F, 0.0F, 0.0F });
+    const auto vCache = uploadFloats(cpu, { 0.0F, 0.0F, 0.0F, 0.0F });
+    const auto kSrc = uploadFloats(cpu, { 5.0F, 6.0F });
+    const auto vSrc = uploadFloats(cpu, { 7.0F, 8.0F });
+    expect(cpu.kvCacheAppend(kCache, vCache, kSrc, vSrc, 2, 2).error() == Compute::ErrorCode::OutOfBounds,
+        "kvCacheAppend rejects out-of-bounds position");
+    expect(cpu.kvCacheAppend(kCache, vCache, kSrc, vSrc, 1, 2).has_value(), "kvCacheAppend succeeds");
+    const auto kc = downloadFloats(cpu, kCache, 4);
+    const auto vc = downloadFloats(cpu, vCache, 4);
+    expect(approx(kc[2], 5.0F) && approx(kc[3], 6.0F) && approx(vc[2], 7.0F) && approx(vc[3], 8.0F),
+        "kvCacheAppend values match");
+
+    // 5. causalConv1dSilu: convDim=2, kernelSize=3 (stateWidth=2).
+    const auto convState = uploadFloats(cpu, { 1.0F, 2.0F, 0.0F, 0.0F });
+    const auto convIn = uploadFloats(cpu, { 3.0F, 1.0F });
+    const auto convW = uploadFloats(cpu, { 1.0F, 1.0F, 1.0F, 0.5F, 0.5F, 1.0F });
+    const auto convOut = *cpu.allocate(2 * sizeof(float));
+    expect(cpu.causalConv1dSilu(convOut, convState, convIn, convW, 2, 1).error() == Compute::ErrorCode::InvalidShape,
+        "causalConv1dSilu rejects kernelSize < 2");
+    expect(cpu.causalConv1dSilu(convOut, convState, convIn, convW, 2, 3).has_value(), "causalConv1dSilu succeeds");
+    const auto cOut = downloadFloats(cpu, convOut, 2);
+    const auto cState = downloadFloats(cpu, convState, 4);
+    expect(approx(cOut[0], 6.0F / (1.0F + std::exp(-6.0F))) && approx(cOut[1], 1.0F / (1.0F + std::exp(-1.0F))),
+        "causalConv1dSilu output matches");
+    expect(approx(cState[0], 2.0F) && approx(cState[1], 3.0F) && approx(cState[3], 1.0F),
+        "causalConv1dSilu state shift matches");
+
+    // 6. deltaNetPrepare: 1 K head, 2 V heads (cyclic tile), stateDim=2.
+    const auto convQkv = uploadFloats(cpu, { 3.0F, 4.0F, 0.0F, 5.0F, 1.0F, 2.0F, 3.0F, 4.0F });
+    const auto alphaRaw = uploadFloats(cpu, { 0.0F, 1.0F });
+    const auto betaRaw = uploadFloats(cpu, { 0.0F, 2.0F });
+    const auto dtBias = uploadFloats(cpu, { 0.0F, -1.0F });
+    const auto ssmA = uploadFloats(cpu, { -1.0F, -0.5F });
+    const auto dq = *cpu.allocate(4 * sizeof(float));
+    const auto dk = *cpu.allocate(4 * sizeof(float));
+    const auto dv = *cpu.allocate(4 * sizeof(float));
+    const auto dDecay = *cpu.allocate(2 * sizeof(float));
+    const auto dBeta = *cpu.allocate(2 * sizeof(float));
+    expect(cpu.deltaNetPrepare(dq, dk, dv, dDecay, dBeta, convQkv, alphaRaw, betaRaw, dtBias, ssmA, 1, 2, 2, 1e-6F).has_value(),
+        "deltaNetPrepare succeeds");
+    const auto dqVec = downloadFloats(cpu, dq, 4);
+    const auto dkVec = downloadFloats(cpu, dk, 4);
+    const auto dDecVec = downloadFloats(cpu, dDecay, 2);
+    const auto dBetVec = downloadFloats(cpu, dBeta, 2);
+    const float expectedQ0 = 3.0F / (5.0F * std::sqrt(2.0F));
+    expect(approx(dqVec[0], expectedQ0, 1e-3F) && approx(dqVec[2], expectedQ0, 1e-3F), "deltaNetPrepare tiles Q");
+    expect(approx(dkVec[1], 1.0F, 1e-3F) && approx(dkVec[3], 1.0F, 1e-3F), "deltaNetPrepare L2-normalizes K");
+    expect(approx(dDecVec[0], std::exp(-1.0F * std::log1p(1.0F)), 1e-3F) && approx(dBetVec[0], 0.5F),
+        "deltaNetPrepare computes decay and beta");
+
+    // 7. gatedRmsNormSilu: 2 heads x headDim=2.
+    const auto gGate = uploadFloats(cpu, { 0.0F, 2.0F, -1.0F, 1.0F });
+    const auto gDst = *cpu.allocate(4 * sizeof(float));
+    expect(cpu.gatedRmsNormSilu(gDst, hSrc, hW, gGate, 2, 2, 1e-6F).has_value(), "gatedRmsNormSilu succeeds");
+    const auto gOut = downloadFloats(cpu, gDst, 4);
+    expect(approx(gOut[0], 0.0F) && approx(gOut[1], (4.0F / rms0) * (2.0F / (1.0F + std::exp(-2.0F)))),
+        "gatedRmsNormSilu values match");
+
+    (void)cpu.free(interleaved);
+    (void)cpu.free(firstOut);
+    (void)cpu.free(secondOut);
+    (void)cpu.free(hSrc);
+    (void)cpu.free(hW);
+    (void)cpu.free(hDst);
+    (void)cpu.free(smDst);
+    (void)cpu.free(kCache);
+    (void)cpu.free(vCache);
+    (void)cpu.free(kSrc);
+    (void)cpu.free(vSrc);
+    (void)cpu.free(convState);
+    (void)cpu.free(convIn);
+    (void)cpu.free(convW);
+    (void)cpu.free(convOut);
+    (void)cpu.free(convQkv);
+    (void)cpu.free(alphaRaw);
+    (void)cpu.free(betaRaw);
+    (void)cpu.free(dtBias);
+    (void)cpu.free(ssmA);
+    (void)cpu.free(dq);
+    (void)cpu.free(dk);
+    (void)cpu.free(dv);
+    (void)cpu.free(dDecay);
+    (void)cpu.free(dBeta);
+    (void)cpu.free(gGate);
+    (void)cpu.free(gDst);
+    expect(cpu.liveBufferCount() == 0, "on-device qwen35 cleanup");
+}
+
 } // namespace
 
 /// @brief Entry point for standalone `lib/compute` tests (`REQ-007`..`REQ-011`).
@@ -274,6 +395,7 @@ int main()
     testElementwiseAndRopeOps();
     testMatVecOps();
     testHybridAttentionOps();
+    testOnDeviceQwen35Ops();
     std::cout << "compute_tests PASSED\n";
     return EXIT_SUCCESS;
 }

@@ -144,6 +144,75 @@ public:
         std::size_t seqLen,
         float scale) override;
 
+    /// @copydoc Backend::splitInterleaved
+    [[nodiscard]] std::expected<void, ErrorCode> splitInterleaved(
+        BufferId firstOut,
+        BufferId secondOut,
+        BufferId src,
+        std::size_t numGroups,
+        std::size_t halfWidth) noexcept override;
+
+    /// @copydoc Backend::headRmsNorm
+    [[nodiscard]] std::expected<void, ErrorCode> headRmsNorm(
+        BufferId dst,
+        BufferId src,
+        BufferId weight,
+        std::size_t numHeads,
+        std::size_t headDim,
+        float eps) noexcept override;
+
+    /// @copydoc Backend::sigmoidMul
+    [[nodiscard]] std::expected<void, ErrorCode> sigmoidMul(
+        BufferId dst,
+        BufferId a,
+        BufferId gate,
+        std::size_t count) noexcept override;
+
+    /// @copydoc Backend::kvCacheAppend
+    [[nodiscard]] std::expected<void, ErrorCode> kvCacheAppend(
+        BufferId kCache,
+        BufferId vCache,
+        BufferId kSrc,
+        BufferId vSrc,
+        std::size_t position,
+        std::size_t kvDim) noexcept override;
+
+    /// @copydoc Backend::causalConv1dSilu
+    [[nodiscard]] std::expected<void, ErrorCode> causalConv1dSilu(
+        BufferId out,
+        BufferId convState,
+        BufferId input,
+        BufferId weights,
+        std::size_t convDim,
+        std::size_t kernelSize) noexcept override;
+
+    /// @copydoc Backend::deltaNetPrepare
+    [[nodiscard]] std::expected<void, ErrorCode> deltaNetPrepare(
+        BufferId qOut,
+        BufferId kOut,
+        BufferId vOut,
+        BufferId decayOut,
+        BufferId betaOut,
+        BufferId convQkv,
+        BufferId alphaRaw,
+        BufferId betaRaw,
+        BufferId dtBias,
+        BufferId ssmA,
+        std::size_t numKHeads,
+        std::size_t numVHeads,
+        std::size_t stateDim,
+        float eps) noexcept override;
+
+    /// @copydoc Backend::gatedRmsNormSilu
+    [[nodiscard]] std::expected<void, ErrorCode> gatedRmsNormSilu(
+        BufferId dst,
+        BufferId src,
+        BufferId weight,
+        BufferId gate,
+        std::size_t numHeads,
+        std::size_t headDim,
+        float eps) noexcept override;
+
 private:
     /// @brief Looks up a mutable buffer and verifies it holds at least `requiredBytes`.
     /// @param[in] id Buffer handle.

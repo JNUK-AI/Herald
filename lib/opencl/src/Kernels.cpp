@@ -5,7 +5,7 @@ namespace OpenCL {
 
 namespace {
 
-    /// @brief Portable OpenCL C 1.2 kernel program implementing all 10 `Compute::Backend` primitives.
+    /// @brief Portable OpenCL C 1.2 kernel program implementing all 18 `Compute::Backend` primitives.
     inline constexpr char kernelProgramSource[] = R"CL(
 static float herald_fp16_to_f32(ushort bits) {
     uint sign = ((uint)(bits & 0x8000u)) << 16;
@@ -576,6 +576,231 @@ __kernel void herald_gqa_attention(
     float inv_denom = 1.0f / running_denom;
     for (uint d = lid; d < head_dim; d += 64u) {
         out[q_base + d] *= inv_denom;
+    }
+}
+
+__kernel void herald_split_interleaved(
+    __global float* first_out,
+    __global float* second_out,
+    __global const float* src,
+    uint num_groups,
+    uint half_width)
+{
+    uint gid = (uint)get_global_id(0);
+    uint total = num_groups * half_width;
+    if (gid >= total) {
+        return;
+    }
+    uint g = gid / half_width;
+    uint i = gid % half_width;
+    uint src_base = (2u * g) * half_width;
+    first_out[gid] = src[src_base + i];
+    second_out[gid] = src[src_base + half_width + i];
+}
+
+__kernel void herald_head_rms_norm(
+    __global float* dst,
+    __global const float* src,
+    __global const float* weight,
+    uint num_heads,
+    uint head_dim,
+    float eps)
+{
+    uint h = (uint)get_group_id(0);
+    if (h >= num_heads) {
+        return;
+    }
+    uint lid = (uint)get_local_id(0);
+    uint base = h * head_dim;
+    __local float shared[64];
+
+    float sum_sq = 0.0f;
+    for (uint i = lid; i < head_dim; i += 64u) {
+        float v = src[base + i];
+        sum_sq += v * v;
+    }
+    shared[lid] = sum_sq;
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    for (uint offset = 32u; offset > 0u; offset >>= 1) {
+        if (lid < offset) {
+            shared[lid] += shared[lid + offset];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    float inv_rms = 1.0f / sqrt(shared[0] / (float)head_dim + eps);
+    for (uint i = lid; i < head_dim; i += 64u) {
+        dst[base + i] = src[base + i] * inv_rms * weight[i];
+    }
+}
+
+__kernel void herald_sigmoid_mul(
+    __global float* dst,
+    __global const float* a,
+    __global const float* gate,
+    uint count)
+{
+    uint i = (uint)get_global_id(0);
+    if (i < count) {
+        float sig = 1.0f / (1.0f + exp(-gate[i]));
+        dst[i] = a[i] * sig;
+    }
+}
+
+__kernel void herald_kv_cache_append(
+    __global float* k_cache,
+    __global float* v_cache,
+    __global const float* k_src,
+    __global const float* v_src,
+    uint position,
+    uint kv_dim)
+{
+    uint i = (uint)get_global_id(0);
+    if (i < kv_dim) {
+        size_t offset = (size_t)position * (size_t)kv_dim + (size_t)i;
+        k_cache[offset] = k_src[i];
+        v_cache[offset] = v_src[i];
+    }
+}
+
+__kernel void herald_causal_conv1d_silu(
+    __global float* out,
+    __global float* conv_state,
+    __global const float* input,
+    __global const float* weights,
+    uint conv_dim,
+    uint kernel_size)
+{
+    uint c = (uint)get_global_id(0);
+    if (c >= conv_dim) {
+        return;
+    }
+    uint state_width = kernel_size - 1u;
+    size_t s_base = (size_t)c * (size_t)state_width;
+    size_t w_base = (size_t)c * (size_t)kernel_size;
+    float x = input[c];
+
+    float acc = 0.0f;
+    for (uint k = 0u; k < state_width; ++k) {
+        acc += conv_state[s_base + k] * weights[w_base + k];
+    }
+    acc += x * weights[w_base + state_width];
+
+    for (uint k = 0u; k + 1u < state_width; ++k) {
+        conv_state[s_base + k] = conv_state[s_base + k + 1u];
+    }
+    conv_state[s_base + state_width - 1u] = x;
+
+    out[c] = acc / (1.0f + exp(-acc));
+}
+
+__kernel void herald_deltanet_prepare(
+    __global float* q_out,
+    __global float* k_out,
+    __global float* v_out,
+    __global float* decay_out,
+    __global float* beta_out,
+    __global const float* conv_qkv,
+    __global const float* alpha_raw,
+    __global const float* beta_raw,
+    __global const float* dt_bias,
+    __global const float* ssm_a,
+    uint num_k_heads,
+    uint num_v_heads,
+    uint state_dim,
+    float eps)
+{
+    uint vh = (uint)get_group_id(0);
+    if (vh >= num_v_heads) {
+        return;
+    }
+    uint lid = (uint)get_local_id(0);
+    uint kh = vh % num_k_heads;
+    uint k_total = num_k_heads * state_dim;
+    uint q_src_base = kh * state_dim;
+    uint k_src_base = k_total + kh * state_dim;
+    uint v_src_base = 2u * k_total + vh * state_dim;
+    uint dst_base = vh * state_dim;
+
+    __local float shared_q[64];
+    __local float shared_k[64];
+
+    float q_sq = 0.0f;
+    float k_sq = 0.0f;
+    for (uint d = lid; d < state_dim; d += 64u) {
+        float qv = conv_qkv[q_src_base + d];
+        float kv = conv_qkv[k_src_base + d];
+        q_sq += qv * qv;
+        k_sq += kv * kv;
+    }
+    shared_q[lid] = q_sq;
+    shared_k[lid] = k_sq;
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    for (uint offset = 32u; offset > 0u; offset >>= 1) {
+        if (lid < offset) {
+            shared_q[lid] += shared_q[lid + offset];
+            shared_k[lid] += shared_k[lid + offset];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    float q_scale = 1.0f / sqrt((float)state_dim);
+    float q_inv = q_scale / sqrt(shared_q[0] + eps);
+    float k_inv = 1.0f / sqrt(shared_k[0] + eps);
+
+    for (uint d = lid; d < state_dim; d += 64u) {
+        q_out[dst_base + d] = conv_qkv[q_src_base + d] * q_inv;
+        k_out[dst_base + d] = conv_qkv[k_src_base + d] * k_inv;
+        v_out[dst_base + d] = conv_qkv[v_src_base + d];
+    }
+
+    if (lid == 0u) {
+        float x = alpha_raw[vh] + dt_bias[vh];
+        float softplus = (x > 20.0f) ? x : log1p(exp(x));
+        decay_out[vh] = exp(ssm_a[vh] * softplus);
+        beta_out[vh] = 1.0f / (1.0f + exp(-beta_raw[vh]));
+    }
+}
+
+__kernel void herald_gated_rms_norm_silu(
+    __global float* dst,
+    __global const float* src,
+    __global const float* weight,
+    __global const float* gate,
+    uint num_heads,
+    uint head_dim,
+    float eps)
+{
+    uint h = (uint)get_group_id(0);
+    if (h >= num_heads) {
+        return;
+    }
+    uint lid = (uint)get_local_id(0);
+    uint base = h * head_dim;
+    __local float shared[64];
+
+    float sum_sq = 0.0f;
+    for (uint i = lid; i < head_dim; i += 64u) {
+        float v = src[base + i];
+        sum_sq += v * v;
+    }
+    shared[lid] = sum_sq;
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    for (uint offset = 32u; offset > 0u; offset >>= 1) {
+        if (lid < offset) {
+            shared[lid] += shared[lid + offset];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    float inv_rms = 1.0f / sqrt(shared[0] / (float)head_dim + eps);
+    for (uint i = lid; i < head_dim; i += 64u) {
+        float g = gate[base + i];
+        float silu_g = g / (1.0f + exp(-g));
+        dst[base + i] = src[base + i] * inv_rms * weight[i] * silu_g;
     }
 }
 )CL";

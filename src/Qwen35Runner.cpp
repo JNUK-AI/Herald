@@ -27,92 +27,6 @@ namespace {
         return makeApiError(Http::StatusCode::InternalServerError, std::move(message), "server_error", std::move(code));
     }
 
-    /// @brief Numerically stable softplus `log(1 + exp(x))`.
-    /// @param[in] x Scalar input.
-    /// @return Strictly positive softplus value.
-    /// @throws None (noexcept).
-    [[nodiscard]] float softplus(float x) noexcept
-    {
-        if (x > 20.0F)
-            return x;
-        if (x < -20.0F)
-            return std::exp(x);
-        return std::log1p(std::exp(x));
-    }
-
-    /// @brief Logistic sigmoid `1 / (1 + exp(-x))`.
-    /// @param[in] x Scalar input.
-    /// @return Value in `[0, 1]`.
-    /// @throws None (noexcept).
-    [[nodiscard]] float sigmoid(float x) noexcept
-    {
-        return 1.0F / (1.0F + std::exp(-x));
-    }
-
-    /// @brief Sigmoid Linear Unit `x * sigmoid(x)`.
-    /// @param[in] x Scalar input.
-    /// @return Activated scalar.
-    /// @throws None (noexcept).
-    [[nodiscard]] float silu(float x) noexcept
-    {
-        return x * sigmoid(x);
-    }
-
-    /// @brief L2-normalizes a vector in place with epsilon stability (`Qwen3_5GatedDeltaNet`).
-    /// @param[in,out] vec Vector span to normalize.
-    /// @param[in] eps Stability epsilon.
-    /// @param[in] scale Additional post-normalization scale factor.
-    /// @throws None (noexcept).
-    void l2NormalizeInPlace(std::span<float> vec, float eps, float scale = 1.0F) noexcept
-    {
-        double sumSq = 0.0;
-        for (const float v : vec)
-            sumSq += static_cast<double>(v) * static_cast<double>(v);
-        const float factor = scale / std::sqrt(static_cast<float>(sumSq) + eps);
-        for (float& v : vec)
-            v *= factor;
-    }
-
-    /// @brief Applies in-place RMSNorm using host weight vector (`Qwen3_5Attention` Q/K norm and DeltaNet norm).
-    /// @param[in,out] vec Vector to normalize.
-    /// @param[in] weight Scale weights of matching length.
-    /// @param[in] eps Stability epsilon.
-    /// @throws None (noexcept).
-    void hostRmsNormInPlace(std::span<float> vec, std::span<const float> weight, float eps) noexcept
-    {
-        double sumSq = 0.0;
-        for (const float v : vec)
-            sumSq += static_cast<double>(v) * static_cast<double>(v);
-        const float invRms = 1.0F / std::sqrt(static_cast<float>(sumSq / static_cast<double>(vec.size())) + eps);
-        for (std::size_t i = 0; i < vec.size(); ++i)
-            vec[i] = vec[i] * invRms * weight[i];
-    }
-
-    /// @brief Reads an entire `F32` tensor into a host vector.
-    /// @param[in] view Parsed GGUF view.
-    /// @param[in] name Exact tensor name.
-    /// @param[in] expectedCount Expected float element count.
-    /// @return Host float vector or `APIError`.
-    /// @throws std::bad_alloc if vector allocation fails.
-    [[nodiscard]] std::expected<std::vector<float>, APIError> readHostF32(
-        const Gguf::FileView& view,
-        std::string_view name,
-        std::size_t expectedCount)
-    {
-        const auto* info = view.findTensor(name);
-        if (!info)
-            return std::unexpected(runnerError("Missing required F32 tensor: " + std::string(name), "missing_tensor"));
-        if (info->type != Gguf::TensorType::F32)
-            return std::unexpected(runnerError("Expected F32 tensor for: " + std::string(name), "invalid_tensor_type"));
-        if (info->elementCount() != expectedCount)
-            return std::unexpected(runnerError("Unexpected element count for: " + std::string(name), "invalid_tensor_shape"));
-
-        const auto bytes = view.tensorData(*info);
-        std::vector<float> out(expectedCount, 0.0F);
-        std::memcpy(out.data(), bytes.data(), expectedCount * sizeof(float));
-        return out;
-    }
-
     /// @brief Dequantizes one row of `token_embd.weight` (`F32`, `Q4_K`, `Q5_K`, or `Q6_K`) into `out`.
     /// @param[in] view Parsed GGUF view.
     /// @param[in] info Embedding tensor descriptor `[hiddenDim, vocabSize]`.
@@ -486,9 +400,9 @@ std::expected<void, APIError> Qwen35ModelRunner::initialize(std::span<const std:
             auto gate = uploadWeight(prefix + "attn_gate.weight", valDim, m_config.hiddenDim);
             auto alpha = uploadWeight(prefix + "ssm_alpha.weight", m_config.ssmTimeStepRank, m_config.hiddenDim);
             auto beta = uploadWeight(prefix + "ssm_beta.weight", m_config.ssmTimeStepRank, m_config.hiddenDim);
-            auto conv = readHostF32(*m_ggufView, prefix + "ssm_conv1d.weight", static_cast<std::size_t>(m_config.ssmConvKernel) * convDim);
-            auto dt = readHostF32(*m_ggufView, prefix + "ssm_dt.bias", m_config.ssmTimeStepRank);
-            auto ssmA = readHostF32(*m_ggufView, prefix + "ssm_a", m_config.ssmTimeStepRank);
+            auto conv = uploadWeight(prefix + "ssm_conv1d.weight", convDim, m_config.ssmConvKernel);
+            auto dt = uploadWeight(prefix + "ssm_dt.bias", m_config.ssmTimeStepRank, 1);
+            auto ssmA = uploadWeight(prefix + "ssm_a", m_config.ssmTimeStepRank, 1);
             auto sn = uploadWeight(prefix + "ssm_norm.weight", m_config.ssmStateSize, 1);
             auto so = uploadWeight(prefix + "ssm_out.weight", m_config.hiddenDim, valDim);
             if (!qkv || !gate || !alpha || !beta || !conv || !dt || !ssmA || !sn || !so)
@@ -497,12 +411,16 @@ std::expected<void, APIError> Qwen35ModelRunner::initialize(std::span<const std:
             layer.attnGate = *gate;
             layer.ssmAlpha = *alpha;
             layer.ssmBeta = *beta;
-            layer.ssmConv1d = std::move(*conv);
-            layer.ssmDtBias = std::move(*dt);
-            layer.ssmA = std::move(*ssmA);
+            layer.ssmConv1d = *conv;
+            layer.ssmDtBias = *dt;
+            layer.ssmA = *ssmA;
             layer.ssmNorm = *sn;
             layer.ssmOut = *so;
-            layer.convState.assign(static_cast<std::size_t>(m_config.ssmConvKernel - 1) * convDim, 0.0F);
+            const std::size_t convStateBytes = convDim * static_cast<std::size_t>(m_config.ssmConvKernel - 1) * sizeof(float);
+            auto csId = allocTracked(convStateBytes);
+            if (!csId)
+                return std::unexpected(csId.error());
+            layer.convState = *csId;
             const std::size_t stateBytes = static_cast<std::size_t>(m_config.ssmTimeStepRank) * m_config.ssmStateSize * m_config.ssmStateSize * sizeof(float);
             auto stId = allocTracked(stateBytes);
             if (!stId)
@@ -548,6 +466,7 @@ std::expected<void, APIError> Qwen35ModelRunner::initialize(std::span<const std:
         || !allocF(m_config.ffnDim, m_bufFfnGate)
         || !allocF(m_config.ffnDim, m_bufFfnUp)
         || !allocF(convDim, m_bufQkv)
+        || !allocF(convDim, m_bufConvOut)
         || !allocF(valDim, m_bufZGate)
         || !allocF(m_config.ssmTimeStepRank, m_bufAlpha)
         || !allocF(m_config.ssmTimeStepRank, m_bufBeta)
@@ -556,9 +475,9 @@ std::expected<void, APIError> Qwen35ModelRunner::initialize(std::span<const std:
         || !allocF(valDim, m_bufGdnK)
         || !allocF(valDim, m_bufGdnV)
         || !allocF(valDim, m_bufGdnOut)
-        || !allocF(m_config.ssmStateSize, m_bufGdnNorm)
         || !allocF(qFullDim, m_bufQFull)
         || !allocF(qDim, m_bufQ)
+        || !allocF(qDim, m_bufQGate)
         || !allocF(kvDim, m_bufK)
         || !allocF(kvDim, m_bufV)
         || !allocF(qDim, m_bufAttnOut)
@@ -571,15 +490,21 @@ std::expected<void, APIError> Qwen35ModelRunner::initialize(std::span<const std:
 
 std::expected<void, APIError> Qwen35ModelRunner::resetStates()
 {
+    const std::size_t keyDim = static_cast<std::size_t>(m_config.ssmGroupCount) * m_config.ssmStateSize;
+    const std::size_t valDim = static_cast<std::size_t>(m_config.ssmTimeStepRank) * m_config.ssmStateSize;
+    const std::size_t convDim = keyDim * 2 + valDim;
+    const std::size_t convElems = convDim * static_cast<std::size_t>(m_config.ssmConvKernel - 1);
     const std::size_t stateElems = static_cast<std::size_t>(m_config.ssmTimeStepRank) * m_config.ssmStateSize * m_config.ssmStateSize;
-    std::vector<float> zeros(stateElems, 0.0F);
-    const auto zeroBytes = std::as_bytes(std::span(zeros));
+    std::vector<float> zeros(std::max(convElems, stateElems), 0.0F);
+    const auto convZeroBytes = std::as_bytes(std::span(zeros.data(), convElems));
+    const auto stateZeroBytes = std::as_bytes(std::span(zeros.data(), stateElems));
 
     for (auto& layer : m_layers) {
         if (!layer.isRecurrent)
             continue;
-        std::fill(layer.convState.begin(), layer.convState.end(), 0.0F);
-        if (const auto up = m_backend->upload(layer.ssmState, zeroBytes); !up)
+        if (const auto up = m_backend->upload(layer.convState, convZeroBytes); !up)
+            return std::unexpected(runnerError(std::string(Compute::describeError(up.error())), "conv_reset_failed"));
+        if (const auto up = m_backend->upload(layer.ssmState, stateZeroBytes); !up)
             return std::unexpected(runnerError(std::string(Compute::describeError(up.error())), "state_reset_failed"));
     }
     return { };
@@ -599,7 +524,6 @@ std::expected<void, APIError> Qwen35ModelRunner::forwardToken(
     const std::size_t keyDim = nKHeads * stateDim;
     const std::size_t valDim = nVHeads * stateDim;
     const std::size_t convDim = keyDim * 2 + valDim;
-    const std::size_t qFullDim = static_cast<std::size_t>(m_config.numQHeads) * m_config.headDim * 2;
     const std::size_t qDim = static_cast<std::size_t>(m_config.numQHeads) * m_config.headDim;
     const std::size_t kvDim = static_cast<std::size_t>(m_config.numKVHeads) * m_config.headDim;
     const float eps = m_config.rmsEps;
@@ -610,23 +534,6 @@ std::expected<void, APIError> Qwen35ModelRunner::forwardToken(
     if (auto ok = m_backend->upload(m_bufX, std::as_bytes(std::span(embdRow))); !ok)
         return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
 
-    std::vector<float> qkvHost(convDim);
-    std::vector<float> convOut(convDim);
-    std::vector<float> zHost(valDim);
-    std::vector<float> alphaHost(nVHeads);
-    std::vector<float> betaHost(nVHeads);
-    std::vector<float> decayHost(nVHeads);
-    std::vector<float> qTiled(valDim);
-    std::vector<float> kTiled(valDim);
-    std::vector<float> gdnOutHost(valDim);
-    std::vector<float> qFullHost(qFullDim);
-    std::vector<float> qHost(qDim);
-    std::vector<float> gateHost(qDim);
-    std::vector<float> kHost(kvDim);
-    std::vector<float> vHost(kvDim);
-    std::vector<float> attnHost(qDim);
-
-    const float gdnQScale = 1.0F / std::sqrt(static_cast<float>(stateDim));
     const float attnScale = 1.0F / std::sqrt(static_cast<float>(m_config.headDim));
 
     for (auto& layer : m_layers) {
@@ -643,82 +550,28 @@ std::expected<void, APIError> Qwen35ModelRunner::forwardToken(
             if (auto ok = matVec(m_bufBeta, layer.ssmBeta, m_bufNorm); !ok)
                 return std::unexpected(ok.error());
 
-            if (!m_backend->download(m_bufQkv, std::as_writable_bytes(std::span(qkvHost)))
-                || !m_backend->download(m_bufZGate, std::as_writable_bytes(std::span(zHost)))
-                || !m_backend->download(m_bufAlpha, std::as_writable_bytes(std::span(alphaHost)))
-                || !m_backend->download(m_bufBeta, std::as_writable_bytes(std::span(betaHost)))) {
-                return std::unexpected(runnerError("Failed to download DeltaNet projections"));
+            // Execute causal conv1d + SiLU, DeltaNet prep, recurrence, and gated RMSNorm fully on-device.
+            if (auto ok = m_backend->causalConv1dSilu(m_bufConvOut, layer.convState, m_bufQkv, layer.ssmConv1d.id, convDim, kSize); !ok)
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            if (auto ok = m_backend->deltaNetPrepare(
+                    m_bufGdnQ, m_bufGdnK, m_bufGdnV, m_bufDecay, m_bufBeta,
+                    m_bufConvOut, m_bufAlpha, m_bufBeta, layer.ssmDtBias.id, layer.ssmA.id,
+                    nKHeads, nVHeads, stateDim, eps);
+                !ok) {
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
             }
-
-            // Causal depthwise conv1d (kernel size kSize) + SiLU activation.
-            const std::size_t hist = kSize - 1;
-            for (std::size_t c = 0; c < convDim; ++c) {
-                double acc = 0.0;
-                const std::size_t wBase = c * kSize;
-                for (std::size_t t = 0; t < hist; ++t)
-                    acc += static_cast<double>(layer.convState[t * convDim + c]) * static_cast<double>(layer.ssmConv1d[wBase + t]);
-                acc += static_cast<double>(qkvHost[c]) * static_cast<double>(layer.ssmConv1d[wBase + hist]);
-                convOut[c] = silu(static_cast<float>(acc));
-            }
-            for (std::size_t t = 0; t + 1 < hist; ++t)
-                std::memcpy(layer.convState.data() + t * convDim, layer.convState.data() + (t + 1) * convDim, convDim * sizeof(float));
-            if (hist > 0)
-                std::memcpy(layer.convState.data() + (hist - 1) * convDim, qkvHost.data(), convDim * sizeof(float));
-
-            // Per-head L2Norm on Q and K (with 1/sqrt(stateDim) scale on Q) and tile nKHeads -> nVHeads.
-            std::span<float> qRaw(convOut.data(), keyDim);
-            std::span<float> kRaw(convOut.data() + keyDim, keyDim);
-            std::span<float> vRaw(convOut.data() + 2 * keyDim, valDim);
-            for (std::size_t h = 0; h < nKHeads; ++h) {
-                l2NormalizeInPlace(qRaw.subspan(h * stateDim, stateDim), eps, gdnQScale);
-                l2NormalizeInPlace(kRaw.subspan(h * stateDim, stateDim), eps, 1.0F);
-            }
-            for (std::size_t vh = 0; vh < nVHeads; ++vh) {
-                // Qwen3.5 uses cyclic repeat/tile mapping (ggml_repeat_4d) from groupCount to timeStepRank.
-                const std::size_t kh = vh % nKHeads;
-                std::memcpy(qTiled.data() + vh * stateDim, qRaw.data() + kh * stateDim, stateDim * sizeof(float));
-                std::memcpy(kTiled.data() + vh * stateDim, kRaw.data() + kh * stateDim, stateDim * sizeof(float));
-            }
-
-            for (std::size_t vh = 0; vh < nVHeads; ++vh) {
-                const float g = layer.ssmA[vh] * softplus(alphaHost[vh] + layer.ssmDtBias[vh]);
-                decayHost[vh] = std::exp(g);
-                betaHost[vh] = sigmoid(betaHost[vh]);
-            }
-
-            if (!m_backend->upload(m_bufGdnQ, std::as_bytes(std::span(qTiled)))
-                || !m_backend->upload(m_bufGdnK, std::as_bytes(std::span(kTiled)))
-                || !m_backend->upload(m_bufGdnV, std::as_bytes(std::span(vRaw)))
-                || !m_backend->upload(m_bufDecay, std::as_bytes(std::span(decayHost)))
-                || !m_backend->upload(m_bufBeta, std::as_bytes(std::span(betaHost)))) {
-                return std::unexpected(runnerError("Failed to upload DeltaNet inputs"));
-            }
-
             if (auto ok = m_backend->gatedDeltaNetStep(
                     m_bufGdnOut, layer.ssmState, m_bufGdnQ, m_bufGdnK, m_bufGdnV, m_bufDecay, m_bufBeta, nVHeads, stateDim);
                 !ok) {
                 return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
             }
-
-            // Per-head gated RMSNorm: rmsNorm(out_h, ssm_norm) * silu(z_h).
-            if (!m_backend->download(m_bufGdnOut, std::as_writable_bytes(std::span(gdnOutHost))))
-                return std::unexpected(runnerError("Failed to download DeltaNet output"));
-            std::vector<float> ssmNormHost(stateDim);
-            if (!m_backend->download(layer.ssmNorm.id, std::as_writable_bytes(std::span(ssmNormHost))))
-                return std::unexpected(runnerError("Failed to download ssm_norm"));
-            for (std::size_t vh = 0; vh < nVHeads; ++vh) {
-                std::span<float> headOut(gdnOutHost.data() + vh * stateDim, stateDim);
-                hostRmsNormInPlace(headOut, ssmNormHost, eps);
-                for (std::size_t d = 0; d < stateDim; ++d)
-                    headOut[d] *= silu(zHost[vh * stateDim + d]);
-            }
-            if (!m_backend->upload(m_bufGdnOut, std::as_bytes(std::span(gdnOutHost))))
-                return std::unexpected(runnerError("Failed to upload gated DeltaNet output"));
+            if (auto ok = m_backend->gatedRmsNormSilu(m_bufGdnOut, m_bufGdnOut, layer.ssmNorm.id, m_bufZGate, nVHeads, stateDim, eps); !ok)
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
 
             if (auto ok = matVec(m_bufProj, layer.ssmOut, m_bufGdnOut); !ok)
                 return std::unexpected(ok.error());
         } else {
-            // Full GQA gated attention (interleaved double-width attn_q -> [Q_h, gate_h]).
+            // Full GQA gated attention (interleaved double-width attn_q -> [Q_h, gate_h]) fully on-device.
             if (auto ok = matVec(m_bufQFull, layer.attnQ, m_bufNorm); !ok)
                 return std::unexpected(ok.error());
             if (auto ok = matVec(m_bufK, layer.attnK, m_bufNorm); !ok)
@@ -726,60 +579,26 @@ std::expected<void, APIError> Qwen35ModelRunner::forwardToken(
             if (auto ok = matVec(m_bufV, layer.attnV, m_bufNorm); !ok)
                 return std::unexpected(ok.error());
 
-            if (!m_backend->download(m_bufQFull, std::as_writable_bytes(std::span(qFullHost))))
-                return std::unexpected(runnerError("Failed to download full-attn Q+gate"));
             const std::size_t hd = m_config.headDim;
-            for (std::size_t h = 0; h < m_config.numQHeads; ++h) {
-                std::memcpy(qHost.data() + h * hd, qFullHost.data() + h * (2 * hd), hd * sizeof(float));
-                std::memcpy(gateHost.data() + h * hd, qFullHost.data() + h * (2 * hd) + hd, hd * sizeof(float));
-            }
-
-            // Per-head Q/K RMSNorm before partial RoPE.
-            if (!m_backend->download(m_bufK, std::as_writable_bytes(std::span(kHost)))
-                || !m_backend->download(m_bufV, std::as_writable_bytes(std::span(vHost)))) {
-                return std::unexpected(runnerError("Failed to download K/V"));
-            }
-            std::vector<float> qnHost(hd);
-            std::vector<float> knHost(hd);
-            if (!m_backend->download(layer.attnQNorm.id, std::as_writable_bytes(std::span(qnHost)))
-                || !m_backend->download(layer.attnKNorm.id, std::as_writable_bytes(std::span(knHost)))) {
-                return std::unexpected(runnerError("Failed to download Q/K norms"));
-            }
-            for (std::size_t h = 0; h < m_config.numQHeads; ++h)
-                hostRmsNormInPlace(std::span<float>(qHost.data() + h * hd, hd), qnHost, eps);
-            for (std::size_t h = 0; h < m_config.numKVHeads; ++h)
-                hostRmsNormInPlace(std::span<float>(kHost.data() + h * hd, hd), knHost, eps);
-
-            if (!m_backend->upload(m_bufQ, std::as_bytes(std::span(qHost)))
-                || !m_backend->upload(m_bufK, std::as_bytes(std::span(kHost)))) {
-                return std::unexpected(runnerError("Failed to upload normed Q/K"));
-            }
+            if (auto ok = m_backend->splitInterleaved(m_bufQ, m_bufQGate, m_bufQFull, m_config.numQHeads, hd); !ok)
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            if (auto ok = m_backend->headRmsNorm(m_bufQ, m_bufQ, layer.attnQNorm.id, m_config.numQHeads, hd, eps); !ok)
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            if (auto ok = m_backend->headRmsNorm(m_bufK, m_bufK, layer.attnKNorm.id, m_config.numKVHeads, hd, eps); !ok)
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
             if (auto ok = m_backend->rope(m_bufQ, m_bufQ, m_config.numQHeads, hd, pos, m_config.ropeFreqBase, m_config.ropeDim); !ok)
                 return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
             if (auto ok = m_backend->rope(m_bufK, m_bufK, m_config.numKVHeads, hd, pos, m_config.ropeFreqBase, m_config.ropeDim); !ok)
                 return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
-
-            // Append roped K and raw V to KV cache slot `pos`.
-            if (!m_backend->download(m_bufK, std::as_writable_bytes(std::span(kHost))))
-                return std::unexpected(runnerError("Failed to download roped K"));
-            const std::size_t kvOffsetBytes = pos * kvDim * sizeof(float);
-            if (!m_backend->upload(layer.kCache, std::as_bytes(std::span(kHost)), kvOffsetBytes)
-                || !m_backend->upload(layer.vCache, std::as_bytes(std::span(vHost)), kvOffsetBytes)) {
-                return std::unexpected(runnerError("Failed to append KV cache"));
-            }
-
+            if (auto ok = m_backend->kvCacheAppend(layer.kCache, layer.vCache, m_bufK, m_bufV, pos, kvDim); !ok)
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
             if (auto ok = m_backend->gqaAttention(
                     m_bufAttnOut, m_bufQ, layer.kCache, layer.vCache, m_config.numQHeads, m_config.numKVHeads, hd, pos + 1, attnScale);
                 !ok) {
                 return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
             }
-
-            if (!m_backend->download(m_bufAttnOut, std::as_writable_bytes(std::span(attnHost))))
-                return std::unexpected(runnerError("Failed to download attention output"));
-            for (std::size_t i = 0; i < qDim; ++i)
-                attnHost[i] *= sigmoid(gateHost[i]);
-            if (!m_backend->upload(m_bufAttnOut, std::as_bytes(std::span(attnHost))))
-                return std::unexpected(runnerError("Failed to upload gated attention output"));
+            if (auto ok = m_backend->sigmoidMul(m_bufAttnOut, m_bufAttnOut, m_bufQGate, qDim); !ok)
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
 
             if (auto ok = matVec(m_bufProj, layer.attnOutput, m_bufAttnOut); !ok)
                 return std::unexpected(ok.error());

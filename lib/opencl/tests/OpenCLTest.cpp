@@ -78,7 +78,7 @@ void testOfflineLoaderAndKernelSource()
         "missing OpenCL ICD returns NotSupported");
 
     const std::string_view src = OpenCL::embeddedKernelSource();
-    constexpr std::array<std::string_view, 11> requiredKernels {
+    constexpr std::array<std::string_view, 18> requiredKernels {
         "herald_add",
         "herald_rms_norm",
         "herald_silu_mul",
@@ -89,7 +89,14 @@ void testOfflineLoaderAndKernelSource()
         "herald_matvec_q5_k",
         "herald_matvec_q6_k",
         "herald_gated_deltanet_step",
-        "herald_gqa_attention"
+        "herald_gqa_attention",
+        "herald_split_interleaved",
+        "herald_head_rms_norm",
+        "herald_sigmoid_mul",
+        "herald_kv_cache_append",
+        "herald_causal_conv1d_silu",
+        "herald_deltanet_prepare",
+        "herald_gated_rms_norm_silu"
     };
     for (const auto name : requiredKernels)
         expect(src.find(name) != std::string_view::npos, "embedded OpenCL source contains kernel");
@@ -341,7 +348,113 @@ void testLiveOracleParityIfAvailable()
         "multi-block matVecQ6K ok");
     checkParity(downloadFloats(gpu, gmvo, mvRows), downloadFloats(cpu, cmvo, mvRows), "multi-block matVecQ6K parity");
 
-    for (auto id : { ga, gb, gw, gd, gp, gpDst, gm, go2, gq4, gq5, gv, go1, gq6, gs, gq, gk, gv2, gdec, gbet, ggq, gkc, gvc, gbq, gbk, gbv, gbo, grx, grw, grd, gsx, gsd, ggs, ggq2, ggk, ggv, ggd, ggb, ggo, gmv, gmvo, gm4, gm5, gm6 })
+    // On-device Qwen3.5 fusion/utility kernels parity at production dimensions.
+    constexpr std::size_t qwenConvDim = 8192;
+    constexpr std::size_t qwenConvK = 4;
+    constexpr std::size_t qwenKHeads = 16;
+    constexpr std::size_t qwenVHeads = 32;
+    constexpr std::size_t qwenSsmDim = 128;
+
+    // 1. splitInterleaved (16 x 256).
+    std::vector<float> siSrc(qwenQHeads * qwenHeadDim * 2);
+    for (std::size_t i = 0; i < siSrc.size(); ++i)
+        siSrc[i] = std::sin(static_cast<float>(i) * 0.04F);
+    auto csi = uploadFloats(cpu, siSrc), csi0 = *cpu.allocate(qwenQHeads * qwenHeadDim * sizeof(float)), csi1 = *cpu.allocate(qwenQHeads * qwenHeadDim * sizeof(float));
+    auto gsi = uploadFloats(gpu, siSrc), gsi0 = *gpu.allocate(qwenQHeads * qwenHeadDim * sizeof(float)), gsi1 = *gpu.allocate(qwenQHeads * qwenHeadDim * sizeof(float));
+    expect(cpu.splitInterleaved(csi0, csi1, csi, qwenQHeads, qwenHeadDim).has_value()
+            && gpu.splitInterleaved(gsi0, gsi1, gsi, qwenQHeads, qwenHeadDim).has_value(),
+        "splitInterleaved ok");
+    checkParity(downloadFloats(gpu, gsi0, qwenQHeads * qwenHeadDim), downloadFloats(cpu, csi0, qwenQHeads * qwenHeadDim), "splitInterleaved first parity");
+    checkParity(downloadFloats(gpu, gsi1, qwenQHeads * qwenHeadDim), downloadFloats(cpu, csi1, qwenQHeads * qwenHeadDim), "splitInterleaved second parity");
+
+    // 2. headRmsNorm (16 x 256).
+    std::vector<float> hrW(qwenHeadDim);
+    for (std::size_t i = 0; i < qwenHeadDim; ++i)
+        hrW[i] = 0.5F + 0.5F * std::cos(static_cast<float>(i) * 0.06F);
+    auto chrw = uploadFloats(cpu, hrW), chrd = *cpu.allocate(qwenQHeads * qwenHeadDim * sizeof(float));
+    auto ghrw = uploadFloats(gpu, hrW), ghrd = *gpu.allocate(qwenQHeads * qwenHeadDim * sizeof(float));
+    expect(cpu.headRmsNorm(chrd, csi0, chrw, qwenQHeads, qwenHeadDim, 1e-6F).has_value()
+            && gpu.headRmsNorm(ghrd, gsi0, ghrw, qwenQHeads, qwenHeadDim, 1e-6F).has_value(),
+        "headRmsNorm ok");
+    checkParity(downloadFloats(gpu, ghrd, qwenQHeads * qwenHeadDim), downloadFloats(cpu, chrd, qwenQHeads * qwenHeadDim), "headRmsNorm parity");
+
+    // 3. sigmoidMul (16 x 256).
+    auto csmd = *cpu.allocate(qwenQHeads * qwenHeadDim * sizeof(float));
+    auto gsmd = *gpu.allocate(qwenQHeads * qwenHeadDim * sizeof(float));
+    expect(cpu.sigmoidMul(csmd, chrd, csi1, qwenQHeads * qwenHeadDim).has_value()
+            && gpu.sigmoidMul(gsmd, ghrd, gsi1, qwenQHeads * qwenHeadDim).has_value(),
+        "sigmoidMul ok");
+    checkParity(downloadFloats(gpu, gsmd, qwenQHeads * qwenHeadDim), downloadFloats(cpu, csmd, qwenQHeads * qwenHeadDim), "sigmoidMul parity");
+
+    // 4. kvCacheAppend (kvDim = 4 * 256 = 1024, pos = 3).
+    constexpr std::size_t kvDim = qwenKVHeads * qwenHeadDim;
+    std::vector<float> kCacheInit(8 * kvDim, 0.0F), vCacheInit(8 * kvDim, 0.0F);
+    std::vector<float> kAppend(kvDim), vAppend(kvDim);
+    for (std::size_t i = 0; i < kvDim; ++i) {
+        kAppend[i] = std::sin(static_cast<float>(i) * 0.11F);
+        vAppend[i] = std::cos(static_cast<float>(i) * 0.13F);
+    }
+    auto cka = uploadFloats(cpu, kCacheInit), cva = uploadFloats(cpu, vCacheInit), cks = uploadFloats(cpu, kAppend), cvs = uploadFloats(cpu, vAppend);
+    auto gka = uploadFloats(gpu, kCacheInit), gva = uploadFloats(gpu, vCacheInit), gks = uploadFloats(gpu, kAppend), gvs = uploadFloats(gpu, vAppend);
+    expect(cpu.kvCacheAppend(cka, cva, cks, cvs, 3, kvDim).has_value()
+            && gpu.kvCacheAppend(gka, gva, gks, gvs, 3, kvDim).has_value(),
+        "kvCacheAppend ok");
+    checkParity(downloadFloats(gpu, gka, 8 * kvDim), downloadFloats(cpu, cka, 8 * kvDim), "kvCacheAppend k parity");
+    checkParity(downloadFloats(gpu, gva, 8 * kvDim), downloadFloats(cpu, cva, 8 * kvDim), "kvCacheAppend v parity");
+
+    // 5. causalConv1dSilu (8192 x 4).
+    std::vector<float> ccState(qwenConvDim * (qwenConvK - 1));
+    std::vector<float> ccIn(qwenConvDim);
+    std::vector<float> ccW(qwenConvDim * qwenConvK);
+    for (std::size_t i = 0; i < ccState.size(); ++i)
+        ccState[i] = 0.1F * std::sin(static_cast<float>(i) * 0.02F);
+    for (std::size_t i = 0; i < ccIn.size(); ++i)
+        ccIn[i] = 0.2F * std::cos(static_cast<float>(i) * 0.03F);
+    for (std::size_t i = 0; i < ccW.size(); ++i)
+        ccW[i] = 0.3F * std::sin(static_cast<float>(i) * 0.01F + 0.2F);
+    auto ccs = uploadFloats(cpu, ccState), cci = uploadFloats(cpu, ccIn), ccw = uploadFloats(cpu, ccW), cco = *cpu.allocate(qwenConvDim * sizeof(float));
+    auto gcs = uploadFloats(gpu, ccState), gci = uploadFloats(gpu, ccIn), gcw = uploadFloats(gpu, ccW), gco = *gpu.allocate(qwenConvDim * sizeof(float));
+    expect(cpu.causalConv1dSilu(cco, ccs, cci, ccw, qwenConvDim, qwenConvK).has_value()
+            && gpu.causalConv1dSilu(gco, gcs, gci, gcw, qwenConvDim, qwenConvK).has_value(),
+        "causalConv1dSilu ok");
+    checkParity(downloadFloats(gpu, gco, qwenConvDim), downloadFloats(cpu, cco, qwenConvDim), "causalConv1dSilu out parity");
+    checkParity(downloadFloats(gpu, gcs, ccState.size()), downloadFloats(cpu, ccs, ccState.size()), "causalConv1dSilu state parity");
+
+    // 6. deltaNetPrepare (16 -> 32 x 128).
+    std::vector<float> dpAlpha(qwenVHeads), dpBeta(qwenVHeads), dpDt(qwenVHeads), dpA(qwenVHeads);
+    for (std::size_t h = 0; h < qwenVHeads; ++h) {
+        dpAlpha[h] = 0.1F * static_cast<float>(h) - 1.5F;
+        dpBeta[h] = -0.5F + 0.05F * static_cast<float>(h);
+        dpDt[h] = 0.2F;
+        dpA[h] = -0.4F - 0.01F * static_cast<float>(h);
+    }
+    auto cal = uploadFloats(cpu, dpAlpha), cbr = uploadFloats(cpu, dpBeta), cdt = uploadFloats(cpu, dpDt), cssm = uploadFloats(cpu, dpA);
+    auto cdq = *cpu.allocate(qwenVHeads * qwenSsmDim * sizeof(float)), cdk = *cpu.allocate(qwenVHeads * qwenSsmDim * sizeof(float)), cdv = *cpu.allocate(qwenVHeads * qwenSsmDim * sizeof(float));
+    auto cddec = *cpu.allocate(qwenVHeads * sizeof(float)), cdbet = *cpu.allocate(qwenVHeads * sizeof(float));
+    auto gal = uploadFloats(gpu, dpAlpha), gbr = uploadFloats(gpu, dpBeta), gdt = uploadFloats(gpu, dpDt), gssm = uploadFloats(gpu, dpA);
+    auto gdq = *gpu.allocate(qwenVHeads * qwenSsmDim * sizeof(float)), gdk = *gpu.allocate(qwenVHeads * qwenSsmDim * sizeof(float)), gdv = *gpu.allocate(qwenVHeads * qwenSsmDim * sizeof(float));
+    auto gddec = *gpu.allocate(qwenVHeads * sizeof(float)), gdbet = *gpu.allocate(qwenVHeads * sizeof(float));
+    expect(cpu.deltaNetPrepare(cdq, cdk, cdv, cddec, cdbet, cco, cal, cbr, cdt, cssm, qwenKHeads, qwenVHeads, qwenSsmDim, 1e-6F).has_value()
+            && gpu.deltaNetPrepare(gdq, gdk, gdv, gddec, gdbet, gco, gal, gbr, gdt, gssm, qwenKHeads, qwenVHeads, qwenSsmDim, 1e-6F).has_value(),
+        "deltaNetPrepare ok");
+    checkParity(downloadFloats(gpu, gdq, qwenVHeads * qwenSsmDim), downloadFloats(cpu, cdq, qwenVHeads * qwenSsmDim), "deltaNetPrepare q parity");
+    checkParity(downloadFloats(gpu, gdk, qwenVHeads * qwenSsmDim), downloadFloats(cpu, cdk, qwenVHeads * qwenSsmDim), "deltaNetPrepare k parity");
+    checkParity(downloadFloats(gpu, gdv, qwenVHeads * qwenSsmDim), downloadFloats(cpu, cdv, qwenVHeads * qwenSsmDim), "deltaNetPrepare v parity");
+    checkParity(downloadFloats(gpu, gddec, qwenVHeads), downloadFloats(cpu, cddec, qwenVHeads), "deltaNetPrepare decay parity");
+    checkParity(downloadFloats(gpu, gdbet, qwenVHeads), downloadFloats(cpu, cdbet, qwenVHeads), "deltaNetPrepare beta parity");
+
+    // 7. gatedRmsNormSilu (32 x 128).
+    std::vector<float> grnW(qwenSsmDim);
+    for (std::size_t i = 0; i < qwenSsmDim; ++i)
+        grnW[i] = 0.8F + 0.2F * std::sin(static_cast<float>(i) * 0.09F);
+    auto cgrw = uploadFloats(cpu, grnW), cgrd = *cpu.allocate(qwenVHeads * qwenSsmDim * sizeof(float));
+    auto ggrw = uploadFloats(gpu, grnW), ggrd = *gpu.allocate(qwenVHeads * qwenSsmDim * sizeof(float));
+    expect(cpu.gatedRmsNormSilu(cgrd, cdq, cgrw, cdv, qwenVHeads, qwenSsmDim, 1e-6F).has_value()
+            && gpu.gatedRmsNormSilu(ggrd, gdq, ggrw, gdv, qwenVHeads, qwenSsmDim, 1e-6F).has_value(),
+        "gatedRmsNormSilu ok");
+    checkParity(downloadFloats(gpu, ggrd, qwenVHeads * qwenSsmDim), downloadFloats(cpu, cgrd, qwenVHeads * qwenSsmDim), "gatedRmsNormSilu parity");
+
+    for (auto id : { ga, gb, gw, gd, gp, gpDst, gm, go2, gq4, gq5, gv, go1, gq6, gs, gq, gk, gv2, gdec, gbet, ggq, gkc, gvc, gbq, gbk, gbv, gbo, grx, grw, grd, gsx, gsd, ggs, ggq2, ggk, ggv, ggd, ggb, ggo, gmv, gmvo, gm4, gm5, gm6, gsi, gsi0, gsi1, ghrw, ghrd, gsmd, gka, gva, gks, gvs, gcs, gci, gcw, gco, gal, gbr, gdt, gssm, gdq, gdk, gdv, gddec, gdbet, ggrw, ggrd })
         expect(gpu.free(id).has_value(), "free gpu buffer");
     expect(gpu.liveBufferCount() == 0, "no leaked OpenCL buffers");
 }

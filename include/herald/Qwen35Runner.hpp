@@ -129,13 +129,13 @@ private:
         WeightTensor attnGate; ///< Output gate projection `[innerSize, hiddenDim]`.
         WeightTensor ssmAlpha; ///< Decay gate projection `[timeStepRank, hiddenDim]`.
         WeightTensor ssmBeta; ///< Update step projection `[timeStepRank, hiddenDim]`.
-        std::vector<float> ssmConv1d; ///< Host causal conv1d weights `[convDim, convKernel]`.
-        std::vector<float> ssmDtBias; ///< Host time-step bias `[timeStepRank]`.
-        std::vector<float> ssmA; ///< Host `-exp(A_log)` factors `[timeStepRank]`.
+        WeightTensor ssmConv1d; ///< Causal conv1d weights `[convDim, convKernel]`.
+        WeightTensor ssmDtBias; ///< Time-step bias `[timeStepRank]`.
+        WeightTensor ssmA; ///< `-exp(A_log)` factors `[timeStepRank]`.
         WeightTensor ssmNorm; ///< Per-head DeltaNet output RMSNorm `[stateSize]`.
         WeightTensor ssmOut; ///< DeltaNet output projection `[hiddenDim, innerSize]`.
-        std::vector<float> convState; ///< Mutable conv1d rolling window `[(convKernel - 1) * convDim]`.
-        Compute::BufferId ssmState { Compute::invalidBufferId }; ///< Mutable recurrent state `[timeStepRank * stateSize * stateSize]`.
+        Compute::BufferId convState { Compute::invalidBufferId }; ///< Mutable on-device conv1d rolling window `[convDim * (convKernel - 1)]`.
+        Compute::BufferId ssmState { Compute::invalidBufferId }; ///< Mutable on-device recurrent state `[timeStepRank * stateSize * stateSize]`.
 
         // Full GQA gated attention tensors (populated when `isRecurrent == false`).
         WeightTensor attnQ; ///< Double-width interleaved Q+gate projection `[numQHeads * headDim * 2, hiddenDim]`.
@@ -228,6 +228,7 @@ private:
     Compute::BufferId m_bufFfnGate { Compute::invalidBufferId }; ///< FFN gate `[ffnDim]`.
     Compute::BufferId m_bufFfnUp { Compute::invalidBufferId }; ///< FFN up `[ffnDim]`.
     Compute::BufferId m_bufQkv { Compute::invalidBufferId }; ///< DeltaNet QKV projection `[convDim]`.
+    Compute::BufferId m_bufConvOut { Compute::invalidBufferId }; ///< DeltaNet conv1d+SiLU output `[convDim]`.
     Compute::BufferId m_bufZGate { Compute::invalidBufferId }; ///< DeltaNet output gate `[innerSize]`.
     Compute::BufferId m_bufAlpha { Compute::invalidBufferId }; ///< DeltaNet alpha `[timeStepRank]`.
     Compute::BufferId m_bufBeta { Compute::invalidBufferId }; ///< DeltaNet beta `[timeStepRank]`.
@@ -236,10 +237,9 @@ private:
     Compute::BufferId m_bufGdnK { Compute::invalidBufferId }; ///< Tiled DeltaNet K `[innerSize]`.
     Compute::BufferId m_bufGdnV { Compute::invalidBufferId }; ///< DeltaNet V `[innerSize]`.
     Compute::BufferId m_bufGdnOut { Compute::invalidBufferId }; ///< DeltaNet output `[innerSize]`.
-    Compute::BufferId m_bufGdnNorm { Compute::invalidBufferId }; ///< DeltaNet per-head norm scratch `[stateSize]`.
-    Compute::BufferId m_bufGdnNormW { Compute::invalidBufferId }; ///< Unused placeholder (kept clean).
     Compute::BufferId m_bufQFull { Compute::invalidBufferId }; ///< Full-attn double-width Q+gate `[numQHeads * headDim * 2]`.
     Compute::BufferId m_bufQ { Compute::invalidBufferId }; ///< Full-attn Q `[numQHeads * headDim]`.
+    Compute::BufferId m_bufQGate { Compute::invalidBufferId }; ///< Full-attn output gate `[numQHeads * headDim]`.
     Compute::BufferId m_bufK { Compute::invalidBufferId }; ///< Full-attn K `[numKVHeads * headDim]`.
     Compute::BufferId m_bufV { Compute::invalidBufferId }; ///< Full-attn V `[numKVHeads * headDim]`.
     Compute::BufferId m_bufAttnOut { Compute::invalidBufferId }; ///< Full-attn output `[numQHeads * headDim]`.

@@ -680,4 +680,377 @@ std::expected<void, ErrorCode> CpuBackend::gqaAttention(
     return { };
 }
 
+std::expected<void, ErrorCode> CpuBackend::splitInterleaved(
+    BufferId firstOut,
+    BufferId secondOut,
+    BufferId src,
+    std::size_t numGroups,
+    std::size_t halfWidth) noexcept
+{
+    if (numGroups == 0 || halfWidth == 0)
+        return std::unexpected(ErrorCode::InvalidShape);
+
+    const auto halfElems = checkedMul(numGroups, halfWidth);
+    const auto srcElems = halfElems ? checkedMul(*halfElems, 2) : std::nullopt;
+    if (!halfElems || !srcElems)
+        return std::unexpected(ErrorCode::InvalidSize);
+
+    const auto halfBytes = floatBytes(*halfElems);
+    const auto srcBytes = floatBytes(*srcElems);
+    if (!halfBytes || !srcBytes)
+        return std::unexpected(ErrorCode::InvalidSize);
+
+    auto firstBuf = requireMutable(firstOut, *halfBytes);
+    auto secondBuf = requireMutable(secondOut, *halfBytes);
+    auto srcBuf = requireConst(src, *srcBytes);
+    if (!firstBuf)
+        return std::unexpected(firstBuf.error());
+    if (!secondBuf)
+        return std::unexpected(secondBuf.error());
+    if (!srcBuf)
+        return std::unexpected(srcBuf.error());
+
+    for (std::size_t g = 0; g < numGroups; ++g) {
+        const std::size_t dstBase = g * halfWidth;
+        const std::size_t srcBase = 2 * g * halfWidth;
+        for (std::size_t i = 0; i < halfWidth; ++i) {
+            writeFloat(**firstBuf, dstBase + i, readFloat(**srcBuf, srcBase + i));
+            writeFloat(**secondBuf, dstBase + i, readFloat(**srcBuf, srcBase + halfWidth + i));
+        }
+    }
+    return { };
+}
+
+std::expected<void, ErrorCode> CpuBackend::headRmsNorm(
+    BufferId dst,
+    BufferId src,
+    BufferId weight,
+    std::size_t numHeads,
+    std::size_t headDim,
+    float eps) noexcept
+{
+    if (numHeads == 0 || headDim == 0)
+        return std::unexpected(ErrorCode::InvalidShape);
+    if (!std::isfinite(eps) || eps <= 0.0F)
+        return std::unexpected(ErrorCode::InvalidParameter);
+
+    const auto totalElems = checkedMul(numHeads, headDim);
+    if (!totalElems)
+        return std::unexpected(ErrorCode::InvalidSize);
+    const auto totalBytes = floatBytes(*totalElems);
+    const auto wBytes = floatBytes(headDim);
+    if (!totalBytes || !wBytes)
+        return std::unexpected(ErrorCode::InvalidSize);
+
+    auto dstBuf = requireMutable(dst, *totalBytes);
+    auto srcBuf = requireConst(src, *totalBytes);
+    auto wBuf = requireConst(weight, *wBytes);
+    if (!dstBuf)
+        return std::unexpected(dstBuf.error());
+    if (!srcBuf)
+        return std::unexpected(srcBuf.error());
+    if (!wBuf)
+        return std::unexpected(wBuf.error());
+
+    for (std::size_t h = 0; h < numHeads; ++h) {
+        const std::size_t base = h * headDim;
+        double sumSq = 0.0;
+        for (std::size_t i = 0; i < headDim; ++i) {
+            const double val = static_cast<double>(readFloat(**srcBuf, base + i));
+            sumSq += val * val;
+        }
+        const float invRms = 1.0F / std::sqrt(static_cast<float>(sumSq / static_cast<double>(headDim)) + eps);
+        for (std::size_t i = 0; i < headDim; ++i)
+            writeFloat(**dstBuf, base + i, readFloat(**srcBuf, base + i) * invRms * readFloat(**wBuf, i));
+    }
+    return { };
+}
+
+std::expected<void, ErrorCode> CpuBackend::sigmoidMul(
+    BufferId dst,
+    BufferId a,
+    BufferId gate,
+    std::size_t count) noexcept
+{
+    if (count == 0)
+        return std::unexpected(ErrorCode::InvalidShape);
+    const auto bytes = floatBytes(count);
+    if (!bytes)
+        return std::unexpected(ErrorCode::InvalidSize);
+
+    auto dstBuf = requireMutable(dst, *bytes);
+    auto aBuf = requireConst(a, *bytes);
+    auto gateBuf = requireConst(gate, *bytes);
+    if (!dstBuf)
+        return std::unexpected(dstBuf.error());
+    if (!aBuf)
+        return std::unexpected(aBuf.error());
+    if (!gateBuf)
+        return std::unexpected(gateBuf.error());
+
+    for (std::size_t i = 0; i < count; ++i) {
+        const float g = readFloat(**gateBuf, i);
+        const float sig = 1.0F / (1.0F + std::exp(-g));
+        writeFloat(**dstBuf, i, readFloat(**aBuf, i) * sig);
+    }
+    return { };
+}
+
+std::expected<void, ErrorCode> CpuBackend::kvCacheAppend(
+    BufferId kCache,
+    BufferId vCache,
+    BufferId kSrc,
+    BufferId vSrc,
+    std::size_t position,
+    std::size_t kvDim) noexcept
+{
+    if (kvDim == 0)
+        return std::unexpected(ErrorCode::InvalidShape);
+
+    const auto nextPos = (position < std::numeric_limits<std::size_t>::max())
+        ? std::optional<std::size_t>(position + 1)
+        : std::nullopt;
+    const auto cacheElems = nextPos ? checkedMul(*nextPos, kvDim) : std::nullopt;
+    if (!cacheElems)
+        return std::unexpected(ErrorCode::InvalidSize);
+
+    const auto cacheBytes = floatBytes(*cacheElems);
+    const auto srcBytes = floatBytes(kvDim);
+    if (!cacheBytes || !srcBytes)
+        return std::unexpected(ErrorCode::InvalidSize);
+
+    auto kCacheBuf = requireMutable(kCache, *cacheBytes);
+    auto vCacheBuf = requireMutable(vCache, *cacheBytes);
+    auto kSrcBuf = requireConst(kSrc, *srcBytes);
+    auto vSrcBuf = requireConst(vSrc, *srcBytes);
+    if (!kCacheBuf)
+        return std::unexpected(kCacheBuf.error());
+    if (!vCacheBuf)
+        return std::unexpected(vCacheBuf.error());
+    if (!kSrcBuf)
+        return std::unexpected(kSrcBuf.error());
+    if (!vSrcBuf)
+        return std::unexpected(vSrcBuf.error());
+
+    const std::size_t byteOffset = position * kvDim * sizeof(float);
+    std::memcpy((*kCacheBuf)->data() + byteOffset, (*kSrcBuf)->data(), *srcBytes);
+    std::memcpy((*vCacheBuf)->data() + byteOffset, (*vSrcBuf)->data(), *srcBytes);
+    return { };
+}
+
+std::expected<void, ErrorCode> CpuBackend::causalConv1dSilu(
+    BufferId out,
+    BufferId convState,
+    BufferId input,
+    BufferId weights,
+    std::size_t convDim,
+    std::size_t kernelSize) noexcept
+{
+    if (convDim == 0 || kernelSize < 2)
+        return std::unexpected(ErrorCode::InvalidShape);
+
+    const std::size_t stateWidth = kernelSize - 1;
+    const auto stateElems = checkedMul(convDim, stateWidth);
+    const auto wElems = checkedMul(convDim, kernelSize);
+    if (!stateElems || !wElems)
+        return std::unexpected(ErrorCode::InvalidSize);
+
+    const auto vecBytes = floatBytes(convDim);
+    const auto stateBytes = floatBytes(*stateElems);
+    const auto wBytes = floatBytes(*wElems);
+    if (!vecBytes || !stateBytes || !wBytes)
+        return std::unexpected(ErrorCode::InvalidSize);
+
+    auto outBuf = requireMutable(out, *vecBytes);
+    auto stateBuf = requireMutable(convState, *stateBytes);
+    auto inBuf = requireConst(input, *vecBytes);
+    auto wBuf = requireConst(weights, *wBytes);
+    if (!outBuf)
+        return std::unexpected(outBuf.error());
+    if (!stateBuf)
+        return std::unexpected(stateBuf.error());
+    if (!inBuf)
+        return std::unexpected(inBuf.error());
+    if (!wBuf)
+        return std::unexpected(wBuf.error());
+
+    for (std::size_t c = 0; c < convDim; ++c) {
+        const std::size_t sBase = c * stateWidth;
+        const std::size_t wBase = c * kernelSize;
+        const float x = readFloat(**inBuf, c);
+
+        // Compute depthwise causal dot product over history + current input.
+        double acc = 0.0;
+        for (std::size_t k = 0; k < stateWidth; ++k)
+            acc += static_cast<double>(readFloat(**stateBuf, sBase + k)) * static_cast<double>(readFloat(**wBuf, wBase + k));
+        acc += static_cast<double>(x) * static_cast<double>(readFloat(**wBuf, wBase + stateWidth));
+
+        // Shift state window left and append the current input.
+        for (std::size_t k = 0; k + 1 < stateWidth; ++k)
+            writeFloat(**stateBuf, sBase + k, readFloat(**stateBuf, sBase + k + 1));
+        writeFloat(**stateBuf, sBase + stateWidth - 1, x);
+
+        const float val = static_cast<float>(acc);
+        writeFloat(**outBuf, c, val / (1.0F + std::exp(-val)));
+    }
+    return { };
+}
+
+std::expected<void, ErrorCode> CpuBackend::deltaNetPrepare(
+    BufferId qOut,
+    BufferId kOut,
+    BufferId vOut,
+    BufferId decayOut,
+    BufferId betaOut,
+    BufferId convQkv,
+    BufferId alphaRaw,
+    BufferId betaRaw,
+    BufferId dtBias,
+    BufferId ssmA,
+    std::size_t numKHeads,
+    std::size_t numVHeads,
+    std::size_t stateDim,
+    float eps) noexcept
+{
+    if (numKHeads == 0 || numVHeads == 0 || stateDim == 0 || (numVHeads % numKHeads) != 0)
+        return std::unexpected(ErrorCode::InvalidShape);
+    if (!std::isfinite(eps) || eps <= 0.0F)
+        return std::unexpected(ErrorCode::InvalidParameter);
+
+    const auto kElems = checkedMul(numKHeads, stateDim);
+    const auto vElems = checkedMul(numVHeads, stateDim);
+    const auto qkvElems = (kElems && vElems)
+        ? ((2 * *kElems <= std::numeric_limits<std::size_t>::max() - *vElems && *kElems <= std::numeric_limits<std::size_t>::max() / 2)
+                  ? std::optional<std::size_t>(2 * *kElems + *vElems)
+                  : std::nullopt)
+        : std::nullopt;
+    if (!kElems || !vElems || !qkvElems)
+        return std::unexpected(ErrorCode::InvalidSize);
+
+    const auto vBytes = floatBytes(*vElems);
+    const auto qkvBytes = floatBytes(*qkvElems);
+    const auto hBytes = floatBytes(numVHeads);
+    if (!vBytes || !qkvBytes || !hBytes)
+        return std::unexpected(ErrorCode::InvalidSize);
+
+    auto qOutBuf = requireMutable(qOut, *vBytes);
+    auto kOutBuf = requireMutable(kOut, *vBytes);
+    auto vOutBuf = requireMutable(vOut, *vBytes);
+    auto decayBuf = requireMutable(decayOut, *hBytes);
+    auto betaOutBuf = requireMutable(betaOut, *hBytes);
+    auto convBuf = requireConst(convQkv, *qkvBytes);
+    auto alphaBuf = requireConst(alphaRaw, *hBytes);
+    auto betaInBuf = requireConst(betaRaw, *hBytes);
+    auto dtBuf = requireConst(dtBias, *hBytes);
+    auto aBuf = requireConst(ssmA, *hBytes);
+    if (!qOutBuf)
+        return std::unexpected(qOutBuf.error());
+    if (!kOutBuf)
+        return std::unexpected(kOutBuf.error());
+    if (!vOutBuf)
+        return std::unexpected(vOutBuf.error());
+    if (!decayBuf)
+        return std::unexpected(decayBuf.error());
+    if (!betaOutBuf)
+        return std::unexpected(betaOutBuf.error());
+    if (!convBuf)
+        return std::unexpected(convBuf.error());
+    if (!alphaBuf)
+        return std::unexpected(alphaBuf.error());
+    if (!betaInBuf)
+        return std::unexpected(betaInBuf.error());
+    if (!dtBuf)
+        return std::unexpected(dtBuf.error());
+    if (!aBuf)
+        return std::unexpected(aBuf.error());
+
+    const std::size_t kBaseOff = *kElems;
+    const std::size_t vBaseOff = 2 * *kElems;
+    const float qScale = 1.0F / std::sqrt(static_cast<float>(stateDim));
+
+    for (std::size_t vh = 0; vh < numVHeads; ++vh) {
+        // Qwen3.5-4B DeltaNet uses cyclic repeat/tile (vh % numKHeads) across V heads.
+        const std::size_t kh = vh % numKHeads;
+        const std::size_t qSrcBase = kh * stateDim;
+        const std::size_t kSrcBase = kBaseOff + kh * stateDim;
+        const std::size_t vSrcBase = vBaseOff + vh * stateDim;
+        const std::size_t dstBase = vh * stateDim;
+
+        double qSq = 0.0;
+        double kSq = 0.0;
+        for (std::size_t d = 0; d < stateDim; ++d) {
+            const double qv = static_cast<double>(readFloat(**convBuf, qSrcBase + d));
+            const double kv = static_cast<double>(readFloat(**convBuf, kSrcBase + d));
+            qSq += qv * qv;
+            kSq += kv * kv;
+        }
+        const float qInv = qScale / std::sqrt(static_cast<float>(qSq) + eps);
+        const float kInv = 1.0F / std::sqrt(static_cast<float>(kSq) + eps);
+
+        for (std::size_t d = 0; d < stateDim; ++d) {
+            writeFloat(**qOutBuf, dstBase + d, readFloat(**convBuf, qSrcBase + d) * qInv);
+            writeFloat(**kOutBuf, dstBase + d, readFloat(**convBuf, kSrcBase + d) * kInv);
+            writeFloat(**vOutBuf, dstBase + d, readFloat(**convBuf, vSrcBase + d));
+        }
+
+        const float x = readFloat(**alphaBuf, vh) + readFloat(**dtBuf, vh);
+        const float softplus = (x > 20.0F) ? x : std::log1p(std::exp(x));
+        writeFloat(**decayBuf, vh, std::exp(readFloat(**aBuf, vh) * softplus));
+        writeFloat(**betaOutBuf, vh, 1.0F / (1.0F + std::exp(-readFloat(**betaInBuf, vh))));
+    }
+    return { };
+}
+
+std::expected<void, ErrorCode> CpuBackend::gatedRmsNormSilu(
+    BufferId dst,
+    BufferId src,
+    BufferId weight,
+    BufferId gate,
+    std::size_t numHeads,
+    std::size_t headDim,
+    float eps) noexcept
+{
+    if (numHeads == 0 || headDim == 0)
+        return std::unexpected(ErrorCode::InvalidShape);
+    if (!std::isfinite(eps) || eps <= 0.0F)
+        return std::unexpected(ErrorCode::InvalidParameter);
+
+    const auto totalElems = checkedMul(numHeads, headDim);
+    if (!totalElems)
+        return std::unexpected(ErrorCode::InvalidSize);
+    const auto totalBytes = floatBytes(*totalElems);
+    const auto wBytes = floatBytes(headDim);
+    if (!totalBytes || !wBytes)
+        return std::unexpected(ErrorCode::InvalidSize);
+
+    auto dstBuf = requireMutable(dst, *totalBytes);
+    auto srcBuf = requireConst(src, *totalBytes);
+    auto wBuf = requireConst(weight, *wBytes);
+    auto gateBuf = requireConst(gate, *totalBytes);
+    if (!dstBuf)
+        return std::unexpected(dstBuf.error());
+    if (!srcBuf)
+        return std::unexpected(srcBuf.error());
+    if (!wBuf)
+        return std::unexpected(wBuf.error());
+    if (!gateBuf)
+        return std::unexpected(gateBuf.error());
+
+    for (std::size_t h = 0; h < numHeads; ++h) {
+        const std::size_t base = h * headDim;
+        double sumSq = 0.0;
+        for (std::size_t i = 0; i < headDim; ++i) {
+            const double val = static_cast<double>(readFloat(**srcBuf, base + i));
+            sumSq += val * val;
+        }
+        const float invRms = 1.0F / std::sqrt(static_cast<float>(sumSq / static_cast<double>(headDim)) + eps);
+        for (std::size_t i = 0; i < headDim; ++i) {
+            const float g = readFloat(**gateBuf, base + i);
+            const float siluG = g / (1.0F + std::exp(-g));
+            writeFloat(**dstBuf, base + i, readFloat(**srcBuf, base + i) * invRms * readFloat(**wBuf, i) * siluG);
+        }
+    }
+    return { };
+}
+
 } // namespace Compute

@@ -21,13 +21,15 @@ struct DeviceSelection {
 };
 
 /// @brief Dynamic `dlopen` OpenCL 1.2/3.0 implementation of `Compute::Backend` (`REQ-007`..`REQ-011`).
-/// @details Compiles all 10 OpenCL C 1.2 kernels at runtime (`embeddedKernelSource()`) and targets
+/// @details Compiles all 18 OpenCL C 1.2 kernels at runtime (`embeddedKernelSource()`) and targets
 ///          AMD `gfx1200`, Polaris, NVIDIA Kepler, and NVIDIA Maxwell without any link-time SDK.
-///          Releases all device buffers, kernels, program, command queue, context, and library handle
-///          deterministically on destruction (`ClosedReleasesAllInv`, `OCL-003`).
+///          Enqueues kernels asynchronously on an in-order command queue and synchronizes on
+///          blocking host downloads, buffer frees, and destruction. Releases all device buffers,
+///          kernels, program, command queue, context, and library handle deterministically on
+///          destruction (`ClosedReleasesAllInv`, `OCL-003`).
 class OpenCLBackend final : public Compute::Backend {
 public:
-    /// @brief Loads OpenCL via `dlopen`, selects a device, and compiles all 10 kernels.
+    /// @brief Loads OpenCL via `dlopen`, selects a device, and compiles all 18 kernels.
     /// @param[in] selection Optional device selection and library path configuration.
     /// @return Owned `OpenCLBackend` on success, or `Compute::ErrorCode` (`NotSupported` / `BackendFailure`).
     /// @throws std::bad_alloc if internal strings or maps fail to allocate.
@@ -171,6 +173,75 @@ public:
         std::size_t seqLen,
         float scale) override;
 
+    /// @copydoc Compute::Backend::splitInterleaved
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> splitInterleaved(
+        Compute::BufferId firstOut,
+        Compute::BufferId secondOut,
+        Compute::BufferId src,
+        std::size_t numGroups,
+        std::size_t halfWidth) noexcept override;
+
+    /// @copydoc Compute::Backend::headRmsNorm
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> headRmsNorm(
+        Compute::BufferId dst,
+        Compute::BufferId src,
+        Compute::BufferId weight,
+        std::size_t numHeads,
+        std::size_t headDim,
+        float eps) noexcept override;
+
+    /// @copydoc Compute::Backend::sigmoidMul
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> sigmoidMul(
+        Compute::BufferId dst,
+        Compute::BufferId a,
+        Compute::BufferId gate,
+        std::size_t count) noexcept override;
+
+    /// @copydoc Compute::Backend::kvCacheAppend
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> kvCacheAppend(
+        Compute::BufferId kCache,
+        Compute::BufferId vCache,
+        Compute::BufferId kSrc,
+        Compute::BufferId vSrc,
+        std::size_t position,
+        std::size_t kvDim) noexcept override;
+
+    /// @copydoc Compute::Backend::causalConv1dSilu
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> causalConv1dSilu(
+        Compute::BufferId out,
+        Compute::BufferId convState,
+        Compute::BufferId input,
+        Compute::BufferId weights,
+        std::size_t convDim,
+        std::size_t kernelSize) noexcept override;
+
+    /// @copydoc Compute::Backend::deltaNetPrepare
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> deltaNetPrepare(
+        Compute::BufferId qOut,
+        Compute::BufferId kOut,
+        Compute::BufferId vOut,
+        Compute::BufferId decayOut,
+        Compute::BufferId betaOut,
+        Compute::BufferId convQkv,
+        Compute::BufferId alphaRaw,
+        Compute::BufferId betaRaw,
+        Compute::BufferId dtBias,
+        Compute::BufferId ssmA,
+        std::size_t numKHeads,
+        std::size_t numVHeads,
+        std::size_t stateDim,
+        float eps) noexcept override;
+
+    /// @copydoc Compute::Backend::gatedRmsNormSilu
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> gatedRmsNormSilu(
+        Compute::BufferId dst,
+        Compute::BufferId src,
+        Compute::BufferId weight,
+        Compute::BufferId gate,
+        std::size_t numHeads,
+        std::size_t headDim,
+        float eps) noexcept override;
+
 private:
     /// @brief Tracks a live `cl_mem` object together with its allocated byte size.
     struct BufferEntry {
@@ -195,7 +266,7 @@ private:
         Compute::BufferId id,
         std::size_t requiredBytes) const noexcept;
 
-    /// @brief Enqueues a 1D kernel and waits for completion.
+    /// @brief Enqueues a 1D kernel asynchronously on the in-order command queue.
     /// @param[in] kernel Compiled `cl_kernel` handle.
     /// @param[in] globalWorkSize Global 1D work-item count (`>= 1`).
     /// @return Empty expected on success, or `Compute::ErrorCode::BackendFailure`.
@@ -204,7 +275,7 @@ private:
         ClKernel kernel,
         std::size_t globalWorkSize) const noexcept;
 
-    /// @brief Enqueues a 1D kernel with explicit local workgroup size and waits for completion.
+    /// @brief Enqueues a 1D kernel with explicit local workgroup size asynchronously on the in-order command queue.
     /// @param[in] kernel Compiled `cl_kernel` handle.
     /// @param[in] globalWorkSize Global 1D work-item count (must be multiple of `localWorkSize`).
     /// @param[in] localWorkSize Local 1D workgroup size (`>= 1`).
@@ -231,6 +302,13 @@ private:
     ClKernel m_kMatVecQ6K { nullptr }; ///< `herald_matvec_q6_k` kernel.
     ClKernel m_kGatedDeltaNet { nullptr }; ///< `herald_gated_deltanet_step` kernel.
     ClKernel m_kGqaAttention { nullptr }; ///< `herald_gqa_attention` kernel.
+    ClKernel m_kSplitInterleaved { nullptr }; ///< `herald_split_interleaved` kernel.
+    ClKernel m_kHeadRmsNorm { nullptr }; ///< `herald_head_rms_norm` kernel.
+    ClKernel m_kSigmoidMul { nullptr }; ///< `herald_sigmoid_mul` kernel.
+    ClKernel m_kKvCacheAppend { nullptr }; ///< `herald_kv_cache_append` kernel.
+    ClKernel m_kCausalConv1dSilu { nullptr }; ///< `herald_causal_conv1d_silu` kernel.
+    ClKernel m_kDeltaNetPrepare { nullptr }; ///< `herald_deltanet_prepare` kernel.
+    ClKernel m_kGatedRmsNormSilu { nullptr }; ///< `herald_gated_rms_norm_silu` kernel.
     Compute::BackendInfo m_info { }; ///< Backend and device metadata.
     std::string m_buildLog { }; ///< OpenCL program build log.
     std::uint64_t m_nextId { 1 }; ///< Monotonic buffer ID counter.

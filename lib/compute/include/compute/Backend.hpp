@@ -319,6 +319,156 @@ public:
         std::size_t headDim,
         std::size_t seqLen,
         float scale) = 0;
+
+    /// @brief De-interleaves grouped `[first, second]` halves from `src` (`REQ-009`, `COMP-003`).
+    /// @details For each group `g in [0, numGroups)` and element `i in [0, halfWidth)`:
+    ///          `firstOut[g * halfWidth + i] = src[(2 * g) * halfWidth + i]` and
+    ///          `secondOut[g * halfWidth + i] = src[(2 * g + 1) * halfWidth + i]`.
+    /// @param[in] firstOut Output buffer for the first half of each group (`numGroups * halfWidth` floats).
+    /// @param[in] secondOut Output buffer for the second half of each group (`numGroups * halfWidth` floats).
+    /// @param[in] src Interleaved input buffer (`2 * numGroups * halfWidth` floats).
+    /// @param[in] numGroups Number of interleaved groups (`> 0`).
+    /// @param[in] halfWidth Number of floats in each half of a group (`> 0`).
+    /// @return Empty expected on success, or `ErrorCode`.
+    /// @throws None (noexcept).
+    [[nodiscard]] virtual std::expected<void, ErrorCode> splitInterleaved(
+        BufferId firstOut,
+        BufferId secondOut,
+        BufferId src,
+        std::size_t numGroups,
+        std::size_t halfWidth) noexcept = 0;
+
+    /// @brief Applies RMSNorm independently to each head using a shared per-head weight (`REQ-009`, `COMP-003`).
+    /// @details For each head `h in [0, numHeads)` and element `i in [0, headDim)`:
+    ///          `dst[h * headDim + i] = src[h * headDim + i] / rms(src_h) * weight[i]`.
+    /// @param[in] dst Output buffer (`numHeads * headDim` floats).
+    /// @param[in] src Input buffer (`numHeads * headDim` floats).
+    /// @param[in] weight Shared per-head scale buffer (`headDim` floats).
+    /// @param[in] numHeads Number of heads (`> 0`).
+    /// @param[in] headDim Per-head dimension (`> 0`).
+    /// @param[in] eps Positive numerical stability epsilon (`> 0`, finite).
+    /// @return Empty expected on success, or `ErrorCode`.
+    /// @throws None (noexcept).
+    [[nodiscard]] virtual std::expected<void, ErrorCode> headRmsNorm(
+        BufferId dst,
+        BufferId src,
+        BufferId weight,
+        std::size_t numHeads,
+        std::size_t headDim,
+        float eps) noexcept = 0;
+
+    /// @brief Element-wise sigmoid-gated multiply: `dst[i] = a[i] * sigmoid(gate[i])` (`REQ-009`, `COMP-003`).
+    /// @param[in] dst Output float buffer (`count` floats).
+    /// @param[in] a Input float buffer (`count` floats).
+    /// @param[in] gate Gate logit float buffer (`count` floats).
+    /// @param[in] count Number of float elements (`> 0`).
+    /// @return Empty expected on success, or `ErrorCode`.
+    /// @throws None (noexcept).
+    [[nodiscard]] virtual std::expected<void, ErrorCode> sigmoidMul(
+        BufferId dst,
+        BufferId a,
+        BufferId gate,
+        std::size_t count) noexcept = 0;
+
+    /// @brief Copies one token's K and V vectors into the KV cache at `position` (`REQ-009`, `COMP-003`).
+    /// @details Writes `kSrc[0..kvDim)` to `kCache[position * kvDim .. (position + 1) * kvDim)`
+    ///          and `vSrc[0..kvDim)` to `vCache[position * kvDim .. (position + 1) * kvDim)`.
+    /// @param[in,out] kCache Destination key cache (`>= (position + 1) * kvDim` floats).
+    /// @param[in,out] vCache Destination value cache (`>= (position + 1) * kvDim` floats).
+    /// @param[in] kSrc Source key vector (`kvDim` floats).
+    /// @param[in] vSrc Source value vector (`kvDim` floats).
+    /// @param[in] position Token sequence index in the cache.
+    /// @param[in] kvDim Number of floats per cached token (`numKVHeads * headDim`, `> 0`).
+    /// @return Empty expected on success, or `ErrorCode`.
+    /// @throws None (noexcept).
+    [[nodiscard]] virtual std::expected<void, ErrorCode> kvCacheAppend(
+        BufferId kCache,
+        BufferId vCache,
+        BufferId kSrc,
+        BufferId vSrc,
+        std::size_t position,
+        std::size_t kvDim) noexcept = 0;
+
+    /// @brief Shifts causal 1D convolution state, applies depthwise weights, and activates with SiLU (`REQ-009`, `COMP-003`).
+    /// @details For each channel `c in [0, convDim)`, computes the depthwise causal dot product over
+    ///          the sliding history window `convState[c, 0..kernelSize-2]` plus current `input[c]`
+    ///          with `weights[c, 0..kernelSize-1]`, shifts `convState[c]` left by 1 storing `input[c]`
+    ///          at the end, and writes `silu(acc)` to `out[c]`.
+    /// @param[in] out Output float buffer (`convDim` floats).
+    /// @param[in,out] convState Recurrent history buffer (`convDim * (kernelSize - 1)` floats).
+    /// @param[in] input Current step input vector (`convDim` floats).
+    /// @param[in] weights Depthwise convolution weights (`convDim * kernelSize` floats).
+    /// @param[in] convDim Number of channels (`> 0`).
+    /// @param[in] kernelSize Convolution kernel width (`>= 2`).
+    /// @return Empty expected on success, or `ErrorCode`.
+    /// @throws None (noexcept).
+    [[nodiscard]] virtual std::expected<void, ErrorCode> causalConv1dSilu(
+        BufferId out,
+        BufferId convState,
+        BufferId input,
+        BufferId weights,
+        std::size_t convDim,
+        std::size_t kernelSize) noexcept = 0;
+
+    /// @brief Prepares L2-normalized, tiled Q/K/V and scalar decay/beta for Gated DeltaNet (`REQ-009`, `COMP-003`).
+    /// @details Splits `convQkv` into `q` (`numKHeads * stateDim`), `k` (`numKHeads * stateDim`), and
+    ///          `v` (`numVHeads * stateDim`). For each value head `vh in [0, numVHeads)`, reads key head
+    ///          `kh = vh % numKHeads` (cyclic repeat/tile per Qwen3.5-4B), L2-normalizes `q` (scaled by
+    ///          `1/sqrt(stateDim)`) and `k` with `eps`, copies `v`, and computes:
+    ///          `decayOut[vh] = exp(ssmA[vh] * softplus(alphaRaw[vh] + dtBias[vh]))` and
+    ///          `betaOut[vh] = sigmoid(betaRaw[vh])`.
+    /// @param[in] qOut Output query buffer (`numVHeads * stateDim` floats).
+    /// @param[in] kOut Output key buffer (`numVHeads * stateDim` floats).
+    /// @param[in] vOut Output value buffer (`numVHeads * stateDim` floats).
+    /// @param[in] decayOut Output decay buffer (`numVHeads` floats).
+    /// @param[in] betaOut Output beta buffer (`numVHeads` floats).
+    /// @param[in] convQkv Concatenated conv output (`(2 * numKHeads + numVHeads) * stateDim` floats).
+    /// @param[in] alphaRaw Raw alpha gate projection (`numVHeads` floats).
+    /// @param[in] betaRaw Raw beta gate projection (`numVHeads` floats).
+    /// @param[in] dtBias Per-head time-step bias (`numVHeads` floats).
+    /// @param[in] ssmA Per-head `-exp(A_log)` tensor (`numVHeads` floats).
+    /// @param[in] numKHeads Number of key/query heads (`> 0`).
+    /// @param[in] numVHeads Number of value heads (`> 0`, divisible by `numKHeads`).
+    /// @param[in] stateDim Per-head state dimension (`> 0`).
+    /// @param[in] eps Positive numerical stability epsilon (`> 0`, finite).
+    /// @return Empty expected on success, or `ErrorCode`.
+    /// @throws None (noexcept).
+    [[nodiscard]] virtual std::expected<void, ErrorCode> deltaNetPrepare(
+        BufferId qOut,
+        BufferId kOut,
+        BufferId vOut,
+        BufferId decayOut,
+        BufferId betaOut,
+        BufferId convQkv,
+        BufferId alphaRaw,
+        BufferId betaRaw,
+        BufferId dtBias,
+        BufferId ssmA,
+        std::size_t numKHeads,
+        std::size_t numVHeads,
+        std::size_t stateDim,
+        float eps) noexcept = 0;
+
+    /// @brief Applies per-head RMSNorm multiplied by `silu(gate)` (`REQ-009`, `COMP-003`).
+    /// @details For each head `h in [0, numHeads)` and element `i in [0, headDim)`:
+    ///          `dst[h * headDim + i] = src[h * headDim + i] / rms(src_h) * weight[i] * silu(gate[h * headDim + i])`.
+    /// @param[in] dst Output float buffer (`numHeads * headDim` floats).
+    /// @param[in] src Input float buffer (`numHeads * headDim` floats).
+    /// @param[in] weight Shared per-head scale buffer (`headDim` floats).
+    /// @param[in] gate Gate float buffer (`numHeads * headDim` floats).
+    /// @param[in] numHeads Number of heads (`> 0`).
+    /// @param[in] headDim Per-head dimension (`> 0`).
+    /// @param[in] eps Positive numerical stability epsilon (`> 0`, finite).
+    /// @return Empty expected on success, or `ErrorCode`.
+    /// @throws None (noexcept).
+    [[nodiscard]] virtual std::expected<void, ErrorCode> gatedRmsNormSilu(
+        BufferId dst,
+        BufferId src,
+        BufferId weight,
+        BufferId gate,
+        std::size_t numHeads,
+        std::size_t headDim,
+        float eps) noexcept = 0;
 };
 
 } // namespace Compute

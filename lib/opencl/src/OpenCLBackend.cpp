@@ -167,7 +167,14 @@ std::expected<std::unique_ptr<OpenCLBackend>, Compute::ErrorCode> OpenCLBackend:
         || !makeKernel("herald_matvec_q5_k", backend->m_kMatVecQ5K)
         || !makeKernel("herald_matvec_q6_k", backend->m_kMatVecQ6K)
         || !makeKernel("herald_gated_deltanet_step", backend->m_kGatedDeltaNet)
-        || !makeKernel("herald_gqa_attention", backend->m_kGqaAttention)) {
+        || !makeKernel("herald_gqa_attention", backend->m_kGqaAttention)
+        || !makeKernel("herald_split_interleaved", backend->m_kSplitInterleaved)
+        || !makeKernel("herald_head_rms_norm", backend->m_kHeadRmsNorm)
+        || !makeKernel("herald_sigmoid_mul", backend->m_kSigmoidMul)
+        || !makeKernel("herald_kv_cache_append", backend->m_kKvCacheAppend)
+        || !makeKernel("herald_causal_conv1d_silu", backend->m_kCausalConv1dSilu)
+        || !makeKernel("herald_deltanet_prepare", backend->m_kDeltaNetPrepare)
+        || !makeKernel("herald_gated_rms_norm_silu", backend->m_kGatedRmsNormSilu)) {
         return std::unexpected(Compute::ErrorCode::BackendFailure);
     }
 
@@ -182,6 +189,9 @@ std::expected<std::unique_ptr<OpenCLBackend>, Compute::ErrorCode> OpenCLBackend:
 OpenCLBackend::~OpenCLBackend() noexcept
 {
     const auto& api = m_lib.api();
+    // Drain any asynchronously enqueued kernels before releasing cl_mem handles (OCL-003).
+    if (m_queue && api.finish)
+        (void)api.finish(m_queue);
     for (const auto& [id, entry] : m_buffers) {
         (void)id;
         if (entry.handle && api.releaseMemObject)
@@ -206,6 +216,13 @@ OpenCLBackend::~OpenCLBackend() noexcept
     relKernel(m_kMatVecQ6K);
     relKernel(m_kGatedDeltaNet);
     relKernel(m_kGqaAttention);
+    relKernel(m_kSplitInterleaved);
+    relKernel(m_kHeadRmsNorm);
+    relKernel(m_kSigmoidMul);
+    relKernel(m_kKvCacheAppend);
+    relKernel(m_kCausalConv1dSilu);
+    relKernel(m_kDeltaNetPrepare);
+    relKernel(m_kGatedRmsNormSilu);
 
     if (m_program && api.releaseProgram)
         (void)api.releaseProgram(m_program);
@@ -235,9 +252,8 @@ std::expected<void, Compute::ErrorCode> OpenCLBackend::launch1D(
 {
     const auto& api = m_lib.api();
     const std::size_t global = globalWorkSize;
+    // In-order command queue preserves kernel dependency order without a host clFinish() stall.
     if (api.enqueueNDRangeKernel(m_queue, kernel, 1, nullptr, &global, nullptr, 0, nullptr, nullptr) != clSuccess)
-        return std::unexpected(Compute::ErrorCode::BackendFailure);
-    if (api.finish(m_queue) != clSuccess)
         return std::unexpected(Compute::ErrorCode::BackendFailure);
     return { };
 }
@@ -250,9 +266,8 @@ std::expected<void, Compute::ErrorCode> OpenCLBackend::launch1DWithLocal(
     const auto& api = m_lib.api();
     const std::size_t global = globalWorkSize;
     const std::size_t local = localWorkSize;
+    // In-order command queue preserves kernel dependency order without a host clFinish() stall.
     if (api.enqueueNDRangeKernel(m_queue, kernel, 1, nullptr, &global, &local, 0, nullptr, nullptr) != clSuccess)
-        return std::unexpected(Compute::ErrorCode::BackendFailure);
-    if (api.finish(m_queue) != clSuccess)
         return std::unexpected(Compute::ErrorCode::BackendFailure);
     return { };
 }
@@ -278,6 +293,9 @@ std::expected<void, Compute::ErrorCode> OpenCLBackend::free(Compute::BufferId id
     const auto it = m_buffers.find(id.value);
     if (it == m_buffers.end())
         return std::unexpected(Compute::ErrorCode::InvalidBuffer);
+    // Ensure queued kernels finish using this cl_mem before releasing it (OCL-003).
+    if (m_queue && m_lib.api().finish)
+        (void)m_lib.api().finish(m_queue);
     (void)m_lib.api().releaseMemObject(it->second.handle);
     m_buffers.erase(it);
     return { };
@@ -720,6 +738,347 @@ std::expected<void, Compute::ErrorCode> OpenCLBackend::gqaAttention(
     }
     constexpr std::size_t localWorkSize = 64;
     return launch1DWithLocal(m_kGqaAttention, numQHeads * localWorkSize, localWorkSize);
+}
+
+std::expected<void, Compute::ErrorCode> OpenCLBackend::splitInterleaved(
+    Compute::BufferId firstOut,
+    Compute::BufferId secondOut,
+    Compute::BufferId src,
+    std::size_t numGroups,
+    std::size_t halfWidth) noexcept
+{
+    if (numGroups == 0 || halfWidth == 0)
+        return std::unexpected(Compute::ErrorCode::InvalidShape);
+    const auto halfElems = checkedMul(numGroups, halfWidth);
+    const auto srcElems = halfElems ? checkedMul(*halfElems, 2) : std::nullopt;
+    const auto halfBytes = halfElems ? floatBytes(*halfElems) : std::nullopt;
+    const auto srcBytes = srcElems ? floatBytes(*srcElems) : std::nullopt;
+    if (!halfBytes || !srcBytes)
+        return std::unexpected(Compute::ErrorCode::InvalidSize);
+
+    auto fBuf = requireBuffer(firstOut, *halfBytes);
+    auto sBuf = requireBuffer(secondOut, *halfBytes);
+    auto inBuf = requireBuffer(src, *srcBytes);
+    if (!fBuf)
+        return std::unexpected(fBuf.error());
+    if (!sBuf)
+        return std::unexpected(sBuf.error());
+    if (!inBuf)
+        return std::unexpected(inBuf.error());
+
+    const auto& api = m_lib.api();
+    const auto ng = static_cast<ClUInt>(numGroups);
+    const auto hw = static_cast<ClUInt>(halfWidth);
+    if (!setArg(api, m_kSplitInterleaved, 0, *fBuf)
+        || !setArg(api, m_kSplitInterleaved, 1, *sBuf)
+        || !setArg(api, m_kSplitInterleaved, 2, *inBuf)
+        || !setArg(api, m_kSplitInterleaved, 3, ng)
+        || !setArg(api, m_kSplitInterleaved, 4, hw)) {
+        return std::unexpected(Compute::ErrorCode::BackendFailure);
+    }
+    return launch1D(m_kSplitInterleaved, *halfElems);
+}
+
+std::expected<void, Compute::ErrorCode> OpenCLBackend::headRmsNorm(
+    Compute::BufferId dst,
+    Compute::BufferId src,
+    Compute::BufferId weight,
+    std::size_t numHeads,
+    std::size_t headDim,
+    float eps) noexcept
+{
+    if (numHeads == 0 || headDim == 0)
+        return std::unexpected(Compute::ErrorCode::InvalidShape);
+    if (!std::isfinite(eps) || eps <= 0.0F)
+        return std::unexpected(Compute::ErrorCode::InvalidParameter);
+    const auto totalElems = checkedMul(numHeads, headDim);
+    const auto totalBytes = totalElems ? floatBytes(*totalElems) : std::nullopt;
+    const auto wBytes = floatBytes(headDim);
+    if (!totalBytes || !wBytes)
+        return std::unexpected(Compute::ErrorCode::InvalidSize);
+
+    auto dBuf = requireBuffer(dst, *totalBytes);
+    auto sBuf = requireBuffer(src, *totalBytes);
+    auto wBuf = requireBuffer(weight, *wBytes);
+    if (!dBuf)
+        return std::unexpected(dBuf.error());
+    if (!sBuf)
+        return std::unexpected(sBuf.error());
+    if (!wBuf)
+        return std::unexpected(wBuf.error());
+
+    const auto& api = m_lib.api();
+    const auto nh = static_cast<ClUInt>(numHeads);
+    const auto hd = static_cast<ClUInt>(headDim);
+    if (!setArg(api, m_kHeadRmsNorm, 0, *dBuf)
+        || !setArg(api, m_kHeadRmsNorm, 1, *sBuf)
+        || !setArg(api, m_kHeadRmsNorm, 2, *wBuf)
+        || !setArg(api, m_kHeadRmsNorm, 3, nh)
+        || !setArg(api, m_kHeadRmsNorm, 4, hd)
+        || !setArg(api, m_kHeadRmsNorm, 5, eps)) {
+        return std::unexpected(Compute::ErrorCode::BackendFailure);
+    }
+    return launch1DWithLocal(m_kHeadRmsNorm, numHeads * 64, 64);
+}
+
+std::expected<void, Compute::ErrorCode> OpenCLBackend::sigmoidMul(
+    Compute::BufferId dst,
+    Compute::BufferId a,
+    Compute::BufferId gate,
+    std::size_t count) noexcept
+{
+    if (count == 0)
+        return std::unexpected(Compute::ErrorCode::InvalidShape);
+    const auto bytes = floatBytes(count);
+    if (!bytes)
+        return std::unexpected(Compute::ErrorCode::InvalidSize);
+
+    auto dBuf = requireBuffer(dst, *bytes);
+    auto aBuf = requireBuffer(a, *bytes);
+    auto gBuf = requireBuffer(gate, *bytes);
+    if (!dBuf)
+        return std::unexpected(dBuf.error());
+    if (!aBuf)
+        return std::unexpected(aBuf.error());
+    if (!gBuf)
+        return std::unexpected(gBuf.error());
+
+    const auto& api = m_lib.api();
+    const auto c = static_cast<ClUInt>(count);
+    if (!setArg(api, m_kSigmoidMul, 0, *dBuf)
+        || !setArg(api, m_kSigmoidMul, 1, *aBuf)
+        || !setArg(api, m_kSigmoidMul, 2, *gBuf)
+        || !setArg(api, m_kSigmoidMul, 3, c)) {
+        return std::unexpected(Compute::ErrorCode::BackendFailure);
+    }
+    return launch1D(m_kSigmoidMul, count);
+}
+
+std::expected<void, Compute::ErrorCode> OpenCLBackend::kvCacheAppend(
+    Compute::BufferId kCache,
+    Compute::BufferId vCache,
+    Compute::BufferId kSrc,
+    Compute::BufferId vSrc,
+    std::size_t position,
+    std::size_t kvDim) noexcept
+{
+    if (kvDim == 0)
+        return std::unexpected(Compute::ErrorCode::InvalidShape);
+    const auto nextPos = (position < std::numeric_limits<std::size_t>::max())
+        ? std::optional<std::size_t>(position + 1)
+        : std::nullopt;
+    const auto cacheElems = nextPos ? checkedMul(*nextPos, kvDim) : std::nullopt;
+    const auto cacheBytes = cacheElems ? floatBytes(*cacheElems) : std::nullopt;
+    const auto srcBytes = floatBytes(kvDim);
+    if (!cacheBytes || !srcBytes)
+        return std::unexpected(Compute::ErrorCode::InvalidSize);
+
+    auto kcBuf = requireBuffer(kCache, *cacheBytes);
+    auto vcBuf = requireBuffer(vCache, *cacheBytes);
+    auto ksBuf = requireBuffer(kSrc, *srcBytes);
+    auto vsBuf = requireBuffer(vSrc, *srcBytes);
+    if (!kcBuf)
+        return std::unexpected(kcBuf.error());
+    if (!vcBuf)
+        return std::unexpected(vcBuf.error());
+    if (!ksBuf)
+        return std::unexpected(ksBuf.error());
+    if (!vsBuf)
+        return std::unexpected(vsBuf.error());
+
+    const auto& api = m_lib.api();
+    const auto pos = static_cast<ClUInt>(position);
+    const auto dim = static_cast<ClUInt>(kvDim);
+    if (!setArg(api, m_kKvCacheAppend, 0, *kcBuf)
+        || !setArg(api, m_kKvCacheAppend, 1, *vcBuf)
+        || !setArg(api, m_kKvCacheAppend, 2, *ksBuf)
+        || !setArg(api, m_kKvCacheAppend, 3, *vsBuf)
+        || !setArg(api, m_kKvCacheAppend, 4, pos)
+        || !setArg(api, m_kKvCacheAppend, 5, dim)) {
+        return std::unexpected(Compute::ErrorCode::BackendFailure);
+    }
+    return launch1D(m_kKvCacheAppend, kvDim);
+}
+
+std::expected<void, Compute::ErrorCode> OpenCLBackend::causalConv1dSilu(
+    Compute::BufferId out,
+    Compute::BufferId convState,
+    Compute::BufferId input,
+    Compute::BufferId weights,
+    std::size_t convDim,
+    std::size_t kernelSize) noexcept
+{
+    if (convDim == 0 || kernelSize < 2)
+        return std::unexpected(Compute::ErrorCode::InvalidShape);
+    const std::size_t stateWidth = kernelSize - 1;
+    const auto stateElems = checkedMul(convDim, stateWidth);
+    const auto wElems = checkedMul(convDim, kernelSize);
+    const auto vecBytes = floatBytes(convDim);
+    const auto stateBytes = stateElems ? floatBytes(*stateElems) : std::nullopt;
+    const auto wBytes = wElems ? floatBytes(*wElems) : std::nullopt;
+    if (!vecBytes || !stateBytes || !wBytes)
+        return std::unexpected(Compute::ErrorCode::InvalidSize);
+
+    auto oBuf = requireBuffer(out, *vecBytes);
+    auto sBuf = requireBuffer(convState, *stateBytes);
+    auto iBuf = requireBuffer(input, *vecBytes);
+    auto wBuf = requireBuffer(weights, *wBytes);
+    if (!oBuf)
+        return std::unexpected(oBuf.error());
+    if (!sBuf)
+        return std::unexpected(sBuf.error());
+    if (!iBuf)
+        return std::unexpected(iBuf.error());
+    if (!wBuf)
+        return std::unexpected(wBuf.error());
+
+    const auto& api = m_lib.api();
+    const auto cd = static_cast<ClUInt>(convDim);
+    const auto ks = static_cast<ClUInt>(kernelSize);
+    if (!setArg(api, m_kCausalConv1dSilu, 0, *oBuf)
+        || !setArg(api, m_kCausalConv1dSilu, 1, *sBuf)
+        || !setArg(api, m_kCausalConv1dSilu, 2, *iBuf)
+        || !setArg(api, m_kCausalConv1dSilu, 3, *wBuf)
+        || !setArg(api, m_kCausalConv1dSilu, 4, cd)
+        || !setArg(api, m_kCausalConv1dSilu, 5, ks)) {
+        return std::unexpected(Compute::ErrorCode::BackendFailure);
+    }
+    return launch1D(m_kCausalConv1dSilu, convDim);
+}
+
+std::expected<void, Compute::ErrorCode> OpenCLBackend::deltaNetPrepare(
+    Compute::BufferId qOut,
+    Compute::BufferId kOut,
+    Compute::BufferId vOut,
+    Compute::BufferId decayOut,
+    Compute::BufferId betaOut,
+    Compute::BufferId convQkv,
+    Compute::BufferId alphaRaw,
+    Compute::BufferId betaRaw,
+    Compute::BufferId dtBias,
+    Compute::BufferId ssmA,
+    std::size_t numKHeads,
+    std::size_t numVHeads,
+    std::size_t stateDim,
+    float eps) noexcept
+{
+    if (numKHeads == 0 || numVHeads == 0 || stateDim == 0 || (numVHeads % numKHeads) != 0)
+        return std::unexpected(Compute::ErrorCode::InvalidShape);
+    if (!std::isfinite(eps) || eps <= 0.0F)
+        return std::unexpected(Compute::ErrorCode::InvalidParameter);
+
+    const auto kElems = checkedMul(numKHeads, stateDim);
+    const auto vElems = checkedMul(numVHeads, stateDim);
+    const auto qkvElems = (kElems && vElems)
+        ? ((2 * *kElems <= std::numeric_limits<std::size_t>::max() - *vElems && *kElems <= std::numeric_limits<std::size_t>::max() / 2)
+                  ? std::optional<std::size_t>(2 * *kElems + *vElems)
+                  : std::nullopt)
+        : std::nullopt;
+    const auto vBytes = vElems ? floatBytes(*vElems) : std::nullopt;
+    const auto qkvBytes = qkvElems ? floatBytes(*qkvElems) : std::nullopt;
+    const auto hBytes = floatBytes(numVHeads);
+    if (!vBytes || !qkvBytes || !hBytes)
+        return std::unexpected(Compute::ErrorCode::InvalidSize);
+
+    auto qoBuf = requireBuffer(qOut, *vBytes);
+    auto koBuf = requireBuffer(kOut, *vBytes);
+    auto voBuf = requireBuffer(vOut, *vBytes);
+    auto doBuf = requireBuffer(decayOut, *hBytes);
+    auto boBuf = requireBuffer(betaOut, *hBytes);
+    auto cBuf = requireBuffer(convQkv, *qkvBytes);
+    auto alBuf = requireBuffer(alphaRaw, *hBytes);
+    auto brBuf = requireBuffer(betaRaw, *hBytes);
+    auto dtBuf = requireBuffer(dtBias, *hBytes);
+    auto aBuf = requireBuffer(ssmA, *hBytes);
+    if (!qoBuf)
+        return std::unexpected(qoBuf.error());
+    if (!koBuf)
+        return std::unexpected(koBuf.error());
+    if (!voBuf)
+        return std::unexpected(voBuf.error());
+    if (!doBuf)
+        return std::unexpected(doBuf.error());
+    if (!boBuf)
+        return std::unexpected(boBuf.error());
+    if (!cBuf)
+        return std::unexpected(cBuf.error());
+    if (!alBuf)
+        return std::unexpected(alBuf.error());
+    if (!brBuf)
+        return std::unexpected(brBuf.error());
+    if (!dtBuf)
+        return std::unexpected(dtBuf.error());
+    if (!aBuf)
+        return std::unexpected(aBuf.error());
+
+    const auto& api = m_lib.api();
+    const auto nkh = static_cast<ClUInt>(numKHeads);
+    const auto nvh = static_cast<ClUInt>(numVHeads);
+    const auto sd = static_cast<ClUInt>(stateDim);
+    if (!setArg(api, m_kDeltaNetPrepare, 0, *qoBuf)
+        || !setArg(api, m_kDeltaNetPrepare, 1, *koBuf)
+        || !setArg(api, m_kDeltaNetPrepare, 2, *voBuf)
+        || !setArg(api, m_kDeltaNetPrepare, 3, *doBuf)
+        || !setArg(api, m_kDeltaNetPrepare, 4, *boBuf)
+        || !setArg(api, m_kDeltaNetPrepare, 5, *cBuf)
+        || !setArg(api, m_kDeltaNetPrepare, 6, *alBuf)
+        || !setArg(api, m_kDeltaNetPrepare, 7, *brBuf)
+        || !setArg(api, m_kDeltaNetPrepare, 8, *dtBuf)
+        || !setArg(api, m_kDeltaNetPrepare, 9, *aBuf)
+        || !setArg(api, m_kDeltaNetPrepare, 10, nkh)
+        || !setArg(api, m_kDeltaNetPrepare, 11, nvh)
+        || !setArg(api, m_kDeltaNetPrepare, 12, sd)
+        || !setArg(api, m_kDeltaNetPrepare, 13, eps)) {
+        return std::unexpected(Compute::ErrorCode::BackendFailure);
+    }
+    return launch1DWithLocal(m_kDeltaNetPrepare, numVHeads * 64, 64);
+}
+
+std::expected<void, Compute::ErrorCode> OpenCLBackend::gatedRmsNormSilu(
+    Compute::BufferId dst,
+    Compute::BufferId src,
+    Compute::BufferId weight,
+    Compute::BufferId gate,
+    std::size_t numHeads,
+    std::size_t headDim,
+    float eps) noexcept
+{
+    if (numHeads == 0 || headDim == 0)
+        return std::unexpected(Compute::ErrorCode::InvalidShape);
+    if (!std::isfinite(eps) || eps <= 0.0F)
+        return std::unexpected(Compute::ErrorCode::InvalidParameter);
+    const auto totalElems = checkedMul(numHeads, headDim);
+    const auto totalBytes = totalElems ? floatBytes(*totalElems) : std::nullopt;
+    const auto wBytes = floatBytes(headDim);
+    if (!totalBytes || !wBytes)
+        return std::unexpected(Compute::ErrorCode::InvalidSize);
+
+    auto dBuf = requireBuffer(dst, *totalBytes);
+    auto sBuf = requireBuffer(src, *totalBytes);
+    auto wBuf = requireBuffer(weight, *wBytes);
+    auto gBuf = requireBuffer(gate, *totalBytes);
+    if (!dBuf)
+        return std::unexpected(dBuf.error());
+    if (!sBuf)
+        return std::unexpected(sBuf.error());
+    if (!wBuf)
+        return std::unexpected(wBuf.error());
+    if (!gBuf)
+        return std::unexpected(gBuf.error());
+
+    const auto& api = m_lib.api();
+    const auto nh = static_cast<ClUInt>(numHeads);
+    const auto hd = static_cast<ClUInt>(headDim);
+    if (!setArg(api, m_kGatedRmsNormSilu, 0, *dBuf)
+        || !setArg(api, m_kGatedRmsNormSilu, 1, *sBuf)
+        || !setArg(api, m_kGatedRmsNormSilu, 2, *wBuf)
+        || !setArg(api, m_kGatedRmsNormSilu, 3, *gBuf)
+        || !setArg(api, m_kGatedRmsNormSilu, 4, nh)
+        || !setArg(api, m_kGatedRmsNormSilu, 5, hd)
+        || !setArg(api, m_kGatedRmsNormSilu, 6, eps)) {
+        return std::unexpected(Compute::ErrorCode::BackendFailure);
+    }
+    return launch1DWithLocal(m_kGatedRmsNormSilu, numHeads * 64, 64);
 }
 
 } // namespace OpenCL
