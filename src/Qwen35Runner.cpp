@@ -4,7 +4,6 @@
 #include "gguf/Quant.hpp"
 
 #include <algorithm>
-#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstring>
@@ -24,80 +23,6 @@ namespace {
     [[nodiscard]] APIError runnerError(std::string message, std::string code = "model_execution_error")
     {
         return makeApiError(Http::StatusCode::InternalServerError, std::move(message), "server_error", std::move(code));
-    }
-
-    /// @brief Dequantizes one row of `token_embd.weight` (`F32`, `Q4_K`, `Q5_K`, or `Q6_K`) into `out`.
-    /// @param[in] view Parsed GGUF view.
-    /// @param[in] info Embedding tensor descriptor `[hiddenDim, vocabSize]`.
-    /// @param[in] tokenId Row index in `[0, vocabSize)`.
-    /// @param[out] out Destination span receiving `hiddenDim` floats.
-    /// @return Empty expected on success, or `APIError`.
-    /// @throws None (noexcept).
-    [[nodiscard]] std::expected<void, APIError> dequantizeEmbeddingRow(
-        const Gguf::FileView& view,
-        const Gguf::TensorInfo& info,
-        std::uint32_t tokenId,
-        std::span<float> out) noexcept
-    {
-        const std::size_t cols = out.size();
-        const auto bytes = view.tensorData(info);
-
-        if (info.type == Gguf::TensorType::F32) {
-            const std::size_t rowBytes = cols * sizeof(float);
-            const std::size_t offset = static_cast<std::size_t>(tokenId) * rowBytes;
-            if (offset + rowBytes > bytes.size())
-                return std::unexpected(makeApiError(Http::StatusCode::InternalServerError, "Embedding row out of bounds", "server_error", "oob_embedding"));
-            std::memcpy(out.data(), bytes.data() + offset, rowBytes);
-            return { };
-        }
-
-        if ((cols % Gguf::superBlockElements) != 0)
-            return std::unexpected(makeApiError(Http::StatusCode::InternalServerError, "Quantized embedding width misaligned", "server_error", "bad_embedding_shape"));
-
-        const std::size_t blocksPerRow = cols / Gguf::superBlockElements;
-        std::array<float, Gguf::superBlockElements> blockOut { };
-
-        for (std::size_t b = 0; b < blocksPerRow; ++b) {
-            const std::size_t blockIdx = static_cast<std::size_t>(tokenId) * blocksPerRow + b;
-            const std::size_t outBase = b * Gguf::superBlockElements;
-
-            switch (info.type) {
-            case Gguf::TensorType::Q4_K: {
-                Gguf::BlockQ4K blk { };
-                std::memcpy(&blk, bytes.data() + blockIdx * Gguf::q4KBlockBytes, sizeof(blk));
-                Gguf::dequantizeQ4K(blk, blockOut);
-                break;
-            }
-            case Gguf::TensorType::Q5_K: {
-                Gguf::BlockQ5K blk { };
-                std::memcpy(&blk, bytes.data() + blockIdx * Gguf::q5KBlockBytes, sizeof(blk));
-                Gguf::dequantizeQ5K(blk, blockOut);
-                break;
-            }
-            case Gguf::TensorType::Q6_K: {
-                Gguf::BlockQ6K blk { };
-                std::memcpy(&blk, bytes.data() + blockIdx * Gguf::q6KBlockBytes, sizeof(blk));
-                Gguf::dequantizeQ6K(blk, blockOut);
-                break;
-            }
-            case Gguf::TensorType::F32:
-            case Gguf::TensorType::F16:
-            case Gguf::TensorType::Q4_0:
-            case Gguf::TensorType::Q4_1:
-            case Gguf::TensorType::Q5_0:
-            case Gguf::TensorType::Q5_1:
-            case Gguf::TensorType::Q8_0:
-            case Gguf::TensorType::Q8_1:
-            case Gguf::TensorType::Q2_K:
-            case Gguf::TensorType::Q3_K:
-            case Gguf::TensorType::Q8_K:
-            case Gguf::TensorType::BF16:
-                return std::unexpected(makeApiError(Http::StatusCode::InternalServerError, "Unsupported embedding tensor format", "server_error", "unsupported_embedding"));
-            }
-
-            std::memcpy(out.data() + outBase, blockOut.data(), blockOut.size() * sizeof(float));
-        }
-        return { };
     }
 
     /// @brief Candidate entry retained during single-pass top-K nucleus sampling (`REQ-009`).
@@ -286,6 +211,42 @@ std::expected<Qwen35ModelRunner::WeightTensor, APIError> Qwen35ModelRunner::uplo
     };
 }
 
+std::expected<void, APIError> Qwen35ModelRunner::embeddingLookup(
+    Compute::BufferId dst,
+    std::uint32_t tokenId) noexcept
+{
+    std::expected<void, Compute::ErrorCode> res { };
+    switch (m_tokenEmbd.type) {
+    case Gguf::TensorType::F32:
+        res = m_backend->embeddingLookupF32(dst, m_tokenEmbd.id, tokenId, m_tokenEmbd.rows, m_tokenEmbd.cols);
+        break;
+    case Gguf::TensorType::Q4_K:
+        res = m_backend->embeddingLookupQ4K(dst, m_tokenEmbd.id, tokenId, m_tokenEmbd.rows, m_tokenEmbd.cols);
+        break;
+    case Gguf::TensorType::Q5_K:
+        res = m_backend->embeddingLookupQ5K(dst, m_tokenEmbd.id, tokenId, m_tokenEmbd.rows, m_tokenEmbd.cols);
+        break;
+    case Gguf::TensorType::Q6_K:
+        res = m_backend->embeddingLookupQ6K(dst, m_tokenEmbd.id, tokenId, m_tokenEmbd.rows, m_tokenEmbd.cols);
+        break;
+    case Gguf::TensorType::F16:
+    case Gguf::TensorType::Q4_0:
+    case Gguf::TensorType::Q4_1:
+    case Gguf::TensorType::Q5_0:
+    case Gguf::TensorType::Q5_1:
+    case Gguf::TensorType::Q8_0:
+    case Gguf::TensorType::Q8_1:
+    case Gguf::TensorType::Q2_K:
+    case Gguf::TensorType::Q3_K:
+    case Gguf::TensorType::Q8_K:
+    case Gguf::TensorType::BF16:
+        return std::unexpected(makeApiError(Http::StatusCode::InternalServerError, "Unsupported embedding format", "server_error", "unsupported_embedding"));
+    }
+    if (!res)
+        return std::unexpected(makeApiError(Http::StatusCode::InternalServerError, std::string(Compute::describeError(res.error())), "server_error", "embedding_lookup_failed"));
+    return { };
+}
+
 std::expected<void, APIError> Qwen35ModelRunner::matVec(
     Compute::BufferId dst,
     const WeightTensor& w,
@@ -382,20 +343,26 @@ std::expected<void, APIError> Qwen35ModelRunner::initialize(std::span<const std:
     if (m_config.numQHeads % m_config.numKVHeads != 0)
         return std::unexpected(runnerError("attention.head_count must be divisible by head_count_kv", "invalid_hparams"));
 
-    m_tokenEmbdInfo = m_ggufView->findTensor("token_embd.weight");
-    if (!m_tokenEmbdInfo || m_tokenEmbdInfo->elementCount() != static_cast<std::uint64_t>(m_config.vocabSize) * m_config.hiddenDim)
-        return std::unexpected(runnerError("Missing or malformed token_embd.weight", "missing_tensor"));
-
     auto outNorm = uploadWeight("output_norm.weight", m_config.hiddenDim, 1);
     if (!outNorm)
         return std::unexpected(outNorm.error());
     m_outputNorm = *outNorm;
 
-    const std::string_view headTensorName = m_ggufView->findTensor("output.weight") ? "output.weight" : "token_embd.weight";
+    const bool hasSeparateOutput = (m_ggufView->findTensor("output.weight") != nullptr);
+    const std::string_view headTensorName = hasSeparateOutput ? "output.weight" : "token_embd.weight";
     auto lmHead = uploadWeight(headTensorName, m_config.vocabSize, m_config.hiddenDim);
     if (!lmHead)
         return std::unexpected(lmHead.error());
     m_lmHead = *lmHead;
+    if (hasSeparateOutput) {
+        auto embd = uploadWeight("token_embd.weight", m_config.vocabSize, m_config.hiddenDim);
+        if (!embd)
+            return std::unexpected(embd.error());
+        m_tokenEmbd = *embd;
+    } else {
+        // Tied embeddings (Qwen3.5-4B): reuse the already-resident VRAM buffer with zero extra memory.
+        m_tokenEmbd = m_lmHead;
+    }
 
     const std::size_t keyDim = static_cast<std::size_t>(m_config.ssmGroupCount) * m_config.ssmStateSize;
     const std::size_t valDim = static_cast<std::size_t>(m_config.ssmTimeStepRank) * m_config.ssmStateSize;
@@ -556,18 +523,18 @@ std::expected<void, APIError> Qwen35ModelRunner::forwardToken(
     const std::size_t kvDim = static_cast<std::size_t>(m_config.numKVHeads) * m_config.headDim;
     const float eps = m_config.rmsEps;
 
-    std::vector<float> embdRow(hidden, 0.0F);
-    if (auto ok = dequantizeEmbeddingRow(*m_ggufView, *m_tokenEmbdInfo, tokenId, embdRow); !ok)
+    if (auto ok = embeddingLookup(m_bufX, tokenId); !ok)
         return std::unexpected(ok.error());
-    if (auto ok = m_backend->upload(m_bufX, std::as_bytes(std::span(embdRow))); !ok)
-        return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
 
     const float attnScale = 1.0F / std::sqrt(static_cast<float>(m_config.headDim));
 
-    for (auto& layer : m_layers) {
-        if (auto ok = m_backend->rmsNorm(m_bufNorm, m_bufX, layer.attnNorm.id, hidden, eps); !ok)
+    if (!m_layers.empty()) {
+        if (auto ok = m_backend->rmsNorm(m_bufNorm, m_bufX, m_layers[0].attnNorm.id, hidden, eps); !ok)
             return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+    }
 
+    for (std::size_t layerIdx = 0; layerIdx < m_layers.size(); ++layerIdx) {
+        auto& layer = m_layers[layerIdx];
         if (layer.isRecurrent) {
             if (auto ok = matVec(m_bufQkv, layer.attnQkv, m_bufNorm); !ok)
                 return std::unexpected(ok.error());
@@ -632,28 +599,36 @@ std::expected<void, APIError> Qwen35ModelRunner::forwardToken(
                 return std::unexpected(ok.error());
         }
 
-        // Attention residual + post-attention RMSNorm + SwiGLU FFN + residual.
-        if (auto ok = m_backend->add(m_bufX, m_bufX, m_bufProj, hidden); !ok)
+        // Fused attention residual + post-attention RMSNorm + SwiGLU FFN.
+        if (auto ok = m_backend->addRmsNorm(m_bufNorm, m_bufX, m_bufProj, layer.postAttnNorm.id, hidden, eps); !ok)
             return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
-        if (auto ok = m_backend->rmsNorm(m_bufNorm, m_bufX, layer.postAttnNorm.id, hidden, eps); !ok)
-            return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
-        if (auto ok = matVec(m_bufFfnGate, layer.ffnGate, m_bufNorm); !ok)
-            return std::unexpected(ok.error());
-        if (auto ok = matVec(m_bufFfnUp, layer.ffnUp, m_bufNorm); !ok)
-            return std::unexpected(ok.error());
-        if (auto ok = m_backend->siluMul(m_bufFfnGate, m_bufFfnGate, m_bufFfnUp, m_config.ffnDim); !ok)
-            return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+        if (layer.ffnGate.type == Gguf::TensorType::Q4_K && layer.ffnUp.type == Gguf::TensorType::Q4_K) {
+            if (auto ok = m_backend->fusedSwiGluQ4K(m_bufFfnGate, layer.ffnGate.id, layer.ffnUp.id, m_bufNorm, m_config.ffnDim, hidden); !ok)
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+        } else {
+            if (auto ok = matVec(m_bufFfnGate, layer.ffnGate, m_bufNorm); !ok)
+                return std::unexpected(ok.error());
+            if (auto ok = matVec(m_bufFfnUp, layer.ffnUp, m_bufNorm); !ok)
+                return std::unexpected(ok.error());
+            if (auto ok = m_backend->siluMul(m_bufFfnGate, m_bufFfnGate, m_bufFfnUp, m_config.ffnDim); !ok)
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+        }
         if (auto ok = matVec(m_bufProj, layer.ffnDown, m_bufFfnGate); !ok)
             return std::unexpected(ok.error());
-        if (auto ok = m_backend->add(m_bufX, m_bufX, m_bufProj, hidden); !ok)
-            return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+
+        // Fuse end-of-layer FFN residual add with the next layer's attnNorm (or final outputNorm).
+        if (layerIdx + 1 < m_layers.size()) {
+            if (auto ok = m_backend->addRmsNorm(m_bufNorm, m_bufX, m_bufProj, m_layers[layerIdx + 1].attnNorm.id, hidden, eps); !ok)
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+        } else if (computeLogits) {
+            if (auto ok = m_backend->addRmsNorm(m_bufNorm, m_bufX, m_bufProj, m_outputNorm.id, hidden, eps); !ok)
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+        }
     }
 
     if (!computeLogits)
         return { };
 
-    if (auto ok = m_backend->rmsNorm(m_bufNorm, m_bufX, m_outputNorm.id, hidden, eps); !ok)
-        return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
     if (auto ok = matVec(m_bufLogits, m_lmHead, m_bufNorm); !ok)
         return std::unexpected(ok.error());
     outLogits.resize(m_config.vocabSize);

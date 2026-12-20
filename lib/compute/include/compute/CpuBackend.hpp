@@ -213,6 +213,56 @@ public:
         std::size_t headDim,
         float eps) noexcept override;
 
+    /// @copydoc Backend::addRmsNorm
+    [[nodiscard]] std::expected<void, ErrorCode> addRmsNorm(
+        BufferId normOut,
+        BufferId xInOut,
+        BufferId residual,
+        BufferId weight,
+        std::size_t count,
+        float eps) noexcept override;
+
+    /// @copydoc Backend::fusedSwiGluQ4K
+    [[nodiscard]] std::expected<void, ErrorCode> fusedSwiGluQ4K(
+        BufferId dst,
+        BufferId gateWeights,
+        BufferId upWeights,
+        BufferId vec,
+        std::size_t rows,
+        std::size_t cols) noexcept override;
+
+    /// @copydoc Backend::embeddingLookupF32
+    [[nodiscard]] std::expected<void, ErrorCode> embeddingLookupF32(
+        BufferId dst,
+        BufferId weights,
+        std::size_t tokenId,
+        std::size_t vocabSize,
+        std::size_t cols) noexcept override;
+
+    /// @copydoc Backend::embeddingLookupQ4K
+    [[nodiscard]] std::expected<void, ErrorCode> embeddingLookupQ4K(
+        BufferId dst,
+        BufferId q4kWeights,
+        std::size_t tokenId,
+        std::size_t vocabSize,
+        std::size_t cols) noexcept override;
+
+    /// @copydoc Backend::embeddingLookupQ5K
+    [[nodiscard]] std::expected<void, ErrorCode> embeddingLookupQ5K(
+        BufferId dst,
+        BufferId q5kWeights,
+        std::size_t tokenId,
+        std::size_t vocabSize,
+        std::size_t cols) noexcept override;
+
+    /// @copydoc Backend::embeddingLookupQ6K
+    [[nodiscard]] std::expected<void, ErrorCode> embeddingLookupQ6K(
+        BufferId dst,
+        BufferId q6kWeights,
+        std::size_t tokenId,
+        std::size_t vocabSize,
+        std::size_t cols) noexcept override;
+
 private:
     /// @brief Looks up a mutable buffer and verifies it holds at least `requiredBytes`.
     /// @param[in] id Buffer handle.

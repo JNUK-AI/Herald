@@ -171,6 +171,15 @@ private:
         std::size_t expectedRows,
         std::size_t expectedCols);
 
+    /// @brief Looks up and dequantizes one token embedding row on-device (`REQ-009`).
+    /// @param[in] dst Output float buffer (`m_tokenEmbd.cols` floats).
+    /// @param[in] tokenId Vocabulary token index (`< m_tokenEmbd.rows`).
+    /// @return Empty expected on success, or `APIError`.
+    /// @throws None (noexcept).
+    [[nodiscard]] std::expected<void, APIError> embeddingLookup(
+        Compute::BufferId dst,
+        std::uint32_t tokenId) noexcept;
+
     /// @brief Dispatches matrix-vector multiply over `F32`, `Q4_K`, `Q5_K`, or `Q6_K` weights.
     /// @param[in] dst Output float buffer (`w.rows` floats).
     /// @param[in] w Weight tensor descriptor.
@@ -216,7 +225,7 @@ private:
     Qwen35Config m_config { }; ///< Model hyperparameters.
     std::vector<Compute::BufferId> m_ownedBuffers { }; ///< All backend buffers released in destructor.
 
-    const Gguf::TensorInfo* m_tokenEmbdInfo { nullptr }; ///< Host pointer to `token_embd.weight` for row lookups.
+    WeightTensor m_tokenEmbd; ///< On-device `token_embd.weight` (aliases `m_lmHead` when tied).
     WeightTensor m_lmHead; ///< Explicit `output.weight` or tied `token_embd.weight`.
     WeightTensor m_outputNorm; ///< Final RMSNorm `[hiddenDim]`.
     std::vector<LayerData> m_layers; ///< Trunk decoder layers (`0..numLayers-1`).

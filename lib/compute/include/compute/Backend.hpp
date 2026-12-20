@@ -469,6 +469,103 @@ public:
         std::size_t numHeads,
         std::size_t headDim,
         float eps) noexcept = 0;
+
+    /// @brief Fused in-place residual add and RMSNorm (`REQ-009`, `COMP-003`).
+    /// @details Computes `xInOut[i] += residual[i]` and then
+    ///          `normOut[i] = xInOut[i] / rms(xInOut) * weight[i]`.
+    /// @param[in] normOut Output normalized float buffer (`count` floats).
+    /// @param[in,out] xInOut Residual stream updated in place (`count` floats).
+    /// @param[in] residual Residual delta to add (`count` floats).
+    /// @param[in] weight RMSNorm scale weights (`count` floats).
+    /// @param[in] count Vector length (`> 0`).
+    /// @param[in] eps Positive numerical stability epsilon (`> 0`, finite).
+    /// @return Empty expected on success, or `ErrorCode`.
+    /// @throws None (noexcept).
+    [[nodiscard]] virtual std::expected<void, ErrorCode> addRmsNorm(
+        BufferId normOut,
+        BufferId xInOut,
+        BufferId residual,
+        BufferId weight,
+        std::size_t count,
+        float eps) noexcept = 0;
+
+    /// @brief Fused SwiGLU MLP projection over `Q4_K` gate and up weights (`REQ-009`, `COMP-002`, `COMP-003`).
+    /// @details Computes `dst[r] = silu(dot(gateWeights[r], vec)) * dot(upWeights[r], vec)`.
+    /// @param[in] dst Output float buffer (`rows` floats).
+    /// @param[in] gateWeights Packed `Q4_K` gate matrix (`rows * (cols / 256)` blocks of 144 bytes).
+    /// @param[in] upWeights Packed `Q4_K` up matrix (`rows * (cols / 256)` blocks of 144 bytes).
+    /// @param[in] vec Input float vector (`cols` floats).
+    /// @param[in] rows Output dimension (`> 0`).
+    /// @param[in] cols Input dimension (must be positive multiple of `256`).
+    /// @return Empty expected on success, or `ErrorCode`.
+    /// @throws None (noexcept).
+    [[nodiscard]] virtual std::expected<void, ErrorCode> fusedSwiGluQ4K(
+        BufferId dst,
+        BufferId gateWeights,
+        BufferId upWeights,
+        BufferId vec,
+        std::size_t rows,
+        std::size_t cols) noexcept = 0;
+
+    /// @brief Copies one row of an FP32 embedding table on-device (`REQ-009`, `COMP-002`).
+    /// @param[in] dst Output float buffer (`cols` floats).
+    /// @param[in] weights Row-major FP32 embedding table (`vocabSize * cols` floats).
+    /// @param[in] tokenId Token row index (`< vocabSize`).
+    /// @param[in] vocabSize Number of rows in the embedding table (`> 0`).
+    /// @param[in] cols Embedding width (`> 0`).
+    /// @return Empty expected on success, or `ErrorCode`.
+    /// @throws None (noexcept).
+    [[nodiscard]] virtual std::expected<void, ErrorCode> embeddingLookupF32(
+        BufferId dst,
+        BufferId weights,
+        std::size_t tokenId,
+        std::size_t vocabSize,
+        std::size_t cols) noexcept = 0;
+
+    /// @brief Dequantizes one row of a `Q4_K` embedding table on-device (`REQ-009`, `COMP-002`).
+    /// @param[in] dst Output float buffer (`cols` floats).
+    /// @param[in] q4kWeights Packed `Q4_K` table (`vocabSize * (cols / 256)` blocks of 144 bytes).
+    /// @param[in] tokenId Token row index (`< vocabSize`).
+    /// @param[in] vocabSize Number of rows in the embedding table (`> 0`).
+    /// @param[in] cols Embedding width (must be positive multiple of `256`).
+    /// @return Empty expected on success, or `ErrorCode`.
+    /// @throws None (noexcept).
+    [[nodiscard]] virtual std::expected<void, ErrorCode> embeddingLookupQ4K(
+        BufferId dst,
+        BufferId q4kWeights,
+        std::size_t tokenId,
+        std::size_t vocabSize,
+        std::size_t cols) noexcept = 0;
+
+    /// @brief Dequantizes one row of a `Q5_K` embedding table on-device (`REQ-009`, `COMP-002`).
+    /// @param[in] dst Output float buffer (`cols` floats).
+    /// @param[in] q5kWeights Packed `Q5_K` table (`vocabSize * (cols / 256)` blocks of 176 bytes).
+    /// @param[in] tokenId Token row index (`< vocabSize`).
+    /// @param[in] vocabSize Number of rows in the embedding table (`> 0`).
+    /// @param[in] cols Embedding width (must be positive multiple of `256`).
+    /// @return Empty expected on success, or `ErrorCode`.
+    /// @throws None (noexcept).
+    [[nodiscard]] virtual std::expected<void, ErrorCode> embeddingLookupQ5K(
+        BufferId dst,
+        BufferId q5kWeights,
+        std::size_t tokenId,
+        std::size_t vocabSize,
+        std::size_t cols) noexcept = 0;
+
+    /// @brief Dequantizes one row of a `Q6_K` embedding table on-device (`REQ-009`, `COMP-002`).
+    /// @param[in] dst Output float buffer (`cols` floats).
+    /// @param[in] q6kWeights Packed `Q6_K` table (`vocabSize * (cols / 256)` blocks of 210 bytes).
+    /// @param[in] tokenId Token row index (`< vocabSize`).
+    /// @param[in] vocabSize Number of rows in the embedding table (`> 0`).
+    /// @param[in] cols Embedding width (must be positive multiple of `256`).
+    /// @return Empty expected on success, or `ErrorCode`.
+    /// @throws None (noexcept).
+    [[nodiscard]] virtual std::expected<void, ErrorCode> embeddingLookupQ6K(
+        BufferId dst,
+        BufferId q6kWeights,
+        std::size_t tokenId,
+        std::size_t vocabSize,
+        std::size_t cols) noexcept = 0;
 };
 
 } // namespace Compute

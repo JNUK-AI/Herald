@@ -1053,4 +1053,247 @@ std::expected<void, ErrorCode> CpuBackend::gatedRmsNormSilu(
     return { };
 }
 
+std::expected<void, ErrorCode> CpuBackend::addRmsNorm(
+    BufferId normOut,
+    BufferId xInOut,
+    BufferId residual,
+    BufferId weight,
+    std::size_t count,
+    float eps) noexcept
+{
+    if (count == 0)
+        return std::unexpected(ErrorCode::InvalidShape);
+    if (!std::isfinite(eps) || eps <= 0.0F)
+        return std::unexpected(ErrorCode::InvalidParameter);
+    const auto bytes = floatBytes(count);
+    if (!bytes)
+        return std::unexpected(ErrorCode::InvalidSize);
+
+    auto outBuf = requireMutable(normOut, *bytes);
+    auto xBuf = requireMutable(xInOut, *bytes);
+    auto rBuf = requireConst(residual, *bytes);
+    auto wBuf = requireConst(weight, *bytes);
+    if (!outBuf)
+        return std::unexpected(outBuf.error());
+    if (!xBuf)
+        return std::unexpected(xBuf.error());
+    if (!rBuf)
+        return std::unexpected(rBuf.error());
+    if (!wBuf)
+        return std::unexpected(wBuf.error());
+
+    double sumSq = 0.0;
+    for (std::size_t i = 0; i < count; ++i) {
+        const float v = readFloat(**xBuf, i) + readFloat(**rBuf, i);
+        writeFloat(**xBuf, i, v);
+        sumSq += static_cast<double>(v) * static_cast<double>(v);
+    }
+    const float invRms = 1.0F / std::sqrt(static_cast<float>(sumSq / static_cast<double>(count)) + eps);
+    for (std::size_t i = 0; i < count; ++i)
+        writeFloat(**outBuf, i, readFloat(**xBuf, i) * invRms * readFloat(**wBuf, i));
+    return { };
+}
+
+std::expected<void, ErrorCode> CpuBackend::fusedSwiGluQ4K(
+    BufferId dst,
+    BufferId gateWeights,
+    BufferId upWeights,
+    BufferId vec,
+    std::size_t rows,
+    std::size_t cols) noexcept
+{
+    if (rows == 0 || cols == 0 || (cols % Gguf::superBlockElements) != 0)
+        return std::unexpected(ErrorCode::InvalidShape);
+
+    const std::size_t blocksPerRow = cols / Gguf::superBlockElements;
+    const auto totalBlocks = checkedMul(rows, blocksPerRow);
+    if (!totalBlocks)
+        return std::unexpected(ErrorCode::InvalidSize);
+    const auto wBytes = checkedMul(*totalBlocks, Gguf::q4KBlockBytes);
+    const auto dstBytes = floatBytes(rows);
+    const auto vBytes = floatBytes(cols);
+    if (!wBytes || !dstBytes || !vBytes)
+        return std::unexpected(ErrorCode::InvalidSize);
+
+    auto dstBuf = requireMutable(dst, *dstBytes);
+    auto gBuf = requireConst(gateWeights, *wBytes);
+    auto uBuf = requireConst(upWeights, *wBytes);
+    auto vBuf = requireConst(vec, *vBytes);
+    if (!dstBuf)
+        return std::unexpected(dstBuf.error());
+    if (!gBuf)
+        return std::unexpected(gBuf.error());
+    if (!uBuf)
+        return std::unexpected(uBuf.error());
+    if (!vBuf)
+        return std::unexpected(vBuf.error());
+
+    std::array<float, Gguf::superBlockElements> deqG { };
+    std::array<float, Gguf::superBlockElements> deqU { };
+    for (std::size_t r = 0; r < rows; ++r) {
+        double accG = 0.0;
+        double accU = 0.0;
+        for (std::size_t b = 0; b < blocksPerRow; ++b) {
+            const std::size_t byteOffset = (r * blocksPerRow + b) * Gguf::q4KBlockBytes;
+            Gguf::BlockQ4K blkG { };
+            Gguf::BlockQ4K blkU { };
+            std::memcpy(&blkG, (*gBuf)->data() + byteOffset, sizeof(blkG));
+            std::memcpy(&blkU, (*uBuf)->data() + byteOffset, sizeof(blkU));
+            Gguf::dequantizeQ4K(blkG, deqG);
+            Gguf::dequantizeQ4K(blkU, deqU);
+
+            const std::size_t colBase = b * Gguf::superBlockElements;
+            for (std::size_t i = 0; i < Gguf::superBlockElements; ++i) {
+                const double x = static_cast<double>(readFloat(**vBuf, colBase + i));
+                accG += static_cast<double>(deqG[i]) * x;
+                accU += static_cast<double>(deqU[i]) * x;
+            }
+        }
+        const float g = static_cast<float>(accG);
+        const float siluG = g / (1.0F + std::exp(-g));
+        writeFloat(**dstBuf, r, siluG * static_cast<float>(accU));
+    }
+    return { };
+}
+
+std::expected<void, ErrorCode> CpuBackend::embeddingLookupF32(
+    BufferId dst,
+    BufferId weights,
+    std::size_t tokenId,
+    std::size_t vocabSize,
+    std::size_t cols) noexcept
+{
+    if (vocabSize == 0 || cols == 0)
+        return std::unexpected(ErrorCode::InvalidShape);
+    if (tokenId >= vocabSize)
+        return std::unexpected(ErrorCode::OutOfBounds);
+
+    const auto matElems = checkedMul(vocabSize, cols);
+    const auto dstBytes = floatBytes(cols);
+    const auto wBytes = matElems ? floatBytes(*matElems) : std::nullopt;
+    if (!dstBytes || !wBytes)
+        return std::unexpected(ErrorCode::InvalidSize);
+
+    auto dstBuf = requireMutable(dst, *dstBytes);
+    auto wBuf = requireConst(weights, *wBytes);
+    if (!dstBuf)
+        return std::unexpected(dstBuf.error());
+    if (!wBuf)
+        return std::unexpected(wBuf.error());
+
+    std::memcpy((*dstBuf)->data(), (*wBuf)->data() + tokenId * *dstBytes, *dstBytes);
+    return { };
+}
+
+std::expected<void, ErrorCode> CpuBackend::embeddingLookupQ4K(
+    BufferId dst,
+    BufferId q4kWeights,
+    std::size_t tokenId,
+    std::size_t vocabSize,
+    std::size_t cols) noexcept
+{
+    if (vocabSize == 0 || cols == 0 || (cols % Gguf::superBlockElements) != 0)
+        return std::unexpected(ErrorCode::InvalidShape);
+    if (tokenId >= vocabSize)
+        return std::unexpected(ErrorCode::OutOfBounds);
+
+    const std::size_t blocksPerRow = cols / Gguf::superBlockElements;
+    const auto totalBlocks = checkedMul(vocabSize, blocksPerRow);
+    const auto wBytes = totalBlocks ? checkedMul(*totalBlocks, Gguf::q4KBlockBytes) : std::nullopt;
+    const auto dstBytes = floatBytes(cols);
+    if (!wBytes || !dstBytes)
+        return std::unexpected(ErrorCode::InvalidSize);
+
+    auto dstBuf = requireMutable(dst, *dstBytes);
+    auto wBuf = requireConst(q4kWeights, *wBytes);
+    if (!dstBuf)
+        return std::unexpected(dstBuf.error());
+    if (!wBuf)
+        return std::unexpected(wBuf.error());
+
+    std::array<float, Gguf::superBlockElements> deq { };
+    for (std::size_t b = 0; b < blocksPerRow; ++b) {
+        Gguf::BlockQ4K blk { };
+        const std::size_t byteOffset = (tokenId * blocksPerRow + b) * Gguf::q4KBlockBytes;
+        std::memcpy(&blk, (*wBuf)->data() + byteOffset, sizeof(blk));
+        Gguf::dequantizeQ4K(blk, deq);
+        std::memcpy((*dstBuf)->data() + b * Gguf::superBlockElements * sizeof(float), deq.data(), deq.size() * sizeof(float));
+    }
+    return { };
+}
+
+std::expected<void, ErrorCode> CpuBackend::embeddingLookupQ5K(
+    BufferId dst,
+    BufferId q5kWeights,
+    std::size_t tokenId,
+    std::size_t vocabSize,
+    std::size_t cols) noexcept
+{
+    if (vocabSize == 0 || cols == 0 || (cols % Gguf::superBlockElements) != 0)
+        return std::unexpected(ErrorCode::InvalidShape);
+    if (tokenId >= vocabSize)
+        return std::unexpected(ErrorCode::OutOfBounds);
+
+    const std::size_t blocksPerRow = cols / Gguf::superBlockElements;
+    const auto totalBlocks = checkedMul(vocabSize, blocksPerRow);
+    const auto wBytes = totalBlocks ? checkedMul(*totalBlocks, Gguf::q5KBlockBytes) : std::nullopt;
+    const auto dstBytes = floatBytes(cols);
+    if (!wBytes || !dstBytes)
+        return std::unexpected(ErrorCode::InvalidSize);
+
+    auto dstBuf = requireMutable(dst, *dstBytes);
+    auto wBuf = requireConst(q5kWeights, *wBytes);
+    if (!dstBuf)
+        return std::unexpected(dstBuf.error());
+    if (!wBuf)
+        return std::unexpected(wBuf.error());
+
+    std::array<float, Gguf::superBlockElements> deq { };
+    for (std::size_t b = 0; b < blocksPerRow; ++b) {
+        Gguf::BlockQ5K blk { };
+        const std::size_t byteOffset = (tokenId * blocksPerRow + b) * Gguf::q5KBlockBytes;
+        std::memcpy(&blk, (*wBuf)->data() + byteOffset, sizeof(blk));
+        Gguf::dequantizeQ5K(blk, deq);
+        std::memcpy((*dstBuf)->data() + b * Gguf::superBlockElements * sizeof(float), deq.data(), deq.size() * sizeof(float));
+    }
+    return { };
+}
+
+std::expected<void, ErrorCode> CpuBackend::embeddingLookupQ6K(
+    BufferId dst,
+    BufferId q6kWeights,
+    std::size_t tokenId,
+    std::size_t vocabSize,
+    std::size_t cols) noexcept
+{
+    if (vocabSize == 0 || cols == 0 || (cols % Gguf::superBlockElements) != 0)
+        return std::unexpected(ErrorCode::InvalidShape);
+    if (tokenId >= vocabSize)
+        return std::unexpected(ErrorCode::OutOfBounds);
+
+    const std::size_t blocksPerRow = cols / Gguf::superBlockElements;
+    const auto totalBlocks = checkedMul(vocabSize, blocksPerRow);
+    const auto wBytes = totalBlocks ? checkedMul(*totalBlocks, Gguf::q6KBlockBytes) : std::nullopt;
+    const auto dstBytes = floatBytes(cols);
+    if (!wBytes || !dstBytes)
+        return std::unexpected(ErrorCode::InvalidSize);
+
+    auto dstBuf = requireMutable(dst, *dstBytes);
+    auto wBuf = requireConst(q6kWeights, *wBytes);
+    if (!dstBuf)
+        return std::unexpected(dstBuf.error());
+    if (!wBuf)
+        return std::unexpected(wBuf.error());
+
+    std::array<float, Gguf::superBlockElements> deq { };
+    for (std::size_t b = 0; b < blocksPerRow; ++b) {
+        Gguf::BlockQ6K blk { };
+        const std::size_t byteOffset = (tokenId * blocksPerRow + b) * Gguf::q6KBlockBytes;
+        std::memcpy(&blk, (*wBuf)->data() + byteOffset, sizeof(blk));
+        Gguf::dequantizeQ6K(blk, deq);
+        std::memcpy((*dstBuf)->data() + b * Gguf::superBlockElements * sizeof(float), deq.data(), deq.size() * sizeof(float));
+    }
+    return { };
+}
+
 } // namespace Compute

@@ -21,7 +21,7 @@ struct DeviceSelection {
 };
 
 /// @brief Dynamic `dlopen` OpenCL 1.2/3.0 implementation of `Compute::Backend` (`REQ-007`..`REQ-011`).
-/// @details Compiles all 18 OpenCL C 1.2 kernels at runtime (`embeddedKernelSource()`) and targets
+/// @details Compiles all 24 OpenCL C 1.2 kernels at runtime (`embeddedKernelSource()`) and targets
 ///          AMD `gfx1200`, Polaris, NVIDIA Kepler, and NVIDIA Maxwell without any link-time SDK.
 ///          Enqueues kernels asynchronously on an in-order command queue and synchronizes on
 ///          blocking host downloads, buffer frees, and destruction. Releases all device buffers,
@@ -29,7 +29,7 @@ struct DeviceSelection {
 ///          destruction (`ClosedReleasesAllInv`, `OCL-003`).
 class OpenCLBackend final : public Compute::Backend {
 public:
-    /// @brief Loads OpenCL via `dlopen`, selects a device, and compiles all 18 kernels.
+    /// @brief Loads OpenCL via `dlopen`, selects a device, and compiles all 24 kernels.
     /// @param[in] selection Optional device selection and library path configuration.
     /// @return Owned `OpenCLBackend` on success, or `Compute::ErrorCode` (`NotSupported` / `BackendFailure`).
     /// @throws std::bad_alloc if internal strings or maps fail to allocate.
@@ -242,6 +242,56 @@ public:
         std::size_t headDim,
         float eps) noexcept override;
 
+    /// @copydoc Compute::Backend::addRmsNorm
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> addRmsNorm(
+        Compute::BufferId normOut,
+        Compute::BufferId xInOut,
+        Compute::BufferId residual,
+        Compute::BufferId weight,
+        std::size_t count,
+        float eps) noexcept override;
+
+    /// @copydoc Compute::Backend::fusedSwiGluQ4K
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> fusedSwiGluQ4K(
+        Compute::BufferId dst,
+        Compute::BufferId gateWeights,
+        Compute::BufferId upWeights,
+        Compute::BufferId vec,
+        std::size_t rows,
+        std::size_t cols) noexcept override;
+
+    /// @copydoc Compute::Backend::embeddingLookupF32
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> embeddingLookupF32(
+        Compute::BufferId dst,
+        Compute::BufferId weights,
+        std::size_t tokenId,
+        std::size_t vocabSize,
+        std::size_t cols) noexcept override;
+
+    /// @copydoc Compute::Backend::embeddingLookupQ4K
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> embeddingLookupQ4K(
+        Compute::BufferId dst,
+        Compute::BufferId q4kWeights,
+        std::size_t tokenId,
+        std::size_t vocabSize,
+        std::size_t cols) noexcept override;
+
+    /// @copydoc Compute::Backend::embeddingLookupQ5K
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> embeddingLookupQ5K(
+        Compute::BufferId dst,
+        Compute::BufferId q5kWeights,
+        std::size_t tokenId,
+        std::size_t vocabSize,
+        std::size_t cols) noexcept override;
+
+    /// @copydoc Compute::Backend::embeddingLookupQ6K
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> embeddingLookupQ6K(
+        Compute::BufferId dst,
+        Compute::BufferId q6kWeights,
+        std::size_t tokenId,
+        std::size_t vocabSize,
+        std::size_t cols) noexcept override;
+
 private:
     /// @brief Tracks a live `cl_mem` object together with its allocated byte size.
     struct BufferEntry {
@@ -309,6 +359,12 @@ private:
     ClKernel m_kCausalConv1dSilu { nullptr }; ///< `herald_causal_conv1d_silu` kernel.
     ClKernel m_kDeltaNetPrepare { nullptr }; ///< `herald_deltanet_prepare` kernel.
     ClKernel m_kGatedRmsNormSilu { nullptr }; ///< `herald_gated_rms_norm_silu` kernel.
+    ClKernel m_kAddRmsNorm { nullptr }; ///< `herald_add_rms_norm` kernel.
+    ClKernel m_kFusedSwiGluQ4K { nullptr }; ///< `herald_fused_swiglu_q4_k` kernel.
+    ClKernel m_kEmbF32 { nullptr }; ///< `herald_embedding_lookup_f32` kernel.
+    ClKernel m_kEmbQ4K { nullptr }; ///< `herald_embedding_lookup_q4_k` kernel.
+    ClKernel m_kEmbQ5K { nullptr }; ///< `herald_embedding_lookup_q5_k` kernel.
+    ClKernel m_kEmbQ6K { nullptr }; ///< `herald_embedding_lookup_q6_k` kernel.
     Compute::BackendInfo m_info { }; ///< Backend and device metadata.
     std::string m_buildLog { }; ///< OpenCL program build log.
     std::uint64_t m_nextId { 1 }; ///< Monotonic buffer ID counter.

@@ -384,6 +384,94 @@ void testOnDeviceQwen35Ops()
     expect(cpu.liveBufferCount() == 0, "on-device qwen35 cleanup");
 }
 
+/// @brief Tests `addRmsNorm`, `fusedSwiGluQ4K`, and on-device embedding lookups (`REQ-009`, `COMP-002`, `COMP-003`).
+/// @throws None (aborts via `expect` on failure).
+void testFusedAndEmbeddingOps()
+{
+    Compute::CpuBackend cpu;
+
+    // 1. addRmsNorm matches separate add + rmsNorm.
+    const auto x = uploadFloats(cpu, { 1.0F, 2.0F, 3.0F, 4.0F });
+    const auto res = uploadFloats(cpu, { 0.5F, -0.5F, 1.0F, -1.0F });
+    const auto w = uploadFloats(cpu, { 1.0F, 2.0F, 0.5F, 1.5F });
+    const auto normOut = *cpu.allocate(4 * sizeof(float));
+    expect(cpu.addRmsNorm(normOut, x, res, w, 4, 1e-6F).has_value(), "addRmsNorm succeeds");
+    const auto xAfter = downloadFloats(cpu, x, 4);
+    expect(approx(xAfter[0], 1.5F) && approx(xAfter[3], 3.0F), "addRmsNorm updates residual in place");
+    const auto nOut = downloadFloats(cpu, normOut, 4);
+    const float rms = std::sqrt((2.25F + 2.25F + 16.0F + 9.0F) / 4.0F + 1e-6F);
+    expect(approx(nOut[0], (1.5F / rms) * 1.0F) && approx(nOut[3], (3.0F / rms) * 1.5F), "addRmsNorm output matches");
+
+    // 2. fusedSwiGluQ4K matches separate matVecQ4K + siluMul.
+    Gguf::BlockQ4K q4g { };
+    q4g.d = 0x3C00U;
+    q4g.dmin = 0x3800U;
+    q4g.scales[0] = 2;
+    q4g.scales[4] = 1;
+    std::memset(q4g.qs, 0x05, 32);
+    Gguf::BlockQ4K q4u = q4g;
+    q4u.scales[0] = 3;
+    const auto gBuf = *cpu.allocate(sizeof(q4g));
+    const auto uBuf = *cpu.allocate(sizeof(q4u));
+    expect(cpu.upload(gBuf, std::as_bytes(std::span(&q4g, 1))).has_value(), "upload q4g");
+    expect(cpu.upload(uBuf, std::as_bytes(std::span(&q4u, 1))).has_value(), "upload q4u");
+    const auto v256 = uploadFloats(cpu, std::vector<float>(256, 0.05F));
+    const auto refG = *cpu.allocate(sizeof(float));
+    const auto refU = *cpu.allocate(sizeof(float));
+    const auto refOut = *cpu.allocate(sizeof(float));
+    const auto fusedOut = *cpu.allocate(sizeof(float));
+    expect(cpu.matVecQ4K(refG, gBuf, v256, 1, 256).has_value()
+            && cpu.matVecQ4K(refU, uBuf, v256, 1, 256).has_value()
+            && cpu.siluMul(refOut, refG, refU, 1).has_value()
+            && cpu.fusedSwiGluQ4K(fusedOut, gBuf, uBuf, v256, 1, 256).has_value(),
+        "fusedSwiGluQ4K succeeds");
+    expect(approx(downloadFloats(cpu, fusedOut, 1)[0], downloadFloats(cpu, refOut, 1)[0], 1e-3F),
+        "fusedSwiGluQ4K matches separate ops");
+
+    // 3. embeddingLookupF32 / Q4K / Q5K / Q6K.
+    const auto f32Tbl = uploadFloats(cpu, { 1.0F, 2.0F, 3.0F, 4.0F, 5.0F, 6.0F });
+    const auto embDst = *cpu.allocate(2 * sizeof(float));
+    expect(cpu.embeddingLookupF32(embDst, f32Tbl, 3, 3, 2).error() == Compute::ErrorCode::OutOfBounds,
+        "embeddingLookupF32 rejects out-of-bounds tokenId");
+    expect(cpu.embeddingLookupF32(embDst, f32Tbl, 1, 3, 2).has_value(), "embeddingLookupF32 succeeds");
+    const auto eF32 = downloadFloats(cpu, embDst, 2);
+    expect(approx(eF32[0], 3.0F) && approx(eF32[1], 4.0F), "embeddingLookupF32 row matches");
+
+    const auto qEmbDst = *cpu.allocate(256 * sizeof(float));
+    std::array<float, 256> deqRef { };
+    Gguf::dequantizeQ4K(q4g, deqRef);
+    expect(cpu.embeddingLookupQ4K(qEmbDst, gBuf, 0, 1, 256).has_value(), "embeddingLookupQ4K succeeds");
+    expect(approx(downloadFloats(cpu, qEmbDst, 256)[0], deqRef[0]), "embeddingLookupQ4K element 0 matches");
+
+    Gguf::BlockQ5K q5 { };
+    q5.d = 0x3C00U;
+    q5.dmin = 0x3800U;
+    q5.scales[0] = 2;
+    q5.scales[4] = 1;
+    q5.qs[0] = 0x05U;
+    q5.qh[0] = 0x01U;
+    const auto q5Buf = *cpu.allocate(sizeof(q5));
+    expect(cpu.upload(q5Buf, std::as_bytes(std::span(&q5, 1))).has_value(), "upload q5");
+    Gguf::dequantizeQ5K(q5, deqRef);
+    expect(cpu.embeddingLookupQ5K(qEmbDst, q5Buf, 0, 1, 256).has_value(), "embeddingLookupQ5K succeeds");
+    expect(approx(downloadFloats(cpu, qEmbDst, 256)[0], deqRef[0]), "embeddingLookupQ5K element 0 matches");
+
+    Gguf::BlockQ6K q6 { };
+    q6.d = 0x3C00U;
+    q6.scales[0] = 2;
+    q6.ql[0] = 0x05U;
+    q6.qh[0] = 0x02U;
+    const auto q6Buf = *cpu.allocate(sizeof(q6));
+    expect(cpu.upload(q6Buf, std::as_bytes(std::span(&q6, 1))).has_value(), "upload q6");
+    Gguf::dequantizeQ6K(q6, deqRef);
+    expect(cpu.embeddingLookupQ6K(qEmbDst, q6Buf, 0, 1, 256).has_value(), "embeddingLookupQ6K succeeds");
+    expect(approx(downloadFloats(cpu, qEmbDst, 256)[0], deqRef[0]), "embeddingLookupQ6K element 0 matches");
+
+    for (auto id : { x, res, w, normOut, gBuf, uBuf, v256, refG, refU, refOut, fusedOut, f32Tbl, embDst, qEmbDst, q5Buf, q6Buf })
+        (void)cpu.free(id);
+    expect(cpu.liveBufferCount() == 0, "fused and embedding cleanup");
+}
+
 } // namespace
 
 /// @brief Entry point for standalone `lib/compute` tests (`REQ-007`..`REQ-011`).
@@ -396,6 +484,7 @@ int main()
     testMatVecOps();
     testHybridAttentionOps();
     testOnDeviceQwen35Ops();
+    testFusedAndEmbeddingOps();
     std::cout << "compute_tests PASSED\n";
     return EXIT_SUCCESS;
 }

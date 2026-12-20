@@ -78,7 +78,7 @@ void testOfflineLoaderAndKernelSource()
         "missing OpenCL ICD returns NotSupported");
 
     const std::string_view src = OpenCL::embeddedKernelSource();
-    constexpr std::array<std::string_view, 18> requiredKernels {
+    constexpr std::array<std::string_view, 24> requiredKernels {
         "herald_add",
         "herald_rms_norm",
         "herald_silu_mul",
@@ -96,7 +96,13 @@ void testOfflineLoaderAndKernelSource()
         "herald_kv_cache_append",
         "herald_causal_conv1d_silu",
         "herald_deltanet_prepare",
-        "herald_gated_rms_norm_silu"
+        "herald_gated_rms_norm_silu",
+        "herald_add_rms_norm",
+        "herald_fused_swiglu_q4_k",
+        "herald_embedding_lookup_f32",
+        "herald_embedding_lookup_q4_k",
+        "herald_embedding_lookup_q5_k",
+        "herald_embedding_lookup_q6_k"
     };
     for (const auto name : requiredKernels)
         expect(src.find(name) != std::string_view::npos, "embedded OpenCL source contains kernel");
@@ -454,7 +460,44 @@ void testLiveOracleParityIfAvailable()
         "gatedRmsNormSilu ok");
     checkParity(downloadFloats(gpu, ggrd, qwenVHeads * qwenSsmDim), downloadFloats(cpu, cgrd, qwenVHeads * qwenSsmDim), "gatedRmsNormSilu parity");
 
-    for (auto id : { ga, gb, gw, gd, gp, gpDst, gm, go2, gq4, gq5, gv, go1, gq6, gs, gq, gk, gv2, gdec, gbet, ggq, gkc, gvc, gbq, gbk, gbv, gbo, grx, grw, grd, gsx, gsd, ggs, ggq2, ggk, ggv, ggd, ggb, ggo, gmv, gmvo, gm4, gm5, gm6, gsi, gsi0, gsi1, ghrw, ghrd, gsmd, gka, gva, gks, gvs, gcs, gci, gcw, gco, gal, gbr, gdt, gssm, gdq, gdk, gdv, gddec, gdbet, ggrw, ggrd })
+    // 8. Phase A fused & on-device embedding kernels parity (24 kernels total).
+    auto carx = uploadFloats(cpu, rnX), carr = uploadFloats(cpu, rnW), carn = *cpu.allocate(qwenHidden * sizeof(float));
+    auto garx = uploadFloats(gpu, rnX), garr = uploadFloats(gpu, rnW), garn = *gpu.allocate(qwenHidden * sizeof(float));
+    expect(cpu.addRmsNorm(carn, carx, carr, crw, qwenHidden, 1e-6F).has_value()
+            && gpu.addRmsNorm(garn, garx, garr, grw, qwenHidden, 1e-6F).has_value(),
+        "addRmsNorm ok");
+    checkParity(downloadFloats(gpu, garx, qwenHidden), downloadFloats(cpu, carx, qwenHidden), "addRmsNorm residual parity");
+    checkParity(downloadFloats(gpu, garn, qwenHidden), downloadFloats(cpu, carn, qwenHidden), "addRmsNorm norm parity");
+
+    auto cfsg = *cpu.allocate(mvRows * sizeof(float)), gfsg = *gpu.allocate(mvRows * sizeof(float));
+    expect(cpu.fusedSwiGluQ4K(cfsg, cm4, cm4, cmv, mvRows, mvCols).has_value()
+            && gpu.fusedSwiGluQ4K(gfsg, gm4, gm4, gmv, mvRows, mvCols).has_value(),
+        "fusedSwiGluQ4K ok");
+    checkParity(downloadFloats(gpu, gfsg, mvRows), downloadFloats(cpu, cfsg, mvRows), "fusedSwiGluQ4K parity");
+
+    auto cef = *cpu.allocate(4 * sizeof(float)), gef = *gpu.allocate(4 * sizeof(float));
+    expect(cpu.embeddingLookupF32(cef, cm, 1, 2, 4).has_value()
+            && gpu.embeddingLookupF32(gef, gm, 1, 2, 4).has_value(),
+        "embeddingLookupF32 ok");
+    checkParity(downloadFloats(gpu, gef, 4), downloadFloats(cpu, cef, 4), "embeddingLookupF32 parity");
+
+    auto ceq = *cpu.allocate(mvCols * sizeof(float)), geq = *gpu.allocate(mvCols * sizeof(float));
+    expect(cpu.embeddingLookupQ4K(ceq, cm4, 2, mvRows, mvCols).has_value()
+            && gpu.embeddingLookupQ4K(geq, gm4, 2, mvRows, mvCols).has_value(),
+        "embeddingLookupQ4K ok");
+    checkParity(downloadFloats(gpu, geq, mvCols), downloadFloats(cpu, ceq, mvCols), "embeddingLookupQ4K parity");
+
+    expect(cpu.embeddingLookupQ5K(ceq, cm5, 2, mvRows, mvCols).has_value()
+            && gpu.embeddingLookupQ5K(geq, gm5, 2, mvRows, mvCols).has_value(),
+        "embeddingLookupQ5K ok");
+    checkParity(downloadFloats(gpu, geq, mvCols), downloadFloats(cpu, ceq, mvCols), "embeddingLookupQ5K parity");
+
+    expect(cpu.embeddingLookupQ6K(ceq, cm6, 2, mvRows, mvCols).has_value()
+            && gpu.embeddingLookupQ6K(geq, gm6, 2, mvRows, mvCols).has_value(),
+        "embeddingLookupQ6K ok");
+    checkParity(downloadFloats(gpu, geq, mvCols), downloadFloats(cpu, ceq, mvCols), "embeddingLookupQ6K parity");
+
+    for (auto id : { ga, gb, gw, gd, gp, gpDst, gm, go2, gq4, gq5, gv, go1, gq6, gs, gq, gk, gv2, gdec, gbet, ggq, gkc, gvc, gbq, gbk, gbv, gbo, grx, grw, grd, gsx, gsd, ggs, ggq2, ggk, ggv, ggd, ggb, ggo, gmv, gmvo, gm4, gm5, gm6, gsi, gsi0, gsi1, ghrw, ghrd, gsmd, gka, gva, gks, gvs, gcs, gci, gcw, gco, gal, gbr, gdt, gssm, gdq, gdk, gdv, gddec, gdbet, ggrw, ggrd, garx, garr, garn, gfsg, gef, geq })
         expect(gpu.free(id).has_value(), "free gpu buffer");
     expect(gpu.liveBufferCount() == 0, "no leaked OpenCL buffers");
 }
