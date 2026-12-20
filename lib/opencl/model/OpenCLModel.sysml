@@ -65,7 +65,7 @@ package OpenCLTypes {
     attribute def KernelParityProfile {
         doc /* Portability and CPU-oracle parity profile for the 11 embedded OpenCL 1.2 kernels. */
         attribute uses_opencl12_core_only : Boolean;
-        attribute covers_all_ten_hal_ops : Boolean;
+        attribute covers_all_hal_ops : Boolean;
         attribute matches_cpu_oracle : Boolean;
     }
 
@@ -110,7 +110,7 @@ package OpenCLRequirements {
         subject parity : KernelParityProfile;
         require constraint {
             parity.uses_opencl12_core_only
-            and parity.covers_all_ten_hal_ops
+            and parity.covers_all_hal_ops
             and parity.matches_cpu_oracle
         }
     }

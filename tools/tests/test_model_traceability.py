@@ -371,3 +371,38 @@ package EmptyImportPkg {
     sse_files = sorted((ROOT / "lib" / "sse" / "model").glob("*.sysml"))
     assert sse_files
     assert check_sysml.check_sysml_hygiene(sse_files) == []
+
+    dup = tmp_path / "Dup.sysml"
+    dup.write_text(
+        """
+package DupPkg {
+    item def Thing {
+        doc /* First definition. */
+    }
+    item def Thing {
+        doc /* Duplicate definition. */
+    }
+    requirement def <'DUP-001'> FirstReq {
+        doc /* First req. */
+    }
+    requirement def <'DUP-001'> SecondReq {
+        doc /* Duplicate short name. */
+    }
+}
+""",
+        encoding="utf-8",
+    )
+    dup_errs = check_sysml.check_sysml_hygiene([dup])
+    assert any("duplicate-definition" in e and "Thing" in e for e in dup_errs)
+    assert any("duplicate-definition" in e and "DUP-001" in e for e in dup_errs)
+
+
+def test_sysml_lsp_reports_zero_problems():
+    all_files = sorted(
+        list(SYSML_DIR.glob("*.sysml")) + list((ROOT / "lib").glob("*/model/*.sysml"))
+    )
+    errs, count = check_sysml.check_with_sysml_lsp(all_files)
+    if count is None:
+        return
+    assert count == len(all_files)
+    assert errs == [], f"sysml-v2-lsp diagnostics found: {errs}"

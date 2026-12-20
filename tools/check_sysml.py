@@ -6,9 +6,11 @@ from __future__ import annotations
 import json
 import os
 import re
+import select
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -578,6 +580,7 @@ def check_sysml_hygiene(files: list[Path]) -> list[str]:
     scalar_type_pattern = re.compile(r"\b(?:" + "|".join(SCALAR_VALUE_TYPES) + r")\b")
     satisfy_pattern = re.compile(r"\bsatisfy\s+requirement\s+([A-Za-z_][A-Za-z0-9_]*)")
 
+    seen_packages: dict[str, str] = {}
     for path, cleaned in cleaned_files:
         for match in reserved_pattern.finditer(cleaned):
             errors.append(
@@ -610,6 +613,29 @@ def check_sysml_hygiene(files: list[Path]) -> list[str]:
             cleaned, r"\bpackage\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{"
         ):
             pkg_name = pkg_match.group(1)
+            if pkg_name in seen_packages:
+                errors.append(
+                    f"{path.name}: duplicate-definition — package '{pkg_name}' is already declared in {seen_packages[pkg_name]}"
+                )
+            else:
+                seen_packages[pkg_name] = path.name
+            seen_defs: set[str] = set()
+            seen_short_names: set[str] = set()
+            for def_match in def_header_pattern.finditer(pkg_body):
+                def_name = def_match.group(1)
+                if def_name in seen_defs:
+                    errors.append(
+                        f"{path.name}: duplicate-definition — '{def_name}' is defined multiple times in package '{pkg_name}'"
+                    )
+                seen_defs.add(def_name)
+                short_match = re.search(r"<'([^']+)'>", def_match.group(0))
+                if short_match:
+                    short_name = short_match.group(1)
+                    if short_name in seen_short_names:
+                        errors.append(
+                            f"{path.name}: duplicate-definition — short name '{short_name}' is defined multiple times in package '{pkg_name}'"
+                        )
+                    seen_short_names.add(short_name)
             if re.search(r"\bprivate\s+import\s+ScalarValues::\*\s*;", pkg_body):
                 if not scalar_type_pattern.search(pkg_body):
                     errors.append(
@@ -617,6 +643,168 @@ def check_sysml_hygiene(files: list[Path]) -> list[str]:
                     )
 
     return errors
+
+
+def _find_sysml_lsp_server() -> Path | None:
+    """Locate the installed sysml-v2-lsp server.js used by VS Code."""
+    env_path = os.environ.get("SYSML_LSP_SERVER")
+    if env_path:
+        candidate = Path(env_path)
+        if candidate.is_file():
+            return candidate
+        return None
+
+    home = Path.home()
+    candidates: list[Path] = []
+    for ext_root in (
+        home / ".vscode" / "extensions",
+        home / ".vscode-insiders" / "extensions",
+        home / ".antigravity" / "extensions",
+    ):
+        try:
+            if not ext_root.is_dir():
+                continue
+            candidates.extend(
+                ext_root.glob(
+                    "jamied.sysml-v2-support-*/node_modules/sysml-v2-lsp/dist/server/server.js"
+                )
+            )
+        except OSError:
+            continue
+
+    readable = [p for p in candidates if p.is_file() and os.access(p, os.R_OK)]
+    if not readable:
+        return None
+    return sorted(readable)[-1]
+
+
+def check_with_sysml_lsp(files: list[Path]) -> tuple[list[str], int | None]:
+    """Run sysml-v2-lsp over project .sysml files and fail on Error/Warning/Info diagnostics.
+
+    LSP severity 4 (Hint, e.g. naming-convention on PascalCase/ALL_CAPS identifiers aligned with
+    TLA+ state names) is ignored because it does not appear as a VS Code problem.
+    """
+    node = shutil.which("node")
+    server = _find_sysml_lsp_server()
+    if not node or not server or not files:
+        return [], None
+
+    proc = subprocess.Popen(
+        [node, str(server), "--stdio"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    assert proc.stdin is not None and proc.stdout is not None
+
+    def send(payload: dict) -> None:
+        raw = json.dumps(payload).encode("utf-8")
+        header = f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii")
+        proc.stdin.write(header + raw)
+        proc.stdin.flush()
+
+    def drain(
+        expected_uris: set[str] | None, max_wait: float, settle: float = 0.6
+    ) -> dict[str, list[dict]]:
+        diags: dict[str, list[dict]] = {}
+        buf = b""
+        deadline = time.monotonic() + max_wait
+        settled_at: float | None = None
+        while time.monotonic() < deadline:
+            if settled_at is not None and time.monotonic() >= settled_at:
+                break
+            timeout = 0.15
+            ready, _, _ = select.select([proc.stdout], [], [], timeout)
+            if not ready:
+                continue
+            chunk = proc.stdout.read1(65536)
+            if not chunk:
+                break
+            buf += chunk
+            while b"\r\n\r\n" in buf:
+                hdr, rest = buf.split(b"\r\n\r\n", 1)
+                clen: int | None = None
+                for line in hdr.decode("ascii", errors="replace").split("\r\n"):
+                    if line.lower().startswith("content-length:"):
+                        try:
+                            clen = int(line.split(":", 1)[1].strip())
+                        except ValueError:
+                            clen = None
+                if clen is None or len(rest) < clen:
+                    break
+                body = rest[:clen]
+                buf = rest[clen:]
+                try:
+                    msg = json.loads(body.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    continue
+                if msg.get("method") == "textDocument/publishDiagnostics":
+                    params = msg.get("params", {})
+                    uri = params.get("uri")
+                    if uri:
+                        diags[uri] = params.get("diagnostics", [])
+                        if expected_uris and expected_uris.issubset(diags.keys()):
+                            settled_at = time.monotonic() + settle
+        return diags
+
+    try:
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "processId": None,
+                    "rootUri": ROOT.as_uri(),
+                    "workspaceFolders": [{"uri": ROOT.as_uri(), "name": ROOT.name}],
+                    "capabilities": {},
+                },
+            }
+        )
+        drain(None, 2.0, settle=0.2)
+        send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
+        drain(None, 1.5, settle=0.2)
+
+        opened_uris: set[str] = set()
+        for path in files:
+            uri = path.resolve().as_uri()
+            opened_uris.add(uri)
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/didOpen",
+                    "params": {
+                        "textDocument": {
+                            "uri": uri,
+                            "languageId": "sysml",
+                            "version": 1,
+                            "text": path.read_text(encoding="utf-8"),
+                        }
+                    },
+                }
+            )
+
+        diags_by_uri = drain(opened_uris, 8.0, settle=0.8)
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=3)
+
+    errors: list[str] = []
+    for uri, ds in sorted(diags_by_uri.items()):
+        for d in ds:
+            sev = int(d.get("severity", 4))
+            if sev <= 3:
+                ln = int(d.get("range", {}).get("start", {}).get("line", 0)) + 1
+                code = d.get("code", "")
+                msg = d.get("message", "")
+                errors.append(
+                    f"sysml-v2-lsp: {uri}:{ln} [sev={sev}] {code} {msg}"
+                )
+    return errors, len(opened_uris)
 
 
 def check_library_formal_verification(
@@ -698,6 +886,11 @@ def main() -> int:
     errors.extend(libv_errors)
     syster_errors, symbol_count = check_with_syster()
     errors.extend(syster_errors)
+    all_project_sysml = sorted(
+        list(files) + list((ROOT / "lib").glob("*/model/*.sysml"))
+    )
+    lsp_errors, lsp_count = check_with_sysml_lsp(all_project_sysml)
+    errors.extend(lsp_errors)
 
     if errors:
         print("SysML v2 validation FAILED:")
@@ -710,6 +903,11 @@ def main() -> int:
         if symbol_count is not None
         else ""
     )
+    lsp_note = (
+        f", sysml-v2-lsp: {lsp_count} files, 0 errors/warnings/info"
+        if lsp_count is not None
+        else ""
+    )
     cpp_note = f", {cpp_checked} C++ files traced" if cpp_checked else ""
     lib_note = f", {lib_checked} lib files isolated" if lib_checked else ""
     libv_note = f", {libv_checked} lib models verified" if libv_checked else ""
@@ -717,7 +915,7 @@ def main() -> int:
         f"SysML v2 validation PASSED: {len(files)} files, {len(packages)} packages, "
         f"{len(declared_reqs)} requirements traced, {num_linked_reqs} linked to "
         f"{num_standards} standards, {len(states)} states, {len(transitions)} transitions"
-        f"{cpp_note}{lib_note}{libv_note}{syster_note}."
+        f"{cpp_note}{lib_note}{libv_note}{syster_note}{lsp_note}."
     )
     return 0
 
