@@ -90,7 +90,7 @@ void testOfflineLoaderAndKernelSource()
     for (const auto s : genericSources)
         genericAll.append(s);
 
-    constexpr std::array<std::string_view, 48> requiredGenericKernels {
+    constexpr std::array<std::string_view, 50> requiredGenericKernels {
         "herald_add",
         "herald_rms_norm",
         "herald_silu_mul",
@@ -107,6 +107,7 @@ void testOfflineLoaderAndKernelSource()
         "herald_head_rms_norm",
         "herald_sigmoid_mul",
         "herald_kv_cache_append",
+        "herald_kv_cache_append_quant",
         "herald_causal_conv1d_silu",
         "herald_deltanet_prepare",
         "herald_gated_rms_norm_silu",
@@ -133,6 +134,7 @@ void testOfflineLoaderAndKernelSource()
         "herald_add_rms_norm_batch",
         "herald_rope_batch",
         "herald_kv_cache_append_batch",
+        "herald_kv_cache_append_batch_quant",
         "herald_causal_conv1d_silu_batch",
         "herald_causal_conv1d_silu_batch_snap",
         "herald_deltanet_prepare_batch",
@@ -733,6 +735,87 @@ void testLiveOracleParityIfAvailable(Compute::KernelProfile profile)
 
     for (auto id : { ga, gb, gw, gd, gp, gpDst, gm, go2, gq4, gq5, gv, go1, gq6, gs, gq, gk, gv2, gdec, gbet, ggq, gkc, gvc, gbq, gbk, gbv, gbo, grx, grw, grd, gsx, gsd, ggs, ggq2, ggk, ggv, ggd, ggb, ggo, gmv, gmvo, gm4, gm5, gm6, gsi, gsi0, gsi1, ghrw, ghrd, gsmd, gka, gva, gks, gvs, gcs, gci, gcw, gco, gal, gbr, gdt, gssm, gdq, gdk, gdv, gddec, gdbet, ggrw, ggrd, garx, garr, garn, gfsg, gef, geq, gamx, gamv, gami, gfv, gfi, gfc, gbm, gboB, gf32w, gf32i, gf32o, gtid, gembB, ggqB, ggoB, gcsB, gciB, gcoB, gflK, gflV, gcpDst, gq8, gq8In, gq8Out, gsbIn, gsbOut })
         expect(gpu.free(id).has_value(), "free gpu buffer");
+
+    // Quantized active KV cache parity (F32, F16, Q8_0, Q4_0) at headDim = 64 and 256 (seqLen = 140 exercises Split-K).
+    for (std::size_t hd : { std::size_t { 64 }, std::size_t { 256 } }) {
+        constexpr std::size_t nqh = 4;
+        constexpr std::size_t nkvh = 2;
+        constexpr std::size_t seqLen = 140;
+        constexpr std::size_t qBatch = 3;
+        constexpr std::size_t posStart = seqLen - qBatch;
+        const std::size_t kvDim = nkvh * hd;
+        const float attnScale = 1.0F / std::sqrt(static_cast<float>(hd));
+
+        std::vector<float> kSrc(seqLen * kvDim);
+        std::vector<float> vSrc(seqLen * kvDim);
+        std::vector<float> qSrc(qBatch * nqh * hd);
+        for (std::size_t i = 0; i < kSrc.size(); ++i)
+            kSrc[i] = std::sin(static_cast<float>(i) * 0.11F) * 0.7F;
+        for (std::size_t i = 0; i < vSrc.size(); ++i)
+            vSrc[i] = std::cos(static_cast<float>(i) * 0.13F) * 0.5F;
+        for (std::size_t i = 0; i < qSrc.size(); ++i)
+            qSrc[i] = std::sin(static_cast<float>(i) * 0.19F + 0.3F) * 0.6F;
+
+        auto ckS = uploadFloats(cpu, kSrc), cvS = uploadFloats(cpu, vSrc), cqS = uploadFloats(cpu, qSrc);
+        auto gkS = uploadFloats(gpu, kSrc), gvS = uploadFloats(gpu, vSrc), gqS = uploadFloats(gpu, qSrc);
+
+        constexpr std::array<Compute::KvCacheType, 4> kvTypes {
+            Compute::KvCacheType::F32,
+            Compute::KvCacheType::F16,
+            Compute::KvCacheType::Q8_0,
+            Compute::KvCacheType::Q4_0
+        };
+        for (Compute::KvCacheType kt : kvTypes) {
+            const std::size_t rowBytes = Compute::kvCacheRowBytes(kt, kvDim);
+            auto ckC = *cpu.allocate(seqLen * rowBytes), cvC = *cpu.allocate(seqLen * rowBytes);
+            auto gkC = *gpu.allocate(seqLen * rowBytes), gvC = *gpu.allocate(seqLen * rowBytes);
+            auto co1 = *cpu.allocate(nqh * hd * sizeof(float)), go1q = *gpu.allocate(nqh * hd * sizeof(float));
+            auto coB = *cpu.allocate(qBatch * nqh * hd * sizeof(float)), goBq = *gpu.allocate(qBatch * nqh * hd * sizeof(float));
+
+            expect(cpu.kvCacheAppendBatch(ckC, cvC, ckS, cvS, 0, kvDim, seqLen - 1, kt).has_value()
+                    && gpu.kvCacheAppendBatch(gkC, gvC, gkS, gvS, 0, kvDim, seqLen - 1, kt).has_value(),
+                "quant kvCacheAppendBatch parity exec");
+            auto ckLast = *cpu.allocate(kvDim * sizeof(float)), cvLast = *cpu.allocate(kvDim * sizeof(float));
+            auto gkLast = *gpu.allocate(kvDim * sizeof(float)), gvLast = *gpu.allocate(kvDim * sizeof(float));
+            const auto kLastSpan = std::as_bytes(std::span(kSrc.data() + (seqLen - 1) * kvDim, kvDim));
+            const auto vLastSpan = std::as_bytes(std::span(vSrc.data() + (seqLen - 1) * kvDim, kvDim));
+            expect(cpu.upload(ckLast, kLastSpan).has_value() && cpu.upload(cvLast, vLastSpan).has_value()
+                    && gpu.upload(gkLast, kLastSpan).has_value() && gpu.upload(gvLast, vLastSpan).has_value(),
+                "quant kvCacheAppend last upload");
+            expect(cpu.kvCacheAppend(ckC, cvC, ckLast, cvLast, seqLen - 1, kvDim, kt).has_value()
+                    && gpu.kvCacheAppend(gkC, gvC, gkLast, gvLast, seqLen - 1, kvDim, kt).has_value(),
+                "quant kvCacheAppend parity exec");
+
+            expect(cpu.gqaAttention(co1, cqS, ckC, cvC, nqh, nkvh, hd, seqLen, attnScale, kt).has_value()
+                    && gpu.gqaAttention(go1q, gqS, gkC, gvC, nqh, nkvh, hd, seqLen, attnScale, kt).has_value(),
+                "quant gqaAttention parity exec");
+            expect(cpu.gqaAttentionBatch(coB, cqS, ckC, cvC, nqh, nkvh, hd, posStart, qBatch, attnScale, kt).has_value()
+                    && gpu.gqaAttentionBatch(goBq, gqS, gkC, gvC, nqh, nkvh, hd, posStart, qBatch, attnScale, kt).has_value(),
+                "quant gqaAttentionBatch parity exec");
+
+            // Allow slight Q4_0 tie-breaking difference on +/- 0.5 rounding boundary between GPU and CPU.
+            const float tol = (kt == Compute::KvCacheType::Q4_0) ? 1.5e-2F : 1.5e-3F;
+            const auto got1 = downloadFloats(gpu, go1q, nqh * hd);
+            const auto ref1 = downloadFloats(cpu, co1, nqh * hd);
+            for (std::size_t i = 0; i < ref1.size(); ++i)
+                expect(std::fabs(got1[i] - ref1[i]) <= tol, "quant gqaAttention GPU-vs-CPU parity");
+            const auto gotB = downloadFloats(gpu, goBq, qBatch * nqh * hd);
+            const auto refB = downloadFloats(cpu, coB, qBatch * nqh * hd);
+            for (std::size_t i = 0; i < refB.size(); ++i)
+                expect(std::fabs(gotB[i] - refB[i]) <= tol, "quant gqaAttentionBatch GPU-vs-CPU parity");
+
+            for (auto id : { ckC, cvC, co1, coB, ckLast, cvLast })
+                (void)cpu.free(id);
+            for (auto id : { gkC, gvC, go1q, goBq, gkLast, gvLast })
+                (void)gpu.free(id);
+        }
+
+        for (auto id : { ckS, cvS, cqS })
+            (void)cpu.free(id);
+        for (auto id : { gkS, gvS, gqS })
+            (void)gpu.free(id);
+    }
+
     expect(gpu.liveBufferCount() == 0, "no leaked OpenCL buffers");
 }
 

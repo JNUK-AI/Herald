@@ -178,7 +178,8 @@ public:
         std::size_t numKVHeads,
         std::size_t headDim,
         std::size_t seqLen,
-        float scale) override;
+        float scale,
+        Compute::KvCacheType kvType = Compute::KvCacheType::F32) override;
 
     /// @copydoc Compute::Backend::splitInterleaved
     [[nodiscard]] std::expected<void, Compute::ErrorCode> splitInterleaved(
@@ -211,7 +212,8 @@ public:
         Compute::BufferId kSrc,
         Compute::BufferId vSrc,
         std::size_t position,
-        std::size_t kvDim) noexcept override;
+        std::size_t kvDim,
+        Compute::KvCacheType kvType = Compute::KvCacheType::F32) noexcept override;
 
     /// @copydoc Compute::Backend::causalConv1dSilu
     [[nodiscard]] std::expected<void, Compute::ErrorCode> causalConv1dSilu(
@@ -434,7 +436,8 @@ public:
         Compute::BufferId vSrc,
         std::size_t posStart,
         std::size_t kvDim,
-        std::size_t batch) noexcept override;
+        std::size_t batch,
+        Compute::KvCacheType kvType = Compute::KvCacheType::F32) noexcept override;
 
     /// @copydoc Compute::Backend::causalConv1dSiluBatch
     [[nodiscard]] std::expected<void, Compute::ErrorCode> causalConv1dSiluBatch(
@@ -538,7 +541,8 @@ public:
         std::size_t headDim,
         std::size_t posStart,
         std::size_t batch,
-        float scale) override;
+        float scale,
+        Compute::KvCacheType kvType = Compute::KvCacheType::F32) override;
 
 private:
     /// @brief Tracks a live `cl_mem` object together with its allocated byte size.
@@ -619,6 +623,7 @@ private:
     ClKernel m_kHeadRmsNorm { nullptr }; ///< `herald_head_rms_norm` kernel.
     ClKernel m_kSigmoidMul { nullptr }; ///< `herald_sigmoid_mul` kernel.
     ClKernel m_kKvCacheAppend { nullptr }; ///< `herald_kv_cache_append` kernel.
+    ClKernel m_kKvCacheAppendQuant { nullptr }; ///< `herald_kv_cache_append_quant` kernel.
     ClKernel m_kCausalConv1dSilu { nullptr }; ///< `herald_causal_conv1d_silu` kernel.
     ClKernel m_kDeltaNetPrepare { nullptr }; ///< `herald_deltanet_prepare` kernel.
     ClKernel m_kGatedRmsNormSilu { nullptr }; ///< `herald_gated_rms_norm_silu` kernel.
@@ -644,6 +649,7 @@ private:
     ClKernel m_kAddRmsNormBatch { nullptr }; ///< `herald_add_rms_norm_batch` kernel.
     ClKernel m_kRopeBatch { nullptr }; ///< `herald_rope_batch` kernel.
     ClKernel m_kKvCacheAppendBatch { nullptr }; ///< `herald_kv_cache_append_batch` kernel.
+    ClKernel m_kKvCacheAppendBatchQuant { nullptr }; ///< `herald_kv_cache_append_batch_quant` kernel.
     ClKernel m_kCausalConv1dSiluBatch { nullptr }; ///< `herald_causal_conv1d_silu_batch` kernel.
     ClKernel m_kDeltaNetPrepareBatch { nullptr }; ///< `herald_deltanet_prepare_batch` kernel.
     ClKernel m_kGatedDeltaNetBatch { nullptr }; ///< `herald_gated_deltanet_batch` kernel.

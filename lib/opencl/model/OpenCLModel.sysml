@@ -123,7 +123,7 @@ package OpenCLRequirements {
     }
 
     requirement def <'OCL-002'> OpenCL12KernelPortabilityRequirement {
-        doc /* All 53 embedded OpenCL kernels shall use strictly OpenCL 1.2 C99 core features (portable across gfx1200, Polaris, Kepler, and Maxwell) and match the Compute::CpuBackend oracle. */
+        doc /* All 60 embedded OpenCL kernels (50 generic + 10 amd/gfx1200) shall use strictly OpenCL 1.2 C99 core features (portable across gfx1200, Polaris, Kepler, and Maxwell) and match the Compute::CpuBackend oracle. */
         @NormativeRef {
             spec_name = "OpenCL 1.2 / 3.0";
             clause = "OpenCL C 1.2 kernel language";
@@ -235,7 +235,7 @@ package OpenCLVerification {
     }
 
     verification def VerifyOCL002_OpenCL12KernelPortability {
-        doc /* Discharged by opencl_tests verifying lib/opencl/kernels/ (53 OpenCL C 1.2 kernels across generic/, qwen/qwen35/, and amd/gfx1200/, Doxygen and WebKit clang-format gated) and live AMD gfx1200 CPU-oracle parity against Compute::CpuBackend. */
+        doc /* Discharged by opencl_tests verifying lib/opencl/kernels/ (60 OpenCL C 1.2 kernels: 50 generic/ + qwen/qwen35/ and 10 amd/gfx1200/, including core OpenCL 1.2 quantized active KV cache F16/Q8_0/Q4_0 helpers, Doxygen and WebKit clang-format gated) and live AMD gfx1200 CPU-oracle parity against Compute::CpuBackend. */
         @VerificationTrace {
             requirementId = "OCL-002";
             subsystem = "opencl";

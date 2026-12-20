@@ -921,6 +921,130 @@ void testThreadPoolExactOnce()
         expect(wakeHits[i].load(std::memory_order_relaxed) == 1, "ThreadPool sleep-wake exact-once");
 }
 
+/// @brief Verifies quantized active KV cache append and GQA attention parity (`REQ-009`, `COMP-003`).
+/// @details Checks `F16`, `Q8_0`, and `Q4_0` single and batched paths at `headDim = 64` and `256`
+///          against the `F32` reference, plus `InvalidShape` rejection when `headDim % 32 != 0`.
+/// @throws None (aborts via `expect` on assertion failure).
+void testQuantizedKvCacheParity()
+{
+    Compute::CpuBackend cpu;
+
+    // headDim not divisible by 32 must be rejected for block-quantized formats.
+    {
+        auto kc = *cpu.allocate(64 * sizeof(float));
+        auto vc = *cpu.allocate(64 * sizeof(float));
+        auto ks = *cpu.allocate(16 * sizeof(float));
+        auto vs = *cpu.allocate(16 * sizeof(float));
+        auto q = *cpu.allocate(32 * sizeof(float));
+        auto out = *cpu.allocate(32 * sizeof(float));
+        expect(!cpu.kvCacheAppend(kc, vc, ks, vs, 0, 16, Compute::KvCacheType::Q8_0).has_value(),
+            "Q8_0 kvCacheAppend rejects non-32-aligned kvDim");
+        expect(!cpu.kvCacheAppend(kc, vc, ks, vs, 0, 16, Compute::KvCacheType::Q4_0).has_value(),
+            "Q4_0 kvCacheAppend rejects non-32-aligned kvDim");
+        expect(!cpu.gqaAttention(out, q, kc, vc, 2, 1, 16, 1, 0.25F, Compute::KvCacheType::Q8_0).has_value(),
+            "Q8_0 gqaAttention rejects non-32-aligned headDim");
+        expect(!cpu.gqaAttention(out, q, kc, vc, 2, 1, 16, 1, 0.25F, Compute::KvCacheType::Q4_0).has_value(),
+            "Q4_0 gqaAttention rejects non-32-aligned headDim");
+        expect(Compute::kvCacheRowBytes(Compute::KvCacheType::Q8_0, 16) == 0,
+            "kvCacheRowBytes Q8_0 rejects non-32-aligned kvDim");
+        expect(Compute::kvCacheRowBytes(Compute::KvCacheType::Q4_0, 16) == 0,
+            "kvCacheRowBytes Q4_0 rejects non-32-aligned kvDim");
+        for (auto id : { kc, vc, ks, vs, q, out })
+            (void)cpu.free(id);
+    }
+
+    const std::array<std::size_t, 2> headDims { 64, 256 };
+    for (std::size_t headDim : headDims) {
+        constexpr std::size_t numQHeads = 4;
+        constexpr std::size_t numKVHeads = 2;
+        constexpr std::size_t seqLen = 8;
+        constexpr std::size_t batch = 3;
+        constexpr std::size_t posStart = seqLen - batch;
+        const std::size_t kvDim = numKVHeads * headDim;
+        const float scale = 1.0F / std::sqrt(static_cast<float>(headDim));
+
+        std::vector<float> kData(seqLen * kvDim, 0.0F);
+        std::vector<float> vData(seqLen * kvDim, 0.0F);
+        std::vector<float> qBatch(batch * numQHeads * headDim, 0.0F);
+        for (std::size_t i = 0; i < kData.size(); ++i)
+            kData[i] = std::sin(static_cast<float>(i) * 0.13F) * 0.7F;
+        for (std::size_t i = 0; i < vData.size(); ++i)
+            vData[i] = std::cos(static_cast<float>(i) * 0.17F) * 0.5F;
+        for (std::size_t i = 0; i < qBatch.size(); ++i)
+            qBatch[i] = std::sin(static_cast<float>(i) * 0.23F + 0.4F) * 0.6F;
+
+        auto kSrcBuf = uploadFloats(cpu, kData);
+        auto vSrcBuf = uploadFloats(cpu, vData);
+        auto qBuf = uploadFloats(cpu, qBatch);
+
+        // Reference F32 cache & outputs.
+        auto kRef = *cpu.allocate(seqLen * Compute::kvCacheRowBytes(Compute::KvCacheType::F32, kvDim));
+        auto vRef = *cpu.allocate(seqLen * Compute::kvCacheRowBytes(Compute::KvCacheType::F32, kvDim));
+        auto outRefSingle = *cpu.allocate(numQHeads * headDim * sizeof(float));
+        auto outRefBatch = *cpu.allocate(batch * numQHeads * headDim * sizeof(float));
+        expect(cpu.kvCacheAppendBatch(kRef, vRef, kSrcBuf, vSrcBuf, 0, kvDim, seqLen, Compute::KvCacheType::F32).has_value(),
+            "F32 kvCacheAppendBatch");
+        expect(cpu.gqaAttention(outRefSingle, qBuf, kRef, vRef, numQHeads, numKVHeads, headDim, seqLen, scale, Compute::KvCacheType::F32).has_value(),
+            "F32 gqaAttention");
+        expect(cpu.gqaAttentionBatch(outRefBatch, qBuf, kRef, vRef, numQHeads, numKVHeads, headDim, posStart, batch, scale, Compute::KvCacheType::F32).has_value(),
+            "F32 gqaAttentionBatch");
+        const auto refSingle = downloadFloats(cpu, outRefSingle, numQHeads * headDim);
+        const auto refBatch = downloadFloats(cpu, outRefBatch, batch * numQHeads * headDim);
+
+        struct FormatCase {
+            Compute::KvCacheType type;
+            float tol;
+        };
+        constexpr std::array<FormatCase, 3> cases {
+            FormatCase { Compute::KvCacheType::F16, 5e-3F },
+            FormatCase { Compute::KvCacheType::Q8_0, 2e-2F },
+            FormatCase { Compute::KvCacheType::Q4_0, 1.5e-1F },
+        };
+
+        for (const auto& c : cases) {
+            const std::size_t rowBytes = Compute::kvCacheRowBytes(c.type, kvDim);
+            expect(rowBytes > 0, "kvCacheRowBytes > 0");
+            auto kc = *cpu.allocate(seqLen * rowBytes);
+            auto vc = *cpu.allocate(seqLen * rowBytes);
+            auto outSingle = *cpu.allocate(numQHeads * headDim * sizeof(float));
+            auto outBatch = *cpu.allocate(batch * numQHeads * headDim * sizeof(float));
+
+            expect(cpu.kvCacheAppendBatch(kc, vc, kSrcBuf, vSrcBuf, 0, kvDim, seqLen - 1, c.type).has_value(),
+                "quant kvCacheAppendBatch");
+            auto kLast = *cpu.allocate(kvDim * sizeof(float));
+            auto vLast = *cpu.allocate(kvDim * sizeof(float));
+            expect(cpu.upload(kLast, std::as_bytes(std::span(kData.data() + (seqLen - 1) * kvDim, kvDim))).has_value()
+                    && cpu.upload(vLast, std::as_bytes(std::span(vData.data() + (seqLen - 1) * kvDim, kvDim))).has_value(),
+                "quant last row upload");
+            expect(cpu.kvCacheAppend(kc, vc, kLast, vLast, seqLen - 1, kvDim, c.type).has_value(),
+                "quant kvCacheAppend");
+
+            expect(cpu.gqaAttention(outSingle, qBuf, kc, vc, numQHeads, numKVHeads, headDim, seqLen, scale, c.type).has_value(),
+                "quant gqaAttention");
+            expect(cpu.gqaAttentionBatch(outBatch, qBuf, kc, vc, numQHeads, numKVHeads, headDim, posStart, batch, scale, c.type).has_value(),
+                "quant gqaAttentionBatch");
+
+            const auto gotSingle = downloadFloats(cpu, outSingle, numQHeads * headDim);
+            const auto gotBatch = downloadFloats(cpu, outBatch, batch * numQHeads * headDim);
+            float maxSingle = 0.0F;
+            float maxBatch = 0.0F;
+            for (std::size_t i = 0; i < refSingle.size(); ++i)
+                maxSingle = std::max(maxSingle, std::fabs(gotSingle[i] - refSingle[i]));
+            for (std::size_t i = 0; i < refBatch.size(); ++i)
+                maxBatch = std::max(maxBatch, std::fabs(gotBatch[i] - refBatch[i]));
+            expect(maxSingle < c.tol, "quant single gqaAttention within tolerance");
+            expect(maxBatch < c.tol, "quant batch gqaAttention within tolerance");
+
+            for (auto id : { kc, vc, outSingle, outBatch, kLast, vLast })
+                (void)cpu.free(id);
+        }
+
+        for (auto id : { kSrcBuf, vSrcBuf, qBuf, kRef, vRef, outRefSingle, outRefBatch })
+            (void)cpu.free(id);
+    }
+    expect(cpu.liveBufferCount() == 0, "quantized KV cache test cleanup");
+}
+
 } // namespace
 
 /// @brief Entry point for standalone `lib/compute` tests (`REQ-007`..`REQ-011`).
@@ -938,6 +1062,7 @@ int main()
     testMtpSupportOps();
     testThreadPoolExactOnce();
     testKernelProfileParity();
+    testQuantizedKvCacheParity();
     std::cout << "compute_tests PASSED\n";
     return EXIT_SUCCESS;
 }

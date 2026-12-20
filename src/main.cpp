@@ -52,6 +52,7 @@ struct CliOptions {
     std::size_t mtpDraftTokens { 2 }; ///< Speculative draft count per step (`[1, 3]`).
     std::size_t prefixCacheSlots { 4 }; ///< Maximum cached prefix snapshots (`0` disables prefix caching).
     Herald::PrefixCachePrecision prefixCachePrecision { Herald::PrefixCachePrecision::F16 }; ///< Prefix cache storage precision.
+    Compute::KvCacheType kvCacheType { Compute::KvCacheType::F16 }; ///< Active on-device KV cache storage format (`f16`, `q8_0`, `q4_0`, `f32`).
     std::size_t maxContextTokens { 2048 }; ///< Maximum KV cache context length (`[64, 262144]`, `REQ-009`).
     bool enableThinking { false }; ///< Default Qwen3.5 thinking mode when request omits `enable_thinking` (`REQ-009`).
     std::size_t maxConnections { 16 }; ///< Worker thread count serving concurrent TCP connections (`REQ-004`).
@@ -65,7 +66,7 @@ void printUsage()
 {
     std::cout << "Usage: herald [--host <ipv4>] [--port <port>] [--api-key <token>] [--model <gguf-path>] "
                  "[--backend auto|opencl|cpu] [--kernel-profile auto|generic|x86_64/generic|amd/zen3|amd/gfx1200] "
-                 "[--max-context <64..262144>] [--enable-thinking] [--prefix-cache-type f16|q8_0|q4_0|f32] "
+                 "[--max-context <64..262144>] [--enable-thinking] [--kv-cache-type f16|q8_0|q4_0|f32] [--prefix-cache-type f16|q8_0|q4_0|f32] "
                  "[--prefix-cache-slots <0..64>] [--no-prefix-cache] [--max-connections <n>] [--read-timeout-ms <ms>] "
                  "[--no-mtp] [--mtp-drafts <1..3>]\n";
 }
@@ -130,6 +131,18 @@ void printUsage()
             opts.maxContextTokens = maxCtx;
         } else if (arg == "--enable-thinking") {
             opts.enableThinking = true;
+        } else if (arg == "--kv-cache-type" && i + 1 < argc) {
+            const std::string_view typeStr(argv[++i]);
+            if (typeStr == "f32")
+                opts.kvCacheType = Compute::KvCacheType::F32;
+            else if (typeStr == "f16")
+                opts.kvCacheType = Compute::KvCacheType::F16;
+            else if (typeStr == "q8_0")
+                opts.kvCacheType = Compute::KvCacheType::Q8_0;
+            else if (typeStr == "q4_0")
+                opts.kvCacheType = Compute::KvCacheType::Q4_0;
+            else
+                return std::nullopt;
         } else if (arg == "--prefix-cache-type" && i + 1 < argc) {
             const std::string_view typeStr(argv[++i]);
             if (typeStr == "f32")
@@ -245,6 +258,7 @@ int main(int argc, char* argv[])
         runnerOpts.mtpDraftTokens = opts->mtpDraftTokens;
         runnerOpts.prefixCacheSlots = opts->prefixCacheSlots;
         runnerOpts.prefixCachePrecision = opts->prefixCachePrecision;
+        runnerOpts.kvCacheType = opts->kvCacheType;
         auto loaded = Herald::Qwen35ModelRunner::loadFromFile(*opts->modelPath, std::move(backend), runnerOpts);
         if (!loaded) {
             std::cerr << "Failed to load Qwen3.5 model: " << loaded.error().message << '\n';
@@ -265,9 +279,23 @@ int main(int argc, char* argv[])
             }
             return "f16";
         }();
+        const std::string_view kvName = [&]() noexcept -> std::string_view {
+            switch (opts->kvCacheType) {
+            case Compute::KvCacheType::F32:
+                return "f32";
+            case Compute::KvCacheType::F16:
+                return "f16";
+            case Compute::KvCacheType::Q8_0:
+                return "q8_0";
+            case Compute::KvCacheType::Q4_0:
+                return "q4_0";
+            }
+            return "f16";
+        }();
         std::cout << "Loaded Qwen3.5 GGUF v3 model (" << qwenRunner->config().numLayers
                   << " trunk layers, vocab=" << qwenRunner->config().vocabSize
                   << ", max_ctx=" << opts->maxContextTokens
+                  << ", kv_cache=" << kvName
                   << ", prefix_cache=" << (opts->prefixCacheSlots > 0 ? (std::to_string(opts->prefixCacheSlots) + "x" + std::string(pcName)) : "disabled")
                   << ", MTP=" << (qwenRunner->mtpActive() ? ("enabled (drafts=" + std::to_string(opts->mtpDraftTokens) + ")") : "disabled")
                   << ")\n";

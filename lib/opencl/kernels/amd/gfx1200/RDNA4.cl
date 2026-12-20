@@ -967,25 +967,27 @@ __kernel void herald_amd_gfx1200_matmat_small_q6_k(
 /// @param[out] partial_max Per-split running max buffer `[num_q_heads, split_k]`.
 /// @param[out] partial_denom Per-split running denominator buffer `[num_q_heads, split_k]`.
 /// @param[in] q Query tensor of shape `[num_q_heads, 256]` floats.
-/// @param[in] k_cache Token-major key cache `[max_seq, num_kv_heads, 256]`.
-/// @param[in] v_cache Token-major value cache `[max_seq, num_kv_heads, 256]`.
+/// @param[in] k_cache Byte-addressed token-major key cache `[max_seq, num_kv_heads, 256]`.
+/// @param[in] v_cache Byte-addressed token-major value cache `[max_seq, num_kv_heads, 256]`.
 /// @param[in] num_q_heads Number of query heads.
 /// @param[in] num_kv_heads Number of key/value heads (divides `num_q_heads`).
 /// @param[in] seq_len Total cached sequence length (`>= 1`).
 /// @param[in] split_k Number of sequence-axis partitions per head.
 /// @param[in] scale Attention scaling factor (`1 / sqrt(256)`).
+/// @param[in] kv_type Active KV cache storage format (`0 = F32, 1 = F16, 2 = Q8_0, 3 = Q4_0`).
 __kernel void herald_amd_gfx1200_gqa_splitk_stage1(
     __global float* partial_out,
     __global float* partial_max,
     __global float* partial_denom,
     __global const float* q,
-    __global const float* k_cache,
-    __global const float* v_cache,
+    __global const uchar* k_cache,
+    __global const uchar* v_cache,
     uint num_q_heads,
     uint num_kv_heads,
     uint seq_len,
     uint split_k,
-    float scale)
+    float scale,
+    uint kv_type)
 {
     uint qh = (uint)get_group_id(0);
     uint s = (uint)get_group_id(1);
@@ -1010,11 +1012,10 @@ __kernel void herald_amd_gfx1200_gqa_splitk_stage1(
     }
 
     __global const float4* q4 = (__global const float4*)q;
-    __global const float4* k4 = (__global const float4*)k_cache;
-    __global const float4* v4 = (__global const float4*)v_cache;
     size_t q4_base = (size_t)qh * 64u;
-    uint stride4 = (num_kv_heads * 256u) >> 2;
-    uint kvh_off4 = (kvh * 256u) >> 2;
+    size_t row_bytes = herald_kv_bytes(kv_type, (size_t)num_kv_heads * 256u);
+    size_t head_bytes = herald_kv_bytes(kv_type, 256u);
+    size_t kvh_byte_off = (size_t)kvh * head_bytes;
 
     float4 q_reg = q4[q4_base + lid];
     float4 acc_reg = (float4)(0.0f);
@@ -1022,8 +1023,9 @@ __kernel void herald_amd_gfx1200_gqa_splitk_stage1(
     float running_denom = 0.0f;
 
     for (uint t = t_start; t < t_end; ++t) {
-        size_t kv4_idx = (size_t)t * (size_t)stride4 + (size_t)kvh_off4 + lid;
-        shared_dot[lid] = dot(q_reg, k4[kv4_idx]);
+        size_t head_off = (size_t)t * row_bytes + kvh_byte_off;
+        float4 k_vec = herald_kv_load4_256(k_cache, head_off, lid, kv_type);
+        shared_dot[lid] = dot(q_reg, k_vec);
         barrier(CLK_LOCAL_MEM_FENCE);
         if (lid < 32u) {
             shared_dot[lid] += shared_dot[lid + 32u];
@@ -1052,7 +1054,8 @@ __kernel void herald_amd_gfx1200_gqa_splitk_stage1(
         float w = exp(score - new_max);
         running_denom = fma(running_denom, rescale, w);
         running_max = new_max;
-        acc_reg = fma(acc_reg, (float4)(rescale), (float4)(w)*v4[kv4_idx]);
+        float4 v_vec = herald_kv_load4_256(v_cache, head_off, lid, kv_type);
+        acc_reg = fma(acc_reg, (float4)(rescale), (float4)(w)*v_vec);
         barrier(CLK_LOCAL_MEM_FENCE);
     }
 

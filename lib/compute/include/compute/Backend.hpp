@@ -50,6 +50,47 @@ struct BufferId {
     friend bool operator==(const BufferId& lhs, const BufferId& rhs) noexcept = default;
 };
 
+/// @brief Element storage format for active on-device KV caches (`REQ-008`, `REQ-009`, `COMP-003`).
+/// @details Values match the `uint kv_type` discriminants consumed by OpenCL C 1.2 kernels in
+///          `lib/opencl/kernels/generic/Common.cl`. `Q8_0` and `Q4_0` require `headDim % 32 == 0`
+///          so every head row starts on a 32-element block boundary.
+enum class KvCacheType : std::uint8_t {
+    F32 = 0, ///< Unquantized IEEE 754 binary32 (`4` bytes per element).
+    F16 = 1, ///< IEEE 754 binary16 half precision (`2` bytes per element).
+    Q8_0 = 2, ///< `GGUF` `Q8_0` symmetric 8-bit blocks (`34` bytes per `32` elements).
+    Q4_0 = 3 ///< `GGUF` `Q4_0` signed 4-bit blocks (`18` bytes per `32` elements).
+};
+
+/// @brief Computes the encoded byte size of a single KV cache token row (`REQ-009`, `COMP-003`).
+/// @details Exhaustive `switch` without `default:` (`-Werror=switch`, `ISO/IEC 14882:2024`).
+///          Returns `0` if `kvDim` is `0`, overflows `std::size_t`, or is not divisible by `32`
+///          for block-quantized formats (`Q8_0`, `Q4_0`).
+/// @param[in] type Active KV cache storage format.
+/// @param[in] kvDim Number of scalar elements per token row (`numKVHeads * headDim`).
+/// @return Row byte length on success, or `0` when `kvDim` is invalid for `type`.
+/// @throws None (noexcept).
+[[nodiscard]] inline std::size_t kvCacheRowBytes(KvCacheType type, std::size_t kvDim) noexcept
+{
+    if (kvDim == 0)
+        return 0;
+    constexpr std::size_t maxSize = ~std::size_t { 0 };
+    switch (type) {
+    case KvCacheType::F32:
+        return (kvDim > maxSize / sizeof(float)) ? 0 : kvDim * sizeof(float);
+    case KvCacheType::F16:
+        return (kvDim > maxSize / sizeof(std::uint16_t)) ? 0 : kvDim * sizeof(std::uint16_t);
+    case KvCacheType::Q8_0:
+        if (kvDim % 32 != 0)
+            return 0;
+        return ((kvDim / 32) > maxSize / 34) ? 0 : (kvDim / 32) * 34;
+    case KvCacheType::Q4_0:
+        if (kvDim % 32 != 0)
+            return 0;
+        return ((kvDim / 32) > maxSize / 18) ? 0 : (kvDim / 32) * 18;
+    }
+    return 0;
+}
+
 /// @brief Sentinel representing an unallocated or invalid `BufferId`.
 inline constexpr BufferId invalidBufferId { 0 };
 
@@ -314,6 +355,7 @@ public:
     /// @param[in] headDim Per-head dimension (`> 0`).
     /// @param[in] seqLen Number of cached tokens (`> 0`).
     /// @param[in] scale Attention dot-product scaling factor (finite, typically `1/sqrt(headDim)`).
+    /// @param[in] kvType Element storage format of `kCache` and `vCache` (default `F32`).
     /// @return Empty expected on success, or `ErrorCode`.
     /// @throws std::bad_alloc if temporary attention score scratch allocation fails.
     [[nodiscard]] virtual std::expected<void, ErrorCode> gqaAttention(
@@ -325,7 +367,8 @@ public:
         std::size_t numKVHeads,
         std::size_t headDim,
         std::size_t seqLen,
-        float scale) = 0;
+        float scale,
+        KvCacheType kvType = KvCacheType::F32) = 0;
 
     /// @brief De-interleaves grouped `[first, second]` halves from `src` (`REQ-009`, `COMP-003`).
     /// @details For each group `g in [0, numGroups)` and element `i in [0, halfWidth)`:
@@ -385,7 +428,8 @@ public:
     /// @param[in] kSrc Source key vector (`kvDim` floats).
     /// @param[in] vSrc Source value vector (`kvDim` floats).
     /// @param[in] position Token sequence index in the cache.
-    /// @param[in] kvDim Number of floats per cached token (`numKVHeads * headDim`, `> 0`).
+    /// @param[in] kvDim Number of scalar elements per cached token (`numKVHeads * headDim`, `> 0`).
+    /// @param[in] kvType Element storage format of `kCache` and `vCache` (default `F32`).
     /// @return Empty expected on success, or `ErrorCode`.
     /// @throws None (noexcept).
     [[nodiscard]] virtual std::expected<void, ErrorCode> kvCacheAppend(
@@ -394,7 +438,8 @@ public:
         BufferId kSrc,
         BufferId vSrc,
         std::size_t position,
-        std::size_t kvDim) noexcept = 0;
+        std::size_t kvDim,
+        KvCacheType kvType = KvCacheType::F32) noexcept = 0;
 
     /// @brief Shifts causal 1D convolution state, applies depthwise weights, and activates with SiLU (`REQ-009`, `COMP-003`).
     /// @details For each channel `c in [0, convDim)`, computes the depthwise causal dot product over
@@ -824,6 +869,7 @@ public:
     /// @param[in] posStart First sequence position to write.
     /// @param[in] kvDim Width per token (`> 0`).
     /// @param[in] batch Number of tokens (`> 0`).
+    /// @param[in] kvType Element storage format of `kCache` and `vCache` (default `F32`).
     /// @return Empty expected on success, or `ErrorCode`.
     /// @throws None (noexcept).
     [[nodiscard]] virtual std::expected<void, ErrorCode> kvCacheAppendBatch(
@@ -833,7 +879,8 @@ public:
         BufferId vSrc,
         std::size_t posStart,
         std::size_t kvDim,
-        std::size_t batch) noexcept = 0;
+        std::size_t batch,
+        KvCacheType kvType = KvCacheType::F32) noexcept = 0;
 
     /// @brief Applies causal depthwise 1D convolution + SiLU sequentially over `batch` tokens (`REQ-009`, `COMP-003`).
     /// @param[in] out Output buffer (`batch * convDim` floats).
@@ -1025,6 +1072,7 @@ public:
     /// @param[in] posStart Sequence index of token `0` in the batch.
     /// @param[in] batch Number of query tokens (`> 0`).
     /// @param[in] scale Finite dot-product scale factor.
+    /// @param[in] kvType Element storage format of `kCache` and `vCache` (default `F32`).
     /// @return Empty expected on success, or `ErrorCode`.
     /// @throws std::bad_alloc if temporary attention scratch allocation fails.
     [[nodiscard]] virtual std::expected<void, ErrorCode> gqaAttentionBatch(
@@ -1037,7 +1085,8 @@ public:
         std::size_t headDim,
         std::size_t posStart,
         std::size_t batch,
-        float scale) = 0;
+        float scale,
+        KvCacheType kvType = KvCacheType::F32) = 0;
 };
 
 } // namespace Compute

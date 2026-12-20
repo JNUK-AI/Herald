@@ -196,6 +196,7 @@ std::expected<std::unique_ptr<OpenCLBackend>, Compute::ErrorCode> OpenCLBackend:
         || !makeKernel("herald_head_rms_norm", backend->m_kHeadRmsNorm)
         || !makeKernel("herald_sigmoid_mul", backend->m_kSigmoidMul)
         || !makeKernel("herald_kv_cache_append", backend->m_kKvCacheAppend)
+        || !makeKernel("herald_kv_cache_append_quant", backend->m_kKvCacheAppendQuant)
         || !makeKernel("herald_causal_conv1d_silu", backend->m_kCausalConv1dSilu)
         || !makeKernel("herald_deltanet_prepare", backend->m_kDeltaNetPrepare)
         || !makeKernel("herald_gated_rms_norm_silu", backend->m_kGatedRmsNormSilu)
@@ -221,6 +222,7 @@ std::expected<std::unique_ptr<OpenCLBackend>, Compute::ErrorCode> OpenCLBackend:
         || !makeKernel("herald_add_rms_norm_batch", backend->m_kAddRmsNormBatch)
         || !makeKernel("herald_rope_batch", backend->m_kRopeBatch)
         || !makeKernel("herald_kv_cache_append_batch", backend->m_kKvCacheAppendBatch)
+        || !makeKernel("herald_kv_cache_append_batch_quant", backend->m_kKvCacheAppendBatchQuant)
         || !makeKernel("herald_causal_conv1d_silu_batch", backend->m_kCausalConv1dSiluBatch)
         || !makeKernel("herald_deltanet_prepare_batch", backend->m_kDeltaNetPrepareBatch)
         || !makeKernel("herald_gated_deltanet_batch", backend->m_kGatedDeltaNetBatch)
@@ -317,6 +319,7 @@ OpenCLBackend::~OpenCLBackend() noexcept
     relKernel(m_kHeadRmsNorm);
     relKernel(m_kSigmoidMul);
     relKernel(m_kKvCacheAppend);
+    relKernel(m_kKvCacheAppendQuant);
     relKernel(m_kCausalConv1dSilu);
     relKernel(m_kDeltaNetPrepare);
     relKernel(m_kGatedRmsNormSilu);
@@ -342,6 +345,7 @@ OpenCLBackend::~OpenCLBackend() noexcept
     relKernel(m_kAddRmsNormBatch);
     relKernel(m_kRopeBatch);
     relKernel(m_kKvCacheAppendBatch);
+    relKernel(m_kKvCacheAppendBatchQuant);
     relKernel(m_kCausalConv1dSiluBatch);
     relKernel(m_kDeltaNetPrepareBatch);
     relKernel(m_kGatedDeltaNetBatch);
@@ -851,17 +855,20 @@ std::expected<void, Compute::ErrorCode> OpenCLBackend::gqaAttention(
     std::size_t numKVHeads,
     std::size_t headDim,
     std::size_t seqLen,
-    float scale)
+    float scale,
+    Compute::KvCacheType kvType)
 {
     if (numQHeads == 0 || numKVHeads == 0 || headDim == 0 || seqLen == 0 || (numQHeads % numKVHeads) != 0)
+        return std::unexpected(Compute::ErrorCode::InvalidShape);
+    if ((kvType == Compute::KvCacheType::Q8_0 || kvType == Compute::KvCacheType::Q4_0) && (headDim % 32) != 0)
         return std::unexpected(Compute::ErrorCode::InvalidShape);
     if (!std::isfinite(scale))
         return std::unexpected(Compute::ErrorCode::InvalidParameter);
     const auto qElems = checkedMul(numQHeads, headDim);
     const auto kvHeadDim = checkedMul(numKVHeads, headDim);
-    const auto kvElems = kvHeadDim ? checkedMul(seqLen, *kvHeadDim) : std::nullopt;
     const auto qBytes = qElems ? floatBytes(*qElems) : std::nullopt;
-    const auto kvBytes = kvElems ? floatBytes(*kvElems) : std::nullopt;
+    const std::size_t rowBytes = kvHeadDim ? Compute::kvCacheRowBytes(kvType, *kvHeadDim) : 0;
+    const auto kvBytes = (rowBytes > 0) ? checkedMul(seqLen, rowBytes) : std::nullopt;
     if (!qBytes || !kvBytes)
         return std::unexpected(Compute::ErrorCode::InvalidSize);
 
@@ -883,6 +890,7 @@ std::expected<void, Compute::ErrorCode> OpenCLBackend::gqaAttention(
     const auto nkvh = static_cast<ClUInt>(numKVHeads);
     const auto hd = static_cast<ClUInt>(headDim);
     const auto sl = static_cast<ClUInt>(seqLen);
+    const auto kvt = static_cast<ClUInt>(kvType);
 
     // Split-K FlashDecoding distributes long KV sequences across 16× more workgroups per head.
     if (m_kGqaSplitKStage1 && m_kGqaSplitKCombine && headDim == 256 && numQHeads <= 64 && seqLen >= 128) {
@@ -897,7 +905,8 @@ std::expected<void, Compute::ErrorCode> OpenCLBackend::gqaAttention(
             || !setArg(api, m_kGqaSplitKStage1, 7, nkvh)
             || !setArg(api, m_kGqaSplitKStage1, 8, sl)
             || !setArg(api, m_kGqaSplitKStage1, 9, splitK)
-            || !setArg(api, m_kGqaSplitKStage1, 10, scale)) {
+            || !setArg(api, m_kGqaSplitKStage1, 10, scale)
+            || !setArg(api, m_kGqaSplitKStage1, 11, kvt)) {
             return std::unexpected(Compute::ErrorCode::BackendFailure);
         }
         if (auto ok = launch2DWithLocal(m_kGqaSplitKStage1, numQHeads * 64, splitK, 64, 1); !ok)
@@ -922,7 +931,8 @@ std::expected<void, Compute::ErrorCode> OpenCLBackend::gqaAttention(
         || !setArg(api, m_kGqaAttention, 5, nkvh)
         || !setArg(api, m_kGqaAttention, 6, hd)
         || !setArg(api, m_kGqaAttention, 7, sl)
-        || !setArg(api, m_kGqaAttention, 8, scale)) {
+        || !setArg(api, m_kGqaAttention, 8, scale)
+        || !setArg(api, m_kGqaAttention, 9, kvt)) {
         return std::unexpected(Compute::ErrorCode::BackendFailure);
     }
     constexpr std::size_t localWorkSize = 64;
@@ -1049,15 +1059,18 @@ std::expected<void, Compute::ErrorCode> OpenCLBackend::kvCacheAppend(
     Compute::BufferId kSrc,
     Compute::BufferId vSrc,
     std::size_t position,
-    std::size_t kvDim) noexcept
+    std::size_t kvDim,
+    Compute::KvCacheType kvType) noexcept
 {
     if (kvDim == 0)
+        return std::unexpected(Compute::ErrorCode::InvalidShape);
+    const std::size_t rowBytes = Compute::kvCacheRowBytes(kvType, kvDim);
+    if (rowBytes == 0)
         return std::unexpected(Compute::ErrorCode::InvalidShape);
     const auto nextPos = (position < std::numeric_limits<std::size_t>::max())
         ? std::optional<std::size_t>(position + 1)
         : std::nullopt;
-    const auto cacheElems = nextPos ? checkedMul(*nextPos, kvDim) : std::nullopt;
-    const auto cacheBytes = cacheElems ? floatBytes(*cacheElems) : std::nullopt;
+    const auto cacheBytes = nextPos ? checkedMul(*nextPos, rowBytes) : std::nullopt;
     const auto srcBytes = floatBytes(kvDim);
     if (!cacheBytes || !srcBytes)
         return std::unexpected(Compute::ErrorCode::InvalidSize);
@@ -1078,15 +1091,30 @@ std::expected<void, Compute::ErrorCode> OpenCLBackend::kvCacheAppend(
     const auto& api = m_lib.api();
     const auto pos = static_cast<ClUInt>(position);
     const auto dim = static_cast<ClUInt>(kvDim);
-    if (!setArg(api, m_kKvCacheAppend, 0, *kcBuf)
-        || !setArg(api, m_kKvCacheAppend, 1, *vcBuf)
-        || !setArg(api, m_kKvCacheAppend, 2, *ksBuf)
-        || !setArg(api, m_kKvCacheAppend, 3, *vsBuf)
-        || !setArg(api, m_kKvCacheAppend, 4, pos)
-        || !setArg(api, m_kKvCacheAppend, 5, dim)) {
+    if (kvType == Compute::KvCacheType::F32) {
+        if (!setArg(api, m_kKvCacheAppend, 0, *kcBuf)
+            || !setArg(api, m_kKvCacheAppend, 1, *vcBuf)
+            || !setArg(api, m_kKvCacheAppend, 2, *ksBuf)
+            || !setArg(api, m_kKvCacheAppend, 3, *vsBuf)
+            || !setArg(api, m_kKvCacheAppend, 4, pos)
+            || !setArg(api, m_kKvCacheAppend, 5, dim)) {
+            return std::unexpected(Compute::ErrorCode::BackendFailure);
+        }
+        return launch1D(m_kKvCacheAppend, kvDim);
+    }
+
+    const auto kvt = static_cast<ClUInt>(kvType);
+    if (!setArg(api, m_kKvCacheAppendQuant, 0, *kcBuf)
+        || !setArg(api, m_kKvCacheAppendQuant, 1, *vcBuf)
+        || !setArg(api, m_kKvCacheAppendQuant, 2, *ksBuf)
+        || !setArg(api, m_kKvCacheAppendQuant, 3, *vsBuf)
+        || !setArg(api, m_kKvCacheAppendQuant, 4, pos)
+        || !setArg(api, m_kKvCacheAppendQuant, 5, dim)
+        || !setArg(api, m_kKvCacheAppendQuant, 6, kvt)) {
         return std::unexpected(Compute::ErrorCode::BackendFailure);
     }
-    return launch1D(m_kKvCacheAppend, kvDim);
+    const std::size_t workItems = (kvType == Compute::KvCacheType::F16) ? kvDim : (kvDim / 32);
+    return launch1D(m_kKvCacheAppendQuant, workItems);
 }
 
 std::expected<void, Compute::ErrorCode> OpenCLBackend::causalConv1dSilu(
@@ -2127,15 +2155,18 @@ std::expected<void, Compute::ErrorCode> OpenCLBackend::kvCacheAppendBatch(
     Compute::BufferId vSrc,
     std::size_t posStart,
     std::size_t kvDim,
-    std::size_t batch) noexcept
+    std::size_t batch,
+    Compute::KvCacheType kvType) noexcept
 {
     if (kvDim == 0 || batch == 0)
         return std::unexpected(Compute::ErrorCode::InvalidShape);
+    const std::size_t rowBytes = Compute::kvCacheRowBytes(kvType, kvDim);
+    if (rowBytes == 0)
+        return std::unexpected(Compute::ErrorCode::InvalidShape);
     if (posStart > std::numeric_limits<std::size_t>::max() - batch)
         return std::unexpected(Compute::ErrorCode::InvalidSize);
-    const auto cacheElems = checkedMul(posStart + batch, kvDim);
     const auto srcElems = checkedMul(batch, kvDim);
-    const auto cacheBytes = cacheElems ? floatBytes(*cacheElems) : std::nullopt;
+    const auto cacheBytes = checkedMul(posStart + batch, rowBytes);
     const auto srcBytes = srcElems ? floatBytes(*srcElems) : std::nullopt;
     if (!cacheBytes || !srcBytes)
         return std::unexpected(Compute::ErrorCode::InvalidSize);
@@ -2156,16 +2187,32 @@ std::expected<void, Compute::ErrorCode> OpenCLBackend::kvCacheAppendBatch(
     const auto ps = static_cast<ClUInt>(posStart);
     const auto dim = static_cast<ClUInt>(kvDim);
     const auto b = static_cast<ClUInt>(batch);
-    if (!setArg(api, m_kKvCacheAppendBatch, 0, *kcBuf)
-        || !setArg(api, m_kKvCacheAppendBatch, 1, *vcBuf)
-        || !setArg(api, m_kKvCacheAppendBatch, 2, *ksBuf)
-        || !setArg(api, m_kKvCacheAppendBatch, 3, *vsBuf)
-        || !setArg(api, m_kKvCacheAppendBatch, 4, ps)
-        || !setArg(api, m_kKvCacheAppendBatch, 5, dim)
-        || !setArg(api, m_kKvCacheAppendBatch, 6, b)) {
+    if (kvType == Compute::KvCacheType::F32) {
+        if (!setArg(api, m_kKvCacheAppendBatch, 0, *kcBuf)
+            || !setArg(api, m_kKvCacheAppendBatch, 1, *vcBuf)
+            || !setArg(api, m_kKvCacheAppendBatch, 2, *ksBuf)
+            || !setArg(api, m_kKvCacheAppendBatch, 3, *vsBuf)
+            || !setArg(api, m_kKvCacheAppendBatch, 4, ps)
+            || !setArg(api, m_kKvCacheAppendBatch, 5, dim)
+            || !setArg(api, m_kKvCacheAppendBatch, 6, b)) {
+            return std::unexpected(Compute::ErrorCode::BackendFailure);
+        }
+        return launch1D(m_kKvCacheAppendBatch, *srcElems);
+    }
+
+    const auto kvt = static_cast<ClUInt>(kvType);
+    if (!setArg(api, m_kKvCacheAppendBatchQuant, 0, *kcBuf)
+        || !setArg(api, m_kKvCacheAppendBatchQuant, 1, *vcBuf)
+        || !setArg(api, m_kKvCacheAppendBatchQuant, 2, *ksBuf)
+        || !setArg(api, m_kKvCacheAppendBatchQuant, 3, *vsBuf)
+        || !setArg(api, m_kKvCacheAppendBatchQuant, 4, ps)
+        || !setArg(api, m_kKvCacheAppendBatchQuant, 5, dim)
+        || !setArg(api, m_kKvCacheAppendBatchQuant, 6, b)
+        || !setArg(api, m_kKvCacheAppendBatchQuant, 7, kvt)) {
         return std::unexpected(Compute::ErrorCode::BackendFailure);
     }
-    return launch1D(m_kKvCacheAppendBatch, *srcElems);
+    const std::size_t workItems = (kvType == Compute::KvCacheType::F16) ? *srcElems : (batch * (kvDim / 32));
+    return launch1D(m_kKvCacheAppendBatchQuant, workItems);
 }
 
 std::expected<void, Compute::ErrorCode> OpenCLBackend::causalConv1dSiluBatch(
@@ -2381,9 +2428,12 @@ std::expected<void, Compute::ErrorCode> OpenCLBackend::gqaAttentionBatch(
     std::size_t headDim,
     std::size_t posStart,
     std::size_t batch,
-    float scale)
+    float scale,
+    Compute::KvCacheType kvType)
 {
     if (batch == 0 || numQHeads == 0 || numKVHeads == 0 || headDim == 0 || (numQHeads % numKVHeads) != 0)
+        return std::unexpected(Compute::ErrorCode::InvalidShape);
+    if ((kvType == Compute::KvCacheType::Q8_0 || kvType == Compute::KvCacheType::Q4_0) && (headDim % 32) != 0)
         return std::unexpected(Compute::ErrorCode::InvalidShape);
     if (!std::isfinite(scale))
         return std::unexpected(Compute::ErrorCode::InvalidParameter);
@@ -2393,9 +2443,9 @@ std::expected<void, Compute::ErrorCode> OpenCLBackend::gqaAttentionBatch(
     const auto qTokElems = checkedMul(numQHeads, headDim);
     const auto qElems = qTokElems ? checkedMul(batch, *qTokElems) : std::nullopt;
     const auto kvHeadDim = checkedMul(numKVHeads, headDim);
-    const auto kvElems = kvHeadDim ? checkedMul(maxSeq, *kvHeadDim) : std::nullopt;
     const auto qBytes = qElems ? floatBytes(*qElems) : std::nullopt;
-    const auto kvBytes = kvElems ? floatBytes(*kvElems) : std::nullopt;
+    const std::size_t rowBytes = kvHeadDim ? Compute::kvCacheRowBytes(kvType, *kvHeadDim) : 0;
+    const auto kvBytes = (rowBytes > 0) ? checkedMul(maxSeq, rowBytes) : std::nullopt;
     if (!qBytes || !kvBytes)
         return std::unexpected(Compute::ErrorCode::InvalidSize);
     auto outBuf = requireBuffer(out, *qBytes);
@@ -2416,6 +2466,7 @@ std::expected<void, Compute::ErrorCode> OpenCLBackend::gqaAttentionBatch(
     const auto nkvh = static_cast<ClUInt>(numKVHeads);
     const auto hd = static_cast<ClUInt>(headDim);
     const auto ps = static_cast<ClUInt>(posStart);
+    const auto kvt = static_cast<ClUInt>(kvType);
     if (!setArg(api, m_kGqaAttentionBatch, 0, *outBuf)
         || !setArg(api, m_kGqaAttentionBatch, 1, *qBuf)
         || !setArg(api, m_kGqaAttentionBatch, 2, *kBuf)
@@ -2424,7 +2475,8 @@ std::expected<void, Compute::ErrorCode> OpenCLBackend::gqaAttentionBatch(
         || !setArg(api, m_kGqaAttentionBatch, 5, nkvh)
         || !setArg(api, m_kGqaAttentionBatch, 6, hd)
         || !setArg(api, m_kGqaAttentionBatch, 7, ps)
-        || !setArg(api, m_kGqaAttentionBatch, 8, scale)) {
+        || !setArg(api, m_kGqaAttentionBatch, 8, scale)
+        || !setArg(api, m_kGqaAttentionBatch, 9, kvt)) {
         return std::unexpected(Compute::ErrorCode::BackendFailure);
     }
     return launch2DWithLocal(m_kGqaAttentionBatch, numQHeads * 64, batch, 64, 1);

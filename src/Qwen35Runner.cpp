@@ -9,6 +9,7 @@
 #include <cstring>
 #include <random>
 #include <string>
+#include <thread>
 #include <utility>
 
 namespace Herald {
@@ -45,8 +46,50 @@ namespace {
         return false;
     }
 
+    /// @brief Returns the worker count for parallel host prefix pack/unpack (`REQ-009`).
+    /// @param[in] elements Total scalar element count to process.
+    /// @return Thread count in `[1, 8]` (returns `1` below `65536` elements).
+    /// @throws None (noexcept).
+    [[nodiscard]] std::size_t prefixPackThreads(std::size_t elements) noexcept
+    {
+        if (elements < 65536)
+            return 1;
+        const unsigned hw = std::thread::hardware_concurrency();
+        if (hw <= 1)
+            return 1;
+        return std::min<std::size_t>(8, hw);
+    }
+
+    /// @brief Dispatches a contiguous index range `[0, count)` across up to `numThreads` `std::thread` workers.
+    /// @tparam Fn Callable accepting `(std::size_t begin, std::size_t end)`.
+    /// @param[in] count Total number of work items.
+    /// @param[in] numThreads Maximum worker threads (`<= 1` runs inline).
+    /// @param[in] fn Range callback.
+    /// @throws std::system_error if spawning a worker thread fails.
+    template <typename Fn>
+    void parallelRange(std::size_t count, std::size_t numThreads, Fn&& fn)
+    {
+        if (numThreads <= 1 || count <= 1) {
+            fn(0, count);
+            return;
+        }
+        const std::size_t chunk = (count + numThreads - 1) / numThreads;
+        std::vector<std::thread> workers;
+        workers.reserve(numThreads);
+        for (std::size_t t = 0; t < numThreads; ++t) {
+            const std::size_t begin = t * chunk;
+            if (begin >= count)
+                break;
+            const std::size_t end = std::min(count, begin + chunk);
+            workers.emplace_back([&fn, begin, end] { fn(begin, end); });
+        }
+        for (auto& w : workers)
+            w.join();
+    }
+
     /// @brief Packs a float buffer into `F32`, `F16`, `Q8_0`, or `Q4_0` host storage (`REQ-009`, `GGUF-003`).
-    /// @details Zero-pads the trailing block when `src.size()` is not divisible by 32.
+    /// @details Zero-pads the trailing block when `src.size()` is not divisible by 32. Parallelizes
+    ///          across up to 8 `std::thread` workers when `src.size() >= 65536`.
     /// @param[in] src Input float span.
     /// @param[in] precision Target host storage precision.
     /// @param[out] outBytes Destination byte vector (resized/overwritten).
@@ -57,6 +100,7 @@ namespace {
         std::vector<std::byte>& outBytes)
     {
         const std::size_t n = src.size();
+        const std::size_t numThreads = prefixPackThreads(n);
         // Exhaustive switch without default: (-Werror=switch enforces coverage, ISO/IEC 14882:2024).
         switch (precision) {
         case PrefixCachePrecision::F32:
@@ -66,49 +110,56 @@ namespace {
             return;
         case PrefixCachePrecision::F16: {
             outBytes.resize(n * sizeof(std::uint16_t));
-            for (std::size_t i = 0; i < n; ++i) {
-                const float clamped = std::isfinite(src[i]) ? std::clamp(src[i], -65504.0F, 65504.0F) : 0.0F;
-                const std::uint16_t h = Gguf::float32ToFp16(clamped);
-                std::memcpy(outBytes.data() + i * sizeof(std::uint16_t), &h, sizeof(h));
-            }
+            parallelRange(n, numThreads, [&](std::size_t begin, std::size_t end) noexcept {
+                for (std::size_t i = begin; i < end; ++i) {
+                    const float clamped = std::isfinite(src[i]) ? std::clamp(src[i], -65504.0F, 65504.0F) : 0.0F;
+                    const std::uint16_t h = Gguf::float32ToFp16(clamped);
+                    std::memcpy(outBytes.data() + i * sizeof(std::uint16_t), &h, sizeof(h));
+                }
+            });
             return;
         }
         case PrefixCachePrecision::Q8_0: {
             const std::size_t blocks = (n + Gguf::q80BlockElements - 1) / Gguf::q80BlockElements;
             outBytes.resize(blocks * sizeof(Gguf::BlockQ80));
-            std::array<float, Gguf::q80BlockElements> tile { };
-            for (std::size_t b = 0; b < blocks; ++b) {
-                tile.fill(0.0F);
-                const std::size_t start = b * Gguf::q80BlockElements;
-                const std::size_t take = std::min(Gguf::q80BlockElements, n - start);
-                for (std::size_t i = 0; i < take; ++i)
-                    tile[i] = src[start + i];
-                Gguf::BlockQ80 blk { };
-                Gguf::quantizeQ80(tile, blk);
-                std::memcpy(outBytes.data() + b * sizeof(blk), &blk, sizeof(blk));
-            }
+            parallelRange(blocks, numThreads, [&](std::size_t begin, std::size_t end) noexcept {
+                std::array<float, Gguf::q80BlockElements> tile { };
+                for (std::size_t b = begin; b < end; ++b) {
+                    tile.fill(0.0F);
+                    const std::size_t start = b * Gguf::q80BlockElements;
+                    const std::size_t take = std::min(Gguf::q80BlockElements, n - start);
+                    for (std::size_t i = 0; i < take; ++i)
+                        tile[i] = src[start + i];
+                    Gguf::BlockQ80 blk { };
+                    Gguf::quantizeQ80(tile, blk);
+                    std::memcpy(outBytes.data() + b * sizeof(blk), &blk, sizeof(blk));
+                }
+            });
             return;
         }
         case PrefixCachePrecision::Q4_0: {
             const std::size_t blocks = (n + Gguf::q40BlockElements - 1) / Gguf::q40BlockElements;
             outBytes.resize(blocks * sizeof(Gguf::BlockQ40));
-            std::array<float, Gguf::q40BlockElements> tile { };
-            for (std::size_t b = 0; b < blocks; ++b) {
-                tile.fill(0.0F);
-                const std::size_t start = b * Gguf::q40BlockElements;
-                const std::size_t take = std::min(Gguf::q40BlockElements, n - start);
-                for (std::size_t i = 0; i < take; ++i)
-                    tile[i] = src[start + i];
-                Gguf::BlockQ40 blk { };
-                Gguf::quantizeQ40(tile, blk);
-                std::memcpy(outBytes.data() + b * sizeof(blk), &blk, sizeof(blk));
-            }
+            parallelRange(blocks, numThreads, [&](std::size_t begin, std::size_t end) noexcept {
+                std::array<float, Gguf::q40BlockElements> tile { };
+                for (std::size_t b = begin; b < end; ++b) {
+                    tile.fill(0.0F);
+                    const std::size_t start = b * Gguf::q40BlockElements;
+                    const std::size_t take = std::min(Gguf::q40BlockElements, n - start);
+                    for (std::size_t i = 0; i < take; ++i)
+                        tile[i] = src[start + i];
+                    Gguf::BlockQ40 blk { };
+                    Gguf::quantizeQ40(tile, blk);
+                    std::memcpy(outBytes.data() + b * sizeof(blk), &blk, sizeof(blk));
+                }
+            });
             return;
         }
         }
     }
 
     /// @brief Unpacks a host-stored `F32`, `F16`, `Q8_0`, or `Q4_0` payload into `dst` (`REQ-009`, `GGUF-003`).
+    /// @details Parallelizes across up to 8 `std::thread` workers when `elementCount >= 65536`.
     /// @param[in] elementCount Logical float count to restore.
     /// @param[in] bytes Packed byte slice.
     /// @param[in] precision Storage precision used when packing.
@@ -121,6 +172,7 @@ namespace {
         std::vector<float>& dst)
     {
         dst.resize(elementCount);
+        const std::size_t numThreads = prefixPackThreads(elementCount);
         // Exhaustive switch without default: (-Werror=switch enforces coverage, ISO/IEC 14882:2024).
         switch (precision) {
         case PrefixCachePrecision::F32:
@@ -128,38 +180,44 @@ namespace {
                 std::memcpy(dst.data(), bytes.data(), elementCount * sizeof(float));
             return;
         case PrefixCachePrecision::F16:
-            for (std::size_t i = 0; i < elementCount; ++i) {
-                std::uint16_t h = 0;
-                std::memcpy(&h, bytes.data() + i * sizeof(std::uint16_t), sizeof(h));
-                dst[i] = Gguf::fp16ToFloat32(h);
-            }
+            parallelRange(elementCount, numThreads, [&](std::size_t begin, std::size_t end) noexcept {
+                for (std::size_t i = begin; i < end; ++i) {
+                    std::uint16_t h = 0;
+                    std::memcpy(&h, bytes.data() + i * sizeof(std::uint16_t), sizeof(h));
+                    dst[i] = Gguf::fp16ToFloat32(h);
+                }
+            });
             return;
         case PrefixCachePrecision::Q8_0: {
             const std::size_t blocks = (elementCount + Gguf::q80BlockElements - 1) / Gguf::q80BlockElements;
-            std::array<float, Gguf::q80BlockElements> tile { };
-            for (std::size_t b = 0; b < blocks; ++b) {
-                Gguf::BlockQ80 blk { };
-                std::memcpy(&blk, bytes.data() + b * sizeof(blk), sizeof(blk));
-                Gguf::dequantizeQ80(blk, tile);
-                const std::size_t start = b * Gguf::q80BlockElements;
-                const std::size_t take = std::min(Gguf::q80BlockElements, elementCount - start);
-                for (std::size_t i = 0; i < take; ++i)
-                    dst[start + i] = tile[i];
-            }
+            parallelRange(blocks, numThreads, [&](std::size_t begin, std::size_t end) noexcept {
+                std::array<float, Gguf::q80BlockElements> tile { };
+                for (std::size_t b = begin; b < end; ++b) {
+                    Gguf::BlockQ80 blk { };
+                    std::memcpy(&blk, bytes.data() + b * sizeof(blk), sizeof(blk));
+                    Gguf::dequantizeQ80(blk, tile);
+                    const std::size_t start = b * Gguf::q80BlockElements;
+                    const std::size_t take = std::min(Gguf::q80BlockElements, elementCount - start);
+                    for (std::size_t i = 0; i < take; ++i)
+                        dst[start + i] = tile[i];
+                }
+            });
             return;
         }
         case PrefixCachePrecision::Q4_0: {
             const std::size_t blocks = (elementCount + Gguf::q40BlockElements - 1) / Gguf::q40BlockElements;
-            std::array<float, Gguf::q40BlockElements> tile { };
-            for (std::size_t b = 0; b < blocks; ++b) {
-                Gguf::BlockQ40 blk { };
-                std::memcpy(&blk, bytes.data() + b * sizeof(blk), sizeof(blk));
-                Gguf::dequantizeQ40(blk, tile);
-                const std::size_t start = b * Gguf::q40BlockElements;
-                const std::size_t take = std::min(Gguf::q40BlockElements, elementCount - start);
-                for (std::size_t i = 0; i < take; ++i)
-                    dst[start + i] = tile[i];
-            }
+            parallelRange(blocks, numThreads, [&](std::size_t begin, std::size_t end) noexcept {
+                std::array<float, Gguf::q40BlockElements> tile { };
+                for (std::size_t b = begin; b < end; ++b) {
+                    Gguf::BlockQ40 blk { };
+                    std::memcpy(&blk, bytes.data() + b * sizeof(blk), sizeof(blk));
+                    Gguf::dequantizeQ40(blk, tile);
+                    const std::size_t start = b * Gguf::q40BlockElements;
+                    const std::size_t take = std::min(Gguf::q40BlockElements, elementCount - start);
+                    for (std::size_t i = 0; i < take; ++i)
+                        dst[start + i] = tile[i];
+                }
+            });
             return;
         }
         }
@@ -520,6 +578,12 @@ std::expected<void, APIError> Qwen35ModelRunner::initialize(std::span<const std:
     const std::size_t qFullDim = static_cast<std::size_t>(m_config.numQHeads) * m_config.headDim * 2;
     const std::size_t qDim = static_cast<std::size_t>(m_config.numQHeads) * m_config.headDim;
     const std::size_t kvDim = static_cast<std::size_t>(m_config.numKVHeads) * m_config.headDim;
+    const std::size_t kvRowBytes = Compute::kvCacheRowBytes(m_options.kvCacheType, kvDim);
+    if (kvRowBytes == 0 || ((m_options.kvCacheType == Compute::KvCacheType::Q8_0 || m_options.kvCacheType == Compute::KvCacheType::Q4_0) && (m_config.headDim % 32) != 0)) {
+        return std::unexpected(runnerError(
+            "Requested quantized KV cache format requires headDim to be a multiple of 32",
+            "invalid_kv_cache_type"));
+    }
 
     m_layers.reserve(m_config.numLayers);
     for (std::uint32_t l = 0; l < m_config.numLayers; ++l) {
@@ -586,7 +650,7 @@ std::expected<void, APIError> Qwen35ModelRunner::initialize(std::span<const std:
             layer.attnQNorm = *qn;
             layer.attnKNorm = *kn;
             layer.attnOutput = *ao;
-            const std::size_t kvCacheBytes = m_options.maxContextTokens * kvDim * sizeof(float);
+            const std::size_t kvCacheBytes = m_options.maxContextTokens * kvRowBytes;
             auto kc = allocTracked(kvCacheBytes);
             auto vc = allocTracked(kvCacheBytes);
             if (!kc || !vc)
@@ -679,7 +743,7 @@ std::expected<void, APIError> Qwen35ModelRunner::initialize(std::span<const std:
         if (!enorm || !hnorm || !ehProj || !shNorm || !an || !aq || !ak || !av || !aqn || !akn || !ao || !pn || !fg || !fu || !fd)
             return std::unexpected(runnerError("Failed to upload MTP tensors for " + mtpPrefix, "mtp_load_failed"));
 
-        const std::size_t kvCacheBytes = m_options.maxContextTokens * kvDim * sizeof(float);
+        const std::size_t kvCacheBytes = m_options.maxContextTokens * kvRowBytes;
         auto kc = allocTracked(kvCacheBytes);
         auto vc = allocTracked(kvCacheBytes);
         if (!kc || !vc)
@@ -787,8 +851,9 @@ std::expected<void, APIError> Qwen35ModelRunner::capturePrefixSnapshot(
     const std::size_t convElems = convDim * static_cast<std::size_t>(m_config.ssmConvKernel - 1);
     const std::size_t stateElems = static_cast<std::size_t>(m_config.ssmTimeStepRank) * m_config.ssmStateSize * m_config.ssmStateSize;
     const std::size_t kvDim = static_cast<std::size_t>(m_config.numKVHeads) * m_config.headDim;
-    const std::size_t kvElems = S * kvDim;
-    const std::size_t mtpKvElems = (S > 0 ? S - 1 : 0) * kvDim;
+    const std::size_t kvRowBytes = Compute::kvCacheRowBytes(m_options.kvCacheType, kvDim);
+    const std::size_t kvBytes = S * kvRowBytes;
+    const std::size_t mtpKvBytes = (S > 0 ? S - 1 : 0) * kvRowBytes;
     const std::size_t hidden = m_config.hiddenDim;
 
     std::vector<float> scratch;
@@ -802,6 +867,17 @@ std::expected<void, APIError> Qwen35ModelRunner::capturePrefixSnapshot(
         if (const auto dl = m_backend->download(buf, std::as_writable_bytes(std::span(scratch))); !dl)
             return std::unexpected(runnerError(std::string(Compute::describeError(dl.error())), "prefix_cache_download_failed"));
         packFloatBuffer(scratch, m_options.prefixCachePrecision, dst.bytes);
+        bytesAcc += dst.bytes.size();
+        return { };
+    };
+    // Zero-copy raw KV snapshot: copy exact on-device encoded bytes without CPU dequant/re-quant.
+    auto downloadRawKv = [&](Compute::BufferId buf, std::size_t byteCount, PackedTensor& dst, std::size_t& bytesAcc) -> std::expected<void, APIError> {
+        dst.elementCount = byteCount;
+        dst.bytes.resize(byteCount);
+        if (byteCount == 0)
+            return { };
+        if (const auto dl = m_backend->download(buf, std::span<std::byte>(dst.bytes)); !dl)
+            return std::unexpected(runnerError(std::string(Compute::describeError(dl.error())), "prefix_cache_download_failed"));
         bytesAcc += dst.bytes.size();
         return { };
     };
@@ -823,9 +899,9 @@ std::expected<void, APIError> Qwen35ModelRunner::capturePrefixSnapshot(
         } else {
             PackedTensor kc;
             PackedTensor vc;
-            if (auto ok = downloadAndPack(layer.kCache, kvElems, kc, snap.totalBytes); !ok)
+            if (auto ok = downloadRawKv(layer.kCache, kvBytes, kc, snap.totalBytes); !ok)
                 return std::unexpected(ok.error());
-            if (auto ok = downloadAndPack(layer.vCache, kvElems, vc, snap.totalBytes); !ok)
+            if (auto ok = downloadRawKv(layer.vCache, kvBytes, vc, snap.totalBytes); !ok)
                 return std::unexpected(ok.error());
             snap.kCaches.push_back(std::move(kc));
             snap.vCaches.push_back(std::move(vc));
@@ -833,9 +909,9 @@ std::expected<void, APIError> Qwen35ModelRunner::capturePrefixSnapshot(
     }
 
     if (m_mtp.loaded) {
-        if (auto ok = downloadAndPack(m_mtp.kCache, mtpKvElems, snap.mtpKCache, snap.totalBytes); !ok)
+        if (auto ok = downloadRawKv(m_mtp.kCache, mtpKvBytes, snap.mtpKCache, snap.totalBytes); !ok)
             return std::unexpected(ok.error());
-        if (auto ok = downloadAndPack(m_mtp.vCache, mtpKvElems, snap.mtpVCache, snap.totalBytes); !ok)
+        if (auto ok = downloadRawKv(m_mtp.vCache, mtpKvBytes, snap.mtpVCache, snap.totalBytes); !ok)
             return std::unexpected(ok.error());
         if (auto ok = downloadAndPack(m_bufMtpLastHidden, hidden, snap.mtpLastHidden, snap.totalBytes); !ok)
             return std::unexpected(ok.error());
@@ -870,6 +946,14 @@ std::expected<void, APIError> Qwen35ModelRunner::restorePrefixSnapshot(const Pre
         return { };
     };
 
+    auto uploadRawKv = [&](const PackedTensor& src, Compute::BufferId dst) -> std::expected<void, APIError> {
+        if (src.bytes.empty())
+            return { };
+        if (const auto up = m_backend->upload(dst, std::span<const std::byte>(src.bytes)); !up)
+            return std::unexpected(runnerError(std::string(Compute::describeError(up.error())), "prefix_cache_upload_failed"));
+        return { };
+    };
+
     std::size_t recIdx = 0;
     std::size_t attnIdx = 0;
     for (const auto& layer : m_layers) {
@@ -880,18 +964,18 @@ std::expected<void, APIError> Qwen35ModelRunner::restorePrefixSnapshot(const Pre
                 return std::unexpected(ok.error());
             ++recIdx;
         } else {
-            if (auto ok = unpackAndUpload(snap.kCaches[attnIdx], layer.kCache); !ok)
+            if (auto ok = uploadRawKv(snap.kCaches[attnIdx], layer.kCache); !ok)
                 return std::unexpected(ok.error());
-            if (auto ok = unpackAndUpload(snap.vCaches[attnIdx], layer.vCache); !ok)
+            if (auto ok = uploadRawKv(snap.vCaches[attnIdx], layer.vCache); !ok)
                 return std::unexpected(ok.error());
             ++attnIdx;
         }
     }
 
     if (m_mtp.loaded) {
-        if (auto ok = unpackAndUpload(snap.mtpKCache, m_mtp.kCache); !ok)
+        if (auto ok = uploadRawKv(snap.mtpKCache, m_mtp.kCache); !ok)
             return std::unexpected(ok.error());
-        if (auto ok = unpackAndUpload(snap.mtpVCache, m_mtp.vCache); !ok)
+        if (auto ok = uploadRawKv(snap.mtpVCache, m_mtp.vCache); !ok)
             return std::unexpected(ok.error());
         if (auto ok = unpackAndUpload(snap.mtpLastHidden, m_bufMtpLastHidden); !ok)
             return std::unexpected(ok.error());
@@ -914,6 +998,12 @@ std::expected<void, APIError> Qwen35ModelRunner::forwardToken(
     const std::size_t convDim = keyDim * 2 + valDim;
     const std::size_t qDim = static_cast<std::size_t>(m_config.numQHeads) * m_config.headDim;
     const std::size_t kvDim = static_cast<std::size_t>(m_config.numKVHeads) * m_config.headDim;
+    const std::size_t kvRowBytes = Compute::kvCacheRowBytes(m_options.kvCacheType, kvDim);
+    if (kvRowBytes == 0 || ((m_options.kvCacheType == Compute::KvCacheType::Q8_0 || m_options.kvCacheType == Compute::KvCacheType::Q4_0) && (m_config.headDim % 32) != 0)) {
+        return std::unexpected(runnerError(
+            "Requested quantized KV cache format requires headDim to be a multiple of 32",
+            "invalid_kv_cache_type"));
+    }
     const float eps = m_config.rmsEps;
 
     if (auto ok = embeddingLookup(m_bufX, tokenId); !ok)
@@ -978,10 +1068,10 @@ std::expected<void, APIError> Qwen35ModelRunner::forwardToken(
                 return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
             if (auto ok = m_backend->rope(m_bufK, m_bufK, m_config.numKVHeads, hd, pos, m_config.ropeFreqBase, m_config.ropeDim); !ok)
                 return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
-            if (auto ok = m_backend->kvCacheAppend(layer.kCache, layer.vCache, m_bufK, m_bufV, pos, kvDim); !ok)
+            if (auto ok = m_backend->kvCacheAppend(layer.kCache, layer.vCache, m_bufK, m_bufV, pos, kvDim, m_options.kvCacheType); !ok)
                 return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
             if (auto ok = m_backend->gqaAttention(
-                    m_bufAttnOut, m_bufQ, layer.kCache, layer.vCache, m_config.numQHeads, m_config.numKVHeads, hd, pos + 1, attnScale);
+                    m_bufAttnOut, m_bufQ, layer.kCache, layer.vCache, m_config.numQHeads, m_config.numKVHeads, hd, pos + 1, attnScale, m_options.kvCacheType);
                 !ok) {
                 return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
             }
@@ -1044,6 +1134,12 @@ std::expected<void, APIError> Qwen35ModelRunner::forwardBatch(
     const std::size_t convDim = keyDim * 2 + valDim;
     const std::size_t qDim = static_cast<std::size_t>(m_config.numQHeads) * m_config.headDim;
     const std::size_t kvDim = static_cast<std::size_t>(m_config.numKVHeads) * m_config.headDim;
+    const std::size_t kvRowBytes = Compute::kvCacheRowBytes(m_options.kvCacheType, kvDim);
+    if (kvRowBytes == 0 || ((m_options.kvCacheType == Compute::KvCacheType::Q8_0 || m_options.kvCacheType == Compute::KvCacheType::Q4_0) && (m_config.headDim % 32) != 0)) {
+        return std::unexpected(runnerError(
+            "Requested quantized KV cache format requires headDim to be a multiple of 32",
+            "invalid_kv_cache_type"));
+    }
     const float eps = m_config.rmsEps;
     const float attnScale = 1.0F / std::sqrt(static_cast<float>(m_config.headDim));
 
@@ -1107,10 +1203,10 @@ std::expected<void, APIError> Qwen35ModelRunner::forwardBatch(
                 return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
             if (auto ok = m_backend->ropeBatch(m_bufBK, m_bufBK, m_config.numKVHeads, hd, posStart, m_config.ropeFreqBase, m_config.ropeDim, batch); !ok)
                 return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
-            if (auto ok = m_backend->kvCacheAppendBatch(layer.kCache, layer.vCache, m_bufBK, m_bufBV, posStart, kvDim, batch); !ok)
+            if (auto ok = m_backend->kvCacheAppendBatch(layer.kCache, layer.vCache, m_bufBK, m_bufBV, posStart, kvDim, batch, m_options.kvCacheType); !ok)
                 return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
             if (auto ok = m_backend->gqaAttentionBatch(
-                    m_bufBAttnOut, m_bufBQ, layer.kCache, layer.vCache, m_config.numQHeads, m_config.numKVHeads, hd, posStart, batch, attnScale);
+                    m_bufBAttnOut, m_bufBQ, layer.kCache, layer.vCache, m_config.numQHeads, m_config.numKVHeads, hd, posStart, batch, attnScale, m_options.kvCacheType);
                 !ok) {
                 return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
             }
@@ -1216,10 +1312,10 @@ std::expected<void, APIError> Qwen35ModelRunner::forwardMtpToken(
         return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
     if (auto ok = m_backend->rope(m_bufK, m_bufK, m_config.numKVHeads, hd, ropePos, m_config.ropeFreqBase, m_config.ropeDim); !ok)
         return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
-    if (auto ok = m_backend->kvCacheAppend(m_mtp.kCache, m_mtp.vCache, m_bufK, m_bufV, mtpPos, kvDim); !ok)
+    if (auto ok = m_backend->kvCacheAppend(m_mtp.kCache, m_mtp.vCache, m_bufK, m_bufV, mtpPos, kvDim, m_options.kvCacheType); !ok)
         return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
     if (auto ok = m_backend->gqaAttention(
-            m_bufAttnOut, m_bufQ, m_mtp.kCache, m_mtp.vCache, m_config.numQHeads, m_config.numKVHeads, hd, mtpPos + 1, attnScale);
+            m_bufAttnOut, m_bufQ, m_mtp.kCache, m_mtp.vCache, m_config.numQHeads, m_config.numKVHeads, hd, mtpPos + 1, attnScale, m_options.kvCacheType);
         !ok) {
         return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
     }
@@ -1311,10 +1407,10 @@ std::expected<void, APIError> Qwen35ModelRunner::forwardMtpBatch(
         return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
     if (auto ok = m_backend->ropeBatch(m_bufBK, m_bufBK, m_config.numKVHeads, hd, ropePosStart, m_config.ropeFreqBase, m_config.ropeDim, batch); !ok)
         return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
-    if (auto ok = m_backend->kvCacheAppendBatch(m_mtp.kCache, m_mtp.vCache, m_bufBK, m_bufBV, mtpPosStart, kvDim, batch); !ok)
+    if (auto ok = m_backend->kvCacheAppendBatch(m_mtp.kCache, m_mtp.vCache, m_bufBK, m_bufBV, mtpPosStart, kvDim, batch, m_options.kvCacheType); !ok)
         return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
     if (auto ok = m_backend->gqaAttentionBatch(
-            m_bufBAttnOut, m_bufBQ, m_mtp.kCache, m_mtp.vCache, m_config.numQHeads, m_config.numKVHeads, hd, mtpPosStart, batch, attnScale);
+            m_bufBAttnOut, m_bufBQ, m_mtp.kCache, m_mtp.vCache, m_config.numQHeads, m_config.numKVHeads, hd, mtpPosStart, batch, attnScale, m_options.kvCacheType);
         !ok) {
         return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
     }
@@ -1358,6 +1454,12 @@ std::expected<void, APIError> Qwen35ModelRunner::forwardBatchVerify(
     const std::size_t convDim = keyDim * 2 + valDim;
     const std::size_t qDim = static_cast<std::size_t>(m_config.numQHeads) * m_config.headDim;
     const std::size_t kvDim = static_cast<std::size_t>(m_config.numKVHeads) * m_config.headDim;
+    const std::size_t kvRowBytes = Compute::kvCacheRowBytes(m_options.kvCacheType, kvDim);
+    if (kvRowBytes == 0 || ((m_options.kvCacheType == Compute::KvCacheType::Q8_0 || m_options.kvCacheType == Compute::KvCacheType::Q4_0) && (m_config.headDim % 32) != 0)) {
+        return std::unexpected(runnerError(
+            "Requested quantized KV cache format requires headDim to be a multiple of 32",
+            "invalid_kv_cache_type"));
+    }
     const float eps = m_config.rmsEps;
     const float attnScale = 1.0F / std::sqrt(static_cast<float>(m_config.headDim));
 
@@ -1428,10 +1530,10 @@ std::expected<void, APIError> Qwen35ModelRunner::forwardBatchVerify(
                 return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
             if (auto ok = m_backend->ropeBatch(m_bufBK, m_bufBK, m_config.numKVHeads, hd, posStart, m_config.ropeFreqBase, m_config.ropeDim, batch); !ok)
                 return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
-            if (auto ok = m_backend->kvCacheAppendBatch(layer.kCache, layer.vCache, m_bufBK, m_bufBV, posStart, kvDim, batch); !ok)
+            if (auto ok = m_backend->kvCacheAppendBatch(layer.kCache, layer.vCache, m_bufBK, m_bufBV, posStart, kvDim, batch, m_options.kvCacheType); !ok)
                 return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
             if (auto ok = m_backend->gqaAttentionBatch(
-                    m_bufBAttnOut, m_bufBQ, layer.kCache, layer.vCache, m_config.numQHeads, m_config.numKVHeads, hd, posStart, batch, attnScale);
+                    m_bufBAttnOut, m_bufBQ, layer.kCache, layer.vCache, m_config.numQHeads, m_config.numKVHeads, hd, posStart, batch, attnScale, m_options.kvCacheType);
                 !ok) {
                 return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
             }
@@ -1693,9 +1795,15 @@ std::expected<TokenUsage, APIError> Qwen35ModelRunner::generateStreaming(
             historyText.append("<|im_end|>\n");
         }
         const auto historyIds = m_tokenizer->encode(historyText);
-        if (isStrictPrefix(historyIds, promptIds))
-            checkpoints.push_back(historyIds.size());
-        checkpoints.push_back(promptIds.size() - 1);
+        std::size_t historyPrefixLen = 0;
+        if (isStrictPrefix(historyIds, promptIds)) {
+            historyPrefixLen = historyIds.size();
+            checkpoints.push_back(historyPrefixLen);
+        }
+        const std::size_t endCkpt = promptIds.size() - 1;
+        // Skip near-duplicate final checkpoint when turn boundary is already within 16 tokens.
+        if (historyPrefixLen == 0 || endCkpt > historyPrefixLen + 16)
+            checkpoints.push_back(endCkpt);
         std::sort(checkpoints.begin(), checkpoints.end());
         checkpoints.erase(std::unique(checkpoints.begin(), checkpoints.end()), checkpoints.end());
     }

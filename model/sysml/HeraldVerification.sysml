@@ -182,7 +182,7 @@ package HeraldVerification {
         subject server : InferenceServer;
         attribute result : VerificationRecord {
             :>> verdict = "partial";
-            :>> evidence = "POSIX.1-2024 host (sockets/mmap/dlopen), lib/compute kernels/{generic,x86_64/generic,amd/zen3} (ComputeBackend.tla 116 states, compute_tests 3-way parity + ThreadPool exact-once, benchmarks/OPT10_CPU_ZEN3.md: x86_64/generic 6.33 tok/s fused SSE2 vs amd/zen3 10.08 tok/s AVX2+FMA3+F16C), and lib/opencl kernels/{generic,amd/gfx1200} + qwen/qwen35/ 53-kernel dlopen OpenCL 1.2 (OpenCLBackend.tla 18 states, live AMD gfx1200 opencl_tests both profiles, benchmarks/OPT9_MTP.md) verified; Apple Metal (M1) and optional native gfx1200 Wave32/WMMA pending";
+            :>> evidence = "POSIX.1-2024 host (sockets/mmap/dlopen), lib/compute kernels/{generic,x86_64/generic,amd/zen3} (ComputeBackend.tla 116 states, compute_tests 3-way parity + ThreadPool exact-once, benchmarks/OPT10_CPU_ZEN3.md: x86_64/generic 6.33 tok/s fused SSE2 vs amd/zen3 10.08 tok/s AVX2+FMA3+F16C), and lib/opencl kernels/{generic,amd/gfx1200} + qwen/qwen35/ 60-kernel dlopen OpenCL 1.2 (OpenCLBackend.tla 18 states, live AMD gfx1200 opencl_tests both profiles, benchmarks/OPT9_MTP.md) verified; Apple Metal (M1) and optional native gfx1200 Wave32/WMMA pending";
         }
         objective {
             verify req008 : PortableComputePlatformRequirement;
@@ -205,7 +205,7 @@ package HeraldVerification {
         subject server : InferenceServer;
         attribute result : VerificationRecord {
             :>> verdict = "pass";
-            :>> evidence = "lib/gguf (GgufLoader.tla 57 states, Q4_K/Q5_K/Q6_K/Q8_0/Q4_0, fp32->fp16, quantizeQ80/Q40), lib/tokenizer (BpeTokenizer.tla 16 states, tokenizer_tests), and Qwen35ModelRunner hybrid 3:1 Gated DeltaNet + full GQA + Split-K FlashDecoding + blk.32 MTP + quantized prefix state caching (f32/f16/q8_0/q4_0, testPrefixStateCaching) + model-card top_k/presence_penalty/enable_thinking + --max-context verified against /models/unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-Q4_K_M.gguf";
+            :>> evidence = "lib/gguf (GgufLoader.tla 57 states, Q4_K/Q5_K/Q6_K/Q8_0/Q4_0, fp32->fp16, quantizeQ80/Q40), lib/tokenizer (BpeTokenizer.tla 16 states, tokenizer_tests), and Qwen35ModelRunner hybrid 3:1 Gated DeltaNet + full GQA + Split-K FlashDecoding + blk.32 MTP + on-device quantized active KV cache (f16/q8_0/q4_0/f32) + zero-copy KV & parallel prefix state caching (testPrefixStateCaching) + model-card top_k/presence_penalty/enable_thinking + --max-context verified against /models/unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-Q4_K_M.gguf";
         }
         objective {
             verify req009 : PioneerModelQwen35GGUFRequirement;

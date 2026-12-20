@@ -63,6 +63,7 @@ struct Qwen35RunnerOptions {
     std::size_t mtpDraftTokens { 2 }; ///< Speculative tokens drafted per verification step (`[1, 3]`).
     std::size_t prefixCacheSlots { 4 }; ///< Maximum cached prefix snapshots (`0` disables prefix caching).
     PrefixCachePrecision prefixCachePrecision { PrefixCachePrecision::F16 }; ///< Quantization format for cached prefix snapshots.
+    Compute::KvCacheType kvCacheType { Compute::KvCacheType::F16 }; ///< Active on-device KV cache storage format (`F16`, `Q8_0`, `Q4_0`, `F32`).
     std::optional<std::uint64_t> seed { std::nullopt }; ///< Optional deterministic PRNG seed for sampling.
 };
 

@@ -270,7 +270,7 @@ package ComputeVerification {
     }
 
     verification def VerifyCOMP003_HybridAttentionOps {
-        doc /* Discharged by ComputeTest verifying add, rmsNorm, siluMul, softmax, rope, gatedDeltaNetStep, and gqaAttention accuracy and parameter checks. */
+        doc /* Discharged by ComputeTest verifying add, rmsNorm, siluMul, softmax, rope, gatedDeltaNetStep, and gqaAttention (including F32, F16, Q8_0, and Q4_0 active KV cache formats) accuracy and parameter checks. */
         @VerificationTrace {
             requirementId = "COMP-003";
             subsystem = "compute";

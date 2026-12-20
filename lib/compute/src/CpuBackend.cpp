@@ -6,6 +6,7 @@
 #include "generic/CoreKernels.hpp"
 #include "generic/QuantKernels.hpp"
 #include "generic/qwen/qwen35/Qwen35Kernels.hpp"
+#include "gguf/Quant.hpp"
 #include "gguf/Types.hpp"
 #include "x86_64/generic/ThreadPool.hpp"
 #include "x86_64/generic/X8664Kernels.hpp"
@@ -41,6 +42,158 @@ namespace {
     [[nodiscard]] std::optional<std::size_t> floatBytes(std::size_t count) noexcept
     {
         return checkedMul(count, sizeof(float));
+    }
+
+    /// @brief Validates whether `headDim` satisfies block alignment for `kvType` (`REQ-009`, `COMP-003`).
+    /// @param[in] kvType Active KV cache storage format.
+    /// @param[in] headDim Per-head scalar dimension.
+    /// @return `true` when every head starts on a valid block boundary.
+    /// @throws None (noexcept).
+    [[nodiscard]] bool isHeadDimAlignedForKv(KvCacheType kvType, std::size_t headDim) noexcept
+    {
+        if (headDim == 0)
+            return false;
+        switch (kvType) {
+        case KvCacheType::F32:
+        case KvCacheType::F16:
+            return true;
+        case KvCacheType::Q8_0:
+        case KvCacheType::Q4_0:
+            return (headDim % 32) == 0;
+        }
+        return false;
+    }
+
+    /// @brief Encodes one `float32` KV vector row into `dst` according to `kvType` (`REQ-009`, `COMP-003`).
+    /// @param[out] dst Destination encoded row buffer (size `kvCacheRowBytes(kvType, kvDim)`).
+    /// @param[in] src Source `float32` pointer (`kvDim` elements).
+    /// @param[in] kvDim Number of scalar elements in the row.
+    /// @param[in] kvType Target storage format (`F16`, `Q8_0`, or `Q4_0`).
+    /// @throws None (noexcept).
+    void encodeKvRow(std::byte* dst, const float* src, std::size_t kvDim, KvCacheType kvType) noexcept
+    {
+        switch (kvType) {
+        case KvCacheType::F32:
+            std::memcpy(dst, src, kvDim * sizeof(float));
+            break;
+        case KvCacheType::F16:
+            for (std::size_t i = 0; i < kvDim; ++i) {
+                const std::uint16_t h = Gguf::float32ToFp16(src[i]);
+                std::memcpy(dst + i * sizeof(std::uint16_t), &h, sizeof(h));
+            }
+            break;
+        case KvCacheType::Q8_0:
+            for (std::size_t i = 0; i < kvDim; i += 32) {
+                Gguf::BlockQ80 blk;
+                Gguf::quantizeQ80(std::span<const float, 32>(src + i, 32), blk);
+                std::memcpy(dst + (i / 32) * Gguf::q80BlockBytes, &blk, sizeof(blk));
+            }
+            break;
+        case KvCacheType::Q4_0:
+            for (std::size_t i = 0; i < kvDim; i += 32) {
+                Gguf::BlockQ40 blk;
+                Gguf::quantizeQ40(std::span<const float, 32>(src + i, 32), blk);
+                std::memcpy(dst + (i / 32) * Gguf::q40BlockBytes, &blk, sizeof(blk));
+            }
+            break;
+        }
+    }
+
+    /// @brief Decodes one KV head slice from `src` into `dst` floats (`REQ-009`, `COMP-003`).
+    /// @param[out] dst Output buffer receiving `headDim` decoded floats.
+    /// @param[in] src Pointer to the start of the encoded head row inside the KV cache.
+    /// @param[in] headDim Per-head scalar dimension.
+    /// @param[in] kvType Active KV cache storage format (`F16`, `Q8_0`, or `Q4_0`).
+    /// @throws None (noexcept).
+    void decodeKvHead(float* dst, const std::byte* src, std::size_t headDim, KvCacheType kvType) noexcept
+    {
+        switch (kvType) {
+        case KvCacheType::F32:
+            std::memcpy(dst, src, headDim * sizeof(float));
+            break;
+        case KvCacheType::F16:
+            for (std::size_t i = 0; i < headDim; ++i) {
+                std::uint16_t h = 0;
+                std::memcpy(&h, src + i * sizeof(std::uint16_t), sizeof(h));
+                dst[i] = Gguf::fp16ToFloat32(h);
+            }
+            break;
+        case KvCacheType::Q8_0:
+            for (std::size_t i = 0; i < headDim; i += 32) {
+                Gguf::BlockQ80 blk;
+                std::memcpy(&blk, src + (i / 32) * Gguf::q80BlockBytes, sizeof(blk));
+                Gguf::dequantizeQ80(blk, std::span<float, 32>(dst + i, 32));
+            }
+            break;
+        case KvCacheType::Q4_0:
+            for (std::size_t i = 0; i < headDim; i += 32) {
+                Gguf::BlockQ40 blk;
+                std::memcpy(&blk, src + (i / 32) * Gguf::q40BlockBytes, sizeof(blk));
+                Gguf::dequantizeQ40(blk, std::span<float, 32>(dst + i, 32));
+            }
+            break;
+        }
+    }
+
+    /// @brief Online-softmax GQA for one query head against a quantized KV cache (`REQ-009`, `COMP-003`).
+    /// @param[out] outHead Output slice (`headDim` floats).
+    /// @param[in] qHead Query slice (`headDim` floats).
+    /// @param[in] kCache Base byte pointer to key cache.
+    /// @param[in] vCache Base byte pointer to value cache.
+    /// @param[in] kvHead KV head index mapped from the query head.
+    /// @param[in] headDim Per-head scalar dimension.
+    /// @param[in] rowBytes Encoded byte stride between consecutive sequence positions.
+    /// @param[in] headBytes Encoded byte stride of a single head.
+    /// @param[in] seqLen Number of causal positions `[0, seqLen)` to attend.
+    /// @param[in] scale Attention dot-product scaling factor.
+    /// @param[in] kvType Active KV cache storage format.
+    /// @param[in,out] scratch Scratch buffer holding at least `2 * headDim` floats (K and V decode).
+    /// @throws None (noexcept).
+    void runGqaHeadQuant(
+        float* outHead,
+        const float* qHead,
+        const std::byte* kCache,
+        const std::byte* vCache,
+        std::size_t kvHead,
+        std::size_t headDim,
+        std::size_t rowBytes,
+        std::size_t headBytes,
+        std::size_t seqLen,
+        float scale,
+        KvCacheType kvType,
+        float* scratch) noexcept
+    {
+        float* kBuf = scratch;
+        float* vBuf = scratch + headDim;
+        for (std::size_t d = 0; d < headDim; ++d)
+            outHead[d] = 0.0F;
+
+        float runningMax = -std::numeric_limits<float>::infinity();
+        float runningSum = 0.0F;
+        const std::size_t kvHeadOffset = kvHead * headBytes;
+
+        for (std::size_t t = 0; t < seqLen; ++t) {
+            const std::size_t off = t * rowBytes + kvHeadOffset;
+            decodeKvHead(kBuf, kCache + off, headDim, kvType);
+            float dot = 0.0F;
+            for (std::size_t d = 0; d < headDim; ++d)
+                dot += qHead[d] * kBuf[d];
+            const float score = dot * scale;
+
+            const float newMax = std::max(runningMax, score);
+            const float alpha = std::isinf(runningMax) ? 0.0F : std::exp(runningMax - newMax);
+            const float beta = std::exp(score - newMax);
+            runningSum = runningSum * alpha + beta;
+            runningMax = newMax;
+
+            decodeKvHead(vBuf, vCache + off, headDim, kvType);
+            for (std::size_t d = 0; d < headDim; ++d)
+                outHead[d] = outHead[d] * alpha + beta * vBuf[d];
+        }
+
+        const float invSum = (runningSum > 0.0F) ? (1.0F / runningSum) : 0.0F;
+        for (std::size_t d = 0; d < headDim; ++d)
+            outHead[d] *= invSum;
     }
 
     /// @brief Reads a `float` safely via `std::memcpy` from a byte buffer.
@@ -594,20 +747,22 @@ std::expected<void, ErrorCode> CpuBackend::gqaAttention(
     std::size_t numKVHeads,
     std::size_t headDim,
     std::size_t seqLen,
-    float scale)
+    float scale,
+    KvCacheType kvType)
 {
     if (numQHeads == 0 || numKVHeads == 0 || headDim == 0 || seqLen == 0 || (numQHeads % numKVHeads) != 0)
+        return std::unexpected(ErrorCode::InvalidShape);
+    if (!isHeadDimAlignedForKv(kvType, headDim))
         return std::unexpected(ErrorCode::InvalidShape);
     if (!(scale > 0.0F) || !std::isfinite(scale))
         return std::unexpected(ErrorCode::InvalidParameter);
     const auto qElems = checkedMul(numQHeads, headDim);
     const auto kvDim = checkedMul(numKVHeads, headDim);
-    const auto cacheElems = kvDim ? checkedMul(seqLen, *kvDim) : std::nullopt;
-    if (!qElems || !kvDim || !cacheElems)
-        return std::unexpected(ErrorCode::InvalidSize);
-    const auto qBytes = floatBytes(*qElems);
-    const auto cBytes = floatBytes(*cacheElems);
-    if (!qBytes || !cBytes)
+    const auto qBytes = qElems ? floatBytes(*qElems) : std::nullopt;
+    const std::size_t rowBytes = kvDim ? kvCacheRowBytes(kvType, *kvDim) : 0;
+    const std::size_t headBytes = kvCacheRowBytes(kvType, headDim);
+    const auto cBytes = (rowBytes > 0) ? checkedMul(seqLen, rowBytes) : std::nullopt;
+    if (!qBytes || !cBytes || headBytes == 0)
         return std::unexpected(ErrorCode::InvalidSize);
     auto outBuf = requireMutable(out, *qBytes);
     auto qBuf = requireConst(q, *qBytes);
@@ -621,6 +776,71 @@ std::expected<void, ErrorCode> CpuBackend::gqaAttention(
         return std::unexpected(kBuf.error());
     if (!vBuf)
         return std::unexpected(vBuf.error());
+    if (kvType != KvCacheType::F32) {
+        const std::size_t groupSize = numQHeads / numKVHeads;
+        auto* outPtr = reinterpret_cast<float*>((**outBuf).data());
+        const auto* qPtr = reinterpret_cast<const float*>((**qBuf).data());
+        const std::byte* kPtr = (**kBuf).data();
+        const std::byte* vPtr = (**vBuf).data();
+        auto runHead = [&](std::size_t h) {
+            std::vector<float> scratch(headDim * 2);
+            runGqaHeadQuant(
+                outPtr + h * headDim,
+                qPtr + h * headDim,
+                kPtr,
+                vPtr,
+                h / groupSize,
+                headDim,
+                rowBytes,
+                headBytes,
+                seqLen,
+                scale,
+                kvType,
+                scratch.data());
+        };
+        if (m_pool && numQHeads > 1) {
+            struct GqaQuantCtx {
+                float* outPtr;
+                const float* qPtr;
+                const std::byte* kPtr;
+                const std::byte* vPtr;
+                std::size_t groupSize;
+                std::size_t headDim;
+                std::size_t rowBytes;
+                std::size_t headBytes;
+                std::size_t seqLen;
+                float scale;
+                KvCacheType kvType;
+            } ctx { outPtr, qPtr, kPtr, vPtr, groupSize, headDim, rowBytes, headBytes, seqLen, scale, kvType };
+            m_pool->parallelFor(
+                numQHeads,
+                2,
+                [](std::size_t begin, std::size_t end, void* raw) noexcept {
+                    const auto* c = static_cast<const GqaQuantCtx*>(raw);
+                    std::vector<float> scratch(c->headDim * 2);
+                    for (std::size_t h = begin; h < end; ++h) {
+                        runGqaHeadQuant(
+                            c->outPtr + h * c->headDim,
+                            c->qPtr + h * c->headDim,
+                            c->kPtr,
+                            c->vPtr,
+                            h / c->groupSize,
+                            c->headDim,
+                            c->rowBytes,
+                            c->headBytes,
+                            c->seqLen,
+                            c->scale,
+                            c->kvType,
+                            scratch.data());
+                    }
+                },
+                &ctx);
+        } else {
+            for (std::size_t h = 0; h < numQHeads; ++h)
+                runHead(h);
+        }
+        return { };
+    }
     if (headDim <= 512) {
         switch (m_tier) {
         case CpuKernelTier::AmdZen3:
@@ -729,15 +949,16 @@ std::expected<void, ErrorCode> CpuBackend::kvCacheAppend(
     BufferId kVec,
     BufferId vVec,
     std::size_t position,
-    std::size_t kvDim) noexcept
+    std::size_t kvDim,
+    KvCacheType kvType) noexcept
 {
     if (kvDim == 0)
         return std::unexpected(ErrorCode::InvalidShape);
+    const std::size_t rowBytes = kvCacheRowBytes(kvType, kvDim);
+    if (rowBytes == 0)
+        return std::unexpected(ErrorCode::InvalidShape);
     const auto posPlusOne = position < std::numeric_limits<std::size_t>::max() ? std::optional<std::size_t>(position + 1) : std::nullopt;
-    const auto cacheElems = posPlusOne ? checkedMul(*posPlusOne, kvDim) : std::nullopt;
-    if (!cacheElems)
-        return std::unexpected(ErrorCode::InvalidSize);
-    const auto cBytes = floatBytes(*cacheElems);
+    const auto cBytes = posPlusOne ? checkedMul(*posPlusOne, rowBytes) : std::nullopt;
     const auto vBytes = floatBytes(kvDim);
     if (!cBytes || !vBytes)
         return std::unexpected(ErrorCode::InvalidSize);
@@ -753,7 +974,13 @@ std::expected<void, ErrorCode> CpuBackend::kvCacheAppend(
         return std::unexpected(kvBuf.error());
     if (!vvBuf)
         return std::unexpected(vvBuf.error());
-    Kernels::Generic::kvCacheAppend(**kcBuf, **vcBuf, **kvBuf, **vvBuf, position, kvDim);
+    if (kvType == KvCacheType::F32) {
+        Kernels::Generic::kvCacheAppend(**kcBuf, **vcBuf, **kvBuf, **vvBuf, position, kvDim);
+    } else {
+        const std::size_t off = position * rowBytes;
+        encodeKvRow((**kcBuf).data() + off, reinterpret_cast<const float*>((**kvBuf).data()), kvDim, kvType);
+        encodeKvRow((**vcBuf).data() + off, reinterpret_cast<const float*>((**vvBuf).data()), kvDim, kvType);
+    }
     return { };
 }
 
@@ -1614,15 +1841,18 @@ std::expected<void, ErrorCode> CpuBackend::kvCacheAppendBatch(
     BufferId vVec,
     std::size_t posStart,
     std::size_t kvDim,
-    std::size_t batch) noexcept
+    std::size_t batch,
+    KvCacheType kvType) noexcept
 {
     if (kvDim == 0 || batch == 0)
         return std::unexpected(ErrorCode::InvalidShape);
+    const std::size_t rowBytes = kvCacheRowBytes(kvType, kvDim);
+    if (rowBytes == 0)
+        return std::unexpected(ErrorCode::InvalidShape);
     if (batch > std::numeric_limits<std::size_t>::max() - posStart)
         return std::unexpected(ErrorCode::OutOfBounds);
-    const auto cacheElems = checkedMul(posStart + batch, kvDim);
     const auto vecElems = checkedMul(batch, kvDim);
-    const auto cBytes = cacheElems ? floatBytes(*cacheElems) : std::nullopt;
+    const auto cBytes = checkedMul(posStart + batch, rowBytes);
     const auto vBytes = vecElems ? floatBytes(*vecElems) : std::nullopt;
     if (!cBytes || !vBytes)
         return std::unexpected(ErrorCode::InvalidSize);
@@ -1638,7 +1868,17 @@ std::expected<void, ErrorCode> CpuBackend::kvCacheAppendBatch(
         return std::unexpected(kvBuf.error());
     if (!vvBuf)
         return std::unexpected(vvBuf.error());
-    Kernels::Generic::kvCacheAppendBatch(**kcBuf, **vcBuf, **kvBuf, **vvBuf, posStart, kvDim, batch);
+    if (kvType == KvCacheType::F32) {
+        Kernels::Generic::kvCacheAppendBatch(**kcBuf, **vcBuf, **kvBuf, **vvBuf, posStart, kvDim, batch);
+    } else {
+        const auto* kSrc = reinterpret_cast<const float*>((**kvBuf).data());
+        const auto* vSrc = reinterpret_cast<const float*>((**vvBuf).data());
+        for (std::size_t b = 0; b < batch; ++b) {
+            const std::size_t off = (posStart + b) * rowBytes;
+            encodeKvRow((**kcBuf).data() + off, kSrc + b * kvDim, kvDim, kvType);
+            encodeKvRow((**vcBuf).data() + off, vSrc + b * kvDim, kvDim, kvType);
+        }
+    }
     return { };
 }
 
@@ -1814,9 +2054,12 @@ std::expected<void, ErrorCode> CpuBackend::gqaAttentionBatch(
     std::size_t headDim,
     std::size_t posStart,
     std::size_t batch,
-    float scale)
+    float scale,
+    KvCacheType kvType)
 {
     if (numQHeads == 0 || numKVHeads == 0 || headDim == 0 || batch == 0 || (numQHeads % numKVHeads) != 0)
+        return std::unexpected(ErrorCode::InvalidShape);
+    if (!isHeadDimAlignedForKv(kvType, headDim))
         return std::unexpected(ErrorCode::InvalidShape);
     if (!(scale > 0.0F) || !std::isfinite(scale))
         return std::unexpected(ErrorCode::InvalidParameter);
@@ -1825,10 +2068,11 @@ std::expected<void, ErrorCode> CpuBackend::gqaAttentionBatch(
     const auto qDim = checkedMul(numQHeads, headDim);
     const auto kvDim = checkedMul(numKVHeads, headDim);
     const auto qElems = qDim ? checkedMul(batch, *qDim) : std::nullopt;
-    const auto cacheElems = kvDim ? checkedMul(posStart + batch, *kvDim) : std::nullopt;
     const auto qBytes = qElems ? floatBytes(*qElems) : std::nullopt;
-    const auto cBytes = cacheElems ? floatBytes(*cacheElems) : std::nullopt;
-    if (!qBytes || !cBytes)
+    const std::size_t rowBytes = kvDim ? kvCacheRowBytes(kvType, *kvDim) : 0;
+    const std::size_t headBytes = kvCacheRowBytes(kvType, headDim);
+    const auto cBytes = (rowBytes > 0) ? checkedMul(posStart + batch, rowBytes) : std::nullopt;
+    if (!qBytes || !cBytes || headBytes == 0)
         return std::unexpected(ErrorCode::InvalidSize);
     auto outBuf = requireMutable(out, *qBytes);
     auto qBuf = requireConst(q, *qBytes);
@@ -1842,6 +2086,75 @@ std::expected<void, ErrorCode> CpuBackend::gqaAttentionBatch(
         return std::unexpected(kBuf.error());
     if (!vBuf)
         return std::unexpected(vBuf.error());
+    if (kvType != KvCacheType::F32) {
+        const std::size_t groupSize = numQHeads / numKVHeads;
+        const std::size_t totalItems = batch * numQHeads;
+        auto* outPtr = reinterpret_cast<float*>((**outBuf).data());
+        const auto* qPtr = reinterpret_cast<const float*>((**qBuf).data());
+        const std::byte* kPtr = (**kBuf).data();
+        const std::byte* vPtr = (**vBuf).data();
+        if (m_pool && totalItems > 1) {
+            struct GqaBatchQuantCtx {
+                float* outPtr;
+                const float* qPtr;
+                const std::byte* kPtr;
+                const std::byte* vPtr;
+                std::size_t numQHeads;
+                std::size_t groupSize;
+                std::size_t headDim;
+                std::size_t rowBytes;
+                std::size_t headBytes;
+                std::size_t posStart;
+                float scale;
+                KvCacheType kvType;
+            } ctx { outPtr, qPtr, kPtr, vPtr, numQHeads, groupSize, headDim, rowBytes, headBytes, posStart, scale, kvType };
+            m_pool->parallelFor(
+                totalItems,
+                2,
+                [](std::size_t begin, std::size_t end, void* raw) noexcept {
+                    const auto* c = static_cast<const GqaBatchQuantCtx*>(raw);
+                    std::vector<float> scratch(c->headDim * 2);
+                    for (std::size_t idx = begin; idx < end; ++idx) {
+                        const std::size_t b = idx / c->numQHeads;
+                        const std::size_t h = idx % c->numQHeads;
+                        runGqaHeadQuant(
+                            c->outPtr + idx * c->headDim,
+                            c->qPtr + idx * c->headDim,
+                            c->kPtr,
+                            c->vPtr,
+                            h / c->groupSize,
+                            c->headDim,
+                            c->rowBytes,
+                            c->headBytes,
+                            c->posStart + b + 1,
+                            c->scale,
+                            c->kvType,
+                            scratch.data());
+                    }
+                },
+                &ctx);
+        } else {
+            std::vector<float> scratch(headDim * 2);
+            for (std::size_t idx = 0; idx < totalItems; ++idx) {
+                const std::size_t b = idx / numQHeads;
+                const std::size_t h = idx % numQHeads;
+                runGqaHeadQuant(
+                    outPtr + idx * headDim,
+                    qPtr + idx * headDim,
+                    kPtr,
+                    vPtr,
+                    h / groupSize,
+                    headDim,
+                    rowBytes,
+                    headBytes,
+                    posStart + b + 1,
+                    scale,
+                    kvType,
+                    scratch.data());
+            }
+        }
+        return { };
+    }
     if (headDim <= 512) {
         switch (m_tier) {
         case CpuKernelTier::AmdZen3:

@@ -215,31 +215,128 @@ __kernel void herald_kv_cache_append(
     }
 }
 
+/// @brief Appends one token's K and V vectors into a quantized active KV cache (`REQ-009`, `OCL-002`).
+/// @details Uses strictly OpenCL C 1.2 core `vstore_half_rte`. For `kv_type == 1 (F16)`, dispatch
+///          `kv_dim` work-items. For `kv_type == 2 (Q8_0)` or `3 (Q4_0)`, dispatch `kv_dim / 32`
+///          work-items (one work-item per 32-element block; requires `kv_dim % 32 == 0`).
+/// @param[out] k_cache Byte-addressed destination key cache buffer.
+/// @param[out] v_cache Byte-addressed destination value cache buffer.
+/// @param[in] k_src Source key vector of length `kv_dim` floats.
+/// @param[in] v_src Source value vector of length `kv_dim` floats.
+/// @param[in] position Zero-based slot index to populate in the KV cache.
+/// @param[in] kv_dim Total key/value dimension (`num_kv_heads * head_dim`).
+/// @param[in] kv_type Active KV cache storage format (`1 = F16, 2 = Q8_0, 3 = Q4_0`).
+__kernel void herald_kv_cache_append_quant(
+    __global uchar* k_cache,
+    __global uchar* v_cache,
+    __global const float* k_src,
+    __global const float* v_src,
+    uint position,
+    uint kv_dim,
+    uint kv_type)
+{
+    uint gid = (uint)get_global_id(0);
+    size_t row_bytes = herald_kv_bytes(kv_type, (size_t)kv_dim);
+    size_t row_off = (size_t)position * row_bytes;
+
+    if (kv_type == 1u) {
+        if (gid < kv_dim) {
+            vstore_half_rte(k_src[gid], (size_t)gid, (__global half*)(k_cache + row_off));
+            vstore_half_rte(v_src[gid], (size_t)gid, (__global half*)(v_cache + row_off));
+        }
+        return;
+    }
+
+    uint num_blocks = kv_dim >> 5;
+    if (gid >= num_blocks) {
+        return;
+    }
+    uint base = gid << 5;
+    if (kv_type == 2u) {
+        __global uchar* kb = k_cache + row_off + (size_t)gid * 34u;
+        __global uchar* vb = v_cache + row_off + (size_t)gid * 34u;
+        float k_amax = 0.0f;
+        float v_amax = 0.0f;
+        for (uint i = 0u; i < 32u; ++i) {
+            k_amax = fmax(k_amax, fabs(k_src[base + i]));
+            v_amax = fmax(v_amax, fabs(v_src[base + i]));
+        }
+        float kd = k_amax / 127.0f;
+        float vd = v_amax / 127.0f;
+        float kid = (kd != 0.0f) ? (1.0f / kd) : 0.0f;
+        float vid = (vd != 0.0f) ? (1.0f / vd) : 0.0f;
+        vstore_half_rte(kd, 0, (__global half*)kb);
+        vstore_half_rte(vd, 0, (__global half*)vb);
+        for (uint i = 0u; i < 32u; ++i) {
+            float kq = clamp(round(k_src[base + i] * kid), -127.0f, 127.0f);
+            float vq = clamp(round(v_src[base + i] * vid), -127.0f, 127.0f);
+            kb[2u + i] = (uchar)((char)((int)kq));
+            vb[2u + i] = (uchar)((char)((int)vq));
+        }
+        return;
+    }
+
+    // Q4_0: d = max_val / -8.0f matching GGML quantize_row_q4_0_ref and Gguf::quantizeQ40.
+    __global uchar* kb = k_cache + row_off + (size_t)gid * 18u;
+    __global uchar* vb = v_cache + row_off + (size_t)gid * 18u;
+    float k_amax = 0.0f;
+    float k_maxv = 0.0f;
+    float v_amax = 0.0f;
+    float v_maxv = 0.0f;
+    for (uint i = 0u; i < 32u; ++i) {
+        float kv = k_src[base + i];
+        float vv = v_src[base + i];
+        if (fabs(kv) > k_amax) {
+            k_amax = fabs(kv);
+            k_maxv = kv;
+        }
+        if (fabs(vv) > v_amax) {
+            v_amax = fabs(vv);
+            v_maxv = vv;
+        }
+    }
+    float kd = k_maxv / -8.0f;
+    float vd = v_maxv / -8.0f;
+    float kid = (kd != 0.0f) ? (1.0f / kd) : 0.0f;
+    float vid = (vd != 0.0f) ? (1.0f / vd) : 0.0f;
+    vstore_half_rte(kd, 0, (__global half*)kb);
+    vstore_half_rte(vd, 0, (__global half*)vb);
+    for (uint i = 0u; i < 16u; ++i) {
+        uchar k0 = (uchar)((int)clamp(k_src[base + i] * kid + 8.5f, 0.0f, 15.0f));
+        uchar k1 = (uchar)((int)clamp(k_src[base + i + 16u] * kid + 8.5f, 0.0f, 15.0f));
+        uchar v0 = (uchar)((int)clamp(v_src[base + i] * vid + 8.5f, 0.0f, 15.0f));
+        uchar v1 = (uchar)((int)clamp(v_src[base + i + 16u] * vid + 8.5f, 0.0f, 15.0f));
+        kb[2u + i] = (uchar)(k0 | (k1 << 4));
+        vb[2u + i] = (uchar)(v0 | (v1 << 4));
+    }
+}
+
 /// @brief Computes single-token grouped-query attention (GQA) via online softmax (`REQ-009`, `OCL-002`).
 /// @details One 64-lane workgroup handles one query head (`global = num_q_heads * 64, local = 64`).
 ///          Maintains running `(max, denom, acc)` in a single pass over `t = 0..seq_len-1` without
-///          materializing attention score buffers. Uses a specialized `float4` register-resident
-///          path when `head_dim == 256` (1 `float4` per lane across 64 lanes), a tiled register path
-///          for `head_dim <= 512`, and a global-memory fallback for `head_dim > 512`.
+///          materializing attention score buffers. Supports `F32`, `F16`, `Q8_0`, and `Q4_0` active
+///          KV caches via `herald_kv_load4_256` and `herald_kv_load_elem`.
 /// @param[out] out Output tensor of shape `[num_q_heads, head_dim]` floats.
 /// @param[in] q Query tensor of shape `[num_q_heads, head_dim]` floats.
-/// @param[in] k_cache Token-major key cache `[max_seq, num_kv_heads, head_dim]`.
-/// @param[in] v_cache Token-major value cache `[max_seq, num_kv_heads, head_dim]`.
+/// @param[in] k_cache Byte-addressed token-major key cache `[max_seq, num_kv_heads, head_dim]`.
+/// @param[in] v_cache Byte-addressed token-major value cache `[max_seq, num_kv_heads, head_dim]`.
 /// @param[in] num_q_heads Number of query heads.
 /// @param[in] num_kv_heads Number of key/value heads (divides `num_q_heads`).
 /// @param[in] head_dim Dimension of each attention head.
 /// @param[in] seq_len Number of cached tokens to attend over (`>= 1`).
 /// @param[in] scale Attention scaling factor (typically `1 / sqrt(head_dim)`).
+/// @param[in] kv_type Active KV cache storage format (`0 = F32, 1 = F16, 2 = Q8_0, 3 = Q4_0`).
 __kernel void herald_gqa_attention(
     __global float* out,
     __global const float* q,
-    __global const float* k_cache,
-    __global const float* v_cache,
+    __global const uchar* k_cache,
+    __global const uchar* v_cache,
     uint num_q_heads,
     uint num_kv_heads,
     uint head_dim,
     uint seq_len,
-    float scale)
+    float scale,
+    uint kv_type)
 {
     uint qh = (uint)get_group_id(0);
     if (qh >= num_q_heads) {
@@ -249,16 +346,15 @@ __kernel void herald_gqa_attention(
     uint group_size = num_q_heads / num_kv_heads;
     uint kvh = qh / group_size;
     uint q_base = qh * head_dim;
+    size_t row_bytes = herald_kv_bytes(kv_type, (size_t)num_kv_heads * (size_t)head_dim);
+    size_t head_bytes = herald_kv_bytes(kv_type, (size_t)head_dim);
+    size_t kvh_byte_off = (size_t)kvh * head_bytes;
 
     __local float shared_dot[64];
 
     if (head_dim == 256u) {
         __global const float4* q4 = (__global const float4*)q;
-        __global const float4* k4 = (__global const float4*)k_cache;
-        __global const float4* v4 = (__global const float4*)v_cache;
         uint q4_base = q_base >> 2;
-        uint stride4 = (num_kv_heads * 256u) >> 2;
-        uint kvh_off4 = (kvh * 256u) >> 2;
 
         // 64 lanes * float4 == 256 elements: entire Q and output accumulator stay in registers.
         float4 q_reg = q4[q4_base + lid];
@@ -267,8 +363,9 @@ __kernel void herald_gqa_attention(
         float running_denom = 0.0f;
 
         for (uint t = 0u; t < seq_len; ++t) {
-            uint kv4_idx = t * stride4 + kvh_off4 + lid;
-            shared_dot[lid] = dot(q_reg, k4[kv4_idx]);
+            size_t head_off = (size_t)t * row_bytes + kvh_byte_off;
+            float4 k_vec = herald_kv_load4_256(k_cache, head_off, lid, kv_type);
+            shared_dot[lid] = dot(q_reg, k_vec);
             barrier(CLK_LOCAL_MEM_FENCE);
 
             if (lid < 32u) {
@@ -300,7 +397,8 @@ __kernel void herald_gqa_attention(
             running_denom = fma(running_denom, rescale, w);
             running_max = new_max;
 
-            acc_reg = fma(acc_reg, (float4)(rescale), (float4)(w)*v4[kv4_idx]);
+            float4 v_vec = herald_kv_load4_256(v_cache, head_off, lid, kv_type);
+            acc_reg = fma(acc_reg, (float4)(rescale), (float4)(w)*v_vec);
             // Guard shared_dot[] before the next token iteration overwrites it.
             barrier(CLK_LOCAL_MEM_FENCE);
         }
@@ -322,12 +420,12 @@ __kernel void herald_gqa_attention(
         float running_denom = 0.0f;
 
         for (uint t = 0u; t < seq_len; ++t) {
-            uint kv_base = (t * num_kv_heads + kvh) * head_dim;
+            size_t head_off = (size_t)t * row_bytes + kvh_byte_off;
             float partial = 0.0f;
             for (uint k = 0u; k < 8u; ++k) {
                 uint d = lid + k * 64u;
                 if (d < head_dim) {
-                    partial += q_reg[k] * k_cache[kv_base + d];
+                    partial += q_reg[k] * herald_kv_load_elem(k_cache, head_off, d, kv_type);
                 }
             }
             shared_dot[lid] = partial;
@@ -350,7 +448,7 @@ __kernel void herald_gqa_attention(
             for (uint k = 0u; k < 8u; ++k) {
                 uint d = lid + k * 64u;
                 if (d < head_dim) {
-                    acc_reg[k] = acc_reg[k] * rescale + w * v_cache[kv_base + d];
+                    acc_reg[k] = acc_reg[k] * rescale + w * herald_kv_load_elem(v_cache, head_off, d, kv_type);
                 }
             }
             barrier(CLK_LOCAL_MEM_FENCE);
@@ -373,10 +471,10 @@ __kernel void herald_gqa_attention(
     float running_max = -FLT_MAX;
     float running_denom = 0.0f;
     for (uint t = 0u; t < seq_len; ++t) {
-        uint kv_base = (t * num_kv_heads + kvh) * head_dim;
+        size_t head_off = (size_t)t * row_bytes + kvh_byte_off;
         float partial = 0.0f;
         for (uint d = lid; d < head_dim; d += 64u) {
-            partial += q[q_base + d] * k_cache[kv_base + d];
+            partial += q[q_base + d] * herald_kv_load_elem(k_cache, head_off, d, kv_type);
         }
         shared_dot[lid] = partial;
         barrier(CLK_LOCAL_MEM_FENCE);
@@ -396,7 +494,7 @@ __kernel void herald_gqa_attention(
         running_max = new_max;
 
         for (uint d = lid; d < head_dim; d += 64u) {
-            out[q_base + d] = out[q_base + d] * rescale + w * v_cache[kv_base + d];
+            out[q_base + d] = out[q_base + d] * rescale + w * herald_kv_load_elem(v_cache, head_off, d, kv_type);
         }
         barrier(CLK_LOCAL_MEM_FENCE);
     }
@@ -666,29 +764,137 @@ __kernel void herald_kv_cache_append_batch(
     v_cache[dst_idx] = v_src[gid];
 }
 
+/// @brief Appends `batch` consecutive K/V vectors into a quantized active KV cache (`REQ-009`, `OCL-002`).
+/// @details Uses strictly OpenCL C 1.2 core `vstore_half_rte`. For `kv_type == 1 (F16)`, dispatch
+///          `batch * kv_dim` work-items. For `kv_type == 2 (Q8_0)` or `3 (Q4_0)`, dispatch
+///          `batch * (kv_dim / 32)` work-items (one work-item per 32-element block).
+/// @param[out] k_cache Byte-addressed destination key cache buffer.
+/// @param[out] v_cache Byte-addressed destination value cache buffer.
+/// @param[in] k_src Batch key tensor `[batch, kv_dim]` floats.
+/// @param[in] v_src Batch value tensor `[batch, kv_dim]` floats.
+/// @param[in] pos_start First destination token slot in the KV cache.
+/// @param[in] kv_dim Key/value vector length per token (`num_kv_heads * head_dim`).
+/// @param[in] batch Number of tokens to append.
+/// @param[in] kv_type Active KV cache storage format (`1 = F16, 2 = Q8_0, 3 = Q4_0`).
+__kernel void herald_kv_cache_append_batch_quant(
+    __global uchar* k_cache,
+    __global uchar* v_cache,
+    __global const float* k_src,
+    __global const float* v_src,
+    uint pos_start,
+    uint kv_dim,
+    uint batch,
+    uint kv_type)
+{
+    uint gid = (uint)get_global_id(0);
+    size_t row_bytes = herald_kv_bytes(kv_type, (size_t)kv_dim);
+
+    if (kv_type == 1u) {
+        uint total = batch * kv_dim;
+        if (gid >= total) {
+            return;
+        }
+        uint b = gid / kv_dim;
+        uint i = gid % kv_dim;
+        size_t row_off = ((size_t)pos_start + (size_t)b) * row_bytes;
+        vstore_half_rte(k_src[gid], (size_t)i, (__global half*)(k_cache + row_off));
+        vstore_half_rte(v_src[gid], (size_t)i, (__global half*)(v_cache + row_off));
+        return;
+    }
+
+    uint blocks_per_row = kv_dim >> 5;
+    uint total_blocks = batch * blocks_per_row;
+    if (gid >= total_blocks) {
+        return;
+    }
+    uint b = gid / blocks_per_row;
+    uint blk = gid % blocks_per_row;
+    size_t row_off = ((size_t)pos_start + (size_t)b) * row_bytes;
+    size_t base = (size_t)b * (size_t)kv_dim + (size_t)(blk << 5);
+
+    if (kv_type == 2u) {
+        __global uchar* kb = k_cache + row_off + (size_t)blk * 34u;
+        __global uchar* vb = v_cache + row_off + (size_t)blk * 34u;
+        float k_amax = 0.0f;
+        float v_amax = 0.0f;
+        for (uint i = 0u; i < 32u; ++i) {
+            k_amax = fmax(k_amax, fabs(k_src[base + i]));
+            v_amax = fmax(v_amax, fabs(v_src[base + i]));
+        }
+        float kd = k_amax / 127.0f;
+        float vd = v_amax / 127.0f;
+        float kid = (kd != 0.0f) ? (1.0f / kd) : 0.0f;
+        float vid = (vd != 0.0f) ? (1.0f / vd) : 0.0f;
+        vstore_half_rte(kd, 0, (__global half*)kb);
+        vstore_half_rte(vd, 0, (__global half*)vb);
+        for (uint i = 0u; i < 32u; ++i) {
+            float kq = clamp(round(k_src[base + i] * kid), -127.0f, 127.0f);
+            float vq = clamp(round(v_src[base + i] * vid), -127.0f, 127.0f);
+            kb[2u + i] = (uchar)((char)((int)kq));
+            vb[2u + i] = (uchar)((char)((int)vq));
+        }
+        return;
+    }
+
+    __global uchar* kb = k_cache + row_off + (size_t)blk * 18u;
+    __global uchar* vb = v_cache + row_off + (size_t)blk * 18u;
+    float k_amax = 0.0f;
+    float k_maxv = 0.0f;
+    float v_amax = 0.0f;
+    float v_maxv = 0.0f;
+    for (uint i = 0u; i < 32u; ++i) {
+        float kv = k_src[base + i];
+        float vv = v_src[base + i];
+        if (fabs(kv) > k_amax) {
+            k_amax = fabs(kv);
+            k_maxv = kv;
+        }
+        if (fabs(vv) > v_amax) {
+            v_amax = fabs(vv);
+            v_maxv = vv;
+        }
+    }
+    float kd = k_maxv / -8.0f;
+    float vd = v_maxv / -8.0f;
+    float kid = (kd != 0.0f) ? (1.0f / kd) : 0.0f;
+    float vid = (vd != 0.0f) ? (1.0f / vd) : 0.0f;
+    vstore_half_rte(kd, 0, (__global half*)kb);
+    vstore_half_rte(vd, 0, (__global half*)vb);
+    for (uint i = 0u; i < 16u; ++i) {
+        uchar k0 = (uchar)((int)clamp(k_src[base + i] * kid + 8.5f, 0.0f, 15.0f));
+        uchar k1 = (uchar)((int)clamp(k_src[base + i + 16u] * kid + 8.5f, 0.0f, 15.0f));
+        uchar v0 = (uchar)((int)clamp(v_src[base + i] * vid + 8.5f, 0.0f, 15.0f));
+        uchar v1 = (uchar)((int)clamp(v_src[base + i + 16u] * vid + 8.5f, 0.0f, 15.0f));
+        kb[2u + i] = (uchar)(k0 | (k1 << 4));
+        vb[2u + i] = (uchar)(v0 | (v1 << 4));
+    }
+}
+
 /// @brief Computes causal batched grouped-query attention (GQA) via online softmax (`REQ-009`, `OCL-002`).
 /// @details Must be launched as `global = (num_q_heads * 64, batch), local = (64, 1)`. Token `b`
-///          attends causally over KV cache entries `[0, pos_start + b + 1)`. Uses a register-resident
-///          `float4` fast path when `head_dim == 256` and a global-accumulator fallback otherwise.
+///          attends causally over KV cache entries `[0, pos_start + b + 1)`. Supports `F32`, `F16`,
+///          `Q8_0`, and `Q4_0` active KV caches via `herald_kv_load4_256` and `herald_kv_load_elem`.
 /// @param[out] out Output tensor `[batch, num_q_heads, head_dim]` floats.
 /// @param[in] q Query tensor `[batch, num_q_heads, head_dim]` floats.
-/// @param[in] k_cache Token-major key cache `[max_seq, num_kv_heads, head_dim]`.
-/// @param[in] v_cache Token-major value cache `[max_seq, num_kv_heads, head_dim]`.
+/// @param[in] k_cache Byte-addressed token-major key cache `[max_seq, num_kv_heads, head_dim]`.
+/// @param[in] v_cache Byte-addressed token-major value cache `[max_seq, num_kv_heads, head_dim]`.
 /// @param[in] num_q_heads Number of query heads.
 /// @param[in] num_kv_heads Number of key/value heads (divides `num_q_heads`).
 /// @param[in] head_dim Attention head dimension.
 /// @param[in] pos_start Sequence position of token `0` in this batch.
 /// @param[in] scale Attention scaling factor (typically `1 / sqrt(head_dim)`).
+/// @param[in] kv_type Active KV cache storage format (`0 = F32, 1 = F16, 2 = Q8_0, 3 = Q4_0`).
 __kernel void herald_gqa_attention_batch(
     __global float* out,
     __global const float* q,
-    __global const float* k_cache,
-    __global const float* v_cache,
+    __global const uchar* k_cache,
+    __global const uchar* v_cache,
     uint num_q_heads,
     uint num_kv_heads,
     uint head_dim,
     uint pos_start,
-    float scale)
+    float scale,
+    uint kv_type)
 {
     uint qh = (uint)get_group_id(0);
     uint b = (uint)get_group_id(1);
@@ -698,16 +904,15 @@ __kernel void herald_gqa_attention_batch(
     // Causal mask: batch token b attends only to [0, pos_start + b].
     uint seq_len = pos_start + b + 1u;
     size_t q_base = ((size_t)b * (size_t)num_q_heads + (size_t)qh) * (size_t)head_dim;
+    size_t row_bytes = herald_kv_bytes(kv_type, (size_t)num_kv_heads * (size_t)head_dim);
+    size_t head_bytes = herald_kv_bytes(kv_type, (size_t)head_dim);
+    size_t kvh_byte_off = (size_t)kvh * head_bytes;
 
     __local float shared_dot[64];
 
     if (head_dim == 256u) {
         __global const float4* q4 = (__global const float4*)q;
-        __global const float4* k4 = (__global const float4*)k_cache;
-        __global const float4* v4 = (__global const float4*)v_cache;
         size_t q4_base = q_base >> 2;
-        uint stride4 = (num_kv_heads * 256u) >> 2;
-        uint kvh_off4 = (kvh * 256u) >> 2;
 
         float4 q_reg = q4[q4_base + lid];
         float4 acc_reg = (float4)(0.0f);
@@ -715,8 +920,9 @@ __kernel void herald_gqa_attention_batch(
         float running_denom = 0.0f;
 
         for (uint t = 0u; t < seq_len; ++t) {
-            size_t kv4_idx = (size_t)t * (size_t)stride4 + (size_t)kvh_off4 + lid;
-            shared_dot[lid] = dot(q_reg, k4[kv4_idx]);
+            size_t head_off = (size_t)t * row_bytes + kvh_byte_off;
+            float4 k_vec = herald_kv_load4_256(k_cache, head_off, lid, kv_type);
+            shared_dot[lid] = dot(q_reg, k_vec);
             barrier(CLK_LOCAL_MEM_FENCE);
             if (lid < 32u) {
                 shared_dot[lid] += shared_dot[lid + 32u];
@@ -745,7 +951,8 @@ __kernel void herald_gqa_attention_batch(
             float w = exp(score - new_max);
             running_denom = fma(running_denom, rescale, w);
             running_max = new_max;
-            acc_reg = fma(acc_reg, (float4)(rescale), (float4)(w)*v4[kv4_idx]);
+            float4 v_vec = herald_kv_load4_256(v_cache, head_off, lid, kv_type);
+            acc_reg = fma(acc_reg, (float4)(rescale), (float4)(w)*v_vec);
             barrier(CLK_LOCAL_MEM_FENCE);
         }
         ((__global float4*)out)[q4_base + lid] = acc_reg * (1.0f / running_denom);
@@ -758,10 +965,10 @@ __kernel void herald_gqa_attention_batch(
     float running_max = -FLT_MAX;
     float running_denom = 0.0f;
     for (uint t = 0u; t < seq_len; ++t) {
-        size_t kv_base = ((size_t)t * (size_t)num_kv_heads + (size_t)kvh) * (size_t)head_dim;
+        size_t head_off = (size_t)t * row_bytes + kvh_byte_off;
         float partial = 0.0f;
         for (uint d = lid; d < head_dim; d += 64u) {
-            partial = fma(q[q_base + d], k_cache[kv_base + d], partial);
+            partial = fma(q[q_base + d], herald_kv_load_elem(k_cache, head_off, d, kv_type), partial);
         }
         shared_dot[lid] = partial;
         barrier(CLK_LOCAL_MEM_FENCE);
@@ -778,7 +985,7 @@ __kernel void herald_gqa_attention_batch(
         running_denom = fma(running_denom, rescale, w);
         running_max = new_max;
         for (uint d = lid; d < head_dim; d += 64u) {
-            out[q_base + d] = fma(out[q_base + d], rescale, w * v_cache[kv_base + d]);
+            out[q_base + d] = fma(out[q_base + d], rescale, w * herald_kv_load_elem(v_cache, head_off, d, kv_type));
         }
         barrier(CLK_LOCAL_MEM_FENCE);
     }

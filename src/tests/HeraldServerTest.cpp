@@ -1039,6 +1039,7 @@ void testPrefixStateCaching()
         refOpts.enableMtp = withMtp;
         refOpts.mtpDraftTokens = 2;
         refOpts.prefixCacheSlots = 0;
+        refOpts.kvCacheType = Compute::KvCacheType::F32;
 
         Herald::Qwen35RunnerOptions cacheOpts = refOpts;
         cacheOpts.prefixCacheSlots = 8;
@@ -1108,6 +1109,26 @@ void testPrefixStateCaching()
         (void)extractReply(server.handleRawRequest(makePostRequest(turn1)));
         (void)extractReply(server.handleRawRequest(makePostRequest(turn2)));
         expect((*runner)->prefixCacheStats().cachedEntries == 1U, "LRU eviction enforces prefixCacheSlots=1");
+    }
+
+    // 4. Active KV cache alignment validation on synthetic headDim=8 model.
+    {
+        auto cpu = std::make_shared<Compute::CpuBackend>();
+        for (const auto badType : { Compute::KvCacheType::Q8_0, Compute::KvCacheType::Q4_0 }) {
+            Herald::Qwen35RunnerOptions opts;
+            opts.maxContextTokens = 64;
+            opts.kvCacheType = badType;
+            const auto res = Herald::Qwen35ModelRunner::loadFromBuffer(gguf, cpu, opts);
+            expect(!res.has_value() && res.error().code == "invalid_kv_cache_type",
+                "quantized active KV cache rejects non-32-aligned headDim=8");
+        }
+        for (const auto goodType : { Compute::KvCacheType::F16, Compute::KvCacheType::F32 }) {
+            Herald::Qwen35RunnerOptions opts;
+            opts.maxContextTokens = 64;
+            opts.kvCacheType = goodType;
+            const auto res = Herald::Qwen35ModelRunner::loadFromBuffer(gguf, cpu, opts);
+            expect(res.has_value(), "F16/F32 active KV cache accepts headDim=8");
+        }
     }
 }
 

@@ -492,6 +492,7 @@ def main() -> int:
     parser.add_argument("--no-mtp", action="store_true", help="Disable MTP speculative decoding.")
     parser.add_argument("--mtp-drafts", type=int, choices=(1, 2, 3), default=None, help="MTP draft count (1..3).")
     parser.add_argument("--max-context", type=int, default=None, help="Max context window length passed to herald.")
+    parser.add_argument("--kv-cache-type", choices=("f16", "q8_0", "q4_0", "f32"), default=None, help="Active on-device KV cache storage format.")
     parser.add_argument("--prefix-cache-type", choices=("f16", "q8_0", "q4_0", "f32"), default=None, help="Prefix cache storage precision.")
     parser.add_argument("--prefix-cache-slots", type=int, default=None, help="Max cached prefix snapshots (0 disables).")
     parser.add_argument("--suite", choices=("baseline", "extended"), default="baseline", help="Benchmark suite size.")
@@ -532,6 +533,8 @@ def main() -> int:
         cmd.extend(["--mtp-drafts", str(args.mtp_drafts)])
     if args.max_context is not None:
         cmd.extend(["--max-context", str(args.max_context)])
+    if args.kv_cache_type is not None:
+        cmd.extend(["--kv-cache-type", args.kv_cache_type])
     if args.prefix_cache_type is not None:
         cmd.extend(["--prefix-cache-type", args.prefix_cache_type])
     if args.prefix_cache_slots is not None:

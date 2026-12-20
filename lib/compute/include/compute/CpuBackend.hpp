@@ -174,7 +174,8 @@ public:
         std::size_t numKVHeads,
         std::size_t headDim,
         std::size_t seqLen,
-        float scale) override;
+        float scale,
+        KvCacheType kvType = KvCacheType::F32) override;
 
     /// @copydoc Backend::splitInterleaved
     [[nodiscard]] std::expected<void, ErrorCode> splitInterleaved(
@@ -207,7 +208,8 @@ public:
         BufferId kSrc,
         BufferId vSrc,
         std::size_t position,
-        std::size_t kvDim) noexcept override;
+        std::size_t kvDim,
+        KvCacheType kvType = KvCacheType::F32) noexcept override;
 
     /// @copydoc Backend::causalConv1dSilu
     [[nodiscard]] std::expected<void, ErrorCode> causalConv1dSilu(
@@ -480,7 +482,8 @@ public:
         BufferId vSrc,
         std::size_t posStart,
         std::size_t kvDim,
-        std::size_t batch) noexcept override;
+        std::size_t batch,
+        KvCacheType kvType = KvCacheType::F32) noexcept override;
 
     /// @copydoc Backend::causalConv1dSiluBatch
     [[nodiscard]] std::expected<void, ErrorCode> causalConv1dSiluBatch(
@@ -534,7 +537,8 @@ public:
         std::size_t headDim,
         std::size_t posStart,
         std::size_t batch,
-        float scale) override;
+        float scale,
+        KvCacheType kvType = KvCacheType::F32) override;
 
 private:
     /// @brief Looks up a mutable buffer and verifies it holds at least `requiredBytes`.
