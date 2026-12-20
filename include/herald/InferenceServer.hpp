@@ -6,6 +6,7 @@
 #include "herald/Types.hpp"
 #include "http/Types.hpp"
 
+#include <atomic>
 #include <functional>
 #include <optional>
 #include <string>
@@ -37,6 +38,9 @@ public:
     /// @brief Optional incremental sink receiving serialized HTTP/SSE wire chunks as they are produced (`REQ-003`).
     using WireSink = std::function<void(std::string_view)>;
 
+    /// @brief Fallible incremental sink returning `false` when the peer disconnects (`REQ-003`, `REQ-008`).
+    using FallibleWireSink = std::function<bool(std::string_view)>;
+
     /// @brief Constructs an `InferenceServer` bound to `modelRunner` and `config`.
     /// @param[in,out] modelRunner Non-owning reference to the inference backend.
     /// @param[in] config Optional Bearer auth token and model identifier.
@@ -56,12 +60,21 @@ public:
     /// @throws std::bad_alloc if building response buffers fails.
     [[nodiscard]] HandledResponse handleRawRequest(std::string_view rawHttp, const WireSink& sink);
 
+    /// @brief Processes one raw HTTP/1.1 request with a disconnect-aware `FallibleWireSink` (`REQ-003`, `REQ-008`).
+    /// @details Stops token generation early when `sink` returns `false`, while still completing
+    ///          the state machine and releasing the execution slot (`TerminalCleanInv`).
+    /// @param[in] rawHttp Complete raw HTTP/1.1 request bytes.
+    /// @param[in] sink Optional fallible callback returning `false` on transport write failure.
+    /// @return `HandledResponse` terminating in `RequestState::Done` (`TerminalCleanInv`).
+    /// @throws std::bad_alloc if building response buffers fails.
+    [[nodiscard]] HandledResponse handleRawRequestWithSink(std::string_view rawHttp, const FallibleWireSink& sink);
+
 private:
     RequestHandler m_requestHandler { }; ///< HTTP/auth/JSON/schema/params handler.
     ResponseSerializer m_serializer { }; ///< Non-streaming, chunk, and error JSON serializer.
     ModelRunner& m_modelRunner; ///< Injected model execution backend.
     ServerConfig m_config; ///< Server runtime configuration.
-    std::uint64_t m_requestCounter { 0 }; ///< Monotonic counter used for completion IDs.
+    std::atomic<std::uint64_t> m_requestCounter { 0 }; ///< Monotonic atomic counter used for completion IDs.
 };
 
 } // namespace Herald

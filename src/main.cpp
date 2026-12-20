@@ -3,23 +3,34 @@
 #include "herald/InferenceServer.hpp"
 #include "herald/ModelRunner.hpp"
 #include "herald/Qwen35Runner.hpp"
+#include "herald/TcpServer.hpp"
 #include "opencl/OpenCLBackend.hpp"
 
-#include <arpa/inet.h>
-#include <array>
+#include <atomic>
 #include <charconv>
+#include <csignal>
 #include <cstdlib>
 #include <iostream>
 #include <memory>
-#include <netinet/in.h>
 #include <optional>
 #include <string>
 #include <string_view>
-#include <sys/socket.h>
-#include <unistd.h>
 
-/// @brief Minimal POSIX.1-2017 TCP server helpers for the `herald` executable (`REQ-001`, `REQ-007`, `REQ-008`).
+/// @brief Minimal CLI parsing and signal wiring for the `herald` executable (`REQ-001`, `REQ-007`, `REQ-008`).
 namespace {
+
+/// @brief Active `TcpServer` pointer signaled by `SIGINT`/`SIGTERM` (async-signal-safe).
+std::atomic<Herald::TcpServer*> gTcpServer { nullptr };
+
+/// @brief Async-signal-safe handler requesting graceful `TcpServer` shutdown (`POSIX.1-2024`).
+/// @param[in] signum Received POSIX signal number (unused).
+/// @throws None (noexcept).
+void handleShutdownSignal(int signum) noexcept
+{
+    (void)signum;
+    if (auto* server = gTcpServer.load(std::memory_order_acquire))
+        server->requestStop();
+}
 
 /// @brief Requested compute backend selection mode (`REQ-008`).
 enum class BackendMode : std::uint8_t {
@@ -39,6 +50,8 @@ struct CliOptions {
     std::string kernelProfileOverride { }; ///< Optional explicit profile (`"generic"`, `"x86_64/generic"`, `"amd/zen3"`, `"amd/gfx1200"`).
     bool enableMtp { true }; ///< Enables MTP speculative decoding when weights exist (`REQ-009`).
     std::size_t mtpDraftTokens { 2 }; ///< Speculative draft count per step (`[1, 3]`).
+    std::size_t maxConnections { 16 }; ///< Worker thread count serving concurrent TCP connections (`REQ-004`).
+    int readTimeoutMs { 30000 }; ///< Per-socket read/write timeout in milliseconds (`REQ-008`).
     bool showHelp { false }; ///< Print usage and exit cleanly when `true`.
 };
 
@@ -48,7 +61,7 @@ void printUsage()
 {
     std::cout << "Usage: herald [--host <ipv4>] [--port <port>] [--api-key <token>] [--model <gguf-path>] "
                  "[--backend auto|opencl|cpu] [--kernel-profile auto|generic|x86_64/generic|amd/zen3|amd/gfx1200] "
-                 "[--no-mtp] [--mtp-drafts <1..3>]\n";
+                 "[--max-connections <n>] [--read-timeout-ms <ms>] [--no-mtp] [--mtp-drafts <1..3>]\n";
 }
 
 /// @brief Parses CLI arguments into `CliOptions`.
@@ -102,6 +115,20 @@ void printUsage()
             } else {
                 return std::nullopt;
             }
+        } else if (arg == "--max-connections" && i + 1 < argc) {
+            const std::string_view valStr(argv[++i]);
+            std::size_t maxConn = 0;
+            const auto [ptr, ec] = std::from_chars(valStr.data(), valStr.data() + valStr.size(), maxConn);
+            if (ec != std::errc { } || ptr != valStr.data() + valStr.size() || maxConn == 0)
+                return std::nullopt;
+            opts.maxConnections = maxConn;
+        } else if (arg == "--read-timeout-ms" && i + 1 < argc) {
+            const std::string_view valStr(argv[++i]);
+            int timeoutMs = 0;
+            const auto [ptr, ec] = std::from_chars(valStr.data(), valStr.data() + valStr.size(), timeoutMs);
+            if (ec != std::errc { } || ptr != valStr.data() + valStr.size() || timeoutMs < 100)
+                return std::nullopt;
+            opts.readTimeoutMs = timeoutMs;
         } else if (arg == "--no-mtp") {
             opts.enableMtp = false;
         } else if (arg == "--mtp-drafts" && i + 1 < argc) {
@@ -116,21 +143,6 @@ void printUsage()
         }
     }
     return opts;
-}
-
-/// @brief Sends the entire buffer over a connected POSIX socket.
-/// @param[in] fd Connected client socket descriptor.
-/// @param[in] data Serialized HTTP/1.1 bytes to transmit.
-/// @throws None (noexcept).
-void sendAll(int fd, std::string_view data) noexcept
-{
-    std::size_t sent = 0;
-    while (sent < data.size()) {
-        const ssize_t n = ::send(fd, data.data() + sent, data.size() - sent, 0);
-        if (n <= 0)
-            break;
-        sent += static_cast<std::size_t>(n);
-    }
 }
 
 } // namespace
@@ -151,6 +163,12 @@ int main(int argc, char* argv[])
         printUsage();
         return EXIT_SUCCESS;
     }
+
+    // Ignore SIGPIPE so abrupt SSE client disconnects fail send() instead of killing the process (REQ-003).
+    struct sigaction ignorePipe { };
+    ignorePipe.sa_handler = SIG_IGN;
+    sigemptyset(&ignorePipe.sa_mask);
+    (void)::sigaction(SIGPIPE, &ignorePipe, nullptr);
 
     Herald::DeterministicModelRunner deterministicRunner;
     std::unique_ptr<Herald::Qwen35ModelRunner> qwenRunner;
@@ -204,53 +222,30 @@ int main(int argc, char* argv[])
     config.bearerToken = opts->apiKey;
     Herald::InferenceServer server(*activeRunner, std::move(config));
 
-    const int listenFd = ::socket(AF_INET, SOCK_STREAM, 0);
-    if (listenFd < 0) {
-        std::cerr << "Failed to create TCP socket\n";
+    Herald::TcpServerConfig tcpCfg;
+    tcpCfg.host = opts->host;
+    tcpCfg.port = opts->port;
+    tcpCfg.maxConnections = opts->maxConnections;
+    tcpCfg.readTimeoutMs = opts->readTimeoutMs;
+
+    auto tcpServer = Herald::TcpServer::bind(server, std::move(tcpCfg));
+    if (!tcpServer) {
+        std::cerr << tcpServer.error() << '\n';
         return EXIT_FAILURE;
     }
 
-    const int reuse = 1;
-    (void)::setsockopt(listenFd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+    gTcpServer.store(tcpServer->get(), std::memory_order_release);
+    struct sigaction stopAction { };
+    stopAction.sa_handler = handleShutdownSignal;
+    sigemptyset(&stopAction.sa_mask);
+    (void)::sigaction(SIGINT, &stopAction, nullptr);
+    (void)::sigaction(SIGTERM, &stopAction, nullptr);
 
-    sockaddr_in addr { };
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(opts->port);
-    if (::inet_pton(AF_INET, opts->host.c_str(), &addr.sin_addr) != 1) {
-        std::cerr << "Invalid bind address: " << opts->host << '\n';
-        ::close(listenFd);
-        return EXIT_FAILURE;
-    }
+    std::cout << "Herald listening on http://" << opts->host << ':' << tcpServer->get()->boundPort()
+              << "/v1/chat/completions\n"
+              << std::flush;
 
-    if (::bind(listenFd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
-        std::cerr << "Failed to bind " << opts->host << ':' << opts->port << '\n';
-        ::close(listenFd);
-        return EXIT_FAILURE;
-    }
-
-    if (::listen(listenFd, 16) != 0) {
-        std::cerr << "Failed to listen on TCP socket\n";
-        ::close(listenFd);
-        return EXIT_FAILURE;
-    }
-
-    std::cout << "Herald listening on http://" << opts->host << ':' << opts->port << "/v1/chat/completions\n";
-
-    std::array<char, 65536> buf { };
-    while (true) {
-        const int clientFd = ::accept(listenFd, nullptr, nullptr);
-        if (clientFd < 0)
-            continue;
-
-        const ssize_t bytesRead = ::recv(clientFd, buf.data(), buf.size(), 0);
-        if (bytesRead > 0) {
-            (void)server.handleRawRequest(
-                std::string_view(buf.data(), static_cast<std::size_t>(bytesRead)),
-                [clientFd](std::string_view chunk) { sendAll(clientFd, chunk); });
-        }
-        ::close(clientFd);
-    }
-
-    ::close(listenFd);
+    tcpServer->get()->serve();
+    gTcpServer.store(nullptr, std::memory_order_release);
     return EXIT_SUCCESS;
 }

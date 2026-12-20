@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <optional>
 #include <string_view>
 
 namespace Http {
@@ -39,6 +40,36 @@ enum class BearerErrorCode : std::uint8_t {
     EmptyToken, ///< `Bearer` scheme is present with no token bytes.
     InvalidTokenCharacter ///< Token contains bytes outside `RFC 6750 §2.1` `b64token`.
 };
+
+/// @brief Incremental HTTP/1.1 framing inspection status for multi-packet socket reads (`REQ-001`, `HTTP-001`).
+/// @details Allows transport servers to read across arbitrary TCP segment boundaries without
+///          allocating parsed `Request` objects or waiting for bytes past an early framing error.
+enum class FramingStatus : std::uint8_t {
+    NeedMoreHeaders, ///< Header terminator (`\r\n\r\n`) has not yet arrived within `maxHeaders`.
+    NeedMoreBody, ///< Headers are valid; additional bytes are required to reach `expectedTotalBytes`.
+    Complete, ///< Full header block and declared `Content-Length` body bytes are buffered.
+    Invalid ///< Framing or header syntax is definitively invalid; `error` carries the cause.
+};
+
+/// @brief Zero-allocation result returned by `inspectRequestFraming` (`REQ-001`, `HTTP-001`).
+struct RequestFraming {
+    FramingStatus status { FramingStatus::NeedMoreHeaders }; ///< Framing readiness classification.
+    std::size_t expectedTotalBytes { 0 }; ///< Total bytes (headers + CRLFCRLF + body) when known.
+    std::optional<ParseErrorCode> error { std::nullopt }; ///< Populated iff `status == FramingStatus::Invalid`.
+};
+
+/// @brief Inspects raw HTTP/1.1 bytes to guide incremental socket reads (`REQ-001`, `REQ-004`, `HTTP-001`).
+/// @details Validates header framing, `Content-Length`, and `Transfer-Encoding` rejection without
+///          heap allocation so oversized or malformed requests fail fast before body buffering.
+/// @param[in] raw Accumulated raw HTTP/1.1 bytes received so far.
+/// @param[in] maxHeaders Maximum permitted byte length of the header section.
+/// @param[in] maxBody Maximum permitted `Content-Length` body size.
+/// @return `RequestFraming` indicating whether to read more bytes, parse, or reject immediately.
+/// @throws None (noexcept).
+[[nodiscard]] RequestFraming inspectRequestFraming(
+    std::string_view raw,
+    std::size_t maxHeaders = maxHeaderBytes,
+    std::size_t maxBody = maxBodyBytes) noexcept;
 
 /// @brief Parses a single HTTP/1.1 request message (`REQ-001`, `REQ-004`, `HTTP-001`).
 /// @details Enforces `METHOD SP target SP HTTP/1.1\r\n`, RFC 9110 header syntax, bounded header/body

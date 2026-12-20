@@ -162,6 +162,81 @@ void testResponseWriter()
     expect(!Http::describeWriteError(Http::WriteErrorCode::AlreadyCommitted).empty(), "describeWriteError non-empty");
 }
 
+/// @brief Tests zero-allocation `Http::inspectRequestFraming` for multi-packet reads (`REQ-001`, `REQ-004`, `HTTP-001`).
+/// @throws None (aborts via `expect` on failure).
+void testInspectRequestFraming()
+{
+    const auto partialHead = Http::inspectRequestFraming("POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n");
+    expect(partialHead.status == Http::FramingStatus::NeedMoreHeaders && !partialHead.error.has_value(),
+        "framing need more headers");
+
+    const auto splitSep = Http::inspectRequestFraming("POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n\r");
+    expect(splitSep.status == Http::FramingStatus::NeedMoreHeaders, "framing split CRLFCRLF");
+
+    const auto bigHead = Http::inspectRequestFraming("POST /v1 HTTP/1.1\r\nA: 1234567890\r\n", 16);
+    expect(bigHead.status == Http::FramingStatus::Invalid
+            && bigHead.error == Http::ParseErrorCode::HeaderSectionTooLarge,
+        "framing header too large");
+
+    const std::string_view partialBody = "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 10\r\n\r\nabc";
+    const auto needBody = Http::inspectRequestFraming(partialBody);
+    expect(needBody.status == Http::FramingStatus::NeedMoreBody
+            && needBody.expectedTotalBytes == (partialBody.find("\r\n\r\n") + 4 + 10)
+            && !needBody.error.has_value(),
+        "framing need more body with exact expectedTotalBytes");
+
+    const std::string_view fullPost = "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello";
+    const auto completePost = Http::inspectRequestFraming(fullPost);
+    expect(completePost.status == Http::FramingStatus::Complete
+            && completePost.expectedTotalBytes == fullPost.size(),
+        "framing complete POST");
+
+    const std::string_view fullGet = "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    const auto completeGet = Http::inspectRequestFraming(fullGet);
+    expect(completeGet.status == Http::FramingStatus::Complete
+            && completeGet.expectedTotalBytes == fullGet.size(),
+        "framing complete GET");
+
+    const auto earlyBodyTooLarge = Http::inspectRequestFraming(
+        "POST /v1 HTTP/1.1\r\nContent-Length: 100\r\n\r\n", Http::maxHeaderBytes, 16);
+    expect(earlyBodyTooLarge.status == Http::FramingStatus::Invalid
+            && earlyBodyTooLarge.error == Http::ParseErrorCode::BodyTooLarge,
+        "framing rejects oversized Content-Length before body arrives");
+
+    const auto te = Http::inspectRequestFraming(
+        "POST /v1 HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n");
+    expect(te.status == Http::FramingStatus::Invalid
+            && te.error == Http::ParseErrorCode::UnsupportedTransferEncoding,
+        "framing rejects Transfer-Encoding");
+
+    const auto conflictCl = Http::inspectRequestFraming(
+        "POST /v1 HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nab");
+    expect(conflictCl.status == Http::FramingStatus::Invalid
+            && conflictCl.error == Http::ParseErrorCode::ConflictingContentLength,
+        "framing rejects conflicting Content-Length");
+
+    const auto badCl = Http::inspectRequestFraming(
+        "POST /v1 HTTP/1.1\r\nContent-Length: xyz\r\n\r\n");
+    expect(badCl.status == Http::FramingStatus::Invalid
+            && badCl.error == Http::ParseErrorCode::InvalidContentLength,
+        "framing rejects invalid Content-Length");
+
+    const auto badLine = Http::inspectRequestFraming("BADLINE\r\n\r\n");
+    expect(badLine.status == Http::FramingStatus::Invalid
+            && badLine.error == Http::ParseErrorCode::MalformedRequestLine,
+        "framing rejects malformed request line");
+
+    const auto badVer = Http::inspectRequestFraming("POST /v1 HTTP/1.0\r\n\r\n");
+    expect(badVer.status == Http::FramingStatus::Invalid
+            && badVer.error == Http::ParseErrorCode::UnsupportedHttpVersion,
+        "framing rejects HTTP/1.0");
+
+    const auto badHeader = Http::inspectRequestFraming("POST /v1 HTTP/1.1\r\nNoColon\r\n\r\n");
+    expect(badHeader.status == Http::FramingStatus::Invalid
+            && badHeader.error == Http::ParseErrorCode::MalformedHeader,
+        "framing rejects malformed header");
+}
+
 } // namespace
 
 /// @brief Entry point for standalone `lib/http` unit tests (`REQ-001`, `REQ-003`, `REQ-004`, `REQ-007`, `REQ-010`, `REQ-011`).
@@ -174,6 +249,7 @@ int main()
     testParseErrors();
     testBearerExtraction();
     testResponseWriter();
+    testInspectRequestFraming();
     std::cout << "http_tests PASSED\n";
     return EXIT_SUCCESS;
 }

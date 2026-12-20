@@ -32,6 +32,7 @@ add_library(herald_core STATIC
     src/ModelRunner.cpp
     src/Qwen35Runner.cpp
     src/InferenceServer.cpp
+    src/TcpServer.cpp
 )
 
 target_include_directories(herald_core

@@ -32,10 +32,20 @@ InferenceServer::InferenceServer(ModelRunner& modelRunner, ServerConfig config)
 
 HandledResponse InferenceServer::handleRawRequest(std::string_view rawHttp)
 {
-    return handleRawRequest(rawHttp, { });
+    return handleRawRequestWithSink(rawHttp, { });
 }
 
 HandledResponse InferenceServer::handleRawRequest(std::string_view rawHttp, const WireSink& sink)
+{
+    if (!sink)
+        return handleRawRequestWithSink(rawHttp, { });
+    return handleRawRequestWithSink(rawHttp, [&sink](std::string_view bytes) {
+        sink(bytes);
+        return true;
+    });
+}
+
+HandledResponse InferenceServer::handleRawRequestWithSink(std::string_view rawHttp, const FallibleWireSink& sink)
 {
     RequestState state = RequestState::Init;
     Http::ResponseWriter writer;
@@ -52,16 +62,20 @@ HandledResponse InferenceServer::handleRawRequest(std::string_view rawHttp, cons
     bool headersSent = false;
     bool doneEmitted = false;
     bool streamedIncrementally = false;
+    bool sinkBroken = false;
     Http::StatusCode finalStatus = Http::StatusCode::Ok;
 
     const auto emitWire = [&](std::string_view bytes) {
-        if (sink)
-            sink(bytes);
-        else
+        if (sink) {
+            if (!sinkBroken && !sink(bytes))
+                sinkBroken = true;
+        } else {
             wireBytes.append(bytes);
+        }
     };
 
-    const std::string completionId = "chatcmpl-" + std::to_string(++m_requestCounter);
+    const std::uint64_t reqSeq = m_requestCounter.fetch_add(1, std::memory_order_relaxed) + 1;
+    const std::string completionId = "chatcmpl-" + std::to_string(reqSeq);
     const std::uint64_t created = nowEpochSeconds();
 
     // Exhaustive 13-state loop mirroring HandleChatCompletion (HeraldBehavior.sysml / HeraldServer.tla).
@@ -205,7 +219,8 @@ HandledResponse InferenceServer::handleRawRequest(std::string_view rawHttp, cons
                             emitWire(*out);
                     }
                 }
-                return true;
+                // Stop generating tokens immediately if the client socket disconnected.
+                return !sinkBroken;
             });
 
             if (!res && !headersSent) {

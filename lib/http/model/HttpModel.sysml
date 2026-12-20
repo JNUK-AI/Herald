@@ -214,7 +214,7 @@ package HttpVerification {
     private import HttpStandards::*;
 
     verification def VerifyHTTP001_RequestParsing {
-        doc /* Discharged by HttpTest verifying HTTP/1.1 request line, headers, Content-Length, and rejection of malformed or unsupported requests. */
+        doc /* Discharged by HttpTest verifying HTTP/1.1 request line, headers, Content-Length, incremental TCP framing inspection (inspectRequestFraming), and rejection of malformed or unsupported requests. */
         @VerificationTrace {
             requirementId = "HTTP-001";
             subsystem = "http";

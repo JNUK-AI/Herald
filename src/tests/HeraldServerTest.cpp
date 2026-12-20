@@ -6,19 +6,26 @@
 #include "herald/ModelRunner.hpp"
 #include "herald/Qwen35Runner.hpp"
 #include "herald/Schemas.hpp"
+#include "herald/TcpServer.hpp"
 #include "herald/Types.hpp"
 #include "opencl/OpenCLBackend.hpp"
 #include "json/Parser.hpp"
 #include "json/Schema.hpp"
 
+#include <arpa/inet.h>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <netinet/in.h>
 #include <string>
 #include <string_view>
+#include <sys/socket.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -613,6 +620,274 @@ void testIncrementalSSESink()
     expect(chunks.back().find("data: [DONE]\n\n") != std::string::npos, "last sink chunk ends with [DONE]");
 }
 
+/// @brief Connects a blocking IPv4 TCP socket to `127.0.0.1:port` (`REQ-001`, `REQ-008`).
+/// @param[in] port Host-byte-order TCP port.
+/// @return Connected socket descriptor.
+/// @throws None (aborts via `expect` on failure).
+int connectLoopback(std::uint16_t port)
+{
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    expect(fd >= 0, "create loopback socket");
+    sockaddr_in addr { };
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    expect(::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr) == 1, "inet_pton loopback");
+    expect(::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0, "connect loopback");
+    return fd;
+}
+
+/// @brief Sends all bytes over a connected socket in tests.
+/// @param[in] fd Connected socket descriptor.
+/// @param[in] data Bytes to send.
+/// @throws None (aborts via `expect` on failure).
+void sendAllLoopback(int fd, std::string_view data)
+{
+    std::size_t sent = 0;
+    while (sent < data.size()) {
+        const ssize_t n = ::send(fd, data.data() + sent, data.size() - sent, 0);
+        expect(n > 0, "loopback send succeeds");
+        sent += static_cast<std::size_t>(n);
+    }
+}
+
+/// @brief Reads an entire HTTP response until EOF on a loopback test socket.
+/// @param[in] fd Connected socket descriptor.
+/// @return Raw HTTP response wire bytes.
+/// @throws std::bad_alloc if buffer growth fails.
+std::string readAllLoopback(int fd)
+{
+    std::string out;
+    char buf[4096];
+    for (;;) {
+        const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        if (n <= 0)
+            break;
+        out.append(buf, static_cast<std::size_t>(n));
+    }
+    return out;
+}
+
+/// @brief Controlled `ModelRunner` for deterministic concurrency and SSE disconnect tests (`REQ-003`, `REQ-004`).
+class BlockingTestRunner final : public Herald::ModelRunner {
+public:
+    /// @brief Attempts to acquire the sole active request slot.
+    /// @return `true` if acquired, `false` when already occupied (`429`).
+    /// @throws None (noexcept).
+    [[nodiscard]] bool tryAcquireSlot() noexcept override
+    {
+        bool expected = false;
+        return m_busy.compare_exchange_strong(expected, true, std::memory_order_acq_rel);
+    }
+
+    /// @brief Releases the active request slot.
+    /// @throws None (noexcept).
+    void releaseSlot() noexcept override
+    {
+        m_busy.store(false, std::memory_order_release);
+    }
+
+    /// @brief Blocks until `unblock()` is called after signaling `waitUntilEntered()`.
+    /// @param[in] request Validated chat completion request.
+    /// @return Deterministic `GenerationOutput`.
+    /// @throws std::bad_alloc if allocating token events fails.
+    [[nodiscard]] std::expected<GenerationOutput, Herald::APIError> generate(
+        const Herald::ChatCompletionRequest& request) override
+    {
+        (void)request;
+        if (m_blockOnce.exchange(false, std::memory_order_acq_rel)) {
+            m_entered.set_value();
+            m_gate.wait();
+        }
+        GenerationOutput out;
+        out.events.push_back(Herald::TokenEvent { .text = "ok", .isFinal = false, .finishReason = std::nullopt });
+        out.events.push_back(Herald::TokenEvent { .text = "", .isFinal = true, .finishReason = Herald::FinishReason::Stop });
+        out.usage = Herald::TokenUsage { .promptTokens = 1, .completionTokens = 1, .totalTokens = 2 };
+        return out;
+    }
+
+    /// @brief Streams up to 200 tokens with a short pause so disconnect tests can close mid-stream (`REQ-003`).
+    /// @param[in] request Validated chat completion request.
+    /// @param[in] onToken Token callback returning `false` on peer disconnect.
+    /// @return Validated `TokenUsage`.
+    /// @throws std::bad_alloc if token text allocation fails.
+    [[nodiscard]] std::expected<Herald::TokenUsage, Herald::APIError> generateStreaming(
+        const Herald::ChatCompletionRequest& request,
+        const TokenCallback& onToken) override
+    {
+        (void)request;
+        std::uint64_t emitted = 0;
+        for (int i = 0; i < 200; ++i) {
+            if (!onToken(Herald::TokenEvent { .text = "tok ", .isFinal = false, .finishReason = std::nullopt }))
+                break;
+            ++emitted;
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        m_lastStreamTokens.store(emitted, std::memory_order_release);
+        (void)onToken(Herald::TokenEvent { .text = "", .isFinal = true, .finishReason = Herald::FinishReason::Stop });
+        return Herald::TokenUsage { .promptTokens = 1, .completionTokens = emitted, .totalTokens = 1 + emitted };
+    }
+
+    /// @brief Arms the next `generate()` call to block until `unblock()` is called.
+    /// @throws None (noexcept).
+    void armBlockOnce() noexcept { m_blockOnce.store(true, std::memory_order_release); }
+
+    /// @brief Waits until the blocked `generate()` call has acquired its slot and entered.
+    /// @throws std::future_error on promise/future failure.
+    void waitUntilEntered() { m_entered.get_future().wait(); }
+
+    /// @brief Releases the blocked `generate()` call.
+    /// @throws None.
+    void unblock() { m_gatePromise.set_value(); }
+
+    /// @brief Returns the number of tokens emitted before the last streaming call stopped.
+    /// @return Token count emitted.
+    /// @throws None (noexcept).
+    [[nodiscard]] std::uint64_t lastStreamTokens() const noexcept
+    {
+        return m_lastStreamTokens.load(std::memory_order_acquire);
+    }
+
+private:
+    std::atomic<bool> m_busy { false }; ///< Sole execution slot flag.
+    std::atomic<bool> m_blockOnce { false }; ///< Controls blocking of the first `generate()` call.
+    std::atomic<std::uint64_t> m_lastStreamTokens { 0 }; ///< Tokens emitted during last streaming call.
+    std::promise<void> m_entered { }; ///< Signals entry into blocked `generate()`.
+    std::promise<void> m_gatePromise { }; ///< Unblocks `generate()`.
+    std::shared_future<void> m_gate { m_gatePromise.get_future().share() }; ///< Shared unblock future.
+};
+
+/// @brief Integration tests for hardened `Herald::TcpServer` over loopback TCP (`REQ-001`, `REQ-003`, `REQ-004`, `REQ-008`).
+/// @throws None (aborts via `expect` on failure).
+void testTcpServerHardening()
+{
+    BlockingTestRunner runner;
+    Herald::InferenceServer server(runner);
+    Herald::TcpServerConfig cfg;
+    cfg.host = "127.0.0.1";
+    cfg.port = 0; // Ephemeral port avoids collisions.
+    cfg.maxConnections = 4;
+    cfg.maxBodyBytes = 256 * 1024;
+    cfg.readTimeoutMs = 300;
+
+    auto bound = Herald::TcpServer::bind(server, cfg);
+    expect(bound.has_value(), "TcpServer::bind ephemeral loopback port");
+    Herald::TcpServer* tcp = bound->get();
+    const std::uint16_t port = tcp->boundPort();
+    std::thread serverThread([tcp]() { tcp->serve(); });
+
+    // 1. Split-packet TCP delivery (headers, then body in two delayed fragments).
+    {
+        const std::string body = R"({"model":"qwen3.5","messages":[{"role":"user","content":"split packet test"}]})";
+        const std::string req = makePostRequest(body);
+        const std::size_t headerEnd = req.find("\r\n\r\n") + 4;
+        const std::size_t bodyMid = headerEnd + (req.size() - headerEnd) / 2;
+        const int fd = connectLoopback(port);
+        sendAllLoopback(fd, std::string_view(req).substr(0, headerEnd));
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        sendAllLoopback(fd, std::string_view(req).substr(headerEnd, bodyMid - headerEnd));
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        sendAllLoopback(fd, std::string_view(req).substr(bodyMid));
+        const std::string resp = readAllLoopback(fd);
+        ::close(fd);
+        expect(resp.starts_with("HTTP/1.1 200 OK\r\n"), "split-packet request returns 200 OK");
+    }
+
+    // 2. Large body (> 64 KiB, ~100 KiB prompt).
+    {
+        const std::string bigPrompt(100 * 1024, 'a');
+        const std::string body = R"({"model":"qwen3.5","messages":[{"role":"user","content":")" + bigPrompt + R"("}]})";
+        const int fd = connectLoopback(port);
+        sendAllLoopback(fd, makePostRequest(body));
+        const std::string resp = readAllLoopback(fd);
+        ::close(fd);
+        expect(resp.starts_with("HTTP/1.1 200 OK\r\n"), "large >64 KiB body returns 200 OK");
+    }
+
+    // 3. Early oversized Content-Length rejection (400 matching api_error.schema.json) without sending body.
+    {
+        const std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                                "Content-Type: application/json\r\nContent-Length: 5242880\r\n\r\n";
+        const int fd = connectLoopback(port);
+        sendAllLoopback(fd, req);
+        const std::string resp = readAllLoopback(fd);
+        ::close(fd);
+        expect(resp.starts_with("HTTP/1.1 400 Bad Request\r\n"), "oversized Content-Length rejected with 400");
+        const auto parsed = Json::parse(extractBody(resp));
+        expect(parsed.has_value() && Json::validate(*parsed, Herald::apiErrorSchema()).has_value(),
+            "oversized Content-Length 400 matches api_error.schema.json");
+    }
+
+    // 4. Real concurrent overload returns HTTP 429 while first request is blocked in generate().
+    {
+        runner.armBlockOnce();
+        const std::string body = R"({"model":"qwen3.5","messages":[{"role":"user","content":"concurrent"}]})";
+        const std::string req = makePostRequest(body);
+
+        std::string resp1;
+        std::thread t1([&]() {
+            const int fd = connectLoopback(port);
+            sendAllLoopback(fd, req);
+            resp1 = readAllLoopback(fd);
+            ::close(fd);
+        });
+
+        runner.waitUntilEntered();
+        const int fd2 = connectLoopback(port);
+        sendAllLoopback(fd2, req);
+        const std::string resp2 = readAllLoopback(fd2);
+        ::close(fd2);
+
+        runner.unblock();
+        t1.join();
+
+        expect(resp2.starts_with("HTTP/1.1 429 Too Many Requests\r\n"), "concurrent overload returns 429");
+        const auto parsed2 = Json::parse(extractBody(resp2));
+        expect(parsed2.has_value() && Json::validate(*parsed2, Herald::apiErrorSchema()).has_value(),
+            "concurrent 429 matches api_error.schema.json");
+        expect(resp1.starts_with("HTTP/1.1 200 OK\r\n"), "first concurrent request completes with 200 OK");
+    }
+
+    // 5. Mid-stream SSE disconnect stops generation early and leaves server healthy.
+    {
+        const std::string streamBody = R"({"model":"qwen3.5","messages":[{"role":"user","content":"stream"}],"stream":true})";
+        const int fd = connectLoopback(port);
+        sendAllLoopback(fd, makePostRequest(streamBody));
+        char buf[1024];
+        const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        expect(n > 0 && std::string_view(buf, static_cast<std::size_t>(n)).find("text/event-stream") != std::string_view::npos,
+            "SSE disconnect test received headers");
+        ::close(fd);
+
+        // Give worker thread a moment to notice broken pipe and release slot.
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        expect(runner.lastStreamTokens() < 200, "SSE disconnect stops generation early");
+
+        const int fdAfter = connectLoopback(port);
+        sendAllLoopback(fdAfter, makePostRequest(R"({"model":"qwen3.5","messages":[{"role":"user","content":"after"}]})"));
+        const std::string respAfter = readAllLoopback(fdAfter);
+        ::close(fdAfter);
+        expect(respAfter.starts_with("HTTP/1.1 200 OK\r\n"), "server stays healthy after SSE disconnect");
+    }
+
+    // 6. Slowloris read timeout returns 400 promptly without blocking subsequent requests.
+    {
+        const auto t0 = std::chrono::steady_clock::now();
+        const int fd = connectLoopback(port);
+        sendAllLoopback(fd, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n");
+        const std::string resp = readAllLoopback(fd);
+        ::close(fd);
+        const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0)
+                                   .count();
+        expect(resp.starts_with("HTTP/1.1 400 Bad Request\r\n"), "slowloris partial headers return 400");
+        expect(elapsedMs < 2000, "slowloris request times out promptly");
+    }
+
+    // 7. Graceful shutdown via requestStop().
+    tcp->requestStop();
+    serverThread.join();
+}
+
 /// @brief Entry point for Herald core server end-to-end tests (`REQ-001`..`REQ-011`).
 /// @return `EXIT_SUCCESS` when all assertions pass.
 /// @throws None (aborts via `expect` on assertion failure).
@@ -622,6 +897,7 @@ int main()
     testStreamingSSE();
     testIncrementalSSESink();
     testAllErrorStatuses();
+    testTcpServerHardening();
     testSyntheticQwen35EndToEnd();
     testSyntheticQwen35MtpEquivalence();
     testLiveQwen35PioneerIfAvailable();

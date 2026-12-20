@@ -12,7 +12,7 @@ package HeraldVerification {
             subsystem = "http";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/RequestHandler.hpp, src/RequestHandler.cpp, include/herald/InferenceServer.hpp, src/InferenceServer.cpp, lib/http";
+            component = "include/herald/RequestHandler.hpp, src/RequestHandler.cpp, include/herald/InferenceServer.hpp, src/InferenceServer.cpp, include/herald/TcpServer.hpp, src/TcpServer.cpp, lib/http";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -21,7 +21,7 @@ package HeraldVerification {
         subject server : InferenceServer;
         attribute result : VerificationRecord {
             :>> verdict = "pass";
-            :>> evidence = "HeraldServer.tla (1386 states), HttpResponseCommit.tla (16 states), http_tests, json_tests, herald_tests";
+            :>> evidence = "HeraldServer.tla (1386 states), HttpResponseCommit.tla (16 states), http_tests (incl. inspectRequestFraming), json_tests, herald_tests (incl. split-packet & >64 KiB loopback TCP)";
         }
         objective {
             verify req001 : AcceptPostRequirement;
@@ -58,7 +58,7 @@ package HeraldVerification {
             subsystem = "sse";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "lib/sse, include/herald/ResponseSerializer.hpp, src/ResponseSerializer.cpp, include/herald/InferenceServer.hpp, src/InferenceServer.cpp";
+            component = "lib/sse, include/herald/ResponseSerializer.hpp, src/ResponseSerializer.cpp, include/herald/InferenceServer.hpp, src/InferenceServer.cpp, include/herald/TcpServer.hpp, src/TcpServer.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -67,7 +67,7 @@ package HeraldVerification {
         subject server : InferenceServer;
         attribute result : VerificationRecord {
             :>> verdict = "pass";
-            :>> evidence = "HeraldServer.tla, SSEEncoder.tla (12 states), HttpResponseCommit.tla, incremental streaming (ModelRunner::generateStreaming, InferenceServer::WireSink), test_schemas.py, sse_tests, herald_tests";
+            :>> evidence = "HeraldServer.tla, SSEEncoder.tla (12 states), HttpResponseCommit.tla, incremental streaming (ModelRunner::generateStreaming, InferenceServer::FallibleWireSink, MSG_NOSIGNAL disconnect-safe TcpServer), test_schemas.py, sse_tests, herald_tests";
         }
         objective {
             verify req003 : StreamSSERequirement;
@@ -90,7 +90,7 @@ package HeraldVerification {
         subject server : InferenceServer;
         attribute result : VerificationRecord {
             :>> verdict = "pass";
-            :>> evidence = "HeraldServer.tla REQ004_ErrorSchemaInv, test_schemas.py, http_tests, json_tests, herald_tests";
+            :>> evidence = "HeraldServer.tla REQ004_ErrorSchemaInv, test_schemas.py, http_tests, json_tests, herald_tests (incl. concurrent 429 & early oversized 400 over loopback TCP)";
         }
         objective {
             verify req004 : ErrorSchemaRequirement;

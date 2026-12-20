@@ -2,6 +2,7 @@
 #include "http/Parser.hpp"
 
 #include <charconv>
+#include <limits>
 #include <optional>
 #include <system_error>
 #include <utility>
@@ -124,6 +125,175 @@ namespace {
     }
 
 } // namespace
+
+RequestFraming inspectRequestFraming(
+    std::string_view raw,
+    std::size_t maxHeaders,
+    std::size_t maxBody) noexcept
+{
+    const std::size_t headerEnd = raw.find("\r\n\r\n");
+    if (headerEnd == std::string_view::npos) {
+        if (raw.size() > maxHeaders) {
+            return RequestFraming {
+                .status = FramingStatus::Invalid,
+                .expectedTotalBytes = 0,
+                .error = ParseErrorCode::HeaderSectionTooLarge
+            };
+        }
+        return RequestFraming { };
+    }
+
+    if (headerEnd > maxHeaders) {
+        return RequestFraming {
+            .status = FramingStatus::Invalid,
+            .expectedTotalBytes = 0,
+            .error = ParseErrorCode::HeaderSectionTooLarge
+        };
+    }
+
+    const std::string_view head = raw.substr(0, headerEnd);
+    const std::size_t firstLineEnd = head.find("\r\n");
+    const std::string_view requestLine = (firstLineEnd == std::string_view::npos) ? head : head.substr(0, firstLineEnd);
+
+    // Request line: METHOD SP request-target SP HTTP-version (RFC 9112 §3).
+    const std::size_t sp1 = requestLine.find(' ');
+    if (sp1 == std::string_view::npos || sp1 == 0) {
+        return RequestFraming {
+            .status = FramingStatus::Invalid,
+            .expectedTotalBytes = 0,
+            .error = ParseErrorCode::MalformedRequestLine
+        };
+    }
+    const std::size_t sp2 = requestLine.find(' ', sp1 + 1);
+    if (sp2 == std::string_view::npos || sp2 == sp1 + 1
+        || requestLine.find(' ', sp2 + 1) != std::string_view::npos) {
+        return RequestFraming {
+            .status = FramingStatus::Invalid,
+            .expectedTotalBytes = 0,
+            .error = ParseErrorCode::MalformedRequestLine
+        };
+    }
+
+    const std::string_view methodToken = requestLine.substr(0, sp1);
+    const std::string_view targetToken = requestLine.substr(sp1 + 1, sp2 - sp1 - 1);
+    const std::string_view versionToken = requestLine.substr(sp2 + 1);
+    if (!isValidToken(methodToken) || targetToken.empty()) {
+        return RequestFraming {
+            .status = FramingStatus::Invalid,
+            .expectedTotalBytes = 0,
+            .error = ParseErrorCode::MalformedRequestLine
+        };
+    }
+    if (versionToken != "HTTP/1.1") {
+        return RequestFraming {
+            .status = FramingStatus::Invalid,
+            .expectedTotalBytes = 0,
+            .error = ParseErrorCode::UnsupportedHttpVersion
+        };
+    }
+
+    std::optional<std::size_t> contentLength;
+    if (firstLineEnd != std::string_view::npos) {
+        std::size_t pos = firstLineEnd + 2;
+        while (pos < head.size()) {
+            const std::size_t lineEnd = head.find("\r\n", pos);
+            const std::string_view line = (lineEnd == std::string_view::npos)
+                ? head.substr(pos)
+                : head.substr(pos, lineEnd - pos);
+
+            if (line.find_first_of("\r\n") != std::string_view::npos) {
+                return RequestFraming {
+                    .status = FramingStatus::Invalid,
+                    .expectedTotalBytes = 0,
+                    .error = ParseErrorCode::MalformedHeader
+                };
+            }
+
+            const std::size_t colon = line.find(':');
+            if (colon == std::string_view::npos || colon == 0) {
+                return RequestFraming {
+                    .status = FramingStatus::Invalid,
+                    .expectedTotalBytes = 0,
+                    .error = ParseErrorCode::MalformedHeader
+                };
+            }
+
+            const std::string_view name = line.substr(0, colon);
+            if (!isValidToken(name)) {
+                return RequestFraming {
+                    .status = FramingStatus::Invalid,
+                    .expectedTotalBytes = 0,
+                    .error = ParseErrorCode::MalformedHeader
+                };
+            }
+
+            const std::string_view value = trimOws(line.substr(colon + 1));
+            if (equalsIgnoreCaseAscii(name, "Transfer-Encoding")) {
+                return RequestFraming {
+                    .status = FramingStatus::Invalid,
+                    .expectedTotalBytes = 0,
+                    .error = ParseErrorCode::UnsupportedTransferEncoding
+                };
+            }
+
+            if (equalsIgnoreCaseAscii(name, "Content-Length")) {
+                const auto parsedLen = parseContentLength(value);
+                if (!parsedLen) {
+                    return RequestFraming {
+                        .status = FramingStatus::Invalid,
+                        .expectedTotalBytes = 0,
+                        .error = ParseErrorCode::InvalidContentLength
+                    };
+                }
+                if (contentLength && *contentLength != *parsedLen) {
+                    return RequestFraming {
+                        .status = FramingStatus::Invalid,
+                        .expectedTotalBytes = 0,
+                        .error = ParseErrorCode::ConflictingContentLength
+                    };
+                }
+                contentLength = *parsedLen;
+            }
+
+            if (lineEnd == std::string_view::npos)
+                break;
+            pos = lineEnd + 2;
+        }
+    }
+
+    const std::size_t bodyLen = contentLength.value_or(0);
+    if (bodyLen > maxBody) {
+        return RequestFraming {
+            .status = FramingStatus::Invalid,
+            .expectedTotalBytes = 0,
+            .error = ParseErrorCode::BodyTooLarge
+        };
+    }
+
+    const std::size_t bodyStart = headerEnd + 4;
+    if (bodyLen > std::numeric_limits<std::size_t>::max() - bodyStart) {
+        return RequestFraming {
+            .status = FramingStatus::Invalid,
+            .expectedTotalBytes = 0,
+            .error = ParseErrorCode::BodyTooLarge
+        };
+    }
+
+    const std::size_t totalBytes = bodyStart + bodyLen;
+    if (raw.size() < totalBytes) {
+        return RequestFraming {
+            .status = FramingStatus::NeedMoreBody,
+            .expectedTotalBytes = totalBytes,
+            .error = std::nullopt
+        };
+    }
+
+    return RequestFraming {
+        .status = FramingStatus::Complete,
+        .expectedTotalBytes = totalBytes,
+        .error = std::nullopt
+    };
+}
 
 std::expected<Request, ParseErrorCode> parseRequest(
     std::string_view raw,
