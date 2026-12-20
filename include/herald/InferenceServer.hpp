@@ -24,6 +24,7 @@ struct ServerConfig {
     std::string modelId { "qwen3.5-4b-q4_k_m" }; ///< Default model identifier echoed in responses.
     std::optional<std::string> corsOrigin { }; ///< Optional `Access-Control-Allow-Origin` value enabling CORS (`REQ-017`).
     bool logRequests { false }; ///< Emits one structured JSON access log line per request to `std::clog` (`REQ-018`).
+    bool logErrors { false }; ///< Emits structured JSON error diagnostics to `std::clog` on HTTP 4xx/5xx responses (`REQ-004`, `REQ-018`).
     AccessLogSink accessLogSink { }; ///< Optional sink overriding `std::clog` for testing (`REQ-018`).
 };
 

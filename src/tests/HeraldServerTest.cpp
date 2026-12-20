@@ -955,6 +955,14 @@ void testModelCardSamplingAndThinking()
         const auto& greedyText = ntJson->find("choices")->asArray()[0].find("message")->find("content")->asString();
         const auto& topK1Text = tkJson->find("choices")->asArray()[0].find("message")->find("content")->asString();
         expect(topK1Text == greedyText, "top_k=1 with temperature=1.0 matches greedy output");
+
+        // Verify harness-compatible request with min_p, repetition_penalty, and reasoning_effort.
+        const auto harnessReq = server.handleRawRequest(makePostRequest(
+            R"({"model":"qwen3.5","messages":[{"role":"user","content":"hi"}],"max_tokens":4,"min_p":0.05,"repetition_penalty":1.1,"reasoning_effort":"none","stream":false,"tool_choice":"auto","tools":[],"top_k":20,"top_p":0.95})"));
+        expect(harnessReq.status == Http::StatusCode::Ok, "harness request with min_p/repetition_penalty/reasoning_effort returns 200 OK");
+        const auto badMinP = server.handleRawRequest(makePostRequest(
+            R"({"model":"qwen3.5","messages":[{"role":"user","content":"hi"}],"min_p":1.5})"));
+        expect(badMinP.status == Http::StatusCode::BadRequest, "out-of-range min_p returns 400");
     }
 
     // 2. Exact MTP vs non-MTP equivalence under presence_penalty and top_k.
@@ -1860,6 +1868,12 @@ void testOperationalTelemetry()
         "Bearer secret"));
     expect(st.status == Http::StatusCode::Ok && st.doneEmitted, "streaming completion returns 200 + [DONE]");
 
+    // 2b. Verify structured 400 diagnostic log captures stage, schema detail, body size, and keys.
+    const auto badSchema = server.handleRawRequest(makePostRequest(
+        R"({"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}],"stream_options":{"include_usage":true}})",
+        "Bearer secret"));
+    expect(badSchema.status == Http::StatusCode::BadRequest, "non-string content returns 400");
+
     // 3. Scrape unauthenticated GET /metrics and verify exact Prometheus exposition and counters.
     const auto metricsResp = server.handleRawRequest("GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
     expect(metricsResp.status == Http::StatusCode::Ok, "GET /metrics succeeds unauthenticated");
@@ -1870,6 +1884,7 @@ void testOperationalTelemetry()
             && mBody.find("# TYPE herald_up gauge\nherald_up 1\n") != std::string_view::npos
             && mBody.find("herald_http_requests_in_flight 1\n") != std::string_view::npos
             && mBody.find("herald_http_requests_total{status=\"200\"} 3\n") != std::string_view::npos
+            && mBody.find("herald_http_requests_total{status=\"400\"} 1\n") != std::string_view::npos
             && mBody.find("herald_http_requests_total{status=\"401\"} 1\n") != std::string_view::npos
             && mBody.find("herald_http_requests_total{status=\"405\"} 1\n") != std::string_view::npos
             && mBody.find("herald_prompt_tokens_total 3\n") != std::string_view::npos
@@ -1878,7 +1893,7 @@ void testOperationalTelemetry()
         "Prometheus counters match exact request/token/admission totals");
 
     // 4. Verify structured compact JSON access log records.
-    expect(logs.size() == 6, "one access log record emitted per request");
+    expect(logs.size() == 7, "one access log record emitted per request");
     for (const auto& line : logs) {
         expect(line.find('\n') == std::string::npos, "access log is single-line compact JSON");
         const auto parsed = Json::parse(line);
@@ -1895,6 +1910,15 @@ void testOperationalTelemetry()
             && static_cast<int>(nsLog->find("prompt_tokens")->asNumber()) == 2
             && static_cast<int>(nsLog->find("completion_tokens")->asNumber()) == 2,
         "access log matches non-streaming completion telemetry");
+    const auto badLog = Json::parse(logs[5]);
+    expect(badLog.has_value()
+            && static_cast<int>(badLog->find("status")->asNumber()) == 400
+            && badLog->find("error_stage")->asString() == "ValidateSchema"
+            && badLog->find("error_code")->asString() == "invalid_schema"
+            && badLog->find("error_message")->asString().find("got 'array'") != std::string::npos
+            && badLog->find("body_bytes")->asNumber() > 0.0
+            && badLog->find("request_keys") && badLog->find("request_keys")->isArray(),
+        "400 access log includes stage, code, schema detail, body size, and request keys");
 }
 
 /// @brief Builds a minimal valid synthetic `qwen4exp` GGUF v3 image for unit testing (`REQ-019`).

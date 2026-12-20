@@ -1620,10 +1620,11 @@ std::expected<void, APIError> Qwen35ModelRunner::extractPenalizedCandidates(
         return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
 
     const bool hasPenalty = std::abs(params.presencePenalty) > 1e-6 && (!seenTokens.empty() || !extraSeen.empty());
+    const bool hasRepPenalty = std::abs(params.repetitionPenalty - 1.0) > 1e-6 && (!seenTokens.empty() || !extraSeen.empty());
     const bool isGreedy = (params.temperature <= 1e-6);
 
     // Fast path: unconstrained, unpenalized greedy decoding downloads only 4 bytes from device memory.
-    if (!constraint && isGreedy && !hasPenalty) {
+    if (!constraint && isGreedy && !hasPenalty && !hasRepPenalty) {
         std::uint32_t bestId = 0;
         if (!m_backend->download(m_bufArgmaxIdx, std::as_writable_bytes(std::span(&bestId, 1))))
             return std::unexpected(runnerError("Failed to download argmax token ID"));
@@ -1646,7 +1647,7 @@ std::expected<void, APIError> Qwen35ModelRunner::extractPenalizedCandidates(
     constexpr std::size_t maxFiltered = 512;
     const float margin = (isGreedy ? 0.0F : 16.0F * static_cast<float>(params.temperature))
         + (hasPenalty ? (static_cast<float>(std::abs(params.presencePenalty)) + 1e-3F) : 0.0F);
-    bool useFallback = params.topK.has_value() && *params.topK > maxFiltered;
+    bool useFallback = hasRepPenalty || (params.topK.has_value() && *params.topK > maxFiltered);
     std::uint32_t count = 0;
 
     if (!useFallback) {
@@ -1714,6 +1715,16 @@ std::expected<void, APIError> Qwen35ModelRunner::extractPenalizedCandidates(
     if (!m_backend->download(m_bufLogits, std::as_writable_bytes(std::span(logits))))
         return std::unexpected(runnerError("Failed to download fallback logits"));
     const float pen = static_cast<float>(params.presencePenalty);
+    const float repPen = static_cast<float>(params.repetitionPenalty);
+    const auto applyPenalties = [&](float val, std::uint32_t id) noexcept -> float {
+        if ((hasRepPenalty || hasPenalty) && isSeenToken(id, seenTokens, extraSeen)) {
+            if (hasRepPenalty)
+                val = (val > 0.0F) ? (val / repPen) : (val * repPen);
+            if (hasPenalty)
+                val -= pen;
+        }
+        return val;
+    };
 
     if (constraint) {
         const auto firstByteMask = constraint->allowedFirstBytes();
@@ -1737,8 +1748,7 @@ std::expected<void, APIError> Qwen35ModelRunner::extractPenalizedCandidates(
                 if (!constraint->canFeed(piece))
                     continue;
             }
-            const float val = hasPenalty && isSeenToken(id, seenTokens, extraSeen) ? (logits[i] - pen) : logits[i];
-            outCandidates.push_back(SampleCandidate { .logit = val, .id = id });
+            outCandidates.push_back(SampleCandidate { .logit = applyPenalties(logits[i], id), .id = id });
         }
         if (outCandidates.empty()) {
             // Defensive guard for tiny synthetic vocabularies missing required JSON characters.
@@ -1763,8 +1773,7 @@ std::expected<void, APIError> Qwen35ModelRunner::extractPenalizedCandidates(
     outCandidates.resize(vocab);
     for (std::size_t i = 0; i < vocab; ++i) {
         const auto id = static_cast<std::uint32_t>(i);
-        const float val = hasPenalty && isSeenToken(id, seenTokens, extraSeen) ? (logits[i] - pen) : logits[i];
-        outCandidates[i] = SampleCandidate { .logit = val, .id = id };
+        outCandidates[i] = SampleCandidate { .logit = applyPenalties(logits[i], id), .id = id };
     }
     std::partial_sort(
         outCandidates.begin(),
@@ -1802,10 +1811,31 @@ std::expected<void, APIError> Qwen35ModelRunner::buildSamplingDistribution(
         total += p;
     }
 
+    for (auto& [id, p] : distOut)
+        p /= total;
+
+    if (params.minP > 0.0 && !distOut.empty()) {
+        const double threshold = params.minP * distOut[0].second;
+        std::size_t minPKeep = 1;
+        for (std::size_t i = 1; i < distOut.size(); ++i) {
+            if (distOut[i].second >= threshold)
+                minPKeep = i + 1;
+            else
+                break;
+        }
+        distOut.resize(minPKeep);
+        double minPTotal = 0.0;
+        for (const auto& [id, p] : distOut)
+            minPTotal += p;
+        if (minPTotal > 0.0) {
+            for (auto& [id, p] : distOut)
+                p /= minPTotal;
+        }
+    }
+
     double cumulative = 0.0;
     std::size_t keep = 0;
     for (auto& [id, p] : distOut) {
-        p /= total;
         cumulative += p;
         ++keep;
         if (cumulative >= params.topP)
@@ -2036,15 +2066,19 @@ std::expected<TokenUsage, APIError> Qwen35ModelRunner::generateStreaming(
     const SamplingParams sampling {
         .temperature = request.temperature.value_or(0.0),
         .topP = request.topP.value_or(1.0),
+        .minP = request.minP.value_or(0.0),
         .topK = request.topK,
-        .presencePenalty = request.presencePenalty.value_or(0.0)
+        .presencePenalty = request.presencePenalty.value_or(0.0),
+        .repetitionPenalty = request.repetitionPenalty.value_or(1.0)
     };
     const bool isGreedy = (sampling.temperature <= 1e-6);
     const SamplingParams greedySampling {
         .temperature = 0.0,
         .topP = 1.0,
+        .minP = 0.0,
         .topK = sampling.topK,
-        .presencePenalty = sampling.presencePenalty
+        .presencePenalty = sampling.presencePenalty,
+        .repetitionPenalty = sampling.repetitionPenalty
     };
     std::unordered_set<std::uint32_t> seenTokens;
     const std::uint64_t effectiveSeed = request.seed

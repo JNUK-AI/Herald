@@ -163,6 +163,24 @@ const Json::Value& chatCompletionRequestSchema()
                         { "type": "null" }
                     ]
                 },
+                "min_p": {
+                    "anyOf": [
+                        { "type": "number", "minimum": 0, "maximum": 1 },
+                        { "type": "null" }
+                    ]
+                },
+                "repetition_penalty": {
+                    "anyOf": [
+                        { "type": "number", "minimum": 0.01, "maximum": 10 },
+                        { "type": "null" }
+                    ]
+                },
+                "reasoning_effort": {
+                    "anyOf": [
+                        { "type": "string", "enum": ["none", "minimal", "low", "medium", "high"] },
+                        { "type": "null" }
+                    ]
+                },
                 "enable_thinking": {
                     "anyOf": [
                         { "type": "boolean" },

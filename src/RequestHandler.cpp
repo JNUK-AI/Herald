@@ -447,6 +447,53 @@ std::expected<ChatCompletionRequest, APIError> RequestHandler::validateParams(co
         req.presencePenalty = penalty;
     }
 
+    if (const auto* minPNode = root.find("min_p"); minPNode && !minPNode->isNull()) {
+        const double minP = minPNode->isNumber() ? minPNode->asNumber() : -1.0;
+        if (!minPNode->isNumber() || !std::isfinite(minP) || minP < minMinP || minP > maxMinP) {
+            return std::unexpected(makeApiError(
+                Http::StatusCode::BadRequest,
+                "Parameter 'min_p' must be in [0.0, 1.0]",
+                "invalid_request_error",
+                "invalid_value",
+                "min_p"));
+        }
+        req.minP = minP;
+    }
+
+    if (const auto* repNode = root.find("repetition_penalty"); repNode && !repNode->isNull()) {
+        const double rep = repNode->isNumber() ? repNode->asNumber() : 0.0;
+        if (!repNode->isNumber() || !std::isfinite(rep) || rep < minRepetitionPenalty || rep > maxRepetitionPenalty) {
+            return std::unexpected(makeApiError(
+                Http::StatusCode::BadRequest,
+                "Parameter 'repetition_penalty' must be in [0.01, 10.0]",
+                "invalid_request_error",
+                "invalid_value",
+                "repetition_penalty"));
+        }
+        req.repetitionPenalty = rep;
+    }
+
+    if (const auto* effortNode = root.find("reasoning_effort"); effortNode && !effortNode->isNull()) {
+        if (!effortNode->isString()) {
+            return std::unexpected(makeApiError(
+                Http::StatusCode::BadRequest,
+                "Parameter 'reasoning_effort' must be a string",
+                "invalid_request_error",
+                "invalid_type",
+                "reasoning_effort"));
+        }
+        const std::string_view effort = effortNode->asString();
+        if (effort != "none" && effort != "minimal" && effort != "low" && effort != "medium" && effort != "high") {
+            return std::unexpected(makeApiError(
+                Http::StatusCode::BadRequest,
+                "Parameter 'reasoning_effort' must be one of 'none', 'minimal', 'low', 'medium', 'high'",
+                "invalid_request_error",
+                "invalid_value",
+                "reasoning_effort"));
+        }
+        req.reasoningEffort = std::string(effort);
+    }
+
     if (const auto* thinkNode = root.find("enable_thinking"); thinkNode && !thinkNode->isNull()) {
         if (!thinkNode->isBool()) {
             return std::unexpected(makeApiError(
@@ -457,6 +504,8 @@ std::expected<ChatCompletionRequest, APIError> RequestHandler::validateParams(co
                 "enable_thinking"));
         }
         req.enableThinking = thinkNode->asBool();
+    } else if (req.reasoningEffort) {
+        req.enableThinking = (*req.reasoningEffort != "none");
     }
 
     if (const auto* toolsNode = root.find("tools"); toolsNode && !toolsNode->isNull()) {

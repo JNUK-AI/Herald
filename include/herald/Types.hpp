@@ -51,6 +51,18 @@ inline constexpr double minTopP { 0.0 };
 /// @brief Maximum permitted nucleus sampling `top_p` (`REQ-004`, `chat_completion_request.schema.json`).
 inline constexpr double maxTopP { 1.0 };
 
+/// @brief Minimum permitted `min_p` relative probability threshold (`REQ-004`, `REQ-009`, `REQ-019`).
+inline constexpr double minMinP { 0.0 };
+
+/// @brief Maximum permitted `min_p` relative probability threshold (`REQ-004`, `REQ-009`, `REQ-019`).
+inline constexpr double maxMinP { 1.0 };
+
+/// @brief Minimum permitted `repetition_penalty` multiplier (`REQ-004`, `REQ-009`, `REQ-019`).
+inline constexpr double minRepetitionPenalty { 0.01 };
+
+/// @brief Maximum permitted `repetition_penalty` multiplier (`REQ-004`, `REQ-009`, `REQ-019`).
+inline constexpr double maxRepetitionPenalty { 10.0 };
+
 /// @brief Minimum permitted `top_k` sampling bound (`REQ-004`, `REQ-009`, `chat_completion_request.schema.json`).
 inline constexpr std::uint64_t minTopK { 1 };
 
@@ -209,8 +221,11 @@ struct ChatCompletionRequest {
     bool streamIncludeUsage { false }; ///< Emits a trailing `choices: []` usage chunk when `stream=true` (`REQ-012`).
     std::optional<double> temperature { }; ///< Optional sampling temperature in `[0.0, 2.0]`.
     std::optional<double> topP { }; ///< Optional nucleus probability in `[0.0, 1.0]`.
+    std::optional<double> minP { }; ///< Optional minimum relative probability threshold in `[0.0, 1.0]` (`REQ-009`, `REQ-019`).
     std::optional<std::uint64_t> topK { }; ///< Optional top-K candidate cap (`>= 1`, `REQ-009`).
     std::optional<double> presencePenalty { }; ///< Optional presence penalty in `[-2.0, 2.0]` (`REQ-009`).
+    std::optional<double> repetitionPenalty { }; ///< Optional multiplicative repetition penalty in `[0.01, 10.0]` (`REQ-009`, `REQ-019`).
+    std::optional<std::string> reasoningEffort { }; ///< Optional reasoning effort (`"none"|"minimal"|"low"|"medium"|"high"`, `REQ-016`).
     std::optional<bool> enableThinking { }; ///< Optional per-request Qwen3.5 thinking toggle (`REQ-009`).
     std::vector<ToolDefinition> tools { }; ///< Optional OpenAI function tool definitions (`REQ-013`).
     ToolChoiceMode toolChoiceMode { ToolChoiceMode::Auto }; ///< Tool selection policy (`REQ-013`).

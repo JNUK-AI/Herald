@@ -120,9 +120,12 @@ package HeraldTypes {
         attribute stream_include_usage : Boolean = false;
         attribute temperature : Real[0..1];
         attribute top_p : Real[0..1];
+        attribute min_p : Real[0..1];
         attribute top_k : Positive[0..1];
         attribute presence_penalty : Real[0..1];
+        attribute repetition_penalty : Real[0..1];
         attribute enable_thinking : Boolean[0..1];
+        attribute reasoning_effort : String[0..1];
         item tools : ToolDefinition[0..*];
         attribute tool_choice_mode : ToolChoiceMode[0..1];
         attribute stop : String[0..4];

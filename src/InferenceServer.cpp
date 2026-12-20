@@ -27,6 +27,29 @@ namespace {
         return secs > 0 ? static_cast<std::uint64_t>(secs) : 0;
     }
 
+    /// @brief Produces a bounded, printable-ASCII single-line preview for diagnostic logs (`REQ-004`, `REQ-018`).
+    /// @param[in] text Input byte slice.
+    /// @param[in] maxBytes Maximum bytes included before truncation.
+    /// @param[in] stopAtNewline Stops at the first CR/LF when `true` (used for HTTP request lines).
+    /// @return Scrubbed printable preview string.
+    /// @throws std::bad_alloc if allocation fails.
+    [[nodiscard]] std::string makeLogPreview(std::string_view text, std::size_t maxBytes, bool stopAtNewline = false)
+    {
+        if (stopAtNewline) {
+            const auto eol = text.find_first_of("\r\n");
+            if (eol != std::string_view::npos)
+                text = text.substr(0, eol);
+        }
+        const std::size_t n = std::min(text.size(), maxBytes);
+        std::string out;
+        out.reserve(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            const unsigned char c = static_cast<unsigned char>(text[i]);
+            out.push_back((c >= 0x20U && c <= 0x7EU) ? static_cast<char>(c) : '.');
+        }
+        return out;
+    }
+
     /// @brief RAII scope guard decrementing an atomic in-flight request counter (`REQ-018`).
     class ActiveRequestGuard {
     public:
@@ -280,6 +303,7 @@ HandledResponse InferenceServer::handleRawRequestWithSink(
     std::uint64_t logPromptTokens = 0;
     std::uint64_t logCompletionTokens = 0;
     Http::StatusCode finalStatus = Http::StatusCode::Ok;
+    std::string_view errorStage { };
 
     std::vector<Http::Header> corsHeaders;
     std::vector<Http::Header> preflightHeaders;
@@ -328,6 +352,7 @@ HandledResponse InferenceServer::handleRawRequestWithSink(
             auto res = m_requestHandler.parseAndRouteHttp(rawHttp, corsEnabled);
             if (!res) {
                 currentError = std::move(res.error());
+                errorStage = "ParseHTTP";
                 state = RequestState::SendError;
             } else {
                 parsedHttpOk = true;
@@ -350,6 +375,7 @@ HandledResponse InferenceServer::handleRawRequestWithSink(
                     auto healthJson = m_serializer.serializeHealth(HealthResponse { .status = "ok" });
                     if (!healthJson) {
                         currentError = std::move(healthJson.error());
+                        errorStage = "Serialize";
                         state = RequestState::SendError;
                     } else {
                         responseBody = std::move(*healthJson);
@@ -369,6 +395,7 @@ HandledResponse InferenceServer::handleRawRequestWithSink(
                 : std::nullopt;
             if (auto res = m_requestHandler.validateAuth(httpReq, expected); !res) {
                 currentError = std::move(res.error());
+                errorStage = "ValidateAuth";
                 state = RequestState::SendError;
             } else if (route == EndpointRoute::Models) {
                 // REQ-012 / ValidateAuth_AcceptModels: authenticated GET /v1/models returns OpenAI list.
@@ -381,6 +408,7 @@ HandledResponse InferenceServer::handleRawRequestWithSink(
                 auto modelsJson = m_serializer.serializeModelsList(listResp);
                 if (!modelsJson) {
                     currentError = std::move(modelsJson.error());
+                    errorStage = "Serialize";
                     state = RequestState::SendError;
                 } else {
                     responseBody = std::move(*modelsJson);
@@ -397,6 +425,7 @@ HandledResponse InferenceServer::handleRawRequestWithSink(
             auto res = m_requestHandler.parseJson(httpReq.body);
             if (!res) {
                 currentError = std::move(res.error());
+                errorStage = "ParseJSON";
                 state = RequestState::SendError;
             } else {
                 jsonRoot = std::move(*res);
@@ -408,6 +437,7 @@ HandledResponse InferenceServer::handleRawRequestWithSink(
         case RequestState::ValidateSchema: {
             if (auto res = m_requestHandler.validateSchema(jsonRoot); !res) {
                 currentError = std::move(res.error());
+                errorStage = "ValidateSchema";
                 state = RequestState::SendError;
             } else {
                 state = RequestState::ValidateParams;
@@ -419,6 +449,7 @@ HandledResponse InferenceServer::handleRawRequestWithSink(
             auto res = m_requestHandler.validateParams(jsonRoot);
             if (!res) {
                 currentError = std::move(res.error());
+                errorStage = "ValidateParams";
                 state = RequestState::SendError;
             } else {
                 chatReq = std::move(*res);
@@ -435,6 +466,7 @@ HandledResponse InferenceServer::handleRawRequestWithSink(
                     "Server capacity exhausted; retry later",
                     "rate_limit_error",
                     "rate_limit_exceeded");
+                errorStage = "Dispatch";
                 state = RequestState::SendError;
             } else {
                 slotHeld = true;
@@ -449,6 +481,7 @@ HandledResponse InferenceServer::handleRawRequestWithSink(
                 if (!res) {
                     // RFC 9112 §6 / NoErrorAfterSSECommitInv: SendError is only reachable pre-commit.
                     currentError = std::move(res.error());
+                    errorStage = "Generate";
                     state = RequestState::SendError;
                 } else {
                     genOut = std::move(*res);
@@ -530,6 +563,7 @@ HandledResponse InferenceServer::handleRawRequestWithSink(
             if (!res && !headersSent) {
                 if (currentError.message.empty())
                     currentError = std::move(res.error());
+                errorStage = "Generate";
                 state = RequestState::SendError;
                 break;
             }
@@ -546,6 +580,7 @@ HandledResponse InferenceServer::handleRawRequestWithSink(
                         std::string(Http::describeWriteError(sseHeaders.error())),
                         "server_error",
                         "sse_commit_failed");
+                    errorStage = "Generate";
                     state = RequestState::SendError;
                     break;
                 }
@@ -657,6 +692,7 @@ HandledResponse InferenceServer::handleRawRequestWithSink(
             auto serialized = m_serializer.serializeResponse(resp);
             if (!serialized) {
                 currentError = std::move(serialized.error());
+                errorStage = "Serialize";
                 state = RequestState::SendError;
             } else {
                 responseBody = std::move(*serialized);
@@ -817,7 +853,8 @@ HandledResponse InferenceServer::handleRawRequestWithSink(
     const std::uint64_t durationUs = rawDurationUs > 0 ? static_cast<std::uint64_t>(rawDurationUs) : 0ULL;
     recordTelemetry(finalStatus, matchedRouteLabel, durationUs, ttftUs, logPromptTokens, logCompletionTokens);
 
-    if (m_config.logRequests || m_config.accessLogSink) {
+    const bool isError = static_cast<std::uint16_t>(finalStatus) >= 400;
+    if (m_config.logRequests || m_config.accessLogSink || (m_config.logErrors && isError)) {
         const double durationMs = static_cast<double>(durationUs) / 1000.0;
         const double durationSec = static_cast<double>(durationUs) / 1e6;
         const double tokPerSec = (logCompletionTokens > 0 && durationSec > 0.0)
@@ -843,6 +880,33 @@ HandledResponse InferenceServer::handleRawRequestWithSink(
         logObj.emplace_back("prompt_tokens", Json::Value(static_cast<std::int64_t>(logPromptTokens)));
         logObj.emplace_back("completion_tokens", Json::Value(static_cast<std::int64_t>(logCompletionTokens)));
         logObj.emplace_back("tokens_per_sec", Json::Value(std::isfinite(tokPerSec) ? tokPerSec : 0.0));
+        if (isError) {
+            // REQ-004, REQ-018: include structured diagnostic context on all 4xx/5xx responses.
+            logObj.emplace_back("error_stage", Json::Value(errorStage));
+            logObj.emplace_back("error_type", Json::Value(currentError.type));
+            if (currentError.code)
+                logObj.emplace_back("error_code", Json::Value(*currentError.code));
+            if (currentError.param)
+                logObj.emplace_back("error_param", Json::Value(*currentError.param));
+            logObj.emplace_back("error_message", Json::Value(currentError.message));
+            if (!parsedHttpOk) {
+                logObj.emplace_back("raw_bytes", Json::Value(static_cast<std::int64_t>(rawHttp.size())));
+                logObj.emplace_back("request_line_preview", Json::Value(makeLogPreview(rawHttp, 160, true)));
+            } else if (errorStage == "ParseJSON" || errorStage == "ValidateSchema" || errorStage == "ValidateParams") {
+                logObj.emplace_back("body_bytes", Json::Value(static_cast<std::int64_t>(httpReq.body.size())));
+                if (errorStage == "ParseJSON")
+                    logObj.emplace_back("body_preview", Json::Value(makeLogPreview(httpReq.body, 200, false)));
+                if (jsonRoot.isObject() && (errorStage == "ValidateSchema" || errorStage == "ValidateParams")) {
+                    Json::Value::Array keys;
+                    keys.reserve(jsonRoot.asObject().size());
+                    for (const auto& [k, v] : jsonRoot.asObject()) {
+                        (void)v;
+                        keys.emplace_back(k);
+                    }
+                    logObj.emplace_back("request_keys", Json::Value(std::move(keys)));
+                }
+            }
+        }
         if (auto serializedLog = Json::serialize(Json::Value(std::move(logObj)))) {
             if (m_config.accessLogSink) {
                 m_config.accessLogSink(*serializedLog);

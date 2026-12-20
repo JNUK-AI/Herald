@@ -202,12 +202,17 @@ void testSchemaValidation()
     const auto boolRes = Json::validate(*boolAsInt, *reqSchema);
     expect(!boolRes.has_value() && boolRes.error().code == Json::ValidationErrorCode::AnyOfMismatch,
         "reject boolean for integer|null anyOf");
+    expect(boolRes.error().detail.find("got 'boolean'") != std::string::npos
+            && boolRes.error().detail.find("closest failure") != std::string::npos,
+        "anyOf diagnostic names nested type mismatch");
 
     // minimum / maximum
     const auto badTemp = Json::parse(R"({"model":"m","messages":[{"role":"user","content":"hi"}],"temperature":2.5})");
     const auto tempRes = Json::validate(*badTemp, *reqSchema);
     expect(!tempRes.has_value() && tempRes.error().code == Json::ValidationErrorCode::AnyOfMismatch,
         "reject temperature > 2");
+    expect(tempRes.error().detail.find("exceeds schema 'maximum'") != std::string::npos,
+        "anyOf diagnostic preserves nested maximum violation");
 
     // minItems / maxItems
     const auto tooManyStops = Json::parse(R"({"model":"m","messages":[{"role":"user","content":"hi"}],"stop":["a","b","c","d","e"]})");
@@ -218,6 +223,8 @@ void testSchemaValidation()
     const auto roleRes = Json::validate(*badRole, *reqSchema);
     expect(!roleRes.has_value() && roleRes.error().code == Json::ValidationErrorCode::EnumMismatch,
         "reject invalid role enum");
+    expect(roleRes.error().detail.find("'admin'") != std::string::npos,
+        "enum diagnostic includes offending value");
 
     // const & minLength (UTF-8 code points)
     const auto constSchema = Json::parse(R"({"type":"string","const":"chat.completion"})");
@@ -234,8 +241,10 @@ void testSchemaValidation()
     const auto numSchema = Json::parse(R"({"type":"number","minimum":0,"maximum":1})");
     const auto lowRes = Json::validate(Json::Value(-0.1), *numSchema);
     expect(!lowRes.has_value() && lowRes.error().code == Json::ValidationErrorCode::MinimumViolation, "minimum violation");
+    expect(lowRes.error().detail.find("less than schema 'minimum'") != std::string::npos, "minimum diagnostic includes bound");
     const auto highRes = Json::validate(Json::Value(1.1), *numSchema);
     expect(!highRes.has_value() && highRes.error().code == Json::ValidationErrorCode::MaximumViolation, "maximum violation");
+    expect(highRes.error().detail.find("exceeds schema 'maximum'") != std::string::npos, "maximum diagnostic includes bound");
 
     expect(!Json::describeValidationError(Json::ValidationErrorCode::EnumMismatch).empty(), "describeValidationError non-empty");
 }

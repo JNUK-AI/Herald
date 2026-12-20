@@ -1,6 +1,7 @@
 // REQ-001, REQ-002, REQ-004, REQ-005, REQ-006, REQ-007, REQ-010, REQ-011 / JSON-003.
 #include "json/Schema.hpp"
 
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -71,6 +72,44 @@ namespace {
         return makeError(ValidationErrorCode::InvalidSchema, path, "Unknown schema type '" + std::string(typeName) + "'");
     }
 
+    /// @brief Returns a human-readable JSON type name for diagnostic messages (`JSON-003`).
+    /// @param[in] value JSON value to classify.
+    /// @return Static type name string.
+    /// @throws None (noexcept).
+    [[nodiscard]] std::string_view valueTypeName(const Value& value) noexcept
+    {
+        if (value.isNull())
+            return "null";
+        if (value.isBool())
+            return "boolean";
+        if (value.isInteger())
+            return "integer";
+        if (value.isNumber())
+            return "number";
+        if (value.isString())
+            return "string";
+        if (value.isArray())
+            return "array";
+        return "object";
+    }
+
+    /// @brief Formats a compact diagnostic preview for scalar JSON values (`JSON-003`).
+    /// @param[in] value Scalar or container value.
+    /// @return Quoted string or scalar literal, or type name for containers.
+    /// @throws std::bad_alloc if string construction fails.
+    [[nodiscard]] std::string describeValuePreview(const Value& value)
+    {
+        if (value.isString())
+            return "'" + value.asString() + "'";
+        if (value.isNull())
+            return "null";
+        if (value.isBool())
+            return value.asBool() ? "true" : "false";
+        if (value.isNumber())
+            return std::to_string(value.asNumber());
+        return std::string(valueTypeName(value));
+    }
+
     /// @brief Recursively validates `instance` against `schema` using Herald's 13 Draft-07 keywords.
     /// @details Keywords checked: `type`, `properties`, `required`, `additionalProperties`, `items`,
     ///          `minItems`, `maxItems`, `minLength`, `minimum`, `maximum`, `const`, `enum`, `anyOf`.
@@ -101,8 +140,12 @@ namespace {
             auto matched = matchesTypeName(instance, typeNode->asString(), path);
             if (!matched)
                 return std::unexpected(matched.error());
-            if (!*matched)
-                return makeError(ValidationErrorCode::TypeMismatch, path, "Expected type '" + typeNode->asString() + "'");
+            if (!*matched) {
+                return makeError(
+                    ValidationErrorCode::TypeMismatch,
+                    path,
+                    "Expected type '" + typeNode->asString() + "', got '" + std::string(valueTypeName(instance)) + "'");
+            }
         }
 
         // Keyword: const
@@ -122,8 +165,12 @@ namespace {
                     break;
                 }
             }
-            if (!found)
-                return makeError(ValidationErrorCode::EnumMismatch, path, "Value is not in schema 'enum'");
+            if (!found) {
+                return makeError(
+                    ValidationErrorCode::EnumMismatch,
+                    path,
+                    "Value " + describeValuePreview(instance) + " is not in schema 'enum'");
+            }
         }
 
         // Keyword: anyOf
@@ -131,14 +178,35 @@ namespace {
             if (!anyOfNode->isArray() || anyOfNode->asArray().empty())
                 return makeError(ValidationErrorCode::InvalidSchema, path, "Schema 'anyOf' must be a non-empty array");
             bool anyMatched = false;
+            std::optional<ValidationError> bestErr;
             for (const auto& branch : anyOfNode->asArray()) {
-                if (validateNode(instance, branch, path, depth + 1, maxDepth).has_value()) {
+                auto res = validateNode(instance, branch, path, depth + 1, maxDepth);
+                if (res.has_value()) {
                     anyMatched = true;
                     break;
                 }
+                const auto& err = res.error();
+                const bool isNullBranch = (err.detail.find("Expected type 'null'") == 0);
+                if (!bestErr) {
+                    bestErr = err;
+                } else {
+                    const bool bestIsNullBranch = (bestErr->detail.find("Expected type 'null'") == 0);
+                    if (err.path.size() > bestErr->path.size()
+                        || (err.path.size() == bestErr->path.size() && bestIsNullBranch && !isNullBranch)) {
+                        bestErr = err;
+                    }
+                }
             }
-            if (!anyMatched)
+            if (!anyMatched) {
+                if (bestErr) {
+                    return makeError(
+                        ValidationErrorCode::AnyOfMismatch,
+                        path,
+                        "Value did not match any 'anyOf' branch (closest failure at "
+                            + bestErr->path + ": " + bestErr->detail + ")");
+                }
                 return makeError(ValidationErrorCode::AnyOfMismatch, path, "Value did not match any 'anyOf' branch");
+            }
         }
 
         // Numeric keywords: minimum, maximum
@@ -147,14 +215,22 @@ namespace {
             if (const auto* minNode = schema.find("minimum")) {
                 if (!minNode->isNumber())
                     return makeError(ValidationErrorCode::InvalidSchema, path, "Schema 'minimum' must be a number");
-                if (value < minNode->asNumber())
-                    return makeError(ValidationErrorCode::MinimumViolation, path, "Value is less than schema 'minimum'");
+                if (value < minNode->asNumber()) {
+                    return makeError(
+                        ValidationErrorCode::MinimumViolation,
+                        path,
+                        "Value " + std::to_string(value) + " is less than schema 'minimum' " + std::to_string(minNode->asNumber()));
+                }
             }
             if (const auto* maxNode = schema.find("maximum")) {
                 if (!maxNode->isNumber())
                     return makeError(ValidationErrorCode::InvalidSchema, path, "Schema 'maximum' must be a number");
-                if (value > maxNode->asNumber())
-                    return makeError(ValidationErrorCode::MaximumViolation, path, "Value exceeds schema 'maximum'");
+                if (value > maxNode->asNumber()) {
+                    return makeError(
+                        ValidationErrorCode::MaximumViolation,
+                        path,
+                        "Value " + std::to_string(value) + " exceeds schema 'maximum' " + std::to_string(maxNode->asNumber()));
+                }
             }
         }
 

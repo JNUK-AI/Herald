@@ -1444,10 +1444,13 @@ std::expected<std::uint32_t, APIError> Qwen4ExpModelRunner::sampleNextToken(
 {
     const float temperature = static_cast<float>(request.temperature.value_or(0.7));
     const double topP = request.topP.value_or(0.95);
+    const double minP = request.minP.value_or(0.0);
     const std::size_t topK = request.topK.value_or(20);
     const float presencePenalty = static_cast<float>(request.presencePenalty.value_or(0.0));
+    const float repPenalty = static_cast<float>(request.repetitionPenalty.value_or(1.0));
+    const bool hasRepPenalty = std::abs(repPenalty - 1.0F) > 1e-6F;
 
-    if (temperature <= 0.0F && presencePenalty == 0.0F) {
+    if (temperature <= 0.0F && presencePenalty == 0.0F && !hasRepPenalty) {
         if (auto ok = m_backend->argmax(m_bufArgmaxVal, m_bufArgmaxIdx, m_bufLogits, m_config.vocabSize); !ok)
             return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
         std::uint32_t bestId = 0;
@@ -1459,11 +1462,15 @@ std::expected<std::uint32_t, APIError> Qwen4ExpModelRunner::sampleNextToken(
     std::vector<float> logits(m_config.vocabSize);
     if (auto ok = m_backend->download(m_bufLogits, std::as_writable_bytes(std::span(logits))); !ok)
         return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
-    if (presencePenalty != 0.0F && !generatedTokens.empty()) {
+    if ((presencePenalty != 0.0F || hasRepPenalty) && !generatedTokens.empty()) {
         std::unordered_set<std::uint32_t> seen(generatedTokens.begin(), generatedTokens.end());
         for (const std::uint32_t id : seen) {
-            if (id < logits.size())
-                logits[id] -= presencePenalty;
+            if (id < logits.size()) {
+                if (hasRepPenalty)
+                    logits[id] = (logits[id] > 0.0F) ? (logits[id] / repPenalty) : (logits[id] * repPenalty);
+                if (presencePenalty != 0.0F)
+                    logits[id] -= presencePenalty;
+            }
         }
     }
     if (temperature <= 0.0F) {
@@ -1486,10 +1493,29 @@ std::expected<std::uint32_t, APIError> Qwen4ExpModelRunner::sampleNextToken(
         probs[i] = std::exp(static_cast<double>(cand[i].first - maxS));
         total += probs[i];
     }
+    for (double& p : probs)
+        p /= total;
+
+    if (minP > 0.0 && !probs.empty()) {
+        const double threshold = minP * probs[0];
+        std::size_t minPKeep = 1;
+        for (std::size_t i = 1; i < probs.size(); ++i) {
+            if (probs[i] >= threshold)
+                minPKeep = i + 1;
+            else
+                break;
+        }
+        probs.resize(minPKeep);
+        const double minPTotal = std::accumulate(probs.begin(), probs.end(), 0.0);
+        if (minPTotal > 0.0) {
+            for (double& p : probs)
+                p /= minPTotal;
+        }
+    }
+
     double cum = 0.0;
     std::size_t cut = probs.size();
     for (std::size_t i = 0; i < probs.size(); ++i) {
-        probs[i] /= total;
         cum += probs[i];
         if (cum >= topP) {
             cut = i + 1;

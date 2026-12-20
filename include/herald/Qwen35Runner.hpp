@@ -404,8 +404,10 @@ private:
     struct SamplingParams {
         double temperature { 0.0 }; ///< Sampling temperature (`0.0` = greedy argmax).
         double topP { 1.0 }; ///< Nucleus probability threshold in `[0.0, 1.0]`.
+        double minP { 0.0 }; ///< Minimum relative probability threshold in `[0.0, 1.0]`.
         std::optional<std::uint64_t> topK { }; ///< Optional top-K candidate cap (`>= 1`).
         double presencePenalty { 0.0 }; ///< Optional additive presence penalty in `[-2.0, 2.0]`.
+        double repetitionPenalty { 1.0 }; ///< Multiplicative repetition penalty in `[0.01, 10.0]`.
     };
 
     /// @brief Ranked candidate logit pair retained during sampling (`REQ-009`).
