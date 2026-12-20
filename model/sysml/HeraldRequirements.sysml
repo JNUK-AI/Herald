@@ -175,9 +175,9 @@ package HeraldRequirements {
             uri = "https://www.iso.org/standard/83626.html";
         }
         @NormativeRef {
-            spec_name = "POSIX.1-2017 / Linux ABI";
-            clause = "Direct OS syscalls (sockets, mmap)";
-            uri = "https://pubs.opengroup.org/onlinepubs/9699919799/";
+            spec_name = "POSIX.1-2024";
+            clause = "Direct OS interfaces (sockets, mmap, dlopen)";
+            uri = "https://pubs.opengroup.org/onlinepubs/9799919799/";
         }
         @NormativeRef {
             spec_name = "System V AMD64 ABI";
@@ -190,26 +190,34 @@ package HeraldRequirements {
         }
     }
 
-    requirement def <'REQ-008'> TargetPlatformGfx1200Requirement {
-        doc /* The implementation shall target x86-64 Linux hosts and AMD gfx1200 (RDNA 4) GPUs using native Wave32 execution and 16x16x16 WMMA instructions. */
+    requirement def <'REQ-008'> PortableComputePlatformRequirement {
+        doc /* The implementation shall target POSIX.1-2024 systems via a pluggable compute-backend HAL: portable C++23 CPU reference backend, dlopen OpenCL 1.2/3.0 backend (AMD gfx1200 primary host, Polaris, NVIDIA Kepler, Maxwell), Apple Metal backend (Apple M1), and optional native gfx1200 Wave32/WMMA fast path. */
+        @NormativeRef {
+            spec_name = "POSIX.1-2024";
+            clause = "Portable system interfaces (sockets, mmap, dlopen)";
+            uri = "https://pubs.opengroup.org/onlinepubs/9799919799/";
+        }
+        @NormativeRef {
+            spec_name = "OpenCL 1.2 / 3.0";
+            clause = "Portable compute kernels (gfx1200, Polaris, Kepler, Maxwell) via dlopen";
+            uri = "https://registry.khronos.org/OpenCL/";
+        }
         @NormativeRef {
             spec_name = "AMD RDNA4 ISA";
-            clause = "gfx1200 Wave32 & 16x16x16 WMMA lane mapping";
+            clause = "Optional native gfx1200 Wave32 & 16x16x16 WMMA acceleration";
             uri = "https://gpuopen.com/amd-gpu-architecture-programming-documentation/";
         }
         @NormativeRef {
-            spec_name = "System V AMD64 ABI";
-            clause = "x86-64 host execution ABI";
-            uri = "https://gitlab.com/x86-psABIs/x86-64-ABI";
-        }
-        @NormativeRef {
-            spec_name = "POSIX.1-2017 / Linux ABI";
-            clause = "Linux host runtime interface";
-            uri = "https://pubs.opengroup.org/onlinepubs/9699919799/";
+            spec_name = "Apple Metal";
+            clause = "Native Apple Silicon (M1) compute backend";
+            uri = "https://developer.apple.com/metal/";
         }
         subject platform : TargetPlatformProfile;
         require constraint {
-            platform.host_arch == "x86-64" and platform.gpu_target == "gfx1200" and platform.wavefront_size == 32
+            platform.posix_standard == "POSIX.1-2024"
+            and platform.supports_cpu_reference
+            and platform.supports_opencl_dlopen
+            and platform.primary_gpu_target == "gfx1200"
         }
     }
 
@@ -287,7 +295,7 @@ package HeraldRequirements {
         requirement req005 : UsageAccountingRequirement;
         requirement req006 : FinishReasonsRequirement;
         requirement req007 : StdlibOnlyCpp23Requirement;
-        requirement req008 : TargetPlatformGfx1200Requirement;
+        requirement req008 : PortableComputePlatformRequirement;
         requirement req009 : PioneerModelQwen35GGUFRequirement;
         requirement req010 : ReusableLibraryIsolationRequirement;
         requirement req011 : ScopedLibraryFormalVerificationRequirement;
@@ -299,8 +307,8 @@ package HeraldRequirements {
     dependency req004_standards from ErrorSchemaRequirement to OpenAIChatCompletionsSpec, RFC9110_HTTPSemantics, RFC6750_BearerToken, RFC6585_HTTPStatusCodes, JSONSchemaDraft07;
     dependency req005_standards from UsageAccountingRequirement to OpenAIChatCompletionsSpec, JSONSchemaDraft07;
     dependency req006_standards from FinishReasonsRequirement to OpenAIChatCompletionsSpec, JSONSchemaDraft07;
-    dependency req007_standards from StdlibOnlyCpp23Requirement to ISO_IEC_14882_2024_Cpp23, POSIX_2017_LinuxABI, SysV_AMD64_ABI;
-    dependency req008_standards from TargetPlatformGfx1200Requirement to AMD_RDNA4_ISA, SysV_AMD64_ABI, POSIX_2017_LinuxABI;
+    dependency req007_standards from StdlibOnlyCpp23Requirement to ISO_IEC_14882_2024_Cpp23, POSIX_2024_Interface, SysV_AMD64_ABI;
+    dependency req008_standards from PortableComputePlatformRequirement to POSIX_2024_Interface, Khronos_OpenCL_Spec, AMD_RDNA4_ISA, Apple_Metal_Spec;
     dependency req009_standards from PioneerModelQwen35GGUFRequirement to GGUF_v3_Spec, Qwen35_ModelSpec;
     dependency req010_standards from ReusableLibraryIsolationRequirement to ISO_IEC_25010_2023_SQuaRE, ISO_IEC_14882_2024_Cpp23;
     dependency req011_standards from ScopedLibraryFormalVerificationRequirement to IEEE_1012_2016_VV, OMG_SysML_v2_0, TLAPlus_SpecifyingSystems;

@@ -87,15 +87,15 @@ package HeraldVerification {
         }
     }
 
-    verification def VerifyREQ008_TargetPlatformGfx1200 {
-        doc /* Partially discharged on x86-64 Linux host; AMD gfx1200 (RDNA 4 Wave32 / 16x16x16 WMMA) compute kernels pending. */
+    verification def VerifyREQ008_PortableComputePlatform {
+        doc /* Partially discharged on POSIX.1-2024 host; pluggable C++23 CPU reference, dlopen OpenCL 1.2/3.0 (gfx1200, Polaris, Kepler, Maxwell), Metal (Apple M1), and optional gfx1200 Wave32/WMMA backends pending. */
         subject server : InferenceServer;
         attribute result : VerificationRecord {
             :>> verdict = "partial";
-            :>> evidence = "x86-64 Linux host C++23 build, POSIX TCP/mmap verified (5/5 CTest); AMD gfx1200 Wave32 / 16x16x16 WMMA kernels pending";
+            :>> evidence = "POSIX.1-2024 host C++23 build and TCP/mmap verified (5/5 CTest); CPU reference, dlopen OpenCL 1.2/3.0, Metal M1, and optional gfx1200 WMMA backends pending";
         }
         objective {
-            verify req008 : TargetPlatformGfx1200Requirement;
+            verify req008 : PortableComputePlatformRequirement;
         }
     }
 

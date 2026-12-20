@@ -28,7 +28,7 @@ flowchart LR
 
 The model artifacts are the **single source of truth**:
 
-- **Requirements, Standards & Structural Contracts**: `model/sysml/` defines types, 18 normative standard catalog items (`HeraldStandards.sysml`), requirements (`REQ-001`..`REQ-011`) linked to those standards via `@NormativeRef` and `dependency`, ports, part composition, internal flows, `satisfy` bindings, the `HandleChatCompletion` state machine, and verification objectives. **Every feature in the C++23 implementation must derive from a declared `REQ-XXX` requirement** (zero unallocated features; enforced by `tools/check_sysml.py`).
+- **Requirements, Standards & Structural Contracts**: `model/sysml/` defines types, 20 normative standard catalog items (`HeraldStandards.sysml`), requirements (`REQ-001`..`REQ-011`) linked to those standards via `@NormativeRef` and `dependency`, ports, part composition, internal flows, `satisfy` bindings, the `HandleChatCompletion` state machine, and verification objectives. **Every feature in the C++23 implementation must derive from a declared `REQ-XXX` requirement** (zero unallocated features; enforced by `tools/check_sysml.py`).
 - **Wire-Level Payload Contracts**: `model/schemas/` encodes the exact OpenAI JSON shapes using JSON Schema Draft-07 (`draft-handrews-json-schema-01`), compatible with `fastjsonschema` 2.21.2.
 - **Behavioral Proofs**: `model/tla/HeraldServer.tla` exhaustively checks safety invariants, deadlock freedom, and temporal liveness properties under both the Python BFS/SCC checker and official TLA+ TLC (`tla2tools.jar`).
 - **Implementation**: C++23 code in `lib/`, `include/herald/`, and `src/` uses **exclusively C++23 + the C++ standard library** (zero third-party C/C++ libraries), targeting `x86-64` (Linux) and **AMD `gfx1200` (RDNA 4)** with `/models/unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-Q4_K_M.gguf` as the reference/pioneer model. It derives its types, exhaustive state transitions, and boundary checks directly from the verified model, formatted with `.clang-format` (WebKit) and documented with `Doxyfile`.
@@ -52,8 +52,10 @@ The model artifacts are the **single source of truth**:
 | ISO/IEC 14882:2024 (C++23) | `std::expected`, `enum class`, `std::variant`, `std::span`, `constexpr`, `noexcept`, concepts (sole language/library dependency) | Target C++23 implementation (`lib/`, `include/`, `src/`) |
 | ISO/IEC 25010:2023 (SQuaRE) | Maintainability: Modularity & Reusability | `lib/` reusable sub-library isolation (`REQ-010`) |
 | IEEE Std 1012-2016 | System, Software, and Hardware Verification and Validation | Scoped per-library formal verification (`REQ-011`) |
-| AMD "RDNA4" Instruction Set Architecture Reference Guide | `gfx1200` Wave32 execution, 16×16×16 WMMA column-distributed fragment layout | `ModelRunner` GPU compute kernels |
-| System V AMD64 ABI & POSIX.1-2017 / Linux Syscall ABI | `x86-64` host ABI, socket I/O, `mmap` zero-copy GGUF weight loading | HTTP transport & `ModelRunner` host layer |
+| AMD "RDNA4" Instruction Set Architecture Reference Guide | Optional native `gfx1200` Wave32 execution, 16×16×16 WMMA column-distributed fragment layout | `ModelRunner` optional native fast path |
+| Khronos OpenCL 1.2 / 3.0 Specification | Dynamic `dlopen` OpenCL kernels for `gfx1200`, Polaris, NVIDIA Kepler, and Maxwell | `ModelRunner` portable GPU backend (`REQ-008`) |
+| Apple Metal Programming Guide & Shading Language | Native Apple Silicon (M1) GPU compute backend | `ModelRunner` macOS M1 backend (`REQ-008`) |
+| IEEE Std 1003.1-2024 (`POSIX.1-2024`) & System V AMD64 ABI | Portable host OS interfaces (`sockets`, `mmap`, `dlopen`) | HTTP transport, GGUF loader & compute backend loader (`REQ-007`, `REQ-008`) |
 | GGUF v3 Binary Format Specification (`ggml-org/ggml`) | Model header, metadata KV pairs, `Q4_K`/`Q6_K` super-blocks, Qwen3.5-4B hybrid Gated DeltaNet + GQA + MTP weights | `ModelRunner` (`/models/unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-Q4_K_M.gguf`) |
 | WebKit Code Style Guidelines | https://webkit.org/code-style-guidelines/ | `.clang-format`, `AGENTS.md` |
 | Conventional Commits 1.0.0 | https://www.conventionalcommits.org/en/v1.0.0/ | Git history and `AGENTS.md` |
@@ -70,8 +72,8 @@ Every requirement in `model/sysml/HeraldRequirements.sysml` carries clause-level
 | `REQ-004` (`ErrorSchemaRequirement`) | `OpenAIChatCompletionsSpec`, `RFC9110_HTTPSemantics`, `RFC6750_BearerToken`, `RFC6585_HTTPStatusCodes`, `JSONSchemaDraft07` | Error envelope; RFC 9110 §15.5.1/§15.5.2/§15.5.5/§15.5.6/§15.6.1; RFC 6750 §2.1/§3.1; RFC 6585 §4; `api_error.schema.json` |
 | `REQ-005` (`UsageAccountingRequirement`) | `OpenAIChatCompletionsSpec`, `JSONSchemaDraft07` | `usage.{prompt,completion,total}_tokens`; `chat_completion_response.schema.json` |
 | `REQ-006` (`FinishReasonsRequirement`) | `OpenAIChatCompletionsSpec`, `JSONSchemaDraft07` | `choices[].finish_reason` enum; `chat_completion_response.schema.json`, `chat_completion_chunk.schema.json` |
-| `REQ-007` (`StdlibOnlyCpp23Requirement`) | `ISO_IEC_14882_2024_Cpp23`, `POSIX_2017_LinuxABI`, `SysV_AMD64_ABI` | C++23 + stdlib exclusively (zero third-party C/C++ deps); direct OS/ABI calls |
-| `REQ-008` (`TargetPlatformGfx1200Requirement`) | `AMD_RDNA4_ISA`, `SysV_AMD64_ABI`, `POSIX_2017_LinuxABI` | `x86-64` Linux host; AMD `gfx1200` (RDNA 4) Wave32 / 16×16×16 WMMA |
+| `REQ-007` (`StdlibOnlyCpp23Requirement`) | `ISO_IEC_14882_2024_Cpp23`, `POSIX_2024_Interface`, `SysV_AMD64_ABI` | C++23 + stdlib exclusively (zero third-party C/C++ deps); direct OS/ABI calls (`sockets`, `mmap`, `dlopen`) |
+| `REQ-008` (`PortableComputePlatformRequirement`) | `POSIX_2024_Interface`, `Khronos_OpenCL_Spec`, `AMD_RDNA4_ISA`, `Apple_Metal_Spec` | Portable POSIX.1-2024 HAL: CPU reference, `dlopen` OpenCL 1.2/3.0 (`gfx1200`/Polaris/Kepler/Maxwell), Metal M1, opt. `gfx1200` WMMA |
 | `REQ-009` (`PioneerModelQwen35GGUFRequirement`) | `GGUF_v3_Spec`, `Qwen35_ModelSpec` | `/models/unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-Q4_K_M.gguf` (GGUF v3, `Q4_K_M`, hybrid Gated DeltaNet + GQA + MTP) |
 | `REQ-010` (`ReusableLibraryIsolationRequirement`) | `ISO_IEC_25010_2023_SQuaRE`, `ISO_IEC_14882_2024_Cpp23` | Maintainability (Modularity & Reusability); reusable components isolated under `lib/` with zero back-dependencies |
 | `REQ-011` (`ScopedLibraryFormalVerificationRequirement`) | `IEEE_1012_2016_VV`, `OMG_SysML_v2_0`, `TLAPlus_SpecifyingSystems` | Each `lib/<name>/` individually formally verified under `lib/<name>/model/`, scoped strictly to Herald's requirements |

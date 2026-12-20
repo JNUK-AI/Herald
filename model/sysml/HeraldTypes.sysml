@@ -137,10 +137,12 @@ package HeraldTypes {
     }
 
     attribute def TargetPlatformProfile {
-        doc /* Host and accelerator execution target profile. */
-        attribute host_arch : String;
-        attribute gpu_target : String;
-        attribute wavefront_size : Positive;
+        doc /* Portable POSIX.1-2024 host and pluggable compute-backend target profile (REQ-008). */
+        attribute posix_standard : String;
+        attribute supports_cpu_reference : Boolean;
+        attribute supports_opencl_dlopen : Boolean;
+        attribute primary_gpu_target : String;
+        attribute supports_metal_m1 : Boolean;
     }
 
     attribute def ModelArtifactProfile {

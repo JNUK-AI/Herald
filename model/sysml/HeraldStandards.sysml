@@ -88,12 +88,12 @@ package HeraldStandards {
         :>> uri = "https://www.iso.org/standard/83626.html";
     }
 
-    item POSIX_2017_LinuxABI : NormativeSpecification {
-        doc /* IEEE Std 1003.1-2017 POSIX interfaces and Linux syscall ABI. */
-        :>> identifier = "POSIX.1-2017 / Linux ABI";
-        :>> title = "IEEE Std 1003.1-2017 & Linux Syscall Interface";
-        :>> version = "2017";
-        :>> uri = "https://pubs.opengroup.org/onlinepubs/9699919799/";
+    item POSIX_2024_Interface : NormativeSpecification {
+        doc /* IEEE Std 1003.1-2024 (POSIX.1-2024) system interfaces covering sockets, mmap, and dlopen. */
+        :>> identifier = "POSIX.1-2024";
+        :>> title = "IEEE Std 1003.1-2024 (POSIX.1-2024) System Interfaces (sockets, mmap, dlopen)";
+        :>> version = "2024";
+        :>> uri = "https://pubs.opengroup.org/onlinepubs/9799919799/";
     }
 
     item SysV_AMD64_ABI : NormativeSpecification {
@@ -110,6 +110,22 @@ package HeraldStandards {
         :>> title = "AMD RDNA 4 Instruction Set Architecture Reference Guide (gfx1200)";
         :>> version = "RDNA 4 (gfx1200)";
         :>> uri = "https://gpuopen.com/amd-gpu-architecture-programming-documentation/";
+    }
+
+    item Khronos_OpenCL_Spec : NormativeSpecification {
+        doc /* Khronos OpenCL 1.2 / 3.0 compute API loaded dynamically via POSIX dlopen for portable GPU execution (gfx1200, Polaris, Kepler, Maxwell). */
+        :>> identifier = "OpenCL 1.2 / 3.0";
+        :>> title = "Khronos OpenCL 1.2 / 3.0 Specification";
+        :>> version = "1.2 / 3.0";
+        :>> uri = "https://registry.khronos.org/OpenCL/";
+    }
+
+    item Apple_Metal_Spec : NormativeSpecification {
+        doc /* Apple Metal compute API for native Apple Silicon (M1) GPU execution. */
+        :>> identifier = "Apple Metal";
+        :>> title = "Apple Metal Programming Guide & Shading Language Specification";
+        :>> version = "Metal 3";
+        :>> uri = "https://developer.apple.com/metal/";
     }
 
     item GGUF_v3_Spec : NormativeSpecification {

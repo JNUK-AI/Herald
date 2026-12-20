@@ -46,7 +46,7 @@ package HeraldBlocks {
     }
 
     part def ModelRunner {
-        doc /* Wraps the GGUF model via the C++23 stdlib-only runtime / Linux & gfx1200 interfaces. Owns sampling and token usage accounting. */
+        doc /* Wraps the GGUF model via the C++23 stdlib-only runtime and pluggable compute-backend HAL (CPU reference, dlopen OpenCL 1.2/3.0 for gfx1200/Polaris/Kepler/Maxwell, Metal M1, optional gfx1200 WMMA). Owns sampling and token usage accounting. */
         attribute platform : TargetPlatformProfile;
         attribute pioneer_model : ModelArtifactProfile;
         port request_in : ~RequestPort;
@@ -104,7 +104,7 @@ package HeraldBlocks {
         assert satisfy requirement req005 : UsageAccountingRequirement by model_runner.usage_out.usage;
         assert satisfy requirement req006 : FinishReasonsRequirement by serializer.response_out.chat_response.choices;
         assert satisfy requirement req007 : StdlibOnlyCpp23Requirement by implementation;
-        assert satisfy requirement req008 : TargetPlatformGfx1200Requirement by model_runner.platform;
+        assert satisfy requirement req008 : PortableComputePlatformRequirement by model_runner.platform;
         assert satisfy requirement req009 : PioneerModelQwen35GGUFRequirement by model_runner.pioneer_model;
         assert satisfy requirement req010 : ReusableLibraryIsolationRequirement by reusable_libraries;
         assert satisfy requirement req011 : ScopedLibraryFormalVerificationRequirement by library_verification;

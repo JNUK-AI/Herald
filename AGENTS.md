@@ -130,8 +130,8 @@ Verified-By: tools/verify_all.py
 
 ### Implementation & Platform Constraints
 
-- **C++23 & Standard Library Exclusively (`ISO/IEC 14882:2024`):** Zero third-party C/C++ libraries are permitted (no `llama.cpp`, `nlohmann/json`, `Boost`, `cpp-httplib`, `fmt`, `Eigen`, etc.). All HTTP/1.1 handling, JSON parsing (RFC 8259), Draft-07 validation, SSE framing, GGUF v3 loading, tokenization, `Q4_K_M` dequantization, and inference execution must be implemented in-tree using only C++23, the C++ standard library, and direct OS/hardware interfaces (Linux/POSIX syscalls, `x86-64` ISA, AMD `gfx1200` compute dispatch).
-- **Target Platform:** `x86-64` host (Linux, System V AMD64 ABI) and **AMD `gfx1200` (RDNA 4)** GPU (native Wave32 execution, 16×16×16 WMMA instructions).
+- **C++23 & Standard Library Exclusively (`ISO/IEC 14882:2024`):** Zero third-party C/C++ libraries are permitted (no `llama.cpp`, `nlohmann/json`, `Boost`, `cpp-httplib`, `fmt`, `Eigen`, etc.). All HTTP/1.1 handling, JSON parsing (RFC 8259), Draft-07 validation, SSE framing, GGUF v3 loading, tokenization, `Q4_K_M` dequantization, and inference execution must be implemented in-tree using only C++23, the C++ standard library, and direct OS/hardware interfaces (`POSIX.1-2024` sockets/`mmap`/`dlopen`, CPU reference, OpenCL 1.2/3.0, Apple Metal, and optional AMD `gfx1200` Wave32/WMMA).
+- **Target Platform (`REQ-008`):** General-purpose **POSIX.1-2024** hosts via a pluggable compute-backend HAL: (1) portable C++23 CPU reference backend, (2) `dlopen` **OpenCL 1.2/3.0** backend covering **AMD `gfx1200`** (primary host), **Polaris**, **NVIDIA Kepler**, and **NVIDIA Maxwell**, (3) **Apple Metal** backend for **Apple M1**, and (4) optional native AMD `gfx1200` Wave32 / 16×16×16 WMMA acceleration.
 - **Reference / Pioneer Model:** `/models/unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-Q4_K_M.gguf` (GGUF v3, `Q4_K_M` quantization, Qwen3.5-4B hybrid Gated DeltaNet + full GQA attention + MTP auxiliary heads).
 - **Reusable Library Isolation (`lib/`, `REQ-010`):** Any code that could be reused in other projects (e.g., `lib/json/`, `lib/http/`, `lib/sse/`, `lib/gguf/`) **must** live in a self-contained sub-library under `lib/<name>/`. Dependencies are strictly one-way: `include/` and `src/` may depend on `lib/*`; `lib/*` may depend only on the C++23 standard library, direct OS/hardware ABIs, or other `lib/*` sub-libraries — **never** on Herald-specific headers or sources (`include/`, `src/`). Enforced automatically by `check_library_isolation()` in `tools/check_sysml.py`.
 - **Scoped Per-Library Formal Verification (`lib/<name>/model/`, `REQ-011`):** Every sub-library under `lib/<name>/` **must** be individually formally verified via its own formal model (`lib/<name>/model/*.tla` + sibling `.cfg` and/or `*.sysml`) and standalone tests — **scoped strictly to the subset required by Herald's declared `REQ-XXX` requirements** (no unrequired spec surface or gold-plated verification). Each library formal model must cite its governing Herald `REQ-XXX` IDs. Enforced automatically by `check_library_formal_verification()` in `tools/check_sysml.py`.
@@ -262,7 +262,7 @@ Cite exact specifications, clauses, and model identifiers inline wherever a rule
 | Model / invariants | `HeraldBehavior.sysml`, `HeraldServer.tla` (`NoErrorAfterSSECommitInv`, etc.) |
 | C++ language guarantees | `ISO/IEC 14882:2024` (with clause when relevant, e.g., `[basic.fundamental]`) |
 | AMD `gfx1200` / RDNA 4 | `AMD "RDNA4" ISA Reference Guide` (Wave32, 16×16×16 WMMA fragment lane mapping) |
-| Host ABI & OS syscalls | `System V AMD64 ABI`, `POSIX.1-2017` / Linux syscalls (`mmap`, sockets) |
+| Host ABI & OS interfaces | `POSIX.1-2024` (`sockets`, `mmap`, `dlopen`), `System V AMD64 ABI` |
 | GGUF weights / metadata | `GGUF v3 specification`, `Q4_K`/`Q6_K` super-blocks, `Qwen3.5-4B` hybrid Gated DeltaNet + GQA + MTP |
 
 ### Good vs. Bad Inline Comments
