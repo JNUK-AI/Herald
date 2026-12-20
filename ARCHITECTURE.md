@@ -13,7 +13,7 @@ flowchart LR
     Schemas["model/schemas/*.json\n(JSON Schema Draft-07)"]
     TLA["model/tla/HeraldServer.tla\n(TLA+ / TLC)"]
     Verify["tools/verify_all.py\n(Static + BFS/SCC + TLC + pytest)"]
-    Cpp["Target C++23 Server\n(stdlib only, x86-64 + gfx1200,\nQwen3.5-4B-Q4_K_M.gguf)"]
+    Cpp["C++23 Server & OpenCL 1.2\n(stdlib only, POSIX.1-2024 + gfx1200,\nQwen3.5-4B-Q4_K_M.gguf)"]
 
     Specs --> SysML
     Specs --> Schemas
@@ -31,7 +31,7 @@ The model artifacts are the **single source of truth**:
 - **Requirements, Standards & Structural Contracts**: `model/sysml/` defines types, 20 normative standard catalog items (`HeraldStandards.sysml`), requirements (`REQ-001`..`REQ-011`) linked to those standards via `@NormativeRef` and `dependency`, ports, part composition, internal flows, `satisfy` bindings, the `HandleChatCompletion` state machine, and verification objectives. **Every feature in the C++23 implementation must derive from a declared `REQ-XXX` requirement** (zero unallocated features; enforced by `tools/check_sysml.py`).
 - **Wire-Level Payload Contracts**: `model/schemas/` encodes the exact OpenAI JSON shapes using JSON Schema Draft-07 (`draft-handrews-json-schema-01`), compatible with `fastjsonschema` 2.21.2.
 - **Behavioral Proofs**: `model/tla/HeraldServer.tla` exhaustively checks safety invariants, deadlock freedom, and temporal liveness properties under both the Python BFS/SCC checker and official TLA+ TLC (`tla2tools.jar`).
-- **Implementation**: C++23 code in `lib/`, `include/herald/`, and `src/` uses **exclusively C++23 + the C++ standard library** (zero third-party C/C++ libraries), targeting `x86-64` (Linux) and **AMD `gfx1200` (RDNA 4)** with `/models/unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-Q4_K_M.gguf` as the reference/pioneer model. It derives its types, exhaustive state transitions, and boundary checks directly from the verified model, formatted with `.clang-format` (WebKit) and documented with `Doxyfile`.
+- **Implementation**: C++23 code in `lib/`, `include/herald/`, and `src/` uses **exclusively C++23 + the C++ standard library** (zero third-party C/C++ libraries), targeting portable **POSIX.1-2024** hosts via a pluggable compute-backend HAL (`lib/compute` CPU reference, `lib/opencl` 46-kernel `dlopen` OpenCL 1.2 verified on **AMD `gfx1200`**, plus planned Apple Metal M1 and optional native `gfx1200` Wave32/WMMA) with `/models/unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-Q4_K_M.gguf` as the reference/pioneer model. It derives its types, exhaustive state transitions, and boundary checks directly from the verified model, formatted with `.clang-format` (WebKit) and documented with `Doxyfile` (including `*.cl` via `EXTENSION_MAPPING = cl=C`).
 
 ---
 
@@ -222,10 +222,13 @@ When deriving the C++23 server from the formal model:
 
 The implementation uses **C++23 (`ISO/IEC 14882:2024`) and the C++ standard library exclusively**—no third-party C/C++ libraries (`llama.cpp`, `nlohmann/json`, `Boost`, `cpp-httplib`, `fmt`, `Eigen`, etc.). All HTTP/1.1 framing, JSON parsing/serialization (RFC 8259), Draft-07 schema checks, SSE encoding, GGUF v3 parsing, tokenization, `Q4_K_M` dequantization, and tensor execution are implemented in-tree over standard C++23 plus direct OS/hardware ABIs.
 
-### 6.2 Target Hardware Platform (`x86-64` + AMD `gfx1200`)
+### 6.2 Target Hardware Platform (`POSIX.1-2024` + Pluggable Compute HAL)
 
-- **Host (`x86-64` Linux, System V AMD64 ABI):** Network I/O, request lifecycle orchestration, JSON/SSE handling, and `mmap`-backed GGUF weight ingestion.
-- **Accelerator (AMD `gfx1200`, RDNA 4):** Native **Wave32** compute dispatch with 16×16×16 **WMMA** matrix instructions (`v_wmma_f32_16x16x16_*`). Kernels must respect the `gfx12` column-distributed output fragment mapping: `Row = (lane / 16) * 8 + j` and `Col = lane % 16` for accumulator element index `j` in `0..7` (fast-varying lane dimension is column `N`, not row `M`).
+- **Host (`POSIX.1-2024`, System V AMD64 ABI on primary host):** Network I/O, request lifecycle orchestration, JSON/SSE handling, `mmap`-backed GGUF weight ingestion, and `dlopen` compute runtime loading.
+- **Verified Backends:**
+  1. `lib/compute/` — Portable C++23 CPU reference backend (`Compute::CpuBackend`, oracle for GPU parity).
+  2. `lib/opencl/` — `dlopen` **OpenCL 1.2/3.0** backend embedding 46 OpenCL C 1.2 core kernels ([Kernels.cl](file:///home/jon/Documents/Code/JNUKAi/Herald/lib/opencl/src/Kernels.cl)), verified live on **AMD `gfx1200`** (RX 9060 XT) and targeting Polaris, NVIDIA Kepler, and NVIDIA Maxwell.
+- **Pending Backends (`REQ-008`):** Apple Metal backend for **Apple M1** and optional native AMD `gfx1200` Wave32 / 16×16×16 WMMA acceleration (`v_wmma_f32_16x16x16_*`, column-distributed output fragment mapping `Row = (lane / 16) * 8 + j`, `Col = lane % 16` for `j` in `0..7`).
 
 ### 6.3 Reference / Pioneer Model (`Qwen3.5-4B-Q4_K_M.gguf`)
 
@@ -243,14 +246,20 @@ Project-agnostic components that could be reused in other projects must be place
 ```text
 lib/
 ├── json/       # RFC 8259 JSON parser/serializer & Draft-07 subset validator
-│   └── model/  # Standalone .tla/.cfg (+ optional .sysml) scoped to REQ-001, REQ-002, REQ-004, REQ-005, REQ-006
+│   └── model/  # Standalone .tla/.cfg + .sysml scoped to REQ-001, REQ-002, REQ-004, REQ-005, REQ-006
 ├── http/       # RFC 9110 / RFC 9112 HTTP/1.1 subset parser & response writer
-│   └── model/  # Standalone .tla/.cfg scoped to REQ-001, REQ-003, REQ-004
+│   └── model/  # Standalone .tla/.cfg + .sysml scoped to REQ-001, REQ-003, REQ-004
 ├── sse/        # WHATWG HTML §9.2 text/event-stream frame encoder
-│   └── model/  # Standalone .tla/.cfg scoped to REQ-003
-└── gguf/       # GGUF v3 binary reader & Q4_K/Q6_K super-block helpers
-    └── model/  # Standalone .tla/.cfg scoped to REQ-009
-include/herald/ # Herald-specific OpenAI API contracts, state machine, ModelRunner
+│   └── model/  # Standalone .tla/.cfg + .sysml scoped to REQ-003
+├── gguf/       # GGUF v3 binary reader & Q4_K/Q5_K/Q6_K super-block helpers
+│   └── model/  # Standalone .tla/.cfg + .sysml scoped to REQ-009
+├── compute/    # Compute::Backend HAL & C++23 CPU reference backend
+│   └── model/  # Standalone .tla/.cfg + .sysml scoped to REQ-008, REQ-009
+├── opencl/     # dlopen OpenCL 1.2/3.0 backend & 46 documented Kernels.cl primitives
+│   └── model/  # Standalone .tla/.cfg + .sysml scoped to REQ-008, REQ-009
+└── tokenizer/  # BPE tokenizer & chat template formatter
+    └── model/  # Standalone .tla/.cfg + .sysml scoped to REQ-009
+include/herald/ # Herald-specific OpenAI API contracts, state machine, ModelRunner, Qwen35Runner
 src/            # Herald server executable and OpenAI route orchestration
 ```
 
@@ -261,7 +270,10 @@ src/            # Herald server executable and OpenAI route orchestration
 | `lib/json/` | `REQ-001`, `REQ-002`, `REQ-004`, `REQ-005`, `REQ-006` | RFC 8259 parsing/escaping and Draft-07 keywords used by `model/schemas/*.json` (`type`, `required`, `additionalProperties`, `const`, `enum`, `anyOf`, `minimum`, `maximum`, `minLength`, `minItems`, `maxItems`) | Full Draft-07 `$ref` remote resolution, JSON Pointer/Patch, JSON5/comments |
 | `lib/http/` | `REQ-001`, `REQ-003`, `REQ-004` | HTTP/1.1 request line (`POST` / routing / `400`/`404`/`405`), `Authorization: Bearer` header extraction (`RFC 6750 §2.1`), `Content-Length`, irreversible header commit (`RFC 9112 §6`) | HTTP/2, HTTP/3, chunked trailers, TLS termination, proxies, caching |
 | `lib/sse/` | `REQ-003` | Outbound `data: {json}\n\n` framing, final chunk, and `data: [DONE]\n\n` termination (`WHATWG HTML §9.2`) | Client-side SSE parsing, `Last-Event-ID` reconnection, `event:`/`retry:` fields |
-| `lib/gguf/` | `REQ-009` | GGUF v3 header, KV metadata parsing, `mmap` bounds safety, `Q4_K`/`Q6_K` super-blocks required by `Qwen3.5-4B-Q4_K_M.gguf` | GGUF v1/v2, GGUF writing, non-`Q4_K_M` quant formats |
+| `lib/gguf/` | `REQ-009` | GGUF v3 header, KV metadata parsing, `mmap` bounds safety, `Q4_K`/`Q5_K`/`Q6_K` super-blocks required by `Qwen3.5-4B-Q4_K_M.gguf` | GGUF v1/v2, GGUF writing, non-`Q4_K_M` quant formats |
+| `lib/compute/` | `REQ-008`, `REQ-009` | `Compute::Backend` lifecycle, buffer handle validity, deterministic cleanup (`ComputeBackend.tla` 116 states), CPU reference ops | Vendor GPU drivers, distributed multi-node scheduling |
+| `lib/opencl/` | `REQ-008`, `REQ-009` | Runtime `dlopen` ICD loading, OpenCL C 1.2 core portability (46 kernels in `Kernels.cl`), deterministic handle release (`OpenCLBackend.tla` 18 states), CPU-oracle parity | Link-time OpenCL SDKs, OpenCL 2.0/3.0 optional extensions, vendor-specific pragmas |
+| `lib/tokenizer/` | `REQ-009` | BPE vocabulary/merge loading, special/stop token handling, chat template rendering (`BpeTokenizer.tla` 16 states) | Tokenizer training, non-GGUF tokenizer formats |
 
 **Strict one-way dependency rule:** `include/herald/` and `src/` may include `lib/*`; sub-libraries under `lib/` may depend only on the C++23 standard library, direct OS/hardware ABIs, or sibling `lib/*` packages — never on Herald-specific headers (`include/`, `src/`). Enforced automatically by `check_library_isolation()` and `check_library_formal_verification()` in `tools/check_sysml.py`.
 
@@ -271,9 +283,9 @@ src/            # Herald server executable and OpenAI route orchestration
 
 | Layer | Tool / Script | What It Proves |
 |---|---|---|
-| SysML v2 & feature traceability check | `tools/check_sysml.py` | Balanced delimiters, no sketch keywords, resolved imports, full `REQ-001`..`REQ-011` definition/`satisfy`/`verify` traceability, `@NormativeRef` + `dependency` linkage to all 18 standards in `HeraldStandards.sysml`, valid 13-state / 24-transition graph, `syster` zero-problems gate, `check_cpp_feature_traceability()`, `check_library_isolation()` (`REQ-010`), and `check_library_formal_verification()` (`REQ-011`) |
+| SysML v2 & feature traceability check | `tools/check_sysml.py` | Balanced delimiters, no sketch keywords, resolved imports, full `REQ-001`..`REQ-011` definition/`satisfy`/`verify` traceability, `@NormativeRef` + `dependency` linkage to all 20 standards in `HeraldStandards.sysml`, valid 13-state / 24-transition graph, `syster` & `sysml-v2-lsp` zero-problems gate (13 `.sysml` files), `check_cpp_feature_traceability()` (incl. `*.cl`), `check_library_isolation()` (`REQ-010`, 42 files / 7 libs), and `check_library_formal_verification()` (`REQ-011`) |
 | Exhaustive model checker (offline) | `tools/check_tla.py` (Python BFS + Tarjan SCC) | 1,386 distinct states, 1,782 transitions, 8/8 safety invariants, 3/3 liveness properties, 13/13 states and 7/7 HTTP statuses (`200/400/401/404/405/429/500`) reachable |
-| Official TLC model checker | `tools/check_tla.py` + `.tools/tla2tools.jar` | Independent formal proof of `HeraldServer.tla` (1,386 states) plus all 4 library models (`SSEEncoder.tla` 12, `JsonCodec.tla` 172, `HttpResponseCommit.tla` 16, `GgufLoader.tla` 57 states): 0 errors, 0 deadlocks |
-| Wire & cross-artifact tests | `tools/tests/` (`pytest` + `fastjsonschema`) | Draft-07 request/response/chunk/error validation, SSE `[DONE]` wire framing, `REQ-005` usage sum, `check_sysml_hygiene`, and exact alignment across SysML v2, TLA+, and JSON Schemas (22/22) |
-| C++23 build & unit tests | `CMakeLists.txt` / Ninja / CTest | Strict `-std=c++23 -Wall -Wextra -Wpedantic -Werror -Werror=switch` build of `lib/{sse,json,http,gguf}`, `herald_core`, `herald`, and 5/5 CTest suites (`sse_tests`, `json_tests`, `http_tests`, `gguf_tests`, `herald_tests`) |
-| C++23 style & docs | `.clang-format` (WebKit), `Doxyfile` | Active pre-commit enforcement of WebKit formatting and zero-warning Doxygen documentation across `lib/`, `include/`, and `src/` |
+| Official TLC model checker | `tools/check_tla.py` + `.tools/tla2tools.jar` | Independent formal proof of `HeraldServer.tla` (1,386 states) plus all 7 library models (`SSEEncoder.tla` 12, `JsonCodec.tla` 172, `HttpResponseCommit.tla` 16, `GgufLoader.tla` 57, `ComputeBackend.tla` 116, `OpenCLBackend.tla` 18, `BpeTokenizer.tla` 16 states): 0 errors, 0 deadlocks |
+| Wire & cross-artifact tests | `tools/tests/` (`pytest` + `fastjsonschema`) | Draft-07 request/response/chunk/error validation, SSE `[DONE]` wire framing, `REQ-005` usage sum, `check_sysml_hygiene`, `sysml-v2-lsp` zero-problems gate, `.cl` traceability/isolation, and exact alignment across SysML v2, TLA+, and JSON Schemas (23/23) |
+| C++23 build & unit tests | `CMakeLists.txt` / Ninja / CTest | Strict `-std=c++23 -Wall -Wextra -Wpedantic -Werror -Werror=switch` build of `lib/{sse,json,http,gguf,compute,opencl,tokenizer}`, `herald_core`, `herald`, and 8/8 CTest suites (`herald_tests`, `sse_tests`, `json_tests`, `http_tests`, `gguf_tests`, `tokenizer_tests`, `compute_tests`, `opencl_tests`) |
+| C++23 & OpenCL style & docs | `.clang-format` (WebKit), `Doxyfile` | Active pre-commit enforcement of WebKit formatting and zero-warning Doxygen documentation across C++23 and OpenCL C 1.2 `*.cl` kernels in `lib/`, `include/`, and `src/` |

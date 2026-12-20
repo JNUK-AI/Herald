@@ -28,11 +28,11 @@ package HeraldVerification {
     }
 
     verification def VerifyREQ003_StreamSSE {
-        doc /* Discharged by TLA+ REQ003_SSESyntaxInv, NoErrorAfterSSECommitInv, REQ003_StreamCommitLiveness, SSEEncoder.tla, sse_tests, and herald_tests. */
+        doc /* Discharged by TLA+ REQ003_SSESyntaxInv, NoErrorAfterSSECommitInv, REQ003_StreamCommitLiveness, SSEEncoder.tla, incremental streaming (ModelRunner::generateStreaming, InferenceServer::WireSink), sse_tests, and herald_tests. */
         subject server : InferenceServer;
         attribute result : VerificationRecord {
             :>> verdict = "pass";
-            :>> evidence = "HeraldServer.tla, SSEEncoder.tla (12 states), HttpResponseCommit.tla, test_schemas.py, sse_tests, herald_tests";
+            :>> evidence = "HeraldServer.tla, SSEEncoder.tla (12 states), HttpResponseCommit.tla, incremental streaming (ModelRunner::generateStreaming, InferenceServer::WireSink), test_schemas.py, sse_tests, herald_tests";
         }
         objective {
             verify req003 : StreamSSERequirement;
@@ -76,11 +76,11 @@ package HeraldVerification {
     }
 
     verification def VerifyREQ007_StdlibOnlyCpp23 {
-        doc /* Discharged by CMakeLists.txt (-std=c++23, zero third-party deps), clang-format, doxygen, and 5/5 CTest suites. */
+        doc /* Discharged by CMakeLists.txt (-std=c++23, zero third-party deps), clang-format (C++23 and OpenCL C 1.2 *.cl), strict Doxygen, and 8/8 CTest suites. */
         subject server : InferenceServer;
         attribute result : VerificationRecord {
             :>> verdict = "pass";
-            :>> evidence = "CMakeLists.txt (C++23, 0 external deps), clang-format --dry-run --Werror, doxygen Doxyfile, 5/5 CTest";
+            :>> evidence = "CMakeLists.txt (C++23, 0 external deps), clang-format --dry-run --Werror (incl. *.cl), doxygen Doxyfile (incl. *.cl via EXTENSION_MAPPING = cl=C), 8/8 CTest";
         }
         objective {
             verify req007 : StdlibOnlyCpp23Requirement;
@@ -88,11 +88,11 @@ package HeraldVerification {
     }
 
     verification def VerifyREQ008_PortableComputePlatform {
-        doc /* Partially discharged on POSIX.1-2024 host; pluggable C++23 CPU reference, dlopen OpenCL 1.2/3.0 (gfx1200, Polaris, Kepler, Maxwell), Metal (Apple M1), and optional gfx1200 Wave32/WMMA backends pending. */
+        doc /* Partially discharged: POSIX.1-2024 (sockets, mmap, dlopen), lib/compute CPU reference backend, and lib/opencl 46-kernel dlopen OpenCL 1.2 backend verified on live AMD gfx1200; Apple Metal (M1) and optional native gfx1200 Wave32/WMMA remain pending. */
         subject server : InferenceServer;
         attribute result : VerificationRecord {
             :>> verdict = "partial";
-            :>> evidence = "POSIX.1-2024 host C++23 build and TCP/mmap verified (5/5 CTest); CPU reference, dlopen OpenCL 1.2/3.0, Metal M1, and optional gfx1200 WMMA backends pending";
+            :>> evidence = "POSIX.1-2024 host (sockets/mmap/dlopen), lib/compute CPU reference (ComputeBackend.tla 116 states, compute_tests), and lib/opencl 46-kernel dlopen OpenCL 1.2 (OpenCLBackend.tla 18 states, live AMD gfx1200 opencl_tests, benchmarks/OPT8_FLASHDECODE.md) verified; Apple Metal (M1) and optional native gfx1200 Wave32/WMMA pending";
         }
         objective {
             verify req008 : PortableComputePlatformRequirement;
@@ -100,11 +100,11 @@ package HeraldVerification {
     }
 
     verification def VerifyREQ009_PioneerModelQwen35GGUF {
-        doc /* Partially discharged by lib/gguf GGUF v3 mmap loader and Q4_K/Q6_K dequantization verified against Qwen3.5-4B-Q4_K_M.gguf; hybrid inference runtime pending. */
+        doc /* Partially discharged: lib/gguf (Q4_K/Q5_K/Q6_K), lib/tokenizer, and Qwen35ModelRunner hybrid 3:1 Gated DeltaNet + full GQA + Split-K FlashDecoding verified end-to-end against Qwen3.5-4B-Q4_K_M.gguf on live gfx1200; MTP (nextn_predict_layers) speculative decoding remains pending. */
         subject server : InferenceServer;
         attribute result : VerificationRecord {
             :>> verdict = "partial";
-            :>> evidence = "GGUF v3 mmap loader and Q4_K/Q6_K dequantization verified against /models/unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-Q4_K_M.gguf (gguf_tests, GgufLoader.tla); Qwen3.5-4B hybrid Gated DeltaNet + GQA + MTP inference runtime pending";
+            :>> evidence = "lib/gguf (GgufLoader.tla 57 states, Q4_K/Q5_K/Q6_K), lib/tokenizer (BpeTokenizer.tla 16 states, tokenizer_tests), and Qwen35ModelRunner hybrid 3:1 Gated DeltaNet + full GQA + Split-K FlashDecoding verified against /models/unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-Q4_K_M.gguf on live gfx1200 (benchmarks/OPT8_FLASHDECODE.md); MTP (nextn_predict_layers) speculative decoding pending";
         }
         objective {
             verify req009 : PioneerModelQwen35GGUFRequirement;
@@ -112,11 +112,11 @@ package HeraldVerification {
     }
 
     verification def VerifyREQ010_ReusableLibraryIsolation {
-        doc /* Discharged by check_library_isolation() across 27 files in lib/sse, lib/json, lib/http, and lib/gguf. */
+        doc /* Discharged by check_library_isolation() across 42 files in all 7 reusable sub-libraries (lib/sse, lib/json, lib/http, lib/gguf, lib/compute, lib/opencl incl. Kernels.cl, lib/tokenizer). */
         subject server : InferenceServer;
         attribute result : VerificationRecord {
             :>> verdict = "pass";
-            :>> evidence = "check_library_isolation(): 27 lib files isolated with zero back-dependencies on Herald headers";
+            :>> evidence = "check_library_isolation(): 42 lib files across 7 libraries (sse, json, http, gguf, compute, opencl incl. Kernels.cl, tokenizer) isolated with zero back-dependencies on Herald headers";
         }
         objective {
             verify req010 : ReusableLibraryIsolationRequirement;
@@ -124,11 +124,11 @@ package HeraldVerification {
     }
 
     verification def VerifyREQ011_ScopedLibraryFormalVerification {
-        doc /* Discharged by check_library_formal_verification(), check_sysml_hygiene(), syster, and TLC across all 4 reusable sub-libraries. */
+        doc /* Discharged by check_library_formal_verification(), check_sysml_hygiene(), syster, sysml-v2-lsp, and TLC across all 7 reusable sub-libraries. */
         subject server : InferenceServer;
         attribute result : VerificationRecord {
             :>> verdict = "pass";
-            :>> evidence = "4/4 lib/*/model/ verified: SSEEncoder.tla (12 states), JsonCodec.tla (172), HttpResponseCommit.tla (16), GgufLoader.tla (57); syster 0 errors/0 warnings";
+            :>> evidence = "7/7 lib/*/model/ verified: SSEEncoder.tla (12 states), JsonCodec.tla (172), HttpResponseCommit.tla (16), GgufLoader.tla (57), ComputeBackend.tla (116), OpenCLBackend.tla (18), BpeTokenizer.tla (16); syster 0 errors/0 warnings; sysml-v2-lsp 13 files, 0 errors/warnings/info";
         }
         objective {
             verify req011 : ScopedLibraryFormalVerificationRequirement;

@@ -47,8 +47,21 @@ package HeraldBlocks {
 
     part def ModelRunner {
         doc /* Wraps the GGUF model via the C++23 stdlib-only runtime and pluggable compute-backend HAL (CPU reference, dlopen OpenCL 1.2/3.0 for gfx1200/Polaris/Kepler/Maxwell, Metal M1, optional gfx1200 WMMA). Owns sampling and token usage accounting. */
-        attribute platform : TargetPlatformProfile;
-        attribute pioneer_model : ModelArtifactProfile;
+        attribute platform : TargetPlatformProfile {
+            :>> posix_standard = "POSIX.1-2024";
+            :>> supports_cpu_reference = true;
+            :>> supports_opencl_dlopen = true;
+            :>> primary_gpu_target = "gfx1200";
+            :>> supports_metal_m1 = false;
+        }
+        attribute pioneer_model : ModelArtifactProfile {
+            :>> gguf_version = 3;
+            :>> quantization = "Q4_K_M";
+            :>> reference_model_path = "/models/unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-Q4_K_M.gguf";
+            :>> supports_gated_deltanet = true;
+            :>> supports_full_gqa = true;
+            :>> supports_mtp = false;
+        }
         port request_in : ~RequestPort;
         port tokens_out : TokenStreamPort;
         port usage_out : TokenUsagePort;

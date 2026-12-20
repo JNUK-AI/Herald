@@ -63,7 +63,7 @@ package OpenCLTypes {
     }
 
     attribute def KernelParityProfile {
-        doc /* Portability and CPU-oracle parity profile for the 11 embedded OpenCL 1.2 kernels. */
+        doc /* Portability and CPU-oracle parity profile for the 46 embedded OpenCL 1.2 kernels. */
         attribute uses_opencl12_core_only : Boolean;
         attribute covers_all_hal_ops : Boolean;
         attribute matches_cpu_oracle : Boolean;
@@ -181,7 +181,7 @@ package OpenCLVerification {
     }
 
     verification def VerifyOCL002_OpenCL12KernelPortability {
-        doc /* Discharged by opencl_tests verifying embedded kernel coverage and live GPU oracle parity against Compute::CpuBackend. */
+        doc /* Discharged by opencl_tests verifying lib/opencl/src/Kernels.cl (46 OpenCL C 1.2 kernels, Doxygen and WebKit clang-format gated) and live AMD gfx1200 CPU-oracle parity against Compute::CpuBackend. */
         subject backend : OpenCLComputeBackend;
         objective {
             verify ocl002 : OpenCL12KernelPortabilityRequirement;
