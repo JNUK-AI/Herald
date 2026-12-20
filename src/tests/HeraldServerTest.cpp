@@ -795,6 +795,7 @@ void testTcpServerHardening()
     cfg.maxConnections = 4;
     cfg.maxBodyBytes = 256 * 1024;
     cfg.readTimeoutMs = 300;
+    cfg.maxKeepAliveRequests = 1;
 
     auto bound = Herald::TcpServer::bind(server, cfg);
     expect(bound.has_value(), "TcpServer::bind ephemeral loopback port");
@@ -1484,6 +1485,7 @@ void testBoundedAdmissionQueue()
         cfg.port = 0;
         cfg.maxConnections = 4;
         cfg.readTimeoutMs = 5000;
+        cfg.maxKeepAliveRequests = 1;
         auto tcp = Herald::TcpServer::bind(server, cfg);
         expect(tcp.has_value(), "bind TcpServer for shutdown-wakeup test");
         const std::uint16_t port = (*tcp)->boundPort();
@@ -1687,7 +1689,144 @@ void testReasoningContentExtraction()
     }
 }
 
-/// @brief Entry point for Herald core server end-to-end tests (`REQ-001`..`REQ-016`).
+/// @brief Verifies CORS `OPTIONS` preflight, `Access-Control-Allow-*` headers, chunked requests, and HTTP/1.1 keep-alive (`REQ-017`).
+/// @throws None (aborts via `expect` on assertion failure).
+void testHttpTransportErgonomics()
+{
+    // 1. CORS disabled: OPTIONS returns 405 and no Access-Control-Allow-Origin.
+    {
+        Herald::DeterministicModelRunner runner(2, "hi");
+        Herald::InferenceServer server(runner);
+        const auto optResp = server.handleRawRequest(
+            "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        expect(optResp.status == Http::StatusCode::MethodNotAllowed, "OPTIONS returns 405 when CORS disabled");
+        expect(optResp.wireBytes.find("Access-Control-Allow-Origin:") == std::string::npos,
+            "no CORS header when CORS disabled");
+    }
+
+    // 2. CORS enabled: unauthenticated OPTIONS 204, CORS headers on health/200/401/SSE.
+    {
+        Herald::DeterministicModelRunner runner(2, "hello");
+        Herald::ServerConfig scfg;
+        scfg.bearerToken = "secret";
+        scfg.corsOrigin = "https://ui.example.com";
+        Herald::InferenceServer server(runner, scfg);
+
+        const auto optResp = server.handleRawRequest(
+            "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        expect(optResp.status == Http::StatusCode::NoContent
+                && optResp.wireBytes.starts_with("HTTP/1.1 204 No Content\r\n")
+                && optResp.wireBytes.find("Access-Control-Allow-Origin: https://ui.example.com\r\n") != std::string::npos
+                && optResp.wireBytes.find("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n") != std::string::npos
+                && optResp.wireBytes.find("Access-Control-Allow-Headers: Authorization, Content-Type\r\n") != std::string::npos
+                && optResp.wireBytes.find("Access-Control-Max-Age: 86400\r\n") != std::string::npos,
+            "OPTIONS preflight returns 204 with all CORS headers");
+
+        const auto unauth = server.handleRawRequest(makePostRequest(
+            R"({"model":"m","messages":[{"role":"user","content":"hi"}]})"));
+        expect(unauth.status == Http::StatusCode::Unauthorized
+                && unauth.wireBytes.find("Access-Control-Allow-Origin: https://ui.example.com\r\n") != std::string::npos,
+            "401 error response includes CORS header");
+
+        const auto sse = server.handleRawRequest(makePostRequest(
+            R"({"model":"m","messages":[{"role":"user","content":"hi"}],"stream":true})",
+            "Bearer secret"));
+        expect(sse.status == Http::StatusCode::Ok
+                && sse.doneEmitted
+                && sse.wireBytes.find("Access-Control-Allow-Origin: https://ui.example.com\r\n") != std::string::npos,
+            "SSE stream headers include CORS header");
+    }
+
+    // 3. Single persistent HTTP/1.1 TCP socket: OPTIONS -> GET /health -> chunked POST -> Connection: close.
+    {
+        Herald::DeterministicModelRunner runner(2, "chunked ok");
+        Herald::ServerConfig scfg;
+        scfg.corsOrigin = "*";
+        Herald::InferenceServer server(runner, scfg);
+
+        Herald::TcpServerConfig cfg;
+        cfg.host = "127.0.0.1";
+        cfg.port = 0;
+        cfg.maxConnections = 2;
+        cfg.readTimeoutMs = 2000;
+        cfg.keepAliveTimeoutMs = 2000;
+        cfg.maxKeepAliveRequests = 8;
+
+        auto bound = Herald::TcpServer::bind(server, cfg);
+        expect(bound.has_value(), "bind TcpServer for keep-alive + chunked test");
+        Herald::TcpServer* tcp = bound->get();
+        const std::uint16_t port = tcp->boundPort();
+        std::thread serverThread([tcp]() { tcp->serve(); });
+
+        const int fd = connectLoopback(port);
+        auto readOneHttpResponse = [fd]() -> std::string {
+            std::string buf;
+            char tmp[4096];
+            for (;;) {
+                const std::size_t hdrEnd = buf.find("\r\n\r\n");
+                if (hdrEnd != std::string::npos) {
+                    const std::string_view hdr(buf.data(), hdrEnd + 4);
+                    if (hdr.starts_with("HTTP/1.1 204 "))
+                        return buf;
+                    const std::size_t clPos = hdr.find("Content-Length: ");
+                    if (clPos != std::string_view::npos) {
+                        const std::size_t lineEnd = hdr.find("\r\n", clPos);
+                        const std::size_t bodyLen = static_cast<std::size_t>(
+                            std::stoull(std::string(hdr.substr(clPos + 16, lineEnd - (clPos + 16)))));
+                        if (buf.size() >= hdrEnd + 4 + bodyLen)
+                            return buf;
+                    }
+                }
+                const ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
+                expect(n > 0, "keep-alive socket remained open for response");
+                buf.append(tmp, static_cast<std::size_t>(n));
+            }
+        };
+
+        // Request 1: OPTIONS preflight (keep-alive).
+        sendAllLoopback(fd, "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        const std::string r1 = readOneHttpResponse();
+        expect(r1.starts_with("HTTP/1.1 204 No Content\r\n")
+                && r1.find("Connection: keep-alive\r\n") != std::string::npos,
+            "keep-alive request 1: OPTIONS 204");
+
+        // Request 2: GET /health (keep-alive).
+        sendAllLoopback(fd, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        const std::string r2 = readOneHttpResponse();
+        expect(r2.starts_with("HTTP/1.1 200 OK\r\n")
+                && r2.find("Connection: keep-alive\r\n") != std::string::npos
+                && r2.find("Access-Control-Allow-Origin: *\r\n") != std::string::npos,
+            "keep-alive request 2: GET /health 200");
+
+        // Request 3: chunked POST with Connection: close.
+        const std::string jsonBody = R"({"model":"qwen3.5","messages":[{"role":"user","content":"hi"}]})";
+        const std::size_t mid = jsonBody.size() / 2;
+        std::ostringstream hex1;
+        hex1 << std::hex << mid;
+        std::ostringstream hex2;
+        hex2 << std::hex << (jsonBody.size() - mid);
+        const std::string chunkedReq = "POST /v1/chat/completions HTTP/1.1\r\n"
+                                       "Host: localhost\r\n"
+                                       "Content-Type: application/json\r\n"
+                                       "Transfer-Encoding: chunked\r\n"
+                                       "Connection: close\r\n\r\n"
+            + hex1.str() + "\r\n" + jsonBody.substr(0, mid) + "\r\n"
+            + hex2.str() + "\r\n" + jsonBody.substr(mid) + "\r\n"
+            + "0\r\n\r\n";
+        sendAllLoopback(fd, chunkedReq);
+        const std::string r3 = readOneHttpResponse();
+        expect(r3.starts_with("HTTP/1.1 200 OK\r\n")
+                && r3.find("Connection: close\r\n") != std::string::npos
+                && r3.find("chunked ok") != std::string::npos,
+            "keep-alive request 3: chunked POST 200 + Connection: close");
+
+        ::close(fd);
+        tcp->requestStop();
+        serverThread.join();
+    }
+}
+
+/// @brief Entry point for Herald core server end-to-end tests (`REQ-001`..`REQ-017`).
 /// @return `EXIT_SUCCESS` when all assertions pass.
 /// @throws None (aborts via `expect` on assertion failure).
 int main()
@@ -1706,6 +1845,7 @@ int main()
     testBoundedAdmissionQueue();
     testStructuredOutputs();
     testReasoningContentExtraction();
+    testHttpTransportErgonomics();
     testLiveQwen35PioneerIfAvailable();
     std::cout << "herald_tests PASSED\n";
     return EXIT_SUCCESS;

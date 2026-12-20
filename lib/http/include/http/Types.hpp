@@ -20,6 +20,7 @@ enum class Method : std::uint8_t {
     Post, ///< `POST` method (`RFC 9110 §9.3.3`).
     Put, ///< `PUT` method (`RFC 9110 §9.3.4`).
     Delete, ///< `DELETE` method (`RFC 9110 §9.3.5`).
+    Options, ///< `OPTIONS` method (`RFC 9110 §9.3.7`, CORS preflight `REQ-017`).
     Other ///< Any other syntactically valid HTTP token method.
 };
 
@@ -28,6 +29,7 @@ enum class Method : std::uint8_t {
 ///          (`RFC 9110 §15`, `RFC 6585 §4`).
 enum class StatusCode : std::uint16_t {
     Ok = 200, ///< `RFC 9110 §15.3.1`: 200 OK.
+    NoContent = 204, ///< `RFC 9110 §15.3.5`: 204 No Content (CORS preflight `REQ-017`).
     BadRequest = 400, ///< `RFC 9110 §15.5.1`: 400 Bad Request.
     Unauthorized = 401, ///< `RFC 6750 §3.1` / `RFC 9110 §15.5.2`: 401 Unauthorized.
     NotFound = 404, ///< `RFC 9110 §15.5.5`: 404 Not Found.
@@ -88,5 +90,13 @@ struct Request {
 /// @return Canonical reason phrase (e.g., `"OK"`, `"Bad Request"`).
 /// @throws None (noexcept).
 [[nodiscard]] std::string_view reasonPhrase(StatusCode status) noexcept;
+
+/// @brief Reports whether an HTTP/1.1 request permits persistent connection reuse (`RFC 9112 §9.3`, `REQ-017`).
+/// @details Returns `true` for `HTTP/1.1` unless any `Connection` header lists the case-insensitive
+///          comma-separated token `"close"`.
+/// @param[in] request Parsed HTTP request.
+/// @return `true` if the connection may remain open after the response.
+/// @throws None (noexcept).
+[[nodiscard]] bool wantsKeepAlive(const Request& request) noexcept;
 
 } // namespace Http

@@ -372,4 +372,27 @@ package HeraldVerification {
             verify req016 : ReasoningContentExtractionRequirement;
         }
     }
+
+    verification def VerifyREQ017_HttpTransportErgonomics {
+        doc /* Discharged by HttpTest, fuzz_http (ASan+UBSan), herald_tests (testHttpTransportErgonomics), and live gfx1200 CORS+chunked+keep-alive test. */
+        @VerificationTrace {
+            requirementId = "REQ-017";
+            subsystem = "http";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "lib/http/include/http/Parser.hpp, lib/http/src/Parser.cpp, lib/http/include/http/ResponseWriter.hpp, lib/http/src/ResponseWriter.cpp, include/herald/TcpServer.hpp, src/TcpServer.cpp, src/InferenceServer.cpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "lib/http/model/HttpResponseCommit.tla";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+        }
+        subject server : InferenceServer;
+        attribute result : VerificationRecord {
+            :>> verdict = "pass";
+            :>> evidence = "CORS OPTIONS 204 preflight, Access-Control-Allow-* headers, bounded Transfer-Encoding: chunked request decoding with TE+CL smuggling defense, and HTTP/1.1 keep-alive verified";
+        }
+        objective {
+            verify req017 : HttpTransportErgonomicsRequirement;
+        }
+    }
 }

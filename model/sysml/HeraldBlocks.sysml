@@ -130,6 +130,12 @@ package HeraldBlocks {
             :>> emits_streaming_reasoning_delta = true;
             :>> preserves_clean_content_for_tools_and_json = true;
         }
+        attribute http_transport : HttpTransportErgonomicsProfile {
+            :>> supports_cors_preflight = true;
+            :>> supports_chunked_request_decoding = true;
+            :>> supports_http11_keep_alive = true;
+            :>> rejects_te_cl_smuggling = true;
+        }
         port http : HttpPort;
 
         part req_handler : RequestHandler;
@@ -159,5 +165,6 @@ package HeraldBlocks {
         assert satisfy requirement req014 : BoundedAdmissionQueueRequirement by admission_queue;
         assert satisfy requirement req015 : StructuredOutputsRequirement by structured_outputs;
         assert satisfy requirement req016 : ReasoningContentExtractionRequirement by reasoning_extraction;
+        assert satisfy requirement req017 : HttpTransportErgonomicsRequirement by http_transport;
     }
 }

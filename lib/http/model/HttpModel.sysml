@@ -1,6 +1,6 @@
 package HttpStandards {
     doc /* Standalone normative standards catalog for the reusable HTTP/1.1 subset library.
-           Scoped strictly to Herald requirements REQ-001, REQ-003, REQ-004, REQ-007, REQ-010, and REQ-011. */
+           Scoped strictly to Herald requirements REQ-001, REQ-003, REQ-004, REQ-007, REQ-010, REQ-011, and REQ-017. */
     private import ScalarValues::*;
 
     item def NormativeSpecification {
@@ -65,7 +65,7 @@ package HttpStandards {
 }
 
 package HttpTypes {
-    doc /* Value types and enumerations for the standalone HTTP/1.1 subset library (REQ-001, REQ-003, REQ-004, REQ-010, REQ-011). */
+    doc /* Value types and enumerations for the standalone HTTP/1.1 subset library (REQ-001, REQ-003, REQ-004, REQ-010, REQ-011, REQ-017). */
     private import ScalarValues::*;
 
     enum def Method {
@@ -74,6 +74,7 @@ package HttpTypes {
         enum POST;
         enum PUT;
         enum DELETE;
+        enum OPTIONS;
         enum OTHER;
     }
 
@@ -105,15 +106,23 @@ package HttpTypes {
         attribute third_party_dep_count : Natural;
         attribute has_herald_back_deps : Boolean;
     }
+
+    attribute def ChunkedAndCorsProfile {
+        doc /* Chunked request decoding, smuggling defense, keep-alive, and extra response header profile (REQ-017). */
+        attribute supports_chunked_decoding : Boolean;
+        attribute rejects_te_cl_smuggling : Boolean;
+        attribute supports_keep_alive_connection_header : Boolean;
+        attribute validates_extra_response_headers : Boolean;
+    }
 }
 
 package HttpRequirements {
-    doc /* Scoped requirements for lib/http derived from Herald REQ-001, REQ-003, REQ-004, REQ-007, REQ-010, and REQ-011. */
+    doc /* Scoped requirements for lib/http derived from Herald REQ-001, REQ-003, REQ-004, REQ-007, REQ-010, REQ-011, and REQ-017. */
     private import HttpTypes::*;
     private import HttpStandards::*;
 
     requirement def <'HTTP-001'> RequestParsingRequirement {
-        doc /* The HTTP/1.1 parser shall accept well-formed HTTP/1.1 requests with bounded headers, valid Content-Length, and no Transfer-Encoding, rejecting malformed syntax and truncated messages. */
+        doc /* The HTTP/1.1 parser shall accept well-formed HTTP/1.1 requests with bounded headers, valid Content-Length or Transfer-Encoding: chunked, rejecting TE+CL smuggling, unknown encodings, malformed syntax, and truncated messages. */
         @NormativeRef {
             spec_name = "RFC 9112";
             clause = "§3 Message Format, §6.3 Message Body Length";
@@ -183,14 +192,36 @@ package HttpRequirements {
         }
     }
 
+    requirement def <'HTTP-005'> ChunkedAndTransportErgonomicsRequirement {
+        doc /* lib/http shall decode bounded Transfer-Encoding: chunked request bodies, reject TE+CL request smuggling, support HTTP/1.1 keep-alive connection negotiation, and validate extra response headers and 204 No Content framing. */
+        @NormativeRef {
+            spec_name = "RFC 9112";
+            clause = "§6.3 Message Body Length, §7.1 Chunked Transfer Coding, §9.3 Persistence";
+            uri = "https://www.rfc-editor.org/rfc/rfc9112#section-7.1";
+        }
+        @NormativeRef {
+            spec_name = "RFC 9110";
+            clause = "§9.3.7 OPTIONS, §15.3.5 204 No Content";
+            uri = "https://www.rfc-editor.org/rfc/rfc9110#section-9.3.7";
+        }
+        subject transport : ChunkedAndCorsProfile;
+        require constraint {
+            transport.supports_chunked_decoding
+            and transport.rejects_te_cl_smuggling
+            and transport.supports_keep_alive_connection_header
+            and transport.validates_extra_response_headers
+        }
+    }
+
     dependency http001_standards from RequestParsingRequirement to RFC9112_HTTP11, RFC9110_HTTPSemantics;
     dependency http002_standards from BearerAuthExtractionRequirement to RFC6750_BearerToken, RFC9110_HTTPSemantics;
     dependency http003_standards from IrreversibleHeaderCommitRequirement to RFC9112_HTTP11, RFC9110_HTTPSemantics;
     dependency http004_standards from StdlibOnlyIsolationRequirement to ISO_IEC_14882_2024_Cpp23;
+    dependency http005_standards from ChunkedAndTransportErgonomicsRequirement to RFC9112_HTTP11, RFC9110_HTTPSemantics;
 }
 
 package HttpBlocks {
-    doc /* Structural contract for the standalone HttpCodec component (REQ-001, REQ-003, REQ-004, REQ-010, REQ-011). */
+    doc /* Structural contract for the standalone HttpCodec component (REQ-001, REQ-003, REQ-004, REQ-010, REQ-011, REQ-017). */
     private import HttpTypes::*;
     private import HttpRequirements::*;
 
@@ -199,16 +230,18 @@ package HttpBlocks {
         item parsed_request : ParsedRequest;
         attribute commit_profile : ResponseCommitProfile;
         attribute implementation : LibraryImplementationProfile;
+        attribute transport_profile : ChunkedAndCorsProfile;
 
         assert satisfy requirement http001 : RequestParsingRequirement by parsed_request;
         assert satisfy requirement http002 : BearerAuthExtractionRequirement by parsed_request;
         assert satisfy requirement http003 : IrreversibleHeaderCommitRequirement by commit_profile;
         assert satisfy requirement http004 : StdlibOnlyIsolationRequirement by implementation;
+        assert satisfy requirement http005 : ChunkedAndTransportErgonomicsRequirement by transport_profile;
     }
 }
 
 package HttpVerification {
-    doc /* Verification objectives for lib/http requirements HTTP-001..HTTP-004 (REQ-001, REQ-003, REQ-004, REQ-007, REQ-010, REQ-011). */
+    doc /* Verification objectives for lib/http requirements HTTP-001..HTTP-005 (REQ-001, REQ-003, REQ-004, REQ-007, REQ-010, REQ-011, REQ-017). */
     private import HttpRequirements::*;
     private import HttpBlocks::*;
     private import HttpStandards::*;
@@ -286,6 +319,25 @@ package HttpVerification {
         subject codec : HttpCodec;
         objective {
             verify http004 : StdlibOnlyIsolationRequirement;
+        }
+    }
+
+    verification def VerifyHTTP005_ChunkedAndTransportErgonomics {
+        doc /* Discharged by HttpTest and fuzz_http (ASan+UBSan) verifying Transfer-Encoding: chunked decoding, TE+CL smuggling rejection, keep-alive negotiation, 204 No Content, and extra response header validation. */
+        @VerificationTrace {
+            requirementId = "HTTP-005";
+            subsystem = "http";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "lib/http/include, lib/http/src";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "lib/http/model/HttpResponseCommit.tla";
+            runtimeTest = "lib/http/tests/HttpTest.cpp";
+        }
+        subject codec : HttpCodec;
+        objective {
+            verify http005 : ChunkedAndTransportErgonomicsRequirement;
         }
     }
 }

@@ -51,6 +51,8 @@ Method parseMethod(std::string_view token) noexcept
         return Method::Put;
     if (token == "DELETE")
         return Method::Delete;
+    if (token == "OPTIONS")
+        return Method::Options;
     return Method::Other;
 }
 
@@ -66,6 +68,8 @@ std::string_view methodName(Method method) noexcept
         return "PUT";
     case Method::Delete:
         return "DELETE";
+    case Method::Options:
+        return "OPTIONS";
     case Method::Other:
         return "OTHER";
     }
@@ -78,6 +82,8 @@ std::string_view reasonPhrase(StatusCode status) noexcept
     switch (status) {
     case StatusCode::Ok:
         return "OK";
+    case StatusCode::NoContent:
+        return "No Content";
     case StatusCode::BadRequest:
         return "Bad Request";
     case StatusCode::Unauthorized:
@@ -92,6 +98,31 @@ std::string_view reasonPhrase(StatusCode status) noexcept
         return "Internal Server Error";
     }
     std::unreachable();
+}
+
+bool wantsKeepAlive(const Request& request) noexcept
+{
+    if (request.version != "HTTP/1.1")
+        return false;
+    for (const auto& header : request.headers) {
+        if (!equalsIgnoreCaseAscii(header.name, "Connection"))
+            continue;
+        std::string_view rem = header.value;
+        while (!rem.empty()) {
+            const std::size_t comma = rem.find(',');
+            std::string_view tok = (comma == std::string_view::npos) ? rem : rem.substr(0, comma);
+            while (!tok.empty() && (tok.front() == ' ' || tok.front() == '\t'))
+                tok.remove_prefix(1);
+            while (!tok.empty() && (tok.back() == ' ' || tok.back() == '\t'))
+                tok.remove_suffix(1);
+            if (equalsIgnoreCaseAscii(tok, "close"))
+                return false;
+            if (comma == std::string_view::npos)
+                break;
+            rem.remove_prefix(comma + 1);
+        }
+    }
+    return true;
 }
 
 } // namespace Http

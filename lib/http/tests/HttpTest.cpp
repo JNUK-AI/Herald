@@ -78,8 +78,11 @@ void testParseErrors()
         "conflicting Content-Length");
     expect(Http::parseRequest("POST /v1 HTTP/1.1\r\nContent-Length: 100\r\n\r\n", Http::maxHeaderBytes, 10).error() == Http::ParseErrorCode::BodyTooLarge,
         "body too large");
-    expect(Http::parseRequest("POST /v1 HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n").error() == Http::ParseErrorCode::UnsupportedTransferEncoding,
-        "reject Transfer-Encoding");
+    expect(Http::parseRequest("POST /v1 HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n").error() == Http::ParseErrorCode::UnsupportedTransferEncoding,
+        "reject unsupported Transfer-Encoding: gzip");
+    expect(Http::parseRequest("POST /v1 HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\nhello").error() == Http::ParseErrorCode::UnsupportedTransferEncoding,
+        "reject TE+CL smuggling");
+    expect(!Http::describeParseError(Http::ParseErrorCode::MalformedChunkedBody).empty(), "describeParseError chunked non-empty");
     expect(!Http::describeParseError(Http::ParseErrorCode::MalformedHeader).empty(), "describeParseError non-empty");
 }
 
@@ -203,11 +206,17 @@ void testInspectRequestFraming()
             && earlyBodyTooLarge.error == Http::ParseErrorCode::BodyTooLarge,
         "framing rejects oversized Content-Length before body arrives");
 
-    const auto te = Http::inspectRequestFraming(
-        "POST /v1 HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n");
-    expect(te.status == Http::FramingStatus::Invalid
-            && te.error == Http::ParseErrorCode::UnsupportedTransferEncoding,
-        "framing rejects Transfer-Encoding");
+    const auto teGzip = Http::inspectRequestFraming(
+        "POST /v1 HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n");
+    expect(teGzip.status == Http::FramingStatus::Invalid
+            && teGzip.error == Http::ParseErrorCode::UnsupportedTransferEncoding,
+        "framing rejects Transfer-Encoding: gzip");
+
+    const auto teSmuggle = Http::inspectRequestFraming(
+        "POST /v1 HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n");
+    expect(teSmuggle.status == Http::FramingStatus::Invalid
+            && teSmuggle.error == Http::ParseErrorCode::UnsupportedTransferEncoding,
+        "framing rejects TE+CL smuggling");
 
     const auto conflictCl = Http::inspectRequestFraming(
         "POST /v1 HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nab");
@@ -237,10 +246,84 @@ void testInspectRequestFraming()
         "framing rejects malformed header");
 }
 
+/// @brief Tests `Transfer-Encoding: chunked`, `OPTIONS`, `204 No Content`, `wantsKeepAlive()`, and extra headers (`REQ-017`, `HTTP-005`).
+/// @throws None (aborts via `expect` on failure).
+void testChunkedKeepAliveAndCorsHeaders()
+{
+    // 1. Valid multi-chunk request with chunk extension and trailer.
+    const std::string_view rawChunked = "POST /v1/chat/completions HTTP/1.1\r\n"
+                                        "Host: localhost\r\n"
+                                        "Transfer-Encoding: Chunked\r\n"
+                                        "\r\n"
+                                        "5;ext=1\r\nhello\r\n"
+                                        "6\r\n world\r\n"
+                                        "0\r\n"
+                                        "X-Checksum: abc\r\n"
+                                        "\r\n";
+
+    // Incremental framing before full terminator.
+    const auto partial = Http::inspectRequestFraming(rawChunked.substr(0, rawChunked.size() - 6));
+    expect(partial.status == Http::FramingStatus::NeedMoreBody, "chunked partial returns NeedMoreBody");
+
+    const auto full = Http::inspectRequestFraming(rawChunked);
+    expect(full.status == Http::FramingStatus::Complete && full.expectedTotalBytes == rawChunked.size(),
+        "chunked complete reports exact expectedTotalBytes");
+
+    const auto parsed = Http::parseRequest(rawChunked);
+    expect(parsed.has_value() && parsed->body == "hello world", "chunked body decoded accurately");
+
+    // 2. Chunked error cases.
+    expect(Http::parseRequest("POST /v1 HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nZZ\r\n").error()
+            == Http::ParseErrorCode::MalformedChunkedBody,
+        "reject invalid hex chunk size");
+    expect(Http::parseRequest("POST /v1 HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhelloXX").error()
+            == Http::ParseErrorCode::MalformedChunkedBody,
+        "reject missing CRLF after chunk data");
+    expect(Http::parseRequest("POST /v1 HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n10\r\n", Http::maxHeaderBytes, 8).error()
+            == Http::ParseErrorCode::BodyTooLarge,
+        "reject oversized chunk before data arrives");
+    expect(Http::parseRequest("POST /v1 HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nBadTrailer\r\n\r\n").error()
+            == Http::ParseErrorCode::MalformedChunkedBody,
+        "reject malformed chunked trailer");
+
+    // 3. Method::Options, StatusCode::NoContent, and wantsKeepAlive().
+    const auto optReq = Http::parseRequest("OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    expect(optReq.has_value() && optReq->method == Http::Method::Options && Http::methodName(optReq->method) == "OPTIONS",
+        "parse OPTIONS method");
+    expect(Http::wantsKeepAlive(*optReq), "HTTP/1.1 defaults to keep-alive");
+
+    Http::Request closeReq = *optReq;
+    closeReq.headers.push_back({ "Connection", "upgrade, Close" });
+    expect(!Http::wantsKeepAlive(closeReq), "Connection: close disables keep-alive");
+
+    // 4. ResponseWriter extra headers, 204 No Content, keep-alive, and header validation.
+    const Http::Header cors[] { { "Access-Control-Allow-Origin", "*" } };
+    Http::ResponseWriter w204;
+    const auto r204 = w204.writeResponse(Http::StatusCode::NoContent, "", "ignored", cors, true);
+    expect(r204.has_value()
+            && r204->starts_with("HTTP/1.1 204 No Content\r\n")
+            && r204->find("Content-Length:") == std::string::npos
+            && r204->find("Access-Control-Allow-Origin: *\r\n") != std::string::npos
+            && r204->find("Connection: keep-alive\r\n\r\n") != std::string::npos
+            && r204->ends_with("\r\n\r\n"),
+        "204 No Content with CORS and keep-alive formatted");
+
+    const Http::Header badCors[] { { "X-Bad", "a\r\nb" } };
+    Http::ResponseWriter wBad;
+    expect(wBad.writeResponse(Http::StatusCode::Ok, "text/plain", "hi", badCors).error()
+            == Http::WriteErrorCode::InvalidHeaderValue,
+        "reject CR/LF in extra header value");
+
+    Http::ResponseWriter wSse;
+    const auto sseHdr = wSse.commitEventStreamHeaders(cors);
+    expect(sseHdr.has_value() && sseHdr->find("Access-Control-Allow-Origin: *\r\n") != std::string::npos,
+        "SSE headers include CORS header");
+}
+
 } // namespace
 
-/// @brief Entry point for standalone `lib/http` unit tests (`REQ-001`, `REQ-003`, `REQ-004`, `REQ-007`, `REQ-010`, `REQ-011`).
-/// @details Runs request parsing, error handling, Bearer extraction, and irreversible header commit tests.
+/// @brief Entry point for standalone `lib/http` unit tests (`REQ-001`, `REQ-003`, `REQ-004`, `REQ-007`, `REQ-010`, `REQ-011`, `REQ-017`).
+/// @details Runs request parsing, error handling, Bearer extraction, irreversible header commit, and chunked/keep-alive tests.
 /// @return `EXIT_SUCCESS` when all assertions pass.
 /// @throws None (aborts via `expect` on assertion failure).
 int main()
@@ -250,6 +333,7 @@ int main()
     testBearerExtraction();
     testResponseWriter();
     testInspectRequestFraming();
+    testChunkedKeepAliveAndCorsHeaders();
     std::cout << "http_tests PASSED\n";
     return EXIT_SUCCESS;
 }

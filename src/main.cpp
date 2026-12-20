@@ -47,6 +47,7 @@ struct CliOptions {
     std::optional<std::string> apiKey { }; ///< Optional Bearer API key (`RFC 6750`).
     std::optional<std::string> modelPath { }; ///< Optional GGUF v3 model path (`REQ-009`).
     std::optional<std::string> modelId { }; ///< Optional model ID advertised by `GET /v1/models` (`REQ-012`).
+    std::optional<std::string> corsOrigin { }; ///< Optional `Access-Control-Allow-Origin` header value (`REQ-017`).
     BackendMode backendMode { BackendMode::Auto }; ///< Compute backend selection (`REQ-008`).
     Compute::KernelProfile kernelProfile { Compute::KernelProfile::Auto }; ///< Kernel hierarchy selection (`COMP-005`, `OCL-005`).
     std::string kernelProfileOverride { }; ///< Optional explicit profile (`"generic"`, `"x86_64/generic"`, `"amd/zen3"`, `"amd/gfx1200"`).
@@ -61,6 +62,8 @@ struct CliOptions {
     std::size_t maxQueued { 8 }; ///< Maximum queued inference requests before immediate `429` (`REQ-014`).
     std::uint64_t queueTimeoutMs { 30000 }; ///< Maximum FIFO queue wait time in milliseconds (`REQ-014`).
     int readTimeoutMs { 30000 }; ///< Per-socket read/write timeout in milliseconds (`REQ-008`).
+    int keepAliveTimeoutMs { 5000 }; ///< Idle wait between keep-alive requests in milliseconds (`REQ-017`).
+    std::size_t maxKeepAliveRequests { 64 }; ///< Maximum sequential requests per persistent connection (`REQ-017`).
     bool showHelp { false }; ///< Print usage and exit cleanly when `true`.
 };
 
@@ -72,7 +75,8 @@ void printUsage()
                  "[--backend auto|opencl|cpu] [--kernel-profile auto|generic|x86_64/generic|amd/zen3|amd/gfx1200] "
                  "[--max-context <64..262144>] [--enable-thinking] [--kv-cache-type f16|q8_0|q4_0|f32] [--prefix-cache-type f16|q8_0|q4_0|f32] "
                  "[--prefix-cache-slots <0..64>] [--no-prefix-cache] [--max-connections <n>] [--max-queued <0..64>] "
-                 "[--queue-timeout-ms <0..600000>] [--read-timeout-ms <ms>] [--no-mtp] [--mtp-drafts <1..3>]\n";
+                 "[--queue-timeout-ms <0..600000>] [--read-timeout-ms <ms>] [--cors-origin <origin>] "
+                 "[--keep-alive-timeout-ms <0..600000>] [--max-keep-alive-requests <1..1024>] [--no-mtp] [--mtp-drafts <1..3>]\n";
 }
 
 /// @brief Parses CLI arguments into `CliOptions`.
@@ -198,6 +202,25 @@ void printUsage()
             if (ec != std::errc { } || ptr != valStr.data() + valStr.size() || timeoutMs < 100)
                 return std::nullopt;
             opts.readTimeoutMs = timeoutMs;
+        } else if (arg == "--cors-origin" && i + 1 < argc) {
+            const std::string_view origin(argv[++i]);
+            if (origin.empty() || origin.find_first_of("\r\n") != std::string_view::npos)
+                return std::nullopt;
+            opts.corsOrigin = std::string(origin);
+        } else if (arg == "--keep-alive-timeout-ms" && i + 1 < argc) {
+            const std::string_view valStr(argv[++i]);
+            int kaMs = 0;
+            const auto [ptr, ec] = std::from_chars(valStr.data(), valStr.data() + valStr.size(), kaMs);
+            if (ec != std::errc { } || ptr != valStr.data() + valStr.size() || kaMs < 0 || kaMs > 600000)
+                return std::nullopt;
+            opts.keepAliveTimeoutMs = kaMs;
+        } else if (arg == "--max-keep-alive-requests" && i + 1 < argc) {
+            const std::string_view valStr(argv[++i]);
+            std::size_t maxKa = 0;
+            const auto [ptr, ec] = std::from_chars(valStr.data(), valStr.data() + valStr.size(), maxKa);
+            if (ec != std::errc { } || ptr != valStr.data() + valStr.size() || maxKa < 1 || maxKa > 1024)
+                return std::nullopt;
+            opts.maxKeepAliveRequests = maxKa;
         } else if (arg == "--no-mtp") {
             opts.enableMtp = false;
         } else if (arg == "--mtp-drafts" && i + 1 < argc) {
@@ -326,6 +349,7 @@ int main(int argc, char* argv[])
 
     Herald::ServerConfig config;
     config.bearerToken = opts->apiKey;
+    config.corsOrigin = opts->corsOrigin;
     if (opts->modelId && !opts->modelId->empty()) {
         config.modelId = *opts->modelId;
     } else if (opts->modelPath) {
@@ -340,6 +364,8 @@ int main(int argc, char* argv[])
     tcpCfg.port = opts->port;
     tcpCfg.maxConnections = opts->maxConnections;
     tcpCfg.readTimeoutMs = opts->readTimeoutMs;
+    tcpCfg.keepAliveTimeoutMs = opts->keepAliveTimeoutMs;
+    tcpCfg.maxKeepAliveRequests = opts->maxKeepAliveRequests;
 
     auto tcpServer = Herald::TcpServer::bind(server, std::move(tcpCfg));
     if (!tcpServer) {

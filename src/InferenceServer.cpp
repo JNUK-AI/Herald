@@ -46,7 +46,10 @@ HandledResponse InferenceServer::handleRawRequest(std::string_view rawHttp, cons
     });
 }
 
-HandledResponse InferenceServer::handleRawRequestWithSink(std::string_view rawHttp, const FallibleWireSink& sink)
+HandledResponse InferenceServer::handleRawRequestWithSink(
+    std::string_view rawHttp,
+    const FallibleWireSink& sink,
+    bool allowKeepAlive)
 {
     RequestState state = RequestState::Init;
     Http::ResponseWriter writer;
@@ -65,7 +68,33 @@ HandledResponse InferenceServer::handleRawRequestWithSink(std::string_view rawHt
     bool doneEmitted = false;
     bool streamedIncrementally = false;
     bool sinkBroken = false;
+    bool parsedHttpOk = false;
+    bool isPreflight = false;
+    bool keepAliveResp = false;
     Http::StatusCode finalStatus = Http::StatusCode::Ok;
+
+    std::vector<Http::Header> corsHeaders;
+    std::vector<Http::Header> preflightHeaders;
+    const bool corsEnabled = m_config.corsOrigin.has_value()
+        && !m_config.corsOrigin->empty()
+        && m_config.corsOrigin->find_first_of("\r\n") == std::string::npos;
+    if (corsEnabled) {
+        corsHeaders.push_back(Http::Header {
+            .name = "Access-Control-Allow-Origin",
+            .value = *m_config.corsOrigin });
+        preflightHeaders.push_back(Http::Header {
+            .name = "Access-Control-Allow-Origin",
+            .value = *m_config.corsOrigin });
+        preflightHeaders.push_back(Http::Header {
+            .name = "Access-Control-Allow-Methods",
+            .value = "GET, POST, OPTIONS" });
+        preflightHeaders.push_back(Http::Header {
+            .name = "Access-Control-Allow-Headers",
+            .value = "Authorization, Content-Type" });
+        preflightHeaders.push_back(Http::Header {
+            .name = "Access-Control-Max-Age",
+            .value = "86400" });
+    }
 
     const auto emitWire = [&](std::string_view bytes) {
         if (sink) {
@@ -88,14 +117,20 @@ HandledResponse InferenceServer::handleRawRequestWithSink(std::string_view rawHt
             break;
 
         case RequestState::ParseHTTP: {
-            auto res = m_requestHandler.parseAndRouteHttp(rawHttp);
+            auto res = m_requestHandler.parseAndRouteHttp(rawHttp, corsEnabled);
             if (!res) {
                 currentError = std::move(res.error());
                 state = RequestState::SendError;
             } else {
+                parsedHttpOk = true;
                 route = res->route;
                 httpReq = std::move(res->request);
-                if (route == EndpointRoute::Health) {
+                if (route == EndpointRoute::OptionsPreflight) {
+                    // RFC 9110 §9.3.7 / REQ-017: answer CORS preflight immediately with 204 No Content.
+                    isPreflight = true;
+                    finalStatus = Http::StatusCode::NoContent;
+                    state = RequestState::SendResponse;
+                } else if (route == EndpointRoute::Health) {
                     // REQ-012 / ParseHTTP_Health: liveness probe bypasses auth and JSON parsing.
                     auto healthJson = m_serializer.serializeHealth(HealthResponse { .status = "ok" });
                     if (!healthJson) {
@@ -214,7 +249,7 @@ HandledResponse InferenceServer::handleRawRequestWithSink(std::string_view rawHt
             FinishReason finalReason = FinishReason::Stop;
             auto res = m_modelRunner.generateStreaming(chatReq, [&](const TokenEvent& ev) {
                 if (!headersSent) {
-                    auto sseHeaders = writer.commitEventStreamHeaders();
+                    auto sseHeaders = writer.commitEventStreamHeaders(corsHeaders);
                     if (!sseHeaders) {
                         currentError = makeApiError(
                             Http::StatusCode::InternalServerError,
@@ -277,7 +312,7 @@ HandledResponse InferenceServer::handleRawRequestWithSink(std::string_view rawHt
             }
 
             if (!headersSent) {
-                auto sseHeaders = writer.commitEventStreamHeaders();
+                auto sseHeaders = writer.commitEventStreamHeaders(corsHeaders);
                 if (!sseHeaders) {
                     currentError = makeApiError(
                         Http::StatusCode::InternalServerError,
@@ -501,11 +536,21 @@ HandledResponse InferenceServer::handleRawRequestWithSink(std::string_view rawHt
         case RequestState::SendResponse: {
             if (headersSent) {
                 (void)writer.closeStream();
-            } else {
-                auto written = writer.writeResponse(Http::StatusCode::Ok, "application/json", responseBody);
+            } else if (isPreflight) {
+                const bool useKeepAlive = allowKeepAlive && parsedHttpOk && Http::wantsKeepAlive(httpReq);
+                auto written = writer.writeResponse(Http::StatusCode::NoContent, "", "", preflightHeaders, useKeepAlive);
                 if (written) {
                     emitWire(*written);
                     headersSent = writer.headersCommitted();
+                    keepAliveResp = useKeepAlive;
+                }
+            } else {
+                const bool useKeepAlive = allowKeepAlive && parsedHttpOk && Http::wantsKeepAlive(httpReq);
+                auto written = writer.writeResponse(Http::StatusCode::Ok, "application/json", responseBody, corsHeaders, useKeepAlive);
+                if (written) {
+                    emitWire(*written);
+                    headersSent = writer.headersCommitted();
+                    keepAliveResp = useKeepAlive;
                 }
             }
             if (slotHeld) {
@@ -519,10 +564,12 @@ HandledResponse InferenceServer::handleRawRequestWithSink(std::string_view rawHt
         case RequestState::SendError: {
             finalStatus = currentError.httpStatus;
             const std::string errBody = m_serializer.serializeError(currentError);
-            auto written = writer.writeResponse(finalStatus, "application/json", errBody);
+            const bool useKeepAlive = allowKeepAlive && parsedHttpOk && Http::wantsKeepAlive(httpReq);
+            auto written = writer.writeResponse(finalStatus, "application/json", errBody, corsHeaders, useKeepAlive);
             if (written) {
                 emitWire(*written);
                 headersSent = writer.headersCommitted();
+                keepAliveResp = useKeepAlive;
             }
             if (slotHeld) {
                 m_modelRunner.releaseSlot();
@@ -542,7 +589,8 @@ HandledResponse InferenceServer::handleRawRequestWithSink(std::string_view rawHt
         .wireBytes = std::move(wireBytes),
         .finalState = state,
         .headersCommitted = headersSent,
-        .doneEmitted = doneEmitted
+        .doneEmitted = doneEmitted,
+        .keepAlive = keepAliveResp
     };
 }
 

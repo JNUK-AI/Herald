@@ -18,15 +18,17 @@ namespace Herald {
 struct ServerConfig {
     std::optional<std::string> bearerToken { }; ///< Optional expected `Authorization: Bearer` token.
     std::string modelId { "qwen3.5-4b-q4_k_m" }; ///< Default model identifier echoed in responses.
+    std::optional<std::string> corsOrigin { }; ///< Optional `Access-Control-Allow-Origin` value enabling CORS (`REQ-017`).
 };
 
 /// @brief Outcome of handling a single raw HTTP/1.1 request (`HeraldServer.tla`, `TerminalCleanInv`).
 struct HandledResponse {
-    Http::StatusCode status { Http::StatusCode::Ok }; ///< Final HTTP status code (`200/400/401/404/405/429/500`).
+    Http::StatusCode status { Http::StatusCode::Ok }; ///< Final HTTP status code (`200/204/400/401/404/405/429/500`).
     std::string wireBytes; ///< Complete serialized HTTP/1.1 wire bytes.
     RequestState finalState { RequestState::Done }; ///< Final `HandleChatCompletion` state (always `Done`).
     bool headersCommitted { false }; ///< `true` once response headers were committed.
     bool doneEmitted { false }; ///< `true` iff SSE `data: [DONE]\n\n` was emitted (`REQ-003`).
+    bool keepAlive { false }; ///< `true` when the transport may keep the TCP connection open (`REQ-017`).
 };
 
 /// @brief Top-level `InferenceServer` executing the 13-state `HandleChatCompletion` state machine (`REQ-001`..`REQ-011`).
@@ -60,14 +62,18 @@ public:
     /// @throws std::bad_alloc if building response buffers fails.
     [[nodiscard]] HandledResponse handleRawRequest(std::string_view rawHttp, const WireSink& sink);
 
-    /// @brief Processes one raw HTTP/1.1 request with a disconnect-aware `FallibleWireSink` (`REQ-003`, `REQ-008`).
+    /// @brief Processes one raw HTTP/1.1 request with a disconnect-aware `FallibleWireSink` (`REQ-003`, `REQ-008`, `REQ-017`).
     /// @details Stops token generation early when `sink` returns `false`, while still completing
     ///          the state machine and releasing the execution slot (`TerminalCleanInv`).
     /// @param[in] rawHttp Complete raw HTTP/1.1 request bytes.
     /// @param[in] sink Optional fallible callback returning `false` on transport write failure.
+    /// @param[in] allowKeepAlive Permits `Connection: keep-alive` on non-streaming responses when `true`.
     /// @return `HandledResponse` terminating in `RequestState::Done` (`TerminalCleanInv`).
     /// @throws std::bad_alloc if building response buffers fails.
-    [[nodiscard]] HandledResponse handleRawRequestWithSink(std::string_view rawHttp, const FallibleWireSink& sink);
+    [[nodiscard]] HandledResponse handleRawRequestWithSink(
+        std::string_view rawHttp,
+        const FallibleWireSink& sink,
+        bool allowKeepAlive = false);
 
     /// @brief Cancels and wakes any requests waiting in the runner's admission queue (`REQ-014`).
     /// @throws None (noexcept).

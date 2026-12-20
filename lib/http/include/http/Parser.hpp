@@ -28,8 +28,9 @@ enum class ParseErrorCode : std::uint8_t {
     HeaderSectionTooLarge, ///< Header block exceeded `maxHeaders`.
     InvalidContentLength, ///< `Content-Length` value is non-numeric or overflows `std::size_t`.
     ConflictingContentLength, ///< Multiple `Content-Length` headers disagree (`RFC 9112 §6.3`).
-    BodyTooLarge, ///< Declared `Content-Length` exceeds `maxBody`.
-    UnsupportedTransferEncoding ///< `Transfer-Encoding` is out of scope for Herald's HTTP/1.1 subset (`REQ-011`).
+    BodyTooLarge, ///< Declared `Content-Length` or decoded chunked body exceeds `maxBody`.
+    UnsupportedTransferEncoding, ///< Non-`chunked` `Transfer-Encoding`, duplicate TE, or TE+CL smuggling (`RFC 9112 §6.3`).
+    MalformedChunkedBody ///< Invalid `Transfer-Encoding: chunked` framing, size line, or trailer (`RFC 9112 §7.1`).
 };
 
 /// @brief Recoverable `Authorization: Bearer` extraction error codes (`REQ-004`, `HTTP-002`).

@@ -32,7 +32,9 @@ namespace {
 
 } // namespace
 
-std::expected<RoutedHttpRequest, APIError> RequestHandler::parseAndRouteHttp(std::string_view rawHttp) const
+std::expected<RoutedHttpRequest, APIError> RequestHandler::parseAndRouteHttp(
+    std::string_view rawHttp,
+    bool corsEnabled) const
 {
     auto parsed = Http::parseRequest(rawHttp);
     if (!parsed) {
@@ -48,6 +50,12 @@ std::expected<RoutedHttpRequest, APIError> RequestHandler::parseAndRouteHttp(std
     std::string_view path = parsed->target;
     if (const std::size_t qpos = path.find('?'); qpos != std::string_view::npos)
         path = path.substr(0, qpos);
+
+    if (corsEnabled && parsed->method == Http::Method::Options
+        && (path == chatCompletionsPath || path == modelsPath || path == healthPath)) {
+        // RFC 9110 §9.3.7 / REQ-017: route CORS preflight unauthenticated on known paths.
+        return RoutedHttpRequest { .route = EndpointRoute::OptionsPreflight, .request = std::move(*parsed) };
+    }
 
     if (path == chatCompletionsPath) {
         if (parsed->method != Http::Method::Post) {

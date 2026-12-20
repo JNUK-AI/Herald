@@ -30,8 +30,8 @@ States == {
 }
 
 ErrorStatuses == {400, 401, 404, 405, 429, 500}
-ValidStatuses == {200} \cup ErrorStatuses
-HttpMethods == {"GET", "POST", "OTHER"}
+ValidStatuses == {200, 204} \cup ErrorStatuses
+HttpMethods == {"GET", "POST", "OPTIONS", "OTHER"}
 HttpPaths == {"/v1/chat/completions", "/v1/models", "/health", "/other"}
 SSEFrameKinds == {"chunk", "final_chunk", "usage_chunk", "done"}
 

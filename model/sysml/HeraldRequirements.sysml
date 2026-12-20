@@ -430,6 +430,27 @@ package HeraldRequirements {
         }
     }
 
+    requirement def <'REQ-017'> HttpTransportErgonomicsRequirement {
+        doc /* The server shall support configurable CORS preflight (OPTIONS 204 No Content and Access-Control-Allow-* headers), bounded Transfer-Encoding: chunked request decoding with TE+CL smuggling rejection, and bounded HTTP/1.1 persistent keep-alive connections. */
+        @NormativeRef {
+            spec_name = "RFC 9112";
+            clause = "§6.3 Message Body Length, §7.1 Chunked Transfer Coding, §9.3 Persistence";
+            uri = "https://www.rfc-editor.org/rfc/rfc9112#section-7.1";
+        }
+        @NormativeRef {
+            spec_name = "RFC 9110";
+            clause = "§9.3.7 OPTIONS, §15.3.5 204 No Content";
+            uri = "https://www.rfc-editor.org/rfc/rfc9110#section-9.3.7";
+        }
+        subject http_erg : HttpTransportErgonomicsProfile;
+        require constraint {
+            http_erg.supports_cors_preflight
+            and http_erg.supports_chunked_request_decoding
+            and http_erg.supports_http11_keep_alive
+            and http_erg.rejects_te_cl_smuggling
+        }
+    }
+
     dependency req001_standards from AcceptPostRequirement to OpenAIChatCompletionsSpec, RFC9110_HTTPSemantics, RFC9112_HTTP11, RFC8259_JSON;
     dependency req002_standards from ResponseSchemaRequirement to OpenAIChatCompletionsSpec, RFC9110_HTTPSemantics, RFC8259_JSON, JSONSchemaDraft07;
     dependency req003_standards from StreamSSERequirement to WHATWG_HTML_SSE, OpenAIChatCompletionsSpec, RFC9112_HTTP11, JSONSchemaDraft07;
@@ -446,4 +467,5 @@ package HeraldRequirements {
     dependency req014_standards from BoundedAdmissionQueueRequirement to RFC6585_HTTPStatusCodes, POSIX_2024_Interface, ISO_IEC_14882_2024_Cpp23;
     dependency req015_standards from StructuredOutputsRequirement to OpenAIChatCompletionsSpec, RFC8259_JSON, JSONSchemaDraft07;
     dependency req016_standards from ReasoningContentExtractionRequirement to OpenAIChatCompletionsSpec, Qwen35_ModelSpec, JSONSchemaDraft07;
+    dependency req017_standards from HttpTransportErgonomicsRequirement to RFC9112_HTTP11, RFC9110_HTTPSemantics;
 }

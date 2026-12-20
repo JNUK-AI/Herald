@@ -35,7 +35,7 @@ def extra_abi_checks(source_root: pathlib.Path, abi_counts: dict[str, int]) -> N
     tla_text = (source_root / "model" / "tla" / "HeraldServer.tla").read_text(encoding="utf-8")
     status_body = _extract_enum_body(http_types, "StatusCode")
     cpp_statuses = {int(v) for v in re.findall(r"=\s*(\d+)", status_body)}
-    expected_statuses = {200, 400, 401, 404, 405, 429, 500}
+    expected_statuses = {200, 204, 400, 401, 404, 405, 429, 500}
     if cpp_statuses != expected_statuses:
         errors.append(f"Http::StatusCode mismatch: C++={sorted(cpp_statuses)} vs expected={sorted(expected_statuses)}")
     for st in sorted(expected_statuses):

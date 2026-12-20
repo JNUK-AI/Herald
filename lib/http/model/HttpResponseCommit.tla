@@ -2,8 +2,8 @@
 (*
  * Standalone formal specification for lib/http ResponseWriter header commit.
  * Scoped strictly to Herald requirements:
- *   REQ-001, REQ-003, REQ-004, REQ-010, REQ-011.
- * Covers library requirements: HTTP-001, HTTP-002, HTTP-003.
+ *   REQ-001, REQ-003, REQ-004, REQ-010, REQ-011, REQ-017.
+ * Covers library requirements: HTTP-001, HTTP-002, HTTP-003, HTTP-005.
  *
  * Normative references:
  *   - RFC 9112 §6 (irreversible response header commitment)
@@ -14,7 +14,7 @@ EXTENDS Naturals, TLC
 CONSTANT MaxWrites
 
 WriterStates == {"Open", "Committed", "Closed"}
-ValidStatuses == {200, 400, 401, 404, 405, 429, 500}
+ValidStatuses == {200, 204, 400, 401, 404, 405, 429, 500}
 
 VARIABLES
     writer_state,

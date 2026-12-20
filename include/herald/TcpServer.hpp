@@ -27,6 +27,8 @@ struct TcpServerConfig {
     std::size_t maxHeaderBytes { Http::maxHeaderBytes }; ///< Maximum HTTP/1.1 header section bytes (`REQ-001`).
     std::size_t maxBodyBytes { Http::maxBodyBytes }; ///< Maximum HTTP/1.1 request body bytes (`REQ-001`).
     int readTimeoutMs { 30000 }; ///< Per-socket `SO_RCVTIMEO` and `SO_SNDTIMEO` timeout in milliseconds.
+    std::size_t maxKeepAliveRequests { 64 }; ///< Maximum sequential HTTP/1.1 requests per TCP connection (`REQ-017`).
+    int keepAliveTimeoutMs { 5000 }; ///< Idle wait timeout between keep-alive requests in milliseconds (`REQ-017`).
     int listenBacklog { 64 }; ///< Kernel `listen()` backlog depth.
 };
 

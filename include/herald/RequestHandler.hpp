@@ -22,13 +22,17 @@ struct RoutedHttpRequest {
 ///          parameter bounds validation (`400`).
 class RequestHandler {
 public:
-    /// @brief Parses and routes an inbound HTTP/1.1 request across all Herald endpoints (`REQ-001`, `REQ-012`).
-    /// @details Routes `POST /v1/chat/completions`, `GET /v1/models`, and `GET /health`.
+    /// @brief Parses and routes an inbound HTTP/1.1 request across all Herald endpoints (`REQ-001`, `REQ-012`, `REQ-017`).
+    /// @details Routes `POST /v1/chat/completions`, `GET /v1/models`, `GET /health`, and optional
+    ///          CORS `OPTIONS` preflights on known paths when `corsEnabled` is `true`.
     ///          Returns `400` on malformed HTTP, `404` on unknown path, and `405` on wrong method.
     /// @param[in] rawHttp Raw HTTP/1.1 request bytes.
+    /// @param[in] corsEnabled Permits `OPTIONS` preflight routing on known endpoint paths when `true`.
     /// @return `RoutedHttpRequest`, or `APIError` (`400`/`404`/`405`).
     /// @throws std::bad_alloc if constructing strings or errors fails.
-    [[nodiscard]] std::expected<RoutedHttpRequest, APIError> parseAndRouteHttp(std::string_view rawHttp) const;
+    [[nodiscard]] std::expected<RoutedHttpRequest, APIError> parseAndRouteHttp(
+        std::string_view rawHttp,
+        bool corsEnabled = false) const;
 
     /// @brief Parses and routes an inbound HTTP/1.1 request (`ParseHTTP`, `REQ-001`, `REQ-004`).
     /// @details Returns `400` on malformed HTTP, `404` on unknown path, and `405` on non-`POST`.

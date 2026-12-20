@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <expected>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -57,20 +58,26 @@ public:
     /// @details Rejects calls when `Committed` (`AlreadyCommitted`) or `Closed` (`AlreadyClosed`)
     ///          so committed SSE streams can never revert to HTTP 500 (`RFC 9112 §6`).
     /// @param[in] status HTTP response status code.
-    /// @param[in] contentType `Content-Type` header value (must not contain CR or LF).
-    /// @param[in] body Complete response body bytes.
+    /// @param[in] contentType `Content-Type` header value (must not contain CR or LF; omitted if empty on `204`).
+    /// @param[in] body Complete response body bytes (omitted on `204 No Content`).
+    /// @param[in] extraHeaders Optional validated response headers (e.g., CORS headers).
+    /// @param[in] keepAlive Emits `Connection: keep-alive` when `true`, else `Connection: close`.
     /// @return Serialized HTTP/1.1 response message, or `WriteErrorCode`.
     /// @throws std::bad_alloc if building the output string fails.
     [[nodiscard]] std::expected<std::string, WriteErrorCode> writeResponse(
         StatusCode status,
         std::string_view contentType,
-        std::string_view body);
+        std::string_view body,
+        std::span<const Header> extraHeaders = { },
+        bool keepAlive = false);
 
     /// @brief Commits HTTP `200 text/event-stream` headers and transitions `Open -> Committed`.
     /// @details Corresponds to `CommitStreamHeaders` in `lib/http/model/HttpResponseCommit.tla`.
+    /// @param[in] extraHeaders Optional validated response headers (e.g., CORS headers).
     /// @return Serialized HTTP/1.1 response header block terminated by `\r\n\r\n`, or `WriteErrorCode`.
     /// @throws std::bad_alloc if building the header string fails.
-    [[nodiscard]] std::expected<std::string, WriteErrorCode> commitEventStreamHeaders();
+    [[nodiscard]] std::expected<std::string, WriteErrorCode> commitEventStreamHeaders(
+        std::span<const Header> extraHeaders = { });
 
     /// @brief Validates and passes through a streaming body chunk while `Committed`.
     /// @details Corresponds to `WriteStreamBody` in `lib/http/model/HttpResponseCommit.tla`.

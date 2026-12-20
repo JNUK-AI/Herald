@@ -31,7 +31,8 @@ inline constexpr std::string_view healthPath { "/health" };
 enum class EndpointRoute : std::uint8_t {
     ChatCompletions, ///< `POST /v1/chat/completions` (authenticated when configured).
     Models, ///< `GET /v1/models` (authenticated when configured).
-    Health ///< `GET /health` (unauthenticated liveness probe).
+    Health, ///< `GET /health` (unauthenticated liveness probe).
+    OptionsPreflight ///< `OPTIONS` CORS preflight on a known route (`REQ-017`).
 };
 
 /// @brief Minimum permitted sampling temperature (`REQ-004`, `chat_completion_request.schema.json`).

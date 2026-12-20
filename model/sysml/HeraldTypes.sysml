@@ -285,6 +285,14 @@ package HeraldTypes {
         attribute preserves_clean_content_for_tools_and_json : Boolean;
     }
 
+    attribute def HttpTransportErgonomicsProfile {
+        doc /* Browser and proxy HTTP/1.1 ergonomics profile covering CORS, chunked decoding, and keep-alive (REQ-017). */
+        attribute supports_cors_preflight : Boolean;
+        attribute supports_chunked_request_decoding : Boolean;
+        attribute supports_http11_keep_alive : Boolean;
+        attribute rejects_te_cl_smuggling : Boolean;
+    }
+
     attribute def VerificationRecord {
         doc /* Structured verification status and evidence record attached to each verification def. */
         attribute verdict : String;

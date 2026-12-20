@@ -132,20 +132,27 @@ namespace {
         }
     }
 
-    /// @brief Reads one HTTP/1.1 request across arbitrary TCP packet boundaries (`REQ-001`, `HTTP-001`).
+    /// @brief Reads bytes from `fd` into `raw` until one HTTP/1.1 request is complete or invalid (`REQ-001`, `REQ-017`).
     /// @param[in] fd Connected client socket descriptor.
+    /// @param[in,out] raw Persistent read buffer (retains pipelined bytes across keep-alive requests).
     /// @param[in] maxHeaders Maximum permitted header section bytes.
-    /// @param[in] maxBody Maximum permitted `Content-Length` body bytes.
+    /// @param[in] maxBody Maximum permitted request body bytes.
     /// @param[in] stopRequested Shutdown flag observed between reads.
-    /// @return Accumulated request bytes, or `std::nullopt` if peer closed/timed out with 0 bytes.
-    /// @throws std::bad_alloc if growing the request buffer fails.
-    [[nodiscard]] std::optional<std::string> readHttpRequest(
+    /// @return `RequestFraming` for the next request, or `std::nullopt` if peer closed/timed out with 0 bytes.
+    /// @throws std::bad_alloc if growing `raw` fails.
+    [[nodiscard]] std::optional<Http::RequestFraming> readNextHttpRequest(
         int fd,
+        std::string& raw,
         std::size_t maxHeaders,
         std::size_t maxBody,
         const std::atomic<bool>& stopRequested)
     {
-        std::string raw;
+        if (!raw.empty()) {
+            const Http::RequestFraming existing = Http::inspectRequestFraming(raw, maxHeaders, maxBody);
+            if (existing.status == Http::FramingStatus::Complete || existing.status == Http::FramingStatus::Invalid)
+                return existing;
+        }
+
         std::array<char, 16384> chunk { };
         bool reservedForBody = false;
 
@@ -154,15 +161,14 @@ namespace {
             if (n < 0) {
                 if (errno == EINTR)
                     continue;
-                // On timeout (EAGAIN/EWOULDBLOCK) or socket error, return partial bytes for 400 or drop if empty.
                 if (raw.empty())
                     return std::nullopt;
-                return raw;
+                return Http::inspectRequestFraming(raw, maxHeaders, maxBody);
             }
             if (n == 0) {
                 if (raw.empty())
                     return std::nullopt;
-                return raw;
+                return Http::inspectRequestFraming(raw, maxHeaders, maxBody);
             }
 
             raw.append(chunk.data(), static_cast<std::size_t>(n));
@@ -171,7 +177,7 @@ namespace {
             case Http::FramingStatus::NeedMoreHeaders:
                 break;
             case Http::FramingStatus::NeedMoreBody:
-                if (!reservedForBody) {
+                if (!reservedForBody && framing.expectedTotalBytes > 0) {
                     const std::size_t cap = maxHeaders + 4 + maxBody;
                     raw.reserve(std::min(framing.expectedTotalBytes, cap));
                     reservedForBody = true;
@@ -179,14 +185,41 @@ namespace {
                 break;
             case Http::FramingStatus::Complete:
             case Http::FramingStatus::Invalid:
-                // Return immediately on Complete or definitive Invalid so callers emit 400 fast.
-                return raw;
+                return framing;
             }
         }
 
         if (raw.empty())
             return std::nullopt;
-        return raw;
+        return Http::inspectRequestFraming(raw, maxHeaders, maxBody);
+    }
+
+    /// @brief Waits up to `timeoutMs` for `fd` to become readable, waking promptly on `stopRequested` (`REQ-017`).
+    /// @param[in] fd Connected socket descriptor.
+    /// @param[in] timeoutMs Maximum idle wait in milliseconds.
+    /// @param[in] stopRequested Shutdown flag checked every 50 ms slice.
+    /// @return `true` if `fd` is readable before timeout/shutdown, otherwise `false`.
+    /// @throws None (noexcept).
+    [[nodiscard]] bool waitReadableInterruptible(
+        int fd,
+        int timeoutMs,
+        const std::atomic<bool>& stopRequested) noexcept
+    {
+        int remaining = std::max(0, timeoutMs);
+        while (remaining > 0 && !stopRequested.load(std::memory_order_acquire)) {
+            const int slice = std::min(remaining, 50);
+            pollfd pfd { .fd = fd, .events = POLLIN, .revents = 0 };
+            const int rc = ::poll(&pfd, 1, slice);
+            if (rc > 0)
+                return (pfd.revents & (POLLIN | POLLHUP | POLLERR)) != 0;
+            if (rc < 0) {
+                if (errno == EINTR)
+                    continue;
+                return false;
+            }
+            remaining -= slice;
+        }
+        return false;
     }
 
 } // namespace
@@ -403,19 +436,47 @@ void TcpServer::handleClient(int clientFd) noexcept
 {
     UniqueFd guard(clientFd);
     try {
-        setSocketTimeouts(guard.get(), m_config.readTimeoutMs);
-        const auto raw = readHttpRequest(
-            guard.get(),
-            m_config.maxHeaderBytes,
-            m_config.maxBodyBytes,
-            m_stopRequested);
-        if (!raw)
-            return;
-
         const int fd = guard.get();
-        (void)m_server.handleRawRequestWithSink(
-            *raw,
-            [fd](std::string_view chunk) noexcept { return sendAll(fd, chunk); });
+        setSocketTimeouts(fd, m_config.readTimeoutMs);
+        const std::size_t maxReqs = std::max<std::size_t>(1, m_config.maxKeepAliveRequests);
+        std::string rxBuffer;
+
+        for (std::size_t reqIdx = 0; reqIdx < maxReqs; ++reqIdx) {
+            if (reqIdx > 0 && rxBuffer.empty()) {
+                if (!waitReadableInterruptible(fd, m_config.keepAliveTimeoutMs, m_stopRequested))
+                    break;
+            }
+
+            const auto framing = readNextHttpRequest(
+                fd,
+                rxBuffer,
+                m_config.maxHeaderBytes,
+                m_config.maxBodyBytes,
+                m_stopRequested);
+            if (!framing)
+                break;
+
+            bool writeOk = true;
+            const auto sink = [fd, &writeOk](std::string_view chunk) noexcept {
+                if (!sendAll(fd, chunk)) {
+                    writeOk = false;
+                    return false;
+                }
+                return true;
+            };
+
+            if (framing->status == Http::FramingStatus::Complete) {
+                const bool allowKeepAlive = (reqIdx + 1 < maxReqs) && !m_stopRequested.load(std::memory_order_acquire);
+                const std::string_view oneReq(rxBuffer.data(), framing->expectedTotalBytes);
+                const auto handled = m_server.handleRawRequestWithSink(oneReq, sink, allowKeepAlive);
+                rxBuffer.erase(0, framing->expectedTotalBytes);
+                if (!writeOk || !handled.keepAlive)
+                    break;
+            } else {
+                (void)m_server.handleRawRequestWithSink(rxBuffer, sink, false);
+                break;
+            }
+        }
     } catch (...) {
         // Prevent uncaught exceptions from terminating worker threads.
     }
