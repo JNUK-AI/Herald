@@ -8,7 +8,6 @@
 #include <cmath>
 #include <cstddef>
 #include <cstring>
-#include <numeric>
 #include <random>
 #include <string>
 #include <utility>
@@ -101,19 +100,31 @@ namespace {
         return { };
     }
 
+    /// @brief Candidate entry retained during single-pass top-K nucleus sampling (`REQ-009`).
+    struct SampleCandidate {
+        float logit { 0.0F }; ///< Raw logit value for token `id`.
+        std::uint32_t id { 0 }; ///< Vocabulary token index.
+    };
+
     /// @brief Samples the next token ID from `logits` using greedy argmax or temperature + `top_p`.
+    /// @details Uses a zero-allocation stack-resident min-heap of size `K = 256` to select the top-K
+    ///          candidates in `O(V + K log K)` time without sorting the entire vocabulary (`REQ-009`,
+    ///          `ISO/IEC 14882:2024`). Ties break deterministically by smaller token ID.
     /// @param[in] logits Vocabulary logits vector.
     /// @param[in] temperature Sampling temperature (`0.0` = greedy argmax).
     /// @param[in] topP Nucleus probability threshold in `(0.0, 1.0]`.
     /// @param[in,out] rng Pseudo-random generator used when `temperature > 0.0`.
-    /// @return Selected token ID.
-    /// @throws std::bad_alloc if candidate index vector fails to allocate.
+    /// @return Selected token ID, or `0` if `logits` is empty.
+    /// @throws None (noexcept).
     [[nodiscard]] std::uint32_t sampleNextToken(
         std::span<const float> logits,
         double temperature,
         double topP,
-        std::mt19937_64& rng)
+        std::mt19937_64& rng) noexcept
     {
+        if (logits.empty())
+            return 0U;
+
         if (temperature <= 1e-6) {
             std::size_t bestIdx = 0;
             float bestVal = logits[0];
@@ -126,27 +137,44 @@ namespace {
             return static_cast<std::uint32_t>(bestIdx);
         }
 
-        const float invTemp = 1.0F / static_cast<float>(temperature);
-        std::vector<std::uint32_t> indices(logits.size());
-        std::iota(indices.begin(), indices.end(), 0U);
-        std::sort(indices.begin(), indices.end(), [&](std::uint32_t a, std::uint32_t b) {
-            return logits[a] > logits[b];
-        });
+        constexpr std::size_t maxCandidates = 256;
+        const std::size_t cap = std::min<std::size_t>(logits.size(), maxCandidates);
+        std::array<SampleCandidate, maxCandidates> top { };
+        std::array<float, maxCandidates> probs { };
 
-        const float maxLogit = logits[indices[0]] * invTemp;
-        std::vector<float> probs;
-        probs.reserve(std::min<std::size_t>(logits.size(), 128));
+        // Strict weak ordering placing the worst of the top-K candidates at the heap root `top[0]`.
+        const auto better = [](const SampleCandidate& a, const SampleCandidate& b) noexcept {
+            return a.logit > b.logit || (a.logit == b.logit && a.id < b.id);
+        };
+
+        for (std::size_t i = 0; i < cap; ++i)
+            top[i] = SampleCandidate { .logit = logits[i], .id = static_cast<std::uint32_t>(i) };
+        const auto topEnd = top.begin() + static_cast<std::ptrdiff_t>(cap);
+        std::make_heap(top.begin(), topEnd, better);
+
+        for (std::size_t i = cap; i < logits.size(); ++i) {
+            const float v = logits[i];
+            if (!(v > top[0].logit))
+                continue;
+            std::pop_heap(top.begin(), topEnd, better);
+            top[cap - 1] = SampleCandidate { .logit = v, .id = static_cast<std::uint32_t>(i) };
+            std::push_heap(top.begin(), topEnd, better);
+        }
+
+        std::sort(top.begin(), topEnd, better);
+
+        const float invTemp = 1.0F / static_cast<float>(temperature);
+        const float maxLogit = top[0].logit * invTemp;
         double total = 0.0;
-        const std::size_t cap = std::min<std::size_t>(logits.size(), 256);
         for (std::size_t i = 0; i < cap; ++i) {
-            const float p = std::exp(logits[indices[i]] * invTemp - maxLogit);
-            probs.push_back(p);
+            const float p = std::exp(top[i].logit * invTemp - maxLogit);
+            probs[i] = p;
             total += static_cast<double>(p);
         }
 
         double cumulative = 0.0;
         std::size_t keep = 0;
-        for (std::size_t i = 0; i < probs.size(); ++i) {
+        for (std::size_t i = 0; i < cap; ++i) {
             probs[i] = static_cast<float>(static_cast<double>(probs[i]) / total);
             cumulative += static_cast<double>(probs[i]);
             ++keep;
@@ -160,9 +188,9 @@ namespace {
         for (std::size_t i = 0; i < keep; ++i) {
             acc += static_cast<double>(probs[i]);
             if (acc >= target)
-                return indices[i];
+                return top[i].id;
         }
-        return indices[keep - 1];
+        return top[keep - 1].id;
     }
 
 } // namespace
