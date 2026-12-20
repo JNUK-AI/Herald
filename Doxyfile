@@ -6,9 +6,14 @@ PROJECT_BRIEF          = "Formally-verified OpenAI-compatible GGUF inference ser
 OUTPUT_DIRECTORY       = build/docs
 CREATE_SUBDIRS         = NO
 
-# Full documentation scan across reusable libraries and Herald core server.
+# Full documentation scan across reusable libraries (including OpenCL .cl kernels) and Herald core server.
 INPUT                  = README.md ARCHITECTURE.md lib include src
-FILE_PATTERNS          = *.h *.hpp *.cpp *.cc *.md
+FILE_PATTERNS          = *.h *.hpp *.cpp *.cc *.cl *.md
+EXTENSION_MAPPING      = cl=C
+ENABLE_PREPROCESSING   = YES
+MACRO_EXPANSION        = YES
+EXPAND_ONLY_PREDEF     = YES
+PREDEFINED             = __kernel= __global= __local= __constant= __private=
 RECURSIVE              = YES
 USE_MDFILE_AS_MAINPAGE = README.md
 

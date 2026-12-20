@@ -9,16 +9,33 @@ set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+set(OPENCL_KERNELS_CL "${CMAKE_CURRENT_SOURCE_DIR}/src/Kernels.cl")
+set(OPENCL_EMBEDDED_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/EmbeddedKernels.hpp")
+
+add_custom_command(
+    OUTPUT "${OPENCL_EMBEDDED_HEADER}"
+    COMMAND ${CMAKE_COMMAND}
+        -DINPUT_FILE=${OPENCL_KERNELS_CL}
+        -DOUTPUT_FILE=${OPENCL_EMBEDDED_HEADER}
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedKernels.cmake"
+    DEPENDS "${OPENCL_KERNELS_CL}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedKernels.cmake"
+    COMMENT "Embedding OpenCL C 1.2 kernels into EmbeddedKernels.hpp"
+    VERBATIM
+)
+
 add_library(opencl STATIC
     src/Loader.cpp
     src/Kernels.cpp
     src/OpenCLBackend.cpp
+    "${OPENCL_EMBEDDED_HEADER}"
 )
 
 target_include_directories(opencl
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
         $<INSTALL_INTERFACE:include>
+    PRIVATE
+        "${CMAKE_CURRENT_BINARY_DIR}/generated"
 )
 
 target_link_libraries(opencl

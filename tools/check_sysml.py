@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SYSML_DIR = ROOT / "model" / "sysml"
 DEFAULT_STDLIB_DIR = ROOT / ".tools" / "sysml.library"
 EXPECTED_REQS = {f"REQ-{i:03d}" for i in range(1, 12)}
-CPP_EXTENSIONS = {".h", ".hpp", ".cpp", ".cc"}
+CPP_EXTENSIONS = {".h", ".hpp", ".cpp", ".cc", ".cl"}
 FORBIDDEN_PATTERNS = [
     (re.compile(r"\bblock\s+\w+"), "sketch/SysML v1 keyword 'block' (use 'part def')"),
     (re.compile(r"\bstate\s+machine\s+\w+"), "sketch keyword 'state machine' (use 'state def')"),

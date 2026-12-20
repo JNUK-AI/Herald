@@ -197,6 +197,13 @@ def test_cpp_feature_traceability_gate(tmp_path: Path):
     assert any("unallocated feature" in e for e in errs)
 
     unallocated.unlink()
+    unallocated_cl = inc / "kernel.cl"
+    unallocated_cl.write_text("__kernel void foo(void) {}\n", encoding="utf-8")
+    errs, count = check_sysml.check_cpp_feature_traceability(declared, [inc])
+    assert count == 2
+    assert any("unallocated feature" in e and "kernel.cl" in e for e in errs)
+
+    unallocated_cl.unlink()
     phantom = inc / "stale.cpp"
     phantom.write_text("// REQ-999: phantom requirement.\n", encoding="utf-8")
     errs, count = check_sysml.check_cpp_feature_traceability(declared, [inc])
@@ -227,6 +234,13 @@ def test_library_isolation_gate(tmp_path: Path):
     assert any("REQ-010 violation" in e for e in errs)
 
     bad.unlink()
+    bad_cl = json_dir / "bad.cl"
+    bad_cl.write_text('#include "herald/server.hpp"\n', encoding="utf-8")
+    errs, count = check_sysml.check_library_isolation(lib)
+    assert count == 2
+    assert any("REQ-010 violation" in e and "bad.cl" in e for e in errs)
+
+    bad_cl.unlink()
     escape = http_dir / "escape.cpp"
     escape.write_text('#include "../../include/herald/types.hpp"\n', encoding="utf-8")
     errs, count = check_sysml.check_library_isolation(lib)

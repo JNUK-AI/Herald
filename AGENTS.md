@@ -65,8 +65,8 @@ python3 tools/install_hooks.py
 # Formal model (with .tools/sysml.library), TLC, JSON Schema, and traceability gate
 python3 tools/verify_all.py
 
-# C++23 formatting gate (once lib/, include/, and src/ exist)
-clang-format --dry-run --Werror $(find lib include src -type f \( -name '*.h' -o -name '*.hpp' -o -name '*.cpp' \))
+# C++23 and OpenCL C 1.2 formatting gate (once lib/, include/, and src/ exist)
+clang-format --dry-run --Werror $(find lib include src -type f \( -name '*.h' -o -name '*.hpp' -o -name '*.cpp' -o -name '*.cl' \))
 
 # Doxygen gate (must exit 0 with zero warnings)
 doxygen Doxyfile
@@ -136,7 +136,7 @@ Verified-By: tools/verify_all.py
 - **Reusable Library Isolation (`lib/`, `REQ-010`):** Any code that could be reused in other projects (e.g., `lib/json/`, `lib/http/`, `lib/sse/`, `lib/gguf/`) **must** live in a self-contained sub-library under `lib/<name>/`. Dependencies are strictly one-way: `include/` and `src/` may depend on `lib/*`; `lib/*` may depend only on the C++23 standard library, direct OS/hardware ABIs, or other `lib/*` sub-libraries — **never** on Herald-specific headers or sources (`include/`, `src/`). Enforced automatically by `check_library_isolation()` in `tools/check_sysml.py`.
 - **Scoped Per-Library Formal Verification (`lib/<name>/model/`, `REQ-011`):** Every sub-library under `lib/<name>/` **must** be individually formally verified via its own formal model (`lib/<name>/model/*.tla` + sibling `.cfg` and/or `*.sysml`) and standalone tests — **scoped strictly to the subset required by Herald's declared `REQ-XXX` requirements** (no unrequired spec surface or gold-plated verification). Each library formal model must cite its governing Herald `REQ-XXX` IDs. Enforced automatically by `check_library_formal_verification()` in `tools/check_sysml.py`.
 
-All C++ code targets **ISO/IEC 14882:2024 (C++23)** and follows the **WebKit Code Style Guidelines** (<https://webkit.org/code-style-guidelines/>), enforced by [.clang-format](file:///home/jon/Documents/Code/JNUKAi/Herald/.clang-format).
+All C++ code targets **ISO/IEC 14882:2024 (C++23)** — and OpenCL C 1.2 kernel files (`*.cl`) are held to the same formatting, Doxygen, and requirement-traceability standards — following the **WebKit Code Style Guidelines** (<https://webkit.org/code-style-guidelines/>), enforced by [.clang-format](file:///home/jon/Documents/Code/JNUKAi/Herald/.clang-format).
 
 | Rule | Herald / WebKit Standard |
 |---|---|
@@ -158,7 +158,7 @@ All C++ code targets **ISO/IEC 14882:2024 (C++23)** and follows the **WebKit Cod
 
 ## 5. Mandatory Doxygen Documentation Standard
 
-Every C++ header and source file **must** provide Doxygen comments conforming to `Doxyfile` (`WARN_IF_UNDOCUMENTED = YES`, `WARN_NO_PARAMDOC = YES`, `WARN_AS_ERROR = FAIL_ON_WARNINGS`) on **all**:
+Every C++ header, C++ source file, and OpenCL C 1.2 kernel file (`*.cl`, parsed by `Doxyfile` via `EXTENSION_MAPPING = cl=C`) **must** provide Doxygen comments conforming to `Doxyfile` (`WARN_IF_UNDOCUMENTED = YES`, `WARN_NO_PARAMDOC = YES`, `WARN_AS_ERROR = FAIL_ON_WARNINGS`) on **all**:
 
 1. **Data types:** `class`, `struct`, `enum class`, `using` type aliases, and `concept` definitions (plus each enumerator and field).
 2. **Public constants:** `inline constexpr`, `static constexpr`, and `extern const` constants (including units and normative source).

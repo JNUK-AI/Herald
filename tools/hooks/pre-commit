@@ -13,9 +13,9 @@ echo "[pre-commit] 1/3 Running Herald formal verification suite..."
 python3 tools/verify_all.py
 
 if [ -d lib ] || [ -d include ] || [ -d src ]; then
-    CPP_FILES="$(find lib include src -type f \( -name '*.h' -o -name '*.hpp' -o -name '*.cpp' -o -name '*.cc' \) 2>/dev/null || true)"
+    CPP_FILES="$(find lib include src -type f \( -name '*.h' -o -name '*.hpp' -o -name '*.cpp' -o -name '*.cc' -o -name '*.cl' \) 2>/dev/null || true)"
     if [ -n "$CPP_FILES" ]; then
-        echo "[pre-commit] 2/3 Checking WebKit C++23 formatting..."
+        echo "[pre-commit] 2/3 Checking WebKit C++23 / OpenCL formatting..."
         # shellcheck disable=SC2086
         clang-format --dry-run --Werror $CPP_FILES
     else
