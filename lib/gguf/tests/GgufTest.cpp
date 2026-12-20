@@ -182,6 +182,20 @@ void testQuantDequantization()
     Gguf::dequantizeQ4K(q4, outQ4);
     expect(std::abs(outQ4[0] - 9.0F) < 1e-5F, "Q4_K element 0 = 1*2*5 - 1*1 = 9");
 
+    Gguf::BlockQ5K q5 { };
+    q5.d = 0x3C00U; // 1.0
+    q5.dmin = 0x3C00U; // 1.0
+    q5.scales[0] = 2; // sub-block 0 scale = 2
+    q5.scales[1] = 3; // sub-block 1 scale = 3
+    q5.scales[4] = 1; // sub-block 0 min = 1
+    q5.scales[5] = 2; // sub-block 1 min = 2
+    q5.qs[0] = 0x45U; // low = 5, high = 4
+    q5.qh[0] = 0x03U; // u1 (bit 0) -> +16 on elem 0, u2 (bit 1) -> +16 on elem 32
+    std::array<float, Gguf::superBlockElements> outQ5 { };
+    Gguf::dequantizeQ5K(q5, outQ5);
+    expect(std::abs(outQ5[0] - 41.0F) < 1e-5F, "Q5_K element 0 = 1*2*(5+16) - 1*1 = 41");
+    expect(std::abs(outQ5[32] - 58.0F) < 1e-5F, "Q5_K element 32 = 1*3*(4+16) - 1*2 = 58");
+
     Gguf::BlockQ6K q6 { };
     q6.d = 0x3C00U; // 1.0
     q6.scales[0] = 2; // scale 0 = 2

@@ -85,7 +85,8 @@ public:
         std::size_t numHeads,
         std::size_t headDim,
         std::size_t position,
-        float thetaBase) noexcept override;
+        float thetaBase,
+        std::size_t rotaryDim = 0) noexcept override;
 
     /// @copydoc Backend::matVecF32
     [[nodiscard]] std::expected<void, ErrorCode> matVecF32(
@@ -99,6 +100,14 @@ public:
     [[nodiscard]] std::expected<void, ErrorCode> matVecQ4K(
         BufferId dst,
         BufferId q4kWeights,
+        BufferId vec,
+        std::size_t rows,
+        std::size_t cols) noexcept override;
+
+    /// @copydoc Backend::matVecQ5K
+    [[nodiscard]] std::expected<void, ErrorCode> matVecQ5K(
+        BufferId dst,
+        BufferId q5kWeights,
         BufferId vec,
         std::size_t rows,
         std::size_t cols) noexcept override;

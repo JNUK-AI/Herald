@@ -289,9 +289,11 @@ std::expected<void, ErrorCode> CpuBackend::rope(
     std::size_t numHeads,
     std::size_t headDim,
     std::size_t position,
-    float thetaBase) noexcept
+    float thetaBase,
+    std::size_t rotaryDim) noexcept
 {
-    if (numHeads == 0 || headDim == 0 || (headDim % 2) != 0)
+    const std::size_t effectiveRotary = (rotaryDim == 0) ? headDim : rotaryDim;
+    if (numHeads == 0 || headDim == 0 || (headDim % 2) != 0 || effectiveRotary == 0 || effectiveRotary > headDim || (effectiveRotary % 2) != 0)
         return std::unexpected(ErrorCode::InvalidShape);
     if (!std::isfinite(thetaBase) || thetaBase <= 0.0F)
         return std::unexpected(ErrorCode::InvalidParameter);
@@ -310,14 +312,14 @@ std::expected<void, ErrorCode> CpuBackend::rope(
     if (!srcBuf)
         return std::unexpected(srcBuf.error());
 
-    const std::size_t half = headDim / 2;
+    const std::size_t half = effectiveRotary / 2;
     const double pos = static_cast<double>(position);
     const double base = static_cast<double>(thetaBase);
 
     for (std::size_t h = 0; h < numHeads; ++h) {
         const std::size_t headOffset = h * headDim;
         for (std::size_t i = 0; i < half; ++i) {
-            const double expVal = static_cast<double>(2 * i) / static_cast<double>(headDim);
+            const double expVal = static_cast<double>(2 * i) / static_cast<double>(effectiveRotary);
             const double angle = pos / std::pow(base, expVal);
             const float cosA = static_cast<float>(std::cos(angle));
             const float sinA = static_cast<float>(std::sin(angle));
@@ -328,6 +330,9 @@ std::expected<void, ErrorCode> CpuBackend::rope(
             writeFloat(**dstBuf, headOffset + i, x0 * cosA - x1 * sinA);
             writeFloat(**dstBuf, headOffset + half + i, x0 * sinA + x1 * cosA);
         }
+        // Copy unrotated passthrough tail unchanged for partial RoPE (Qwen3.5-4B: rotaryDim=64, headDim=256).
+        for (std::size_t i = effectiveRotary; i < headDim; ++i)
+            writeFloat(**dstBuf, headOffset + i, readFloat(**srcBuf, headOffset + i));
     }
     return { };
 }
@@ -409,6 +414,54 @@ std::expected<void, ErrorCode> CpuBackend::matVecQ4K(
             const std::size_t byteOffset = (r * blocksPerRow + b) * Gguf::q4KBlockBytes;
             std::memcpy(&block, (*wBuf)->data() + byteOffset, sizeof(block));
             Gguf::dequantizeQ4K(block, dequant);
+
+            const std::size_t colBase = b * Gguf::superBlockElements;
+            for (std::size_t i = 0; i < Gguf::superBlockElements; ++i)
+                acc += static_cast<double>(dequant[i]) * static_cast<double>(readFloat(**vBuf, colBase + i));
+        }
+        writeFloat(**dstBuf, r, static_cast<float>(acc));
+    }
+    return { };
+}
+
+std::expected<void, ErrorCode> CpuBackend::matVecQ5K(
+    BufferId dst,
+    BufferId q5kWeights,
+    BufferId vec,
+    std::size_t rows,
+    std::size_t cols) noexcept
+{
+    if (rows == 0 || cols == 0 || (cols % Gguf::superBlockElements) != 0)
+        return std::unexpected(ErrorCode::InvalidShape);
+
+    const std::size_t blocksPerRow = cols / Gguf::superBlockElements;
+    const auto totalBlocks = checkedMul(rows, blocksPerRow);
+    if (!totalBlocks)
+        return std::unexpected(ErrorCode::InvalidSize);
+    const auto wBytes = checkedMul(*totalBlocks, Gguf::q5KBlockBytes);
+    const auto dstBytes = floatBytes(rows);
+    const auto vBytes = floatBytes(cols);
+    if (!wBytes || !dstBytes || !vBytes)
+        return std::unexpected(ErrorCode::InvalidSize);
+
+    auto dstBuf = requireMutable(dst, *dstBytes);
+    auto wBuf = requireConst(q5kWeights, *wBytes);
+    auto vBuf = requireConst(vec, *vBytes);
+    if (!dstBuf)
+        return std::unexpected(dstBuf.error());
+    if (!wBuf)
+        return std::unexpected(wBuf.error());
+    if (!vBuf)
+        return std::unexpected(vBuf.error());
+
+    std::array<float, Gguf::superBlockElements> dequant { };
+    for (std::size_t r = 0; r < rows; ++r) {
+        double acc = 0.0;
+        for (std::size_t b = 0; b < blocksPerRow; ++b) {
+            Gguf::BlockQ5K block { };
+            const std::size_t byteOffset = (r * blocksPerRow + b) * Gguf::q5KBlockBytes;
+            std::memcpy(&block, (*wBuf)->data() + byteOffset, sizeof(block));
+            Gguf::dequantizeQ5K(block, dequant);
 
             const std::size_t colBase = b * Gguf::superBlockElements;
             for (std::size_t i = 0; i < Gguf::superBlockElements; ++i)

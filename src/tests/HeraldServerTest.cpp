@@ -1,16 +1,25 @@
 // REQ-001, REQ-002, REQ-003, REQ-004, REQ-005, REQ-006, REQ-007, REQ-009, REQ-010, REQ-011.
+#include "compute/CpuBackend.hpp"
+#include "gguf/Types.hpp"
 #include "herald/InferenceServer.hpp"
 #include "herald/ModelRunner.hpp"
+#include "herald/Qwen35Runner.hpp"
 #include "herald/Schemas.hpp"
 #include "herald/Types.hpp"
+#include "opencl/OpenCLBackend.hpp"
 #include "json/Parser.hpp"
 #include "json/Schema.hpp"
 
+#include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <string>
 #include <string_view>
+#include <unistd.h>
+#include <vector>
 
 /// @brief Standalone end-to-end contract tests for Herald's 13-state `InferenceServer` (`REQ-001`..`REQ-007`).
 namespace {
@@ -198,6 +207,261 @@ void testAllErrorStatuses()
         Http::StatusCode::InternalServerError, "500 pre-commit failure");
 }
 
+/// @brief Appends a little-endian scalar value to a synthetic GGUF byte vector.
+/// @tparam T Trivially copyable scalar type.
+/// @param[in,out] buf Destination buffer.
+/// @param[in] value Value to encode.
+/// @throws std::bad_alloc if vector growth fails.
+template <typename T>
+void appendLe(std::vector<std::byte>& buf, T value)
+{
+    const std::size_t old = buf.size();
+    buf.resize(old + sizeof(T));
+    std::memcpy(buf.data() + old, &value, sizeof(T));
+}
+
+/// @brief Appends a length-prefixed GGUF string to `buf`.
+/// @param[in,out] buf Destination buffer.
+/// @param[in] s String bytes.
+/// @throws std::bad_alloc if vector growth fails.
+void appendGgufStr(std::vector<std::byte>& buf, std::string_view s)
+{
+    appendLe<std::uint64_t>(buf, s.size());
+    const std::size_t old = buf.size();
+    buf.resize(old + s.size());
+    std::memcpy(buf.data() + old, s.data(), s.size());
+}
+
+/// @brief Builds a tiny synthetic 4-layer Qwen3.5 GGUF v3 model (3 DeltaNet + 1 GQA) for offline testing (`REQ-009`).
+/// @return Complete GGUF v3 binary image.
+/// @throws std::bad_alloc if buffer allocation fails.
+std::vector<std::byte> buildSyntheticQwen35Gguf()
+{
+    constexpr std::uint32_t layers = 4;
+    constexpr std::uint32_t hidden = 16;
+    constexpr std::uint32_t ffn = 32;
+    constexpr std::uint32_t qHeads = 2;
+    constexpr std::uint32_t kvHeads = 1;
+    constexpr std::uint32_t headDim = 8;
+    constexpr std::uint32_t ropeDim = 4;
+    constexpr std::uint32_t ssmConv = 4;
+    constexpr std::uint32_t ssmState = 4;
+    constexpr std::uint32_t ssmGroups = 2;
+    constexpr std::uint32_t ssmRank = 4;
+    constexpr std::uint32_t ssmInner = 16;
+    constexpr std::uint32_t convDim = 2 * ssmGroups * ssmState + ssmRank * ssmState; // 32
+    constexpr std::uint32_t vocab = 12;
+
+    struct TensorSpec {
+        std::string name;
+        std::vector<std::uint64_t> dims;
+        std::uint64_t offset;
+        std::vector<float> values;
+    };
+
+    std::vector<TensorSpec> specs;
+    std::uint64_t curOff = 0;
+    auto addTensor = [&](std::string name, std::vector<std::uint64_t> dims, float fillVal) {
+        std::uint64_t count = 1;
+        for (const auto d : dims)
+            count *= d;
+        while ((curOff % 32) != 0)
+            ++curOff;
+        specs.push_back(TensorSpec {
+            .name = std::move(name),
+            .dims = std::move(dims),
+            .offset = curOff,
+            .values = std::vector<float>(count, fillVal) });
+        curOff += count * sizeof(float);
+    };
+
+    addTensor("token_embd.weight", { hidden, vocab }, 0.05F);
+    addTensor("output_norm.weight", { hidden }, 1.0F);
+    for (std::uint32_t l = 0; l < layers; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        addTensor(p + "attn_norm.weight", { hidden }, 1.0F);
+        addTensor(p + "post_attention_norm.weight", { hidden }, 1.0F);
+        addTensor(p + "ffn_gate.weight", { hidden, ffn }, 0.01F);
+        addTensor(p + "ffn_up.weight", { hidden, ffn }, 0.01F);
+        addTensor(p + "ffn_down.weight", { ffn, hidden }, 0.01F);
+        if ((l + 1) % 4 != 0) {
+            addTensor(p + "attn_qkv.weight", { hidden, convDim }, 0.02F);
+            addTensor(p + "attn_gate.weight", { hidden, ssmInner }, 0.02F);
+            addTensor(p + "ssm_alpha.weight", { hidden, ssmRank }, 0.01F);
+            addTensor(p + "ssm_beta.weight", { hidden, ssmRank }, 0.01F);
+            addTensor(p + "ssm_conv1d.weight", { ssmConv, convDim }, 0.1F);
+            addTensor(p + "ssm_dt.bias", { ssmRank }, 0.0F);
+            addTensor(p + "ssm_a", { ssmRank }, -0.1F);
+            addTensor(p + "ssm_norm.weight", { ssmState }, 1.0F);
+            addTensor(p + "ssm_out.weight", { ssmInner, hidden }, 0.02F);
+        } else {
+            addTensor(p + "attn_q.weight", { hidden, qHeads * headDim * 2 }, 0.02F);
+            addTensor(p + "attn_k.weight", { hidden, kvHeads * headDim }, 0.02F);
+            addTensor(p + "attn_v.weight", { hidden, kvHeads * headDim }, 0.02F);
+            addTensor(p + "attn_q_norm.weight", { headDim }, 1.0F);
+            addTensor(p + "attn_k_norm.weight", { headDim }, 1.0F);
+            addTensor(p + "attn_output.weight", { qHeads * headDim, hidden }, 0.02F);
+        }
+    }
+
+    const std::vector<std::string> vocabTokens {
+        "h", "i", "o", "k", " ", "\xC4\xA0", "\xC4\x8A",
+        "<|endoftext|>", "<|im_start|>", "<|im_end|>", "<think>", "</think>"
+    };
+    const std::vector<std::int32_t> vocabTypes { 1, 1, 1, 1, 1, 1, 1, 3, 3, 3, 4, 4 };
+
+    std::vector<std::byte> buf;
+    for (const char c : Gguf::magicBytes)
+        buf.push_back(static_cast<std::byte>(c));
+    appendLe<std::uint32_t>(buf, 3);
+    appendLe<std::uint64_t>(buf, specs.size());
+    appendLe<std::uint64_t>(buf, 17); // KV metadata count
+
+    auto kvStr = [&](std::string_view k, std::string_view v) {
+        appendGgufStr(buf, k);
+        appendLe<std::uint32_t>(buf, static_cast<std::uint32_t>(Gguf::MetadataType::String));
+        appendGgufStr(buf, v);
+    };
+    auto kvU32 = [&](std::string_view k, std::uint32_t v) {
+        appendGgufStr(buf, k);
+        appendLe<std::uint32_t>(buf, static_cast<std::uint32_t>(Gguf::MetadataType::UInt32));
+        appendLe<std::uint32_t>(buf, v);
+    };
+    auto kvF32 = [&](std::string_view k, float v) {
+        appendGgufStr(buf, k);
+        appendLe<std::uint32_t>(buf, static_cast<std::uint32_t>(Gguf::MetadataType::Float32));
+        appendLe<float>(buf, v);
+    };
+
+    kvStr("general.architecture", "qwen35");
+    kvU32("qwen35.block_count", layers);
+    kvU32("qwen35.embedding_length", hidden);
+    kvU32("qwen35.feed_forward_length", ffn);
+    kvU32("qwen35.attention.head_count", qHeads);
+    kvU32("qwen35.attention.head_count_kv", kvHeads);
+    kvU32("qwen35.attention.key_length", headDim);
+    kvU32("qwen35.rope.dimension_count", ropeDim);
+    kvF32("qwen35.rope.freq_base", 10000000.0F);
+    kvF32("qwen35.attention.layer_norm_rms_epsilon", 1e-6F);
+    kvU32("qwen35.full_attention_interval", 4);
+    kvU32("qwen35.ssm.conv_kernel", ssmConv);
+    kvU32("qwen35.ssm.state_size", ssmState);
+    kvU32("qwen35.ssm.group_count", ssmGroups);
+    kvU32("qwen35.ssm.time_step_rank", ssmRank);
+    kvU32("qwen35.ssm.inner_size", ssmInner);
+
+    appendGgufStr(buf, "tokenizer.ggml.tokens");
+    appendLe<std::uint32_t>(buf, static_cast<std::uint32_t>(Gguf::MetadataType::Array));
+    appendLe<std::uint32_t>(buf, static_cast<std::uint32_t>(Gguf::MetadataType::String));
+    appendLe<std::uint64_t>(buf, vocabTokens.size());
+    for (const auto& t : vocabTokens)
+        appendGgufStr(buf, t);
+
+    // Replace KV count from 17 to 19 before writing remaining 2 keys.
+    const std::uint64_t realKvCount = 19;
+    std::memcpy(buf.data() + 16, &realKvCount, sizeof(realKvCount));
+
+    appendGgufStr(buf, "tokenizer.ggml.token_type");
+    appendLe<std::uint32_t>(buf, static_cast<std::uint32_t>(Gguf::MetadataType::Array));
+    appendLe<std::uint32_t>(buf, static_cast<std::uint32_t>(Gguf::MetadataType::Int32));
+    appendLe<std::uint64_t>(buf, vocabTypes.size());
+    for (const auto tt : vocabTypes)
+        appendLe<std::int32_t>(buf, tt);
+
+    kvU32("tokenizer.ggml.eos_token_id", 9);
+
+    for (const auto& s : specs) {
+        appendGgufStr(buf, s.name);
+        appendLe<std::uint32_t>(buf, static_cast<std::uint32_t>(s.dims.size()));
+        for (const auto d : s.dims)
+            appendLe<std::uint64_t>(buf, d);
+        appendLe<std::uint32_t>(buf, static_cast<std::uint32_t>(Gguf::TensorType::F32));
+        appendLe<std::uint64_t>(buf, s.offset);
+    }
+
+    while ((buf.size() % 32) != 0)
+        buf.push_back(std::byte { 0 });
+    const std::size_t dataStart = buf.size();
+    buf.resize(dataStart + curOff, std::byte { 0 });
+    for (const auto& s : specs)
+        std::memcpy(buf.data() + dataStart + s.offset, s.values.data(), s.values.size() * sizeof(float));
+
+    return buf;
+}
+
+/// @brief Exercises the full hybrid Qwen3.5 forward pass through `InferenceServer` offline on `CpuBackend` (`REQ-009`).
+/// @throws None (aborts via `expect` on failure).
+void testSyntheticQwen35EndToEnd()
+{
+    const auto ggufBytes = buildSyntheticQwen35Gguf();
+    auto cpu = std::make_shared<Compute::CpuBackend>();
+    auto runner = Herald::Qwen35ModelRunner::loadFromBuffer(
+        ggufBytes,
+        cpu,
+        Herald::Qwen35RunnerOptions { .maxConcurrent = 1, .maxContextTokens = 64, .enableThinking = false });
+    expect(runner.has_value(), "load synthetic Qwen3.5-4L GGUF");
+    expect((*runner)->config().numLayers == 4U, "synthetic model has 4 layers");
+
+    Herald::InferenceServer server(**runner);
+    const std::string body = R"({"model":"qwen3.5-tiny","messages":[{"role":"user","content":"hi"}],"temperature":0.0,"max_tokens":4})";
+    const auto resp = server.handleRawRequest(makePostRequest(body));
+    expect(resp.status == Http::StatusCode::Ok, "synthetic Qwen3.5 HTTP 200");
+    const auto parsed = Json::parse(extractBody(resp.wireBytes));
+    expect(parsed.has_value(), "synthetic Qwen3.5 valid JSON");
+    expect(Json::validate(*parsed, Herald::chatCompletionResponseSchema()).has_value(),
+        "synthetic Qwen3.5 matches response schema");
+    runner->reset();
+    expect(cpu->liveBufferCount() == 0, "synthetic Qwen3.5 frees all backend buffers");
+}
+
+/// @brief Runs live end-to-end `POST /v1/chat/completions` against Qwen3.5-4B on AMD `gfx1200` when available (`REQ-009`).
+/// @throws None (aborts via `expect` only when both model and OpenCL device are available).
+void testLiveQwen35PioneerIfAvailable()
+{
+    constexpr std::string_view pioneerPath { "/models/unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-Q4_K_M.gguf" };
+    if (::access(std::string(pioneerPath).c_str(), R_OK) != 0)
+        return;
+
+    auto ocl = OpenCL::OpenCLBackend::create();
+    if (!ocl)
+        return;
+
+    std::shared_ptr<Compute::Backend> backend(std::move(*ocl));
+    std::cout << "Loading live Qwen3.5-4B on OpenCL device: " << backend->info().deviceName << '\n';
+    const auto t0 = std::chrono::steady_clock::now();
+    auto runner = Herald::Qwen35ModelRunner::loadFromFile(
+        pioneerPath,
+        backend,
+        Herald::Qwen35RunnerOptions { .maxConcurrent = 1, .maxContextTokens = 256, .enableThinking = false });
+    expect(runner.has_value(), "load live Qwen3.5-4B-Q4_K_M.gguf");
+    const auto t1 = std::chrono::steady_clock::now();
+    std::cout << "Model loaded in "
+              << std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count() << " ms\n";
+
+    Herald::InferenceServer server(**runner);
+    const std::string body = R"({"model":"qwen3.5-4b","messages":[{"role":"user","content":"What is the capital of France? Reply in one word."}],"temperature":0.0,"max_tokens":16})";
+    const auto g0 = std::chrono::steady_clock::now();
+    const auto resp = server.handleRawRequest(makePostRequest(body));
+    const auto g1 = std::chrono::steady_clock::now();
+    expect(resp.status == Http::StatusCode::Ok, "live Qwen3.5-4B HTTP 200");
+
+    const auto parsed = Json::parse(extractBody(resp.wireBytes));
+    expect(parsed.has_value(), "live Qwen3.5-4B valid JSON");
+    expect(Json::validate(*parsed, Herald::chatCompletionResponseSchema()).has_value(),
+        "live Qwen3.5-4B matches response schema");
+    const auto* usage = parsed->find("usage");
+    const auto promptTok = static_cast<std::uint64_t>(usage->find("prompt_tokens")->asNumber());
+    const auto compTok = static_cast<std::uint64_t>(usage->find("completion_tokens")->asNumber());
+    const auto totalTok = static_cast<std::uint64_t>(usage->find("total_tokens")->asNumber());
+    expect(totalTok == promptTok + compTok, "live REQ-005 usage accounting");
+
+    const auto& content = parsed->find("choices")->asArray()[0].find("message")->find("content")->asString();
+    expect(!content.empty(), "live Qwen3.5-4B produced non-empty reply");
+    std::cout << "Live reply (" << compTok << " tok, "
+              << std::chrono::duration_cast<std::chrono::milliseconds>(g1 - g0).count() << " ms): \""
+              << content << "\"\n";
+}
+
 } // namespace
 
 /// @brief Entry point for Herald core server end-to-end tests (`REQ-001`..`REQ-011`).
@@ -208,6 +472,8 @@ int main()
     testNonStreamingSuccess();
     testStreamingSSE();
     testAllErrorStatuses();
+    testSyntheticQwen35EndToEnd();
+    testLiveQwen35PioneerIfAvailable();
     std::cout << "herald_tests PASSED\n";
     return EXIT_SUCCESS;
 }

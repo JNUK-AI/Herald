@@ -36,6 +36,9 @@ inline constexpr std::size_t superBlockElements { 256 };
 /// @brief Encoded byte size of one `Q4_K` super-block (`GGUF v3 specification`, `GGUF-003`).
 inline constexpr std::size_t q4KBlockBytes { 144 };
 
+/// @brief Encoded byte size of one `Q5_K` super-block (`GGUF v3 specification`, `GGUF-003`).
+inline constexpr std::size_t q5KBlockBytes { 176 };
+
 /// @brief Encoded byte size of one `Q6_K` super-block (`GGUF v3 specification`, `GGUF-003`).
 inline constexpr std::size_t q6KBlockBytes { 210 };
 

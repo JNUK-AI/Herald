@@ -124,6 +124,15 @@ void testElementwiseAndRopeOps()
     const auto ropeOut = downloadFloats(cpu, dst, 4);
     expect(approx(ropeOut[0], 1.0F) && approx(ropeOut[3], 4.0F), "rope pos=0 is identity");
 
+    const auto pSrc = uploadFloats(cpu, { 1.0F, 2.0F, 3.0F, 4.0F, 5.0F, 6.0F, 7.0F, 8.0F });
+    const auto pDst = *cpu.allocate(8 * sizeof(float));
+    expect(cpu.rope(pDst, pSrc, 1, 8, 2, 10000.0F, 4).has_value(), "partial rope succeeds");
+    const auto pOut = downloadFloats(cpu, pDst, 8);
+    expect(approx(pOut[4], 5.0F) && approx(pOut[5], 6.0F) && approx(pOut[6], 7.0F) && approx(pOut[7], 8.0F),
+        "partial rope preserves passthrough tail");
+    (void)cpu.free(pSrc);
+    (void)cpu.free(pDst);
+
     (void)cpu.free(a);
     (void)cpu.free(b);
     (void)cpu.free(w);
@@ -159,6 +168,25 @@ void testMatVecOps()
     expect(cpu.matVecQ4K(out1, q4Buf, ones, 1, 256).has_value(), "matVecQ4K succeeds");
     expect(approx(downloadFloats(cpu, out1, 1)[0], 32.0F * 9.0F, 1e-3F), "matVecQ4K dot product matches");
 
+    // Q5_K: elem 0 = 41.0, elem 32 = 58.0, all others 0.
+    Gguf::BlockQ5K q5 { };
+    q5.d = 0x3C00U;
+    q5.dmin = 0x3C00U;
+    q5.scales[0] = 2;
+    q5.scales[1] = 3;
+    q5.scales[4] = 1;
+    q5.scales[5] = 2;
+    q5.qs[0] = 0x45U;
+    q5.qh[0] = 0x03U;
+    const auto q5Buf = *cpu.allocate(sizeof(q5));
+    expect(cpu.upload(q5Buf, std::as_bytes(std::span(&q5, 1))).has_value(), "upload Q5_K");
+    std::vector<float> e0And32(256, 0.0F);
+    e0And32[0] = 1.0F;
+    e0And32[32] = 1.0F;
+    const auto e0And32Buf = uploadFloats(cpu, e0And32);
+    expect(cpu.matVecQ5K(out1, q5Buf, e0And32Buf, 1, 256).has_value(), "matVecQ5K succeeds");
+    expect(approx(downloadFloats(cpu, out1, 1)[0], 99.0F, 1e-3F), "matVecQ5K dot product matches");
+
     // Q6_K: element 0 = 10.0, all others 0.
     Gguf::BlockQ6K q6 { };
     q6.d = 0x3C00U;
@@ -182,6 +210,8 @@ void testMatVecOps()
     (void)cpu.free(q4Buf);
     (void)cpu.free(ones);
     (void)cpu.free(out1);
+    (void)cpu.free(q5Buf);
+    (void)cpu.free(e0And32Buf);
     (void)cpu.free(q6Buf);
     (void)cpu.free(e0Buf);
     expect(cpu.liveBufferCount() == 0, "matvec cleanup");

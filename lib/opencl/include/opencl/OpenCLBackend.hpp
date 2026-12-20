@@ -112,7 +112,8 @@ public:
         std::size_t numHeads,
         std::size_t headDim,
         std::size_t position,
-        float thetaBase) noexcept override;
+        float thetaBase,
+        std::size_t rotaryDim = 0) noexcept override;
 
     /// @copydoc Compute::Backend::matVecF32
     [[nodiscard]] std::expected<void, Compute::ErrorCode> matVecF32(
@@ -126,6 +127,14 @@ public:
     [[nodiscard]] std::expected<void, Compute::ErrorCode> matVecQ4K(
         Compute::BufferId dst,
         Compute::BufferId q4kWeights,
+        Compute::BufferId vec,
+        std::size_t rows,
+        std::size_t cols) noexcept override;
+
+    /// @copydoc Compute::Backend::matVecQ5K
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> matVecQ5K(
+        Compute::BufferId dst,
+        Compute::BufferId q5kWeights,
         Compute::BufferId vec,
         std::size_t rows,
         std::size_t cols) noexcept override;
@@ -207,6 +216,7 @@ private:
     ClKernel m_kRope { nullptr }; ///< `herald_rope` kernel.
     ClKernel m_kMatVecF32 { nullptr }; ///< `herald_matvec_f32` kernel.
     ClKernel m_kMatVecQ4K { nullptr }; ///< `herald_matvec_q4_k` kernel.
+    ClKernel m_kMatVecQ5K { nullptr }; ///< `herald_matvec_q5_k` kernel.
     ClKernel m_kMatVecQ6K { nullptr }; ///< `herald_matvec_q6_k` kernel.
     ClKernel m_kGatedDeltaNet { nullptr }; ///< `herald_gated_deltanet_step` kernel.
     ClKernel m_kGqaAttention { nullptr }; ///< `herald_gqa_attention` kernel.

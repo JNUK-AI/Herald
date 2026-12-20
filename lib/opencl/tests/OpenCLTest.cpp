@@ -78,7 +78,7 @@ void testOfflineLoaderAndKernelSource()
         "missing OpenCL ICD returns NotSupported");
 
     const std::string_view src = OpenCL::embeddedKernelSource();
-    constexpr std::array<std::string_view, 10> requiredKernels {
+    constexpr std::array<std::string_view, 11> requiredKernels {
         "herald_add",
         "herald_rms_norm",
         "herald_silu_mul",
@@ -86,6 +86,7 @@ void testOfflineLoaderAndKernelSource()
         "herald_rope",
         "herald_matvec_f32",
         "herald_matvec_q4_k",
+        "herald_matvec_q5_k",
         "herald_matvec_q6_k",
         "herald_gated_deltanet_step",
         "herald_gqa_attention"
@@ -138,6 +139,14 @@ void testLiveOracleParityIfAvailable()
     expect(cpu.rope(cd, ca, 1, 4, 3, 10000.0F).has_value() && gpu.rope(gd, ga, 1, 4, 3, 10000.0F).has_value(), "rope ok");
     checkParity(downloadFloats(gpu, gd, 4), downloadFloats(cpu, cd, 4), "rope parity");
 
+    const std::vector<float> pData { 1.0F, 2.0F, 3.0F, 4.0F, 5.0F, 6.0F, 7.0F, 8.0F };
+    auto cp = uploadFloats(cpu, pData), gp = uploadFloats(gpu, pData);
+    auto cpDst = *cpu.allocate(8 * sizeof(float)), gpDst = *gpu.allocate(8 * sizeof(float));
+    expect(cpu.rope(cpDst, cp, 1, 8, 3, 10000.0F, 4).has_value()
+            && gpu.rope(gpDst, gp, 1, 8, 3, 10000.0F, 4).has_value(),
+        "partial rope ok");
+    checkParity(downloadFloats(gpu, gpDst, 8), downloadFloats(cpu, cpDst, 8), "partial rope parity");
+
     const std::vector<float> mData { 1.0F, 2.0F, 3.0F, 4.0F, -1.0F, 0.5F, 2.0F, -2.0F };
     auto cm = uploadFloats(cpu, mData), gm = uploadFloats(gpu, mData);
     auto co2 = *cpu.allocate(2 * sizeof(float)), go2 = *gpu.allocate(2 * sizeof(float));
@@ -158,6 +167,21 @@ void testLiveOracleParityIfAvailable()
     auto co1 = *cpu.allocate(sizeof(float)), go1 = *gpu.allocate(sizeof(float));
     expect(cpu.matVecQ4K(co1, cq4, cv, 1, 256).has_value() && gpu.matVecQ4K(go1, gq4, gv, 1, 256).has_value(), "matVecQ4K ok");
     checkParity(downloadFloats(gpu, go1, 1), downloadFloats(cpu, co1, 1), "matVecQ4K parity");
+
+    Gguf::BlockQ5K q5 { };
+    q5.d = 0x3C00U;
+    q5.dmin = 0x3800U;
+    q5.scales[0] = 3;
+    q5.scales[1] = 2;
+    q5.scales[4] = 1;
+    q5.scales[5] = 1;
+    std::memset(q5.qs, 0x25, 32);
+    std::memset(q5.qh, 0x03, 32);
+    auto cq5 = *cpu.allocate(sizeof(q5)), gq5 = *gpu.allocate(sizeof(q5));
+    expect(cpu.upload(cq5, std::as_bytes(std::span(&q5, 1))).has_value(), "cpu upload Q5_K");
+    expect(gpu.upload(gq5, std::as_bytes(std::span(&q5, 1))).has_value(), "gpu upload Q5_K");
+    expect(cpu.matVecQ5K(co1, cq5, cv, 1, 256).has_value() && gpu.matVecQ5K(go1, gq5, gv, 1, 256).has_value(), "matVecQ5K ok");
+    checkParity(downloadFloats(gpu, go1, 1), downloadFloats(cpu, co1, 1), "matVecQ5K parity");
 
     Gguf::BlockQ6K q6 { };
     q6.d = 0x3C00U;
@@ -195,7 +219,7 @@ void testLiveOracleParityIfAvailable()
         "gqaAttention ok");
     checkParity(downloadFloats(gpu, gd, 4), downloadFloats(cpu, cd, 4), "gqaAttention parity");
 
-    for (auto id : { ga, gb, gw, gd, gm, go2, gq4, gv, go1, gq6, gs, gq, gk, gv2, gdec, gbet, ggq, gkc, gvc })
+    for (auto id : { ga, gb, gw, gd, gp, gpDst, gm, go2, gq4, gq5, gv, go1, gq6, gs, gq, gk, gv2, gdec, gbet, ggq, gkc, gvc })
         expect(gpu.free(id).has_value(), "free gpu buffer");
     expect(gpu.liveBufferCount() == 0, "no leaked OpenCL buffers");
 }

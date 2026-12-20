@@ -87,6 +87,45 @@ void dequantizeQ4K(const BlockQ4K& block, std::span<float, superBlockElements> o
     }
 }
 
+void dequantizeQ5K(const BlockQ5K& block, std::span<float, superBlockElements> output) noexcept
+{
+    const float d = fp16ToFloat32(block.d);
+    const float minBase = fp16ToFloat32(block.dmin);
+
+    const std::uint8_t* ql = block.qs;
+    const std::uint8_t* qh = block.qh;
+    std::size_t outIdx = 0;
+    int subBlock = 0;
+    std::uint8_t u1 = 1;
+    std::uint8_t u2 = 2;
+
+    for (int j = 0; j < 256; j += 64) {
+        std::uint8_t sc = 0;
+        std::uint8_t m = 0;
+        unpackScaleMinK4(subBlock + 0, block.scales, sc, m);
+        const float d1 = d * static_cast<float>(sc);
+        const float m1 = minBase * static_cast<float>(m);
+
+        unpackScaleMinK4(subBlock + 1, block.scales, sc, m);
+        const float d2 = d * static_cast<float>(sc);
+        const float m2 = minBase * static_cast<float>(m);
+
+        for (int l = 0; l < 32; ++l) {
+            const std::uint8_t q = static_cast<std::uint8_t>((ql[l] & 0x0FU) + ((qh[l] & u1) ? 16U : 0U));
+            output[outIdx++] = d1 * static_cast<float>(q) - m1;
+        }
+        for (int l = 0; l < 32; ++l) {
+            const std::uint8_t q = static_cast<std::uint8_t>((ql[l] >> 4) + ((qh[l] & u2) ? 16U : 0U));
+            output[outIdx++] = d2 * static_cast<float>(q) - m2;
+        }
+
+        ql += 32;
+        subBlock += 2;
+        u1 = static_cast<std::uint8_t>(u1 << 2);
+        u2 = static_cast<std::uint8_t>(u2 << 2);
+    }
+}
+
 void dequantizeQ6K(const BlockQ6K& block, std::span<float, superBlockElements> output) noexcept
 {
     const float d = fp16ToFloat32(block.d);

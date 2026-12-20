@@ -1,5 +1,5 @@
 package GgufStandards {
-    doc /* Standalone normative standards catalog for the reusable GGUF v3 reader and Q4_K/Q6_K library.
+    doc /* Standalone normative standards catalog for the reusable GGUF v3 reader and Q4_K/Q5_K/Q6_K library.
            Scoped strictly to Herald requirements REQ-007, REQ-009, REQ-010, and REQ-011. */
     private import ScalarValues::*;
 
@@ -19,9 +19,9 @@ package GgufStandards {
     }
 
     item GGUF_v3_Spec : NormativeSpecification {
-        doc /* GGML Universal File Format v3 binary specification and Q4_K/Q6_K super-block layouts. */
+        doc /* GGML Universal File Format v3 binary specification and Q4_K/Q5_K/Q6_K super-block layouts. */
         :>> identifier = "GGUF v3";
-        :>> title = "GGML Universal File Format Specification (v3, Q4_K/Q6_K)";
+        :>> title = "GGML Universal File Format Specification (v3, Q4_K/Q5_K/Q6_K)";
         :>> version = "v3";
         :>> uri = "https://github.com/ggml-org/ggml/blob/master/docs/gguf.md";
     }
@@ -54,6 +54,7 @@ package GgufTypes {
         enum bf16;
         enum q8_0;
         enum q4_k;
+        enum q5_k;
         enum q6_k;
     }
 
@@ -128,10 +129,10 @@ package GgufRequirements {
     }
 
     requirement def <'GGUF-003'> Q4KAndQ6KDequantRequirement {
-        doc /* The library shall define exact zero-padding layouts and dequantization routines for 256-element Q4_K (144-byte) and Q6_K (210-byte) super-blocks. */
+        doc /* The library shall define exact zero-padding layouts and dequantization routines for 256-element Q4_K (144-byte), Q5_K (176-byte), and Q6_K (210-byte) super-blocks. */
         @NormativeRef {
             spec_name = "GGUF v3";
-            clause = "K-Quant Super-Blocks (Q4_K, Q6_K, QK_K = 256)";
+            clause = "K-Quant Super-Blocks (Q4_K, Q5_K, Q6_K, QK_K = 256)";
             uri = "https://github.com/ggml-org/ggml/blob/master/docs/gguf.md";
         }
         subject quant : QuantizationSupportProfile;
@@ -167,7 +168,7 @@ package GgufBlocks {
     private import GgufRequirements::*;
 
     part def GgufReader {
-        doc /* Self-contained GGUF v3 binary parser, POSIX mmap RAII wrapper, and Q4_K/Q6_K super-block dequantizer. */
+        doc /* Self-contained GGUF v3 binary parser, POSIX mmap RAII wrapper, and Q4_K/Q5_K/Q6_K super-block dequantizer. */
         item artifact : GgufFileArtifact;
         attribute quant_profile : QuantizationSupportProfile;
         attribute implementation : LibraryImplementationProfile;
@@ -201,7 +202,7 @@ package GgufVerification {
     }
 
     verification def VerifyGGUF003_Q4KAndQ6KDequant {
-        doc /* Discharged by static_assert block sizes (144/210 bytes) and GgufTest numerical checks for fp16ToFloat32, dequantizeQ4K, and dequantizeQ6K. */
+        doc /* Discharged by static_assert block sizes (144/176/210 bytes) and GgufTest numerical checks for fp16ToFloat32, dequantizeQ4K, dequantizeQ5K, and dequantizeQ6K. */
         subject reader : GgufReader;
         objective {
             verify gguf003 : Q4KAndQ6KDequantRequirement;

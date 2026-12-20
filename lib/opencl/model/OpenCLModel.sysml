@@ -63,7 +63,7 @@ package OpenCLTypes {
     }
 
     attribute def KernelParityProfile {
-        doc /* Portability and CPU-oracle parity profile for the 10 embedded OpenCL 1.2 kernels. */
+        doc /* Portability and CPU-oracle parity profile for the 11 embedded OpenCL 1.2 kernels. */
         attribute uses_opencl12_core_only : Boolean;
         attribute covers_all_ten_hal_ops : Boolean;
         attribute matches_cpu_oracle : Boolean;
@@ -101,7 +101,7 @@ package OpenCLRequirements {
     }
 
     requirement def <'OCL-002'> OpenCL12KernelPortabilityRequirement {
-        doc /* All 10 embedded OpenCL kernels shall use strictly OpenCL 1.2 C99 core features (portable across gfx1200, Polaris, Kepler, and Maxwell) and match the Compute::CpuBackend oracle. */
+        doc /* All 11 embedded OpenCL kernels shall use strictly OpenCL 1.2 C99 core features (portable across gfx1200, Polaris, Kepler, and Maxwell) and match the Compute::CpuBackend oracle. */
         @NormativeRef {
             spec_name = "OpenCL 1.2 / 3.0";
             clause = "OpenCL C 1.2 kernel language";

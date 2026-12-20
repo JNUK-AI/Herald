@@ -164,6 +164,7 @@ std::expected<std::unique_ptr<OpenCLBackend>, Compute::ErrorCode> OpenCLBackend:
         || !makeKernel("herald_rope", backend->m_kRope)
         || !makeKernel("herald_matvec_f32", backend->m_kMatVecF32)
         || !makeKernel("herald_matvec_q4_k", backend->m_kMatVecQ4K)
+        || !makeKernel("herald_matvec_q5_k", backend->m_kMatVecQ5K)
         || !makeKernel("herald_matvec_q6_k", backend->m_kMatVecQ6K)
         || !makeKernel("herald_gated_deltanet_step", backend->m_kGatedDeltaNet)
         || !makeKernel("herald_gqa_attention", backend->m_kGqaAttention)) {
@@ -201,6 +202,7 @@ OpenCLBackend::~OpenCLBackend() noexcept
     relKernel(m_kRope);
     relKernel(m_kMatVecF32);
     relKernel(m_kMatVecQ4K);
+    relKernel(m_kMatVecQ5K);
     relKernel(m_kMatVecQ6K);
     relKernel(m_kGatedDeltaNet);
     relKernel(m_kGqaAttention);
@@ -427,9 +429,11 @@ std::expected<void, Compute::ErrorCode> OpenCLBackend::rope(
     std::size_t numHeads,
     std::size_t headDim,
     std::size_t position,
-    float thetaBase) noexcept
+    float thetaBase,
+    std::size_t rotaryDim) noexcept
 {
-    if (numHeads == 0 || headDim == 0 || (headDim % 2) != 0)
+    const std::size_t effectiveRotary = (rotaryDim == 0) ? headDim : rotaryDim;
+    if (numHeads == 0 || headDim == 0 || (headDim % 2) != 0 || effectiveRotary == 0 || effectiveRotary > headDim || (effectiveRotary % 2) != 0)
         return std::unexpected(Compute::ErrorCode::InvalidShape);
     if (!std::isfinite(thetaBase) || thetaBase <= 0.0F)
         return std::unexpected(Compute::ErrorCode::InvalidParameter);
@@ -447,10 +451,12 @@ std::expected<void, Compute::ErrorCode> OpenCLBackend::rope(
     const auto& api = m_lib.api();
     const auto nh = static_cast<ClUInt>(numHeads);
     const auto hd = static_cast<ClUInt>(headDim);
+    const auto rd = static_cast<ClUInt>(effectiveRotary);
     const auto pos = static_cast<ClUInt>(position);
-    if (!setArg(api, m_kRope, 0, *dBuf) || !setArg(api, m_kRope, 1, *sBuf) || !setArg(api, m_kRope, 2, nh) || !setArg(api, m_kRope, 3, hd) || !setArg(api, m_kRope, 4, pos) || !setArg(api, m_kRope, 5, thetaBase))
+    if (!setArg(api, m_kRope, 0, *dBuf) || !setArg(api, m_kRope, 1, *sBuf) || !setArg(api, m_kRope, 2, nh) || !setArg(api, m_kRope, 3, hd) || !setArg(api, m_kRope, 4, rd) || !setArg(api, m_kRope, 5, pos) || !setArg(api, m_kRope, 6, thetaBase))
         return std::unexpected(Compute::ErrorCode::BackendFailure);
-    return launch1D(m_kRope, numHeads * (headDim / 2));
+    const std::size_t stride = headDim - (effectiveRotary / 2);
+    return launch1D(m_kRope, numHeads * stride);
 }
 
 std::expected<void, Compute::ErrorCode> OpenCLBackend::matVecF32(
@@ -517,6 +523,39 @@ std::expected<void, Compute::ErrorCode> OpenCLBackend::matVecQ4K(
     if (!setArg(api, m_kMatVecQ4K, 0, *dBuf) || !setArg(api, m_kMatVecQ4K, 1, *wBuf) || !setArg(api, m_kMatVecQ4K, 2, *vBuf) || !setArg(api, m_kMatVecQ4K, 3, r) || !setArg(api, m_kMatVecQ4K, 4, c))
         return std::unexpected(Compute::ErrorCode::BackendFailure);
     return launch1D(m_kMatVecQ4K, rows);
+}
+
+std::expected<void, Compute::ErrorCode> OpenCLBackend::matVecQ5K(
+    Compute::BufferId dst,
+    Compute::BufferId q5kWeights,
+    Compute::BufferId vec,
+    std::size_t rows,
+    std::size_t cols) noexcept
+{
+    if (rows == 0 || cols == 0 || (cols % 256) != 0)
+        return std::unexpected(Compute::ErrorCode::InvalidShape);
+    const auto blocks = checkedMul(rows, cols / 256);
+    const auto wBytes = blocks ? checkedMul(*blocks, 176) : std::nullopt;
+    const auto dBytes = floatBytes(rows);
+    const auto vBytes = floatBytes(cols);
+    if (!wBytes || !dBytes || !vBytes)
+        return std::unexpected(Compute::ErrorCode::InvalidSize);
+    auto dBuf = requireBuffer(dst, *dBytes);
+    auto wBuf = requireBuffer(q5kWeights, *wBytes);
+    auto vBuf = requireBuffer(vec, *vBytes);
+    if (!dBuf)
+        return std::unexpected(dBuf.error());
+    if (!wBuf)
+        return std::unexpected(wBuf.error());
+    if (!vBuf)
+        return std::unexpected(vBuf.error());
+
+    const auto& api = m_lib.api();
+    const auto r = static_cast<ClUInt>(rows);
+    const auto c = static_cast<ClUInt>(cols);
+    if (!setArg(api, m_kMatVecQ5K, 0, *dBuf) || !setArg(api, m_kMatVecQ5K, 1, *wBuf) || !setArg(api, m_kMatVecQ5K, 2, *vBuf) || !setArg(api, m_kMatVecQ5K, 3, r) || !setArg(api, m_kMatVecQ5K, 4, c))
+        return std::unexpected(Compute::ErrorCode::BackendFailure);
+    return launch1D(m_kMatVecQ5K, rows);
 }
 
 std::expected<void, Compute::ErrorCode> OpenCLBackend::matVecQ6K(

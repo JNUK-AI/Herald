@@ -1,12 +1,16 @@
 // REQ-001, REQ-002, REQ-003, REQ-004, REQ-005, REQ-006, REQ-007, REQ-008, REQ-009.
+#include "compute/CpuBackend.hpp"
 #include "herald/InferenceServer.hpp"
 #include "herald/ModelRunner.hpp"
+#include "herald/Qwen35Runner.hpp"
+#include "opencl/OpenCLBackend.hpp"
 
 #include <arpa/inet.h>
 #include <array>
 #include <charconv>
 #include <cstdlib>
 #include <iostream>
+#include <memory>
 #include <netinet/in.h>
 #include <optional>
 #include <string>
@@ -101,18 +105,34 @@ int main(int argc, char* argv[])
         return EXIT_SUCCESS;
     }
 
-    Herald::DeterministicModelRunner runner;
+    Herald::DeterministicModelRunner deterministicRunner;
+    std::unique_ptr<Herald::Qwen35ModelRunner> qwenRunner;
+    Herald::ModelRunner* activeRunner = &deterministicRunner;
+
     if (opts->modelPath) {
-        if (const auto loaded = runner.loadGgufMetadata(*opts->modelPath); !loaded) {
-            std::cerr << "Failed to load GGUF model: " << loaded.error().message << '\n';
+        std::shared_ptr<Compute::Backend> backend;
+        if (auto ocl = OpenCL::OpenCLBackend::create(); ocl) {
+            std::cout << "Using OpenCL backend: " << (*ocl)->info().deviceName << '\n';
+            backend = std::shared_ptr<Compute::Backend>(std::move(*ocl));
+        } else {
+            std::cout << "OpenCL unavailable; using portable CPU reference backend\n";
+            backend = std::make_shared<Compute::CpuBackend>();
+        }
+
+        auto loaded = Herald::Qwen35ModelRunner::loadFromFile(*opts->modelPath, std::move(backend));
+        if (!loaded) {
+            std::cerr << "Failed to load Qwen3.5 model: " << loaded.error().message << '\n';
             return EXIT_FAILURE;
         }
-        std::cout << "Loaded GGUF v3 model (" << runner.loadedTensorCount() << " tensors)\n";
+        qwenRunner = std::move(*loaded);
+        activeRunner = qwenRunner.get();
+        std::cout << "Loaded Qwen3.5 GGUF v3 model (" << qwenRunner->config().numLayers
+                  << " trunk layers, vocab=" << qwenRunner->config().vocabSize << ")\n";
     }
 
     Herald::ServerConfig config;
     config.bearerToken = opts->apiKey;
-    Herald::InferenceServer server(runner, std::move(config));
+    Herald::InferenceServer server(*activeRunner, std::move(config));
 
     const int listenFd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (listenFd < 0) {

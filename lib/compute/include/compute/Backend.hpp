@@ -190,12 +190,16 @@ public:
         std::size_t count) noexcept = 0;
 
     /// @brief Applies half-split (NeoX) Rotary Positional Embedding across `numHeads` heads (`COMP-003`).
+    /// @details Supports partial RoPE (`rotaryDim > 0 && rotaryDim <= headDim`): dimensions `[0, rotaryDim)`
+    ///          are rotated in half-split pairs while `[rotaryDim, headDim)` pass through unchanged.
+    ///          Passing `rotaryDim == 0` rotates the entire `headDim`.
     /// @param[in] dst Output buffer (`numHeads * headDim` floats).
     /// @param[in] src Input buffer (`numHeads * headDim` floats).
     /// @param[in] numHeads Number of attention heads (`> 0`).
     /// @param[in] headDim Per-head dimension (must be positive and even).
     /// @param[in] position Token sequence position index.
     /// @param[in] thetaBase RoPE frequency base (`> 0`, finite).
+    /// @param[in] rotaryDim Optional number of leading rotated dimensions (`0` means `headDim`; must be even and `<= headDim`).
     /// @return Empty expected on success, or `ErrorCode`.
     /// @throws None (noexcept).
     [[nodiscard]] virtual std::expected<void, ErrorCode> rope(
@@ -204,7 +208,8 @@ public:
         std::size_t numHeads,
         std::size_t headDim,
         std::size_t position,
-        float thetaBase) noexcept = 0;
+        float thetaBase,
+        std::size_t rotaryDim = 0) noexcept = 0;
 
     /// @brief Matrix-vector multiply over row-major FP32 weights: `dst[r] = sum_c W[r, c] * vec[c]` (`COMP-002`).
     /// @param[in] dst Output float buffer (`rows` floats).
@@ -232,6 +237,21 @@ public:
     [[nodiscard]] virtual std::expected<void, ErrorCode> matVecQ4K(
         BufferId dst,
         BufferId q4kWeights,
+        BufferId vec,
+        std::size_t rows,
+        std::size_t cols) noexcept = 0;
+
+    /// @brief Matrix-vector multiply over `Q5_K` super-block weights (`REQ-009`, `COMP-002`).
+    /// @param[in] dst Output float buffer (`rows` floats).
+    /// @param[in] q5kWeights Packed `Q5_K` blocks (`rows * (cols / 256)` blocks of 176 bytes).
+    /// @param[in] vec Input float vector (`cols` floats).
+    /// @param[in] rows Output dimension (`> 0`).
+    /// @param[in] cols Input dimension (must be positive multiple of `256`).
+    /// @return Empty expected on success, or `ErrorCode`.
+    /// @throws None (noexcept).
+    [[nodiscard]] virtual std::expected<void, ErrorCode> matVecQ5K(
+        BufferId dst,
+        BufferId q5kWeights,
         BufferId vec,
         std::size_t rows,
         std::size_t cols) noexcept = 0;

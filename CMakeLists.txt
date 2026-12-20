@@ -14,6 +14,7 @@ add_subdirectory(lib/sse)
 add_subdirectory(lib/json)
 add_subdirectory(lib/http)
 add_subdirectory(lib/gguf)
+add_subdirectory(lib/tokenizer)
 add_subdirectory(lib/compute)
 add_subdirectory(lib/opencl)
 
@@ -23,6 +24,7 @@ add_library(herald_core STATIC
     src/RequestHandler.cpp
     src/ResponseSerializer.cpp
     src/ModelRunner.cpp
+    src/Qwen35Runner.cpp
     src/InferenceServer.cpp
 )
 
@@ -37,6 +39,9 @@ target_link_libraries(herald_core
         json
         http
         gguf
+        tokenizer
+        compute
+        opencl
 )
 
 target_compile_features(herald_core PUBLIC cxx_std_23)

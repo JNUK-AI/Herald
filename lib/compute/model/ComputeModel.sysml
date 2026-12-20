@@ -104,10 +104,10 @@ package ComputeRequirements {
     }
 
     requirement def <'COMP-002'> QuantizedMatVecRequirement {
-        doc /* Backends shall support matrix-vector multiplication over F32, Q4_K, and Q6_K super-block weights with checked dimensions. */
+        doc /* Backends shall support matrix-vector multiplication over F32, Q4_K, Q5_K, and Q6_K super-block weights with checked dimensions. */
         @NormativeRef {
             spec_name = "GGUF v3";
-            clause = "K-Quant Super-Blocks (Q4_K, Q6_K, QK_K = 256)";
+            clause = "K-Quant Super-Blocks (Q4_K, Q5_K, Q6_K, QK_K = 256)";
             uri = "https://github.com/ggml-org/ggml/blob/master/docs/gguf.md";
         }
         subject profile : KernelDispatchProfile;
@@ -184,7 +184,7 @@ package ComputeVerification {
     }
 
     verification def VerifyCOMP002_QuantizedMatVec {
-        doc /* Discharged by ComputeTest verifying matVecF32, matVecQ4K, and matVecQ6K accuracy and shape validation. */
+        doc /* Discharged by ComputeTest verifying matVecF32, matVecQ4K, matVecQ5K, and matVecQ6K accuracy and shape validation. */
         subject hal : ComputeHal;
         objective {
             verify comp002 : QuantizedMatVecRequirement;

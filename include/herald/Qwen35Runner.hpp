@@ -1,0 +1,249 @@
+#pragma once
+
+#include "compute/Backend.hpp"
+#include "gguf/MappedFile.hpp"
+#include "gguf/Reader.hpp"
+#include "herald/ModelRunner.hpp"
+#include "tokenizer/BpeTokenizer.hpp"
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <span>
+#include <string_view>
+#include <vector>
+
+namespace Herald {
+
+/// @brief Architectural hyperparameters parsed from a Qwen3.5 GGUF v3 header (`REQ-009`).
+struct Qwen35Config {
+    std::uint32_t numLayers { 0 }; ///< Active trunk decoder blocks (excludes MTP/NextN tail layers).
+    std::uint32_t hiddenDim { 0 }; ///< Residual stream width (`qwen35.embedding_length`).
+    std::uint32_t ffnDim { 0 }; ///< SwiGLU intermediate width (`qwen35.feed_forward_length`).
+    std::uint32_t numQHeads { 0 }; ///< Full-attention query head count (`qwen35.attention.head_count`).
+    std::uint32_t numKVHeads { 0 }; ///< Full-attention key/value head count (`qwen35.attention.head_count_kv`).
+    std::uint32_t headDim { 0 }; ///< Full-attention per-head width (`qwen35.attention.key_length`).
+    std::uint32_t ropeDim { 0 }; ///< Leading rotated dimensions per head (`qwen35.rope.dimension_count`).
+    float ropeFreqBase { 10000000.0F }; ///< RoPE frequency base (`qwen35.rope.freq_base`).
+    float rmsEps { 1e-6F }; ///< RMSNorm / L2Norm stability epsilon (`qwen35.attention.layer_norm_rms_epsilon`).
+    std::uint32_t fullAttnInterval { 4 }; ///< Interval placing full GQA layers (`(l + 1) % interval == 0`).
+    std::uint32_t ssmConvKernel { 4 }; ///< Causal depthwise conv1d kernel size (`qwen35.ssm.conv_kernel`).
+    std::uint32_t ssmStateSize { 128 }; ///< Per-head DeltaNet state dimension (`qwen35.ssm.state_size`).
+    std::uint32_t ssmGroupCount { 16 }; ///< DeltaNet key/query head count (`qwen35.ssm.group_count`).
+    std::uint32_t ssmTimeStepRank { 32 }; ///< DeltaNet value/state head count (`qwen35.ssm.time_step_rank`).
+    std::uint32_t ssmInnerSize { 4096 }; ///< DeltaNet inner value width (`qwen35.ssm.inner_size`).
+    std::uint32_t vocabSize { 0 }; ///< Vocabulary row count derived from `token_embd.weight`.
+};
+
+/// @brief Runtime options configuring `Qwen35ModelRunner` (`REQ-005`, `REQ-006`, `REQ-008`, `REQ-009`).
+struct Qwen35RunnerOptions {
+    std::size_t maxConcurrent { 1 }; ///< Maximum simultaneous requests (`429` bound).
+    std::size_t maxContextTokens { 2048 }; ///< Maximum KV cache sequence length allocated per full-attn layer.
+    bool enableThinking { false }; ///< Leaves `<think>\n` open when `true`; closes empty block when `false`.
+    std::optional<std::uint64_t> seed { std::nullopt }; ///< Optional deterministic PRNG seed for sampling.
+};
+
+/// @brief Production Qwen3.5 hybrid Gated DeltaNet + full GQA `ModelRunner` over `Compute::Backend` (`REQ-005`..`REQ-009`).
+/// @details Loads GGUF v3 weights (`F32`, `Q4_K`, `Q5_K`, `Q6_K`), embeds the standalone `lib/tokenizer`
+///          BPE encoder/decoder, executes every trunk layer on the supplied `Compute::Backend`
+///          (CPU reference or live OpenCL `gfx1200`), and releases all backend buffers deterministically.
+class Qwen35ModelRunner final : public ModelRunner {
+public:
+    /// @brief Loads a Qwen3.5 GGUF v3 model file from disk (`REQ-009`).
+    /// @param[in] path Path to the GGUF v3 model artifact.
+    /// @param[in] backend Shared compute backend executing tensor operations.
+    /// @param[in] options Optional runtime limits and prompt formatting flags.
+    /// @return Owned `Qwen35ModelRunner`, or pre-commit `500` `APIError` on load/validation failure.
+    /// @throws std::bad_alloc if internal tables fail to allocate.
+    [[nodiscard]] static std::expected<std::unique_ptr<Qwen35ModelRunner>, APIError> loadFromFile(
+        std::string_view path,
+        std::shared_ptr<Compute::Backend> backend,
+        Qwen35RunnerOptions options = { });
+
+    /// @brief Loads a Qwen3.5 GGUF v3 model from an in-memory buffer (used by synthetic tests).
+    /// @details Caller must keep `buffer` alive for the lifetime of the returned runner because
+    ///          `token_embd.weight` rows are dequantized directly from the mapped view.
+    /// @param[in] buffer Read-only GGUF v3 byte span.
+    /// @param[in] backend Shared compute backend executing tensor operations.
+    /// @param[in] options Optional runtime limits and prompt formatting flags.
+    /// @return Owned `Qwen35ModelRunner`, or pre-commit `500` `APIError` on parse/validation failure.
+    /// @throws std::bad_alloc if internal tables fail to allocate.
+    [[nodiscard]] static std::expected<std::unique_ptr<Qwen35ModelRunner>, APIError> loadFromBuffer(
+        std::span<const std::byte> buffer,
+        std::shared_ptr<Compute::Backend> backend,
+        Qwen35RunnerOptions options = { });
+
+    /// @brief Frees every allocated `Compute::BufferId` before releasing the backend reference.
+    /// @throws None (noexcept).
+    ~Qwen35ModelRunner() noexcept override;
+
+    Qwen35ModelRunner(const Qwen35ModelRunner&) = delete;
+    Qwen35ModelRunner& operator=(const Qwen35ModelRunner&) = delete;
+    Qwen35ModelRunner(Qwen35ModelRunner&&) = delete;
+    Qwen35ModelRunner& operator=(Qwen35ModelRunner&&) = delete;
+
+    /// @brief Returns the parsed Qwen3.5 architectural configuration.
+    /// @return Const reference to `Qwen35Config`.
+    /// @throws None (noexcept).
+    [[nodiscard]] const Qwen35Config& config() const noexcept { return m_config; }
+
+    /// @brief Returns the active compute backend metadata.
+    /// @return Const reference to `Compute::BackendInfo`.
+    /// @throws None (noexcept).
+    [[nodiscard]] const Compute::BackendInfo& backendInfo() const noexcept { return m_backend->info(); }
+
+    /// @copydoc ModelRunner::tryAcquireSlot
+    [[nodiscard]] bool tryAcquireSlot() noexcept override;
+
+    /// @copydoc ModelRunner::releaseSlot
+    void releaseSlot() noexcept override;
+
+    /// @copydoc ModelRunner::generate
+    [[nodiscard]] std::expected<GenerationOutput, APIError> generate(
+        const ChatCompletionRequest& request) override;
+
+private:
+    /// @brief Uploaded weight tensor descriptor bound to a backend buffer handle.
+    struct WeightTensor {
+        Compute::BufferId id { Compute::invalidBufferId }; ///< Allocated backend buffer handle.
+        Gguf::TensorType type { Gguf::TensorType::F32 }; ///< Storage format (`F32`, `Q4_K`, `Q5_K`, `Q6_K`).
+        std::size_t rows { 0 }; ///< Matrix row count (output dimension).
+        std::size_t cols { 0 }; ///< Matrix column count (input dimension).
+    };
+
+    /// @brief Weights and mutable state buffers for one trunk decoder layer (`0..numLayers-1`).
+    struct LayerData {
+        bool isRecurrent { false }; ///< `true` for Gated DeltaNet; `false` for full GQA attention.
+        WeightTensor attnNorm; ///< Pre-attention RMSNorm weights `[hiddenDim]`.
+        WeightTensor postAttnNorm; ///< Pre-FFN RMSNorm weights `[hiddenDim]`.
+        WeightTensor ffnGate; ///< SwiGLU gate projection `[ffnDim, hiddenDim]`.
+        WeightTensor ffnUp; ///< SwiGLU up projection `[ffnDim, hiddenDim]`.
+        WeightTensor ffnDown; ///< SwiGLU down projection `[hiddenDim, ffnDim]`.
+
+        // Gated DeltaNet tensors (populated when `isRecurrent == true`).
+        WeightTensor attnQkv; ///< Fused QKV projection `[convDim, hiddenDim]`.
+        WeightTensor attnGate; ///< Output gate projection `[innerSize, hiddenDim]`.
+        WeightTensor ssmAlpha; ///< Decay gate projection `[timeStepRank, hiddenDim]`.
+        WeightTensor ssmBeta; ///< Update step projection `[timeStepRank, hiddenDim]`.
+        std::vector<float> ssmConv1d; ///< Host causal conv1d weights `[convDim, convKernel]`.
+        std::vector<float> ssmDtBias; ///< Host time-step bias `[timeStepRank]`.
+        std::vector<float> ssmA; ///< Host `-exp(A_log)` factors `[timeStepRank]`.
+        WeightTensor ssmNorm; ///< Per-head DeltaNet output RMSNorm `[stateSize]`.
+        WeightTensor ssmOut; ///< DeltaNet output projection `[hiddenDim, innerSize]`.
+        std::vector<float> convState; ///< Mutable conv1d rolling window `[(convKernel - 1) * convDim]`.
+        Compute::BufferId ssmState { Compute::invalidBufferId }; ///< Mutable recurrent state `[timeStepRank * stateSize * stateSize]`.
+
+        // Full GQA gated attention tensors (populated when `isRecurrent == false`).
+        WeightTensor attnQ; ///< Double-width interleaved Q+gate projection `[numQHeads * headDim * 2, hiddenDim]`.
+        WeightTensor attnK; ///< Key projection `[numKVHeads * headDim, hiddenDim]`.
+        WeightTensor attnV; ///< Value projection `[numKVHeads * headDim, hiddenDim]`.
+        WeightTensor attnQNorm; ///< Per-head query RMSNorm `[headDim]`.
+        WeightTensor attnKNorm; ///< Per-head key RMSNorm `[headDim]`.
+        WeightTensor attnOutput; ///< Attention output projection `[hiddenDim, numQHeads * headDim]`.
+        Compute::BufferId kCache { Compute::invalidBufferId }; ///< KV cache keys `[maxContextTokens, numKVHeads, headDim]`.
+        Compute::BufferId vCache { Compute::invalidBufferId }; ///< KV cache values `[maxContextTokens, numKVHeads, headDim]`.
+    };
+
+    /// @brief Private constructor initialized by factory methods.
+    /// @param[in] backend Compute backend instance.
+    /// @param[in] options Runner options.
+    /// @throws None (noexcept).
+    Qwen35ModelRunner(std::shared_ptr<Compute::Backend> backend, Qwen35RunnerOptions options) noexcept;
+
+    /// @brief Allocates a backend buffer and tracks it for deterministic cleanup.
+    /// @param[in] byteSize Positive allocation byte size.
+    /// @return Allocated `Compute::BufferId` or `APIError`.
+    /// @throws std::bad_alloc if tracking vector fails to grow.
+    [[nodiscard]] std::expected<Compute::BufferId, APIError> allocTracked(std::size_t byteSize);
+
+    /// @brief Uploads a required tensor from `m_ggufView` into the compute backend.
+    /// @param[in] name Exact GGUF tensor name.
+    /// @param[in] expectedRows Expected matrix row count (or vector length for 1D tensors).
+    /// @param[in] expectedCols Expected matrix column count (`1` for 1D tensors).
+    /// @return Populated `WeightTensor` or `APIError`.
+    /// @throws std::bad_alloc if tracking vector fails to grow.
+    [[nodiscard]] std::expected<WeightTensor, APIError> uploadWeight(
+        std::string_view name,
+        std::size_t expectedRows,
+        std::size_t expectedCols);
+
+    /// @brief Dispatches matrix-vector multiply over `F32`, `Q4_K`, `Q5_K`, or `Q6_K` weights.
+    /// @param[in] dst Output float buffer (`w.rows` floats).
+    /// @param[in] w Weight tensor descriptor.
+    /// @param[in] vec Input float buffer (`w.cols` floats).
+    /// @return Empty expected on success, or `APIError`.
+    /// @throws None (noexcept).
+    [[nodiscard]] std::expected<void, APIError> matVec(
+        Compute::BufferId dst,
+        const WeightTensor& w,
+        Compute::BufferId vec) noexcept;
+
+    /// @brief Parses configuration, validates/uploads weights, and allocates scratch/state buffers.
+    /// @param[in] buffer Backing GGUF v3 bytes.
+    /// @return Empty expected on success, or `APIError`.
+    /// @throws std::bad_alloc if internal allocations fail.
+    [[nodiscard]] std::expected<void, APIError> initialize(std::span<const std::byte> buffer);
+
+    /// @brief Clears recurrent conv/SSM states before starting a new request.
+    /// @return Empty expected on success, or `APIError`.
+    /// @throws None (noexcept).
+    [[nodiscard]] std::expected<void, APIError> resetStates();
+
+    /// @brief Executes one forward step for `tokenId` at sequence position `pos`.
+    /// @param[in] tokenId Input vocabulary token ID.
+    /// @param[in] pos Sequence position index (`< maxContextTokens`).
+    /// @param[in] computeLogits When `false`, skips final RMSNorm and LM head (prefill speedup).
+    /// @param[out] outLogits Destination vector receiving `vocabSize` logits when `computeLogits == true`.
+    /// @return Empty expected on success, or `APIError`.
+    /// @throws std::bad_alloc if host scratch buffers fail to allocate.
+    [[nodiscard]] std::expected<void, APIError> forwardToken(
+        std::uint32_t tokenId,
+        std::size_t pos,
+        bool computeLogits,
+        std::vector<float>& outLogits);
+
+    std::shared_ptr<Compute::Backend> m_backend; ///< Active compute backend (CPU or OpenCL).
+    Qwen35RunnerOptions m_options; ///< Runtime limits and formatting flags.
+    std::atomic<std::size_t> m_inFlight { 0 }; ///< Active request count for `429` enforcement.
+    std::mutex m_execMutex; ///< Serializes access to mutable layer states and scratch buffers.
+    std::optional<Gguf::MappedFile> m_mappedFile { }; ///< Optional mmap backing storage.
+    std::optional<Gguf::FileView> m_ggufView { }; ///< Parsed GGUF v3 view.
+    std::optional<Tokenizer::BpeTokenizer> m_tokenizer { }; ///< Loaded BPE tokenizer.
+    Qwen35Config m_config { }; ///< Model hyperparameters.
+    std::vector<Compute::BufferId> m_ownedBuffers { }; ///< All backend buffers released in destructor.
+
+    const Gguf::TensorInfo* m_tokenEmbdInfo { nullptr }; ///< Host pointer to `token_embd.weight` for row lookups.
+    WeightTensor m_lmHead; ///< Explicit `output.weight` or tied `token_embd.weight`.
+    WeightTensor m_outputNorm; ///< Final RMSNorm `[hiddenDim]`.
+    std::vector<LayerData> m_layers; ///< Trunk decoder layers (`0..numLayers-1`).
+
+    // Reusable scratch buffers shared across layers during forwardToken().
+    Compute::BufferId m_bufX { Compute::invalidBufferId }; ///< Residual stream `[hiddenDim]`.
+    Compute::BufferId m_bufNorm { Compute::invalidBufferId }; ///< Normalized hidden state `[hiddenDim]`.
+    Compute::BufferId m_bufProj { Compute::invalidBufferId }; ///< Layer output projection `[hiddenDim]`.
+    Compute::BufferId m_bufFfnGate { Compute::invalidBufferId }; ///< FFN gate `[ffnDim]`.
+    Compute::BufferId m_bufFfnUp { Compute::invalidBufferId }; ///< FFN up `[ffnDim]`.
+    Compute::BufferId m_bufQkv { Compute::invalidBufferId }; ///< DeltaNet QKV projection `[convDim]`.
+    Compute::BufferId m_bufZGate { Compute::invalidBufferId }; ///< DeltaNet output gate `[innerSize]`.
+    Compute::BufferId m_bufAlpha { Compute::invalidBufferId }; ///< DeltaNet alpha `[timeStepRank]`.
+    Compute::BufferId m_bufBeta { Compute::invalidBufferId }; ///< DeltaNet beta `[timeStepRank]`.
+    Compute::BufferId m_bufDecay { Compute::invalidBufferId }; ///< DeltaNet decay `[timeStepRank]`.
+    Compute::BufferId m_bufGdnQ { Compute::invalidBufferId }; ///< Tiled DeltaNet Q `[innerSize]`.
+    Compute::BufferId m_bufGdnK { Compute::invalidBufferId }; ///< Tiled DeltaNet K `[innerSize]`.
+    Compute::BufferId m_bufGdnV { Compute::invalidBufferId }; ///< DeltaNet V `[innerSize]`.
+    Compute::BufferId m_bufGdnOut { Compute::invalidBufferId }; ///< DeltaNet output `[innerSize]`.
+    Compute::BufferId m_bufGdnNorm { Compute::invalidBufferId }; ///< DeltaNet per-head norm scratch `[stateSize]`.
+    Compute::BufferId m_bufGdnNormW { Compute::invalidBufferId }; ///< Unused placeholder (kept clean).
+    Compute::BufferId m_bufQFull { Compute::invalidBufferId }; ///< Full-attn double-width Q+gate `[numQHeads * headDim * 2]`.
+    Compute::BufferId m_bufQ { Compute::invalidBufferId }; ///< Full-attn Q `[numQHeads * headDim]`.
+    Compute::BufferId m_bufK { Compute::invalidBufferId }; ///< Full-attn K `[numKVHeads * headDim]`.
+    Compute::BufferId m_bufV { Compute::invalidBufferId }; ///< Full-attn V `[numKVHeads * headDim]`.
+    Compute::BufferId m_bufAttnOut { Compute::invalidBufferId }; ///< Full-attn output `[numQHeads * headDim]`.
+    Compute::BufferId m_bufLogits { Compute::invalidBufferId }; ///< LM head output logits `[vocabSize]`.
+};
+
+} // namespace Herald

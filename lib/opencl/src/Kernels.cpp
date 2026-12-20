@@ -123,26 +123,33 @@ __kernel void herald_rope(
     __global const float* src,
     uint num_heads,
     uint head_dim,
+    uint rotary_dim,
     uint position,
     float theta_base)
 {
-    uint half_dim = head_dim / 2u;
     uint gid = (uint)get_global_id(0);
-    uint total = num_heads * half_dim;
+    uint half_rot = rotary_dim / 2u;
+    uint stride = head_dim - half_rot;
+    uint total = num_heads * stride;
     if (gid >= total) {
         return;
     }
-    uint h = gid / half_dim;
-    uint i = gid % half_dim;
+    uint h = gid / stride;
+    uint idx = gid % stride;
     uint head_offset = h * head_dim;
-    float exp_val = (float)(2u * i) / (float)head_dim;
-    float angle = (float)position / pow(theta_base, exp_val);
-    float cos_a = cos(angle);
-    float sin_a = sin(angle);
-    float x0 = src[head_offset + i];
-    float x1 = src[head_offset + half_dim + i];
-    dst[head_offset + i] = x0 * cos_a - x1 * sin_a;
-    dst[head_offset + half_dim + i] = x0 * sin_a + x1 * cos_a;
+    if (idx < half_rot) {
+        float exp_val = (float)(2u * idx) / (float)rotary_dim;
+        float angle = (float)position / pow(theta_base, exp_val);
+        float cos_a = cos(angle);
+        float sin_a = sin(angle);
+        float x0 = src[head_offset + idx];
+        float x1 = src[head_offset + half_rot + idx];
+        dst[head_offset + idx] = x0 * cos_a - x1 * sin_a;
+        dst[head_offset + half_rot + idx] = x0 * sin_a + x1 * cos_a;
+    } else {
+        uint d = rotary_dim + (idx - half_rot);
+        dst[head_offset + d] = src[head_offset + d];
+    }
 }
 
 __kernel void herald_matvec_f32(
@@ -178,7 +185,7 @@ __kernel void herald_matvec_q4_k(
     uint blocks_per_row = cols / 256u;
     float acc = 0.0f;
     for (uint b = 0; b < blocks_per_row; ++b) {
-        __global const uchar* blk = weights + ((size_t)(r * blocks_per_row + b) * 144u);
+        __global const uchar* blk = weights + (((size_t)r * (size_t)blocks_per_row + (size_t)b) * 144u);
         float d = herald_fp16_to_f32(herald_load_u16(blk));
         float dmin = herald_fp16_to_f32(herald_load_u16(blk + 2u));
         __global const uchar* scales = blk + 4u;
@@ -211,6 +218,58 @@ __kernel void herald_matvec_q4_k(
     dst[r] = acc;
 }
 
+__kernel void herald_matvec_q5_k(
+    __global float* dst,
+    __global const uchar* weights,
+    __global const float* vec,
+    uint rows,
+    uint cols)
+{
+    uint r = (uint)get_global_id(0);
+    if (r >= rows) {
+        return;
+    }
+    uint blocks_per_row = cols / 256u;
+    float acc = 0.0f;
+    for (uint b = 0; b < blocks_per_row; ++b) {
+        __global const uchar* blk = weights + (((size_t)r * (size_t)blocks_per_row + (size_t)b) * 176u);
+        float d = herald_fp16_to_f32(herald_load_u16(blk));
+        float dmin = herald_fp16_to_f32(herald_load_u16(blk + 2u));
+        __global const uchar* scales = blk + 4u;
+        __global const uchar* qh = blk + 16u;
+        __global const uchar* ql = blk + 48u;
+        uint col_base = b * 256u;
+        uint out_offset = 0u;
+        int sub_block = 0;
+        uchar u1 = 1u;
+        uchar u2 = 2u;
+        for (int j = 0; j < 256; j += 64) {
+            uchar sc = 0;
+            uchar m = 0;
+            herald_unpack_scale_min_k4(sub_block + 0, scales, &sc, &m);
+            float d1 = d * (float)sc;
+            float m1 = dmin * (float)m;
+            herald_unpack_scale_min_k4(sub_block + 1, scales, &sc, &m);
+            float d2 = d * (float)sc;
+            float m2 = dmin * (float)m;
+            for (uint l = 0; l < 32u; ++l) {
+                float q = (float)((ql[l] & 0x0Fu) + ((qh[l] & u1) ? 16u : 0u));
+                acc += (d1 * q - m1) * vec[col_base + out_offset + l];
+            }
+            for (uint l = 0; l < 32u; ++l) {
+                float q = (float)((ql[l] >> 4) + ((qh[l] & u2) ? 16u : 0u));
+                acc += (d2 * q - m2) * vec[col_base + out_offset + 32u + l];
+            }
+            ql += 32u;
+            out_offset += 64u;
+            sub_block += 2;
+            u1 = (uchar)(u1 << 2);
+            u2 = (uchar)(u2 << 2);
+        }
+    }
+    dst[r] = acc;
+}
+
 __kernel void herald_matvec_q6_k(
     __global float* dst,
     __global const uchar* weights,
@@ -225,7 +284,7 @@ __kernel void herald_matvec_q6_k(
     uint blocks_per_row = cols / 256u;
     float acc = 0.0f;
     for (uint b = 0; b < blocks_per_row; ++b) {
-        __global const uchar* blk = weights + ((size_t)(r * blocks_per_row + b) * 210u);
+        __global const uchar* blk = weights + (((size_t)r * (size_t)blocks_per_row + (size_t)b) * 210u);
         __global const uchar* ql = blk;
         __global const uchar* qh = blk + 128u;
         __global const char* sc = (__global const char*)(blk + 192u);
