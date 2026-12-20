@@ -7,6 +7,16 @@
 
 namespace Gguf {
 
+/// @brief Binary layout of a 32-element `Q4_0` block (`GGUF v3`, `REQ-009`, `GGUF-003`).
+/// @details Total size is strictly 18 bytes with zero padding (`2 + 16`). Used for compact
+///          4-bit prefix state caching (`PrefixCachePrecision::Q4_0`).
+struct BlockQ40 {
+    std::uint16_t d { 0 }; ///< FP16 block scale factor.
+    std::uint8_t qs[16] { }; ///< Packed unsigned 4-bit weights offset by `+8` (2 weights per byte).
+};
+
+static_assert(sizeof(BlockQ40) == q40BlockBytes, "BlockQ40 must be exactly 18 bytes");
+
 /// @brief Binary layout of a 32-element `Q8_0` block (`GGUF v3`, `REQ-009`, `GGUF-003`).
 /// @details Total size is strictly 34 bytes with zero padding (`2 + 32`). Used by `Qwen3.5-4B`
 ///          MTP projection `blk.32.nextn.eh_proj.weight`.
@@ -57,6 +67,36 @@ static_assert(sizeof(BlockQ6K) == q6KBlockBytes, "BlockQ6K must be exactly 210 b
 /// @return Equivalent 32-bit `float`.
 /// @throws None (noexcept).
 [[nodiscard]] float fp16ToFloat32(std::uint16_t bits) noexcept;
+
+/// @brief Converts an IEEE-754 binary32 float to IEEE-754 binary16 with round-to-nearest-even (`REQ-009`, `GGUF-003`).
+/// @details Handles signed zero, subnormal numbers, normal rounding, overflow to infinity, and NaN.
+/// @param[in] value Input 32-bit `float`.
+/// @return Equivalent little-endian 16-bit half-precision bit pattern.
+/// @throws None (noexcept).
+[[nodiscard]] std::uint16_t float32ToFp16(float value) noexcept;
+
+/// @brief Quantizes 32 floats into one `Q4_0` block (`REQ-009`, `GGUF-003`).
+/// @details Matches the canonical GGML `quantize_row_q4_0_ref` signed max-abs scaling
+///          (`d = maxVal / -8.0F`) with clamped `[0, 15]` nibble packing.
+/// @param[in] input Input span of exactly `32` finite floats.
+/// @param[out] block Output 18-byte `Q4_0` block.
+/// @throws None (noexcept).
+void quantizeQ40(std::span<const float, q40BlockElements> input, BlockQ40& block) noexcept;
+
+/// @brief Dequantizes one 32-element `Q4_0` block into `float` values (`REQ-009`, `GGUF-003`).
+/// @details Matches the canonical GGML `dequantize_row_q4_0` formula: `output[i] = fp16(d) * (q_i - 8)`.
+/// @param[in] block Input 18-byte `Q4_0` block.
+/// @param[out] output Output span receiving exactly `32` dequantized floats.
+/// @throws None (noexcept).
+void dequantizeQ40(const BlockQ40& block, std::span<float, q40BlockElements> output) noexcept;
+
+/// @brief Quantizes 32 floats into one `Q8_0` block (`REQ-009`, `GGUF-003`).
+/// @details Matches the canonical GGML `quantize_row_q8_0_ref` symmetric scaling
+///          (`d = amax / 127.0F`) with clamped `[-127, 127]` rounding.
+/// @param[in] input Input span of exactly `32` finite floats.
+/// @param[out] block Output 34-byte `Q8_0` block.
+/// @throws None (noexcept).
+void quantizeQ80(std::span<const float, q80BlockElements> input, BlockQ80& block) noexcept;
 
 /// @brief Dequantizes one 32-element `Q8_0` block into `float` values (`REQ-009`, `GGUF-003`).
 /// @details Matches the canonical GGML `dequantize_row_q8_0` formula: `output[i] = fp16(d) * qs[i]`.

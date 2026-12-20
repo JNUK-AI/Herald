@@ -213,6 +213,42 @@ void testQuantDequantization()
     Gguf::dequantizeQ80(q8, outQ8);
     expect(std::abs(outQ8[0] - 5.0F) < 1e-5F, "Q8_0 element 0 = 0.5*10 = 5");
     expect(std::abs(outQ8[31] + 3.5F) < 1e-5F, "Q8_0 element 31 = 0.5*(-7) = -3.5");
+
+    // float32ToFp16 round-trip checks (zero, signed zero, normal, subnormal, infinity, NaN).
+    expect(Gguf::float32ToFp16(0.0F) == 0x0000U, "fp32->fp16 +0");
+    expect(Gguf::float32ToFp16(-0.0F) == 0x8000U, "fp32->fp16 -0");
+    expect(Gguf::fp16ToFloat32(Gguf::float32ToFp16(1.0F)) == 1.0F, "fp32->fp16->fp32 1.0");
+    expect(Gguf::fp16ToFloat32(Gguf::float32ToFp16(-2.5F)) == -2.5F, "fp32->fp16->fp32 -2.5");
+    expect(std::abs(Gguf::fp16ToFloat32(Gguf::float32ToFp16(1e-5F)) - 1e-5F) < 1e-6F, "fp32->fp16->fp32 subnormal");
+    expect(std::isinf(Gguf::fp16ToFloat32(Gguf::float32ToFp16(100000.0F))), "fp32->fp16 overflow to inf");
+    expect(std::isnan(Gguf::fp16ToFloat32(Gguf::float32ToFp16(std::numeric_limits<float>::quiet_NaN()))), "fp32->fp16 NaN");
+
+    // quantizeQ80 / dequantizeQ80 round-trip on [-2, 2].
+    std::array<float, Gguf::q80BlockElements> sample { };
+    for (std::size_t i = 0; i < sample.size(); ++i)
+        sample[i] = -2.0F + 4.0F * static_cast<float>(i) / 31.0F;
+    Gguf::BlockQ80 q8rt { };
+    Gguf::quantizeQ80(sample, q8rt);
+    std::array<float, Gguf::q80BlockElements> outQ8rt { };
+    Gguf::dequantizeQ80(q8rt, outQ8rt);
+    for (std::size_t i = 0; i < sample.size(); ++i)
+        expect(std::abs(outQ8rt[i] - sample[i]) < 0.02F, "Q8_0 round-trip accuracy < 0.02");
+
+    // quantizeQ40 / dequantizeQ40 round-trip on [-2, 2] plus exact zero block.
+    Gguf::BlockQ40 q40rt { };
+    Gguf::quantizeQ40(sample, q40rt);
+    std::array<float, Gguf::q40BlockElements> outQ40rt { };
+    Gguf::dequantizeQ40(q40rt, outQ40rt);
+    for (std::size_t i = 0; i < sample.size(); ++i)
+        expect(std::abs(outQ40rt[i] - sample[i]) <= 0.26F, "Q4_0 round-trip accuracy <= 0.26 (max 1 step at +7*d)");
+
+    const std::array<float, Gguf::q40BlockElements> zeros { };
+    Gguf::BlockQ40 q40z { };
+    Gguf::quantizeQ40(zeros, q40z);
+    std::array<float, Gguf::q40BlockElements> outQ40z { };
+    Gguf::dequantizeQ40(q40z, outQ40z);
+    for (std::size_t i = 0; i < zeros.size(); ++i)
+        expect(outQ40z[i] == 0.0F, "Q4_0 zero block exact");
 }
 
 /// @brief Tests `MappedFile::openReadOnly` round-trip using a temporary file (`GGUF-002`).

@@ -44,6 +44,16 @@ struct Qwen35Config {
     std::uint32_t contextLength { 0 }; ///< Native training context length from GGUF metadata (`0` if unspecified).
 };
 
+/// @brief Host storage precision for cached hybrid prefix snapshots (`REQ-009`, `GGUF-003`).
+/// @details Trades host RAM footprint against numerical reconstruction fidelity across
+///          shared system prompts and multi-turn conversation prefixes.
+enum class PrefixCachePrecision : std::uint8_t {
+    F32, ///< Uncompressed IEEE-754 binary32 (bit-exact parity, 4.0 bytes/elem).
+    F16, ///< IEEE-754 binary16 (default, 2.0 bytes/elem, 2.0x compression).
+    Q8_0, ///< 32-element `Q8_0` blocks (~1.06 bytes/elem, 3.76x compression).
+    Q4_0 ///< 32-element `Q4_0` blocks (~0.56 bytes/elem, 7.11x compression).
+};
+
 /// @brief Runtime options configuring `Qwen35ModelRunner` (`REQ-005`, `REQ-006`, `REQ-008`, `REQ-009`).
 struct Qwen35RunnerOptions {
     std::size_t maxConcurrent { 1 }; ///< Maximum simultaneous requests (`429` bound).
@@ -51,7 +61,18 @@ struct Qwen35RunnerOptions {
     bool enableThinking { false }; ///< Leaves `<think>\n` open when `true`; closes empty block when `false`.
     bool enableMtp { true }; ///< Enables Multi-Token Prediction speculative decoding when weights exist (`REQ-009`).
     std::size_t mtpDraftTokens { 2 }; ///< Speculative tokens drafted per verification step (`[1, 3]`).
+    std::size_t prefixCacheSlots { 4 }; ///< Maximum cached prefix snapshots (`0` disables prefix caching).
+    PrefixCachePrecision prefixCachePrecision { PrefixCachePrecision::F16 }; ///< Quantization format for cached prefix snapshots.
     std::optional<std::uint64_t> seed { std::nullopt }; ///< Optional deterministic PRNG seed for sampling.
+};
+
+/// @brief Diagnostics summarizing host prefix state cache usage and reuse (`REQ-009`).
+struct PrefixCacheStats {
+    std::uint64_t hits { 0 }; ///< Number of requests that restored a cached prefix snapshot.
+    std::uint64_t misses { 0 }; ///< Number of requests that prefilled cold from token 0.
+    std::uint64_t tokensReused { 0 }; ///< Cumulative prompt tokens skipped via prefix cache hits.
+    std::size_t cachedEntries { 0 }; ///< Number of snapshots currently resident in host RAM.
+    std::size_t cachedBytes { 0 }; ///< Total packed byte footprint of resident snapshots.
 };
 
 /// @brief Diagnostics summarizing MTP speculative draft acceptance for the most recent request (`REQ-009`).
@@ -122,6 +143,15 @@ public:
     /// @return `MtpStats` record.
     /// @throws None (noexcept).
     [[nodiscard]] MtpStats lastMtpStats() const noexcept { return m_lastMtpStats; }
+
+    /// @brief Returns cumulative prefix state cache statistics (`REQ-009`).
+    /// @return `PrefixCacheStats` snapshot.
+    /// @throws None (noexcept).
+    [[nodiscard]] PrefixCacheStats prefixCacheStats() const noexcept { return m_prefixCacheStats; }
+
+    /// @brief Drops all cached prefix snapshots from host memory (`REQ-009`).
+    /// @throws None (noexcept).
+    void clearPrefixCache() noexcept;
 
     /// @copydoc ModelRunner::tryAcquireSlot
     [[nodiscard]] bool tryAcquireSlot() noexcept override;
@@ -486,6 +516,42 @@ private:
     Compute::BufferId m_bufBK { Compute::invalidBufferId }; ///< Batched full-attn K `[B * numKVHeads * headDim]`.
     Compute::BufferId m_bufBV { Compute::invalidBufferId }; ///< Batched full-attn V `[B * numKVHeads * headDim]`.
     Compute::BufferId m_bufBAttnOut { Compute::invalidBufferId }; ///< Batched full-attn output `[B * numQHeads * headDim]`.
+
+    /// @brief Host-packed tensor payload stored inside a `PrefixSnapshot` (`REQ-009`, `GGUF-003`).
+    struct PackedTensor {
+        std::size_t elementCount { 0 }; ///< Logical float count before tail zero-padding.
+        std::vector<std::byte> bytes; ///< Packed bytes encoded with `m_options.prefixCachePrecision`.
+    };
+
+    /// @brief Complete host snapshot of trunk recurrent, KV, and optional MTP state after a prompt prefix (`REQ-009`).
+    struct PrefixSnapshot {
+        std::vector<std::uint32_t> tokens; ///< Exact prompt token prefix corresponding to this snapshot.
+        std::uint64_t lastUsedTick { 0 }; ///< Monotonic LRU access tick.
+        std::vector<PackedTensor> convStates; ///< Packed `convState` per recurrent layer.
+        std::vector<PackedTensor> ssmStates; ///< Packed `ssmState` per recurrent layer.
+        std::vector<PackedTensor> kCaches; ///< Packed `kCache[0..S)` per full-attention layer.
+        std::vector<PackedTensor> vCaches; ///< Packed `vCache[0..S)` per full-attention layer.
+        PackedTensor mtpKCache; ///< Packed `m_mtp.kCache[0..S-1)` when MTP is loaded.
+        PackedTensor mtpVCache; ///< Packed `m_mtp.vCache[0..S-1)` when MTP is loaded.
+        PackedTensor mtpLastHidden; ///< Packed `m_bufMtpLastHidden` (`h_{S-1}`) when MTP is loaded.
+        std::size_t totalBytes { 0 }; ///< Sum of packed tensor byte sizes.
+    };
+
+    /// @brief Downloads, packs, and LRU-caches the current model state after `prefixTokens` (`REQ-009`).
+    /// @param[in] prefixTokens Exact prompt token prefix already processed into device state.
+    /// @return Empty expected on success, or `APIError`.
+    /// @throws std::bad_alloc if snapshot buffers fail to allocate.
+    [[nodiscard]] std::expected<void, APIError> capturePrefixSnapshot(std::span<const std::uint32_t> prefixTokens);
+
+    /// @brief Unpacks and uploads a cached `PrefixSnapshot` into device recurrent/KV/MTP buffers (`REQ-009`).
+    /// @param[in] snap Cached snapshot to restore.
+    /// @return Empty expected on success, or `APIError`.
+    /// @throws std::bad_alloc if temporary unpack staging fails.
+    [[nodiscard]] std::expected<void, APIError> restorePrefixSnapshot(const PrefixSnapshot& snap);
+
+    std::vector<PrefixSnapshot> m_prefixCache; ///< Bounded LRU cache of host-packed prefix snapshots.
+    std::uint64_t m_prefixCacheTick { 0 }; ///< Monotonic LRU counter.
+    PrefixCacheStats m_prefixCacheStats { }; ///< Cumulative cache hit/miss and footprint stats.
 
     // Optional MTP speculative decoding scratch buffers (`m_mtp.loaded == true`).
     Compute::BufferId m_bufMtpLastHidden { Compute::invalidBufferId }; ///< Saved last trunk hidden state across prefill chunks `[hiddenDim]`.

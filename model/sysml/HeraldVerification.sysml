@@ -205,7 +205,7 @@ package HeraldVerification {
         subject server : InferenceServer;
         attribute result : VerificationRecord {
             :>> verdict = "pass";
-            :>> evidence = "lib/gguf (GgufLoader.tla 57 states, Q4_K/Q5_K/Q6_K/Q8_0), lib/tokenizer (BpeTokenizer.tla 16 states, tokenizer_tests), and Qwen35ModelRunner hybrid 3:1 Gated DeltaNet + full GQA + Split-K FlashDecoding + blk.32 MTP speculative decoding (Q8_0 eh_proj, zero-copy *BatchSnap rollback, exact greedy + Leviathan stochastic rejection sampling, model-card top_k/presence_penalty/enable_thinking, --max-context, testModelCardSamplingAndThinking, live gfx1200 55% prose acceptance, benchmarks/OPT9_MTP.md) verified against /models/unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-Q4_K_M.gguf";
+            :>> evidence = "lib/gguf (GgufLoader.tla 57 states, Q4_K/Q5_K/Q6_K/Q8_0/Q4_0, fp32->fp16, quantizeQ80/Q40), lib/tokenizer (BpeTokenizer.tla 16 states, tokenizer_tests), and Qwen35ModelRunner hybrid 3:1 Gated DeltaNet + full GQA + Split-K FlashDecoding + blk.32 MTP + quantized prefix state caching (f32/f16/q8_0/q4_0, testPrefixStateCaching) + model-card top_k/presence_penalty/enable_thinking + --max-context verified against /models/unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-Q4_K_M.gguf";
         }
         objective {
             verify req009 : PioneerModelQwen35GGUFRequirement;

@@ -45,6 +45,140 @@ namespace {
         return false;
     }
 
+    /// @brief Packs a float buffer into `F32`, `F16`, `Q8_0`, or `Q4_0` host storage (`REQ-009`, `GGUF-003`).
+    /// @details Zero-pads the trailing block when `src.size()` is not divisible by 32.
+    /// @param[in] src Input float span.
+    /// @param[in] precision Target host storage precision.
+    /// @param[out] outBytes Destination byte vector (resized/overwritten).
+    /// @throws std::bad_alloc if resizing `outBytes` fails.
+    void packFloatBuffer(
+        std::span<const float> src,
+        PrefixCachePrecision precision,
+        std::vector<std::byte>& outBytes)
+    {
+        const std::size_t n = src.size();
+        // Exhaustive switch without default: (-Werror=switch enforces coverage, ISO/IEC 14882:2024).
+        switch (precision) {
+        case PrefixCachePrecision::F32:
+            outBytes.resize(n * sizeof(float));
+            if (n > 0)
+                std::memcpy(outBytes.data(), src.data(), outBytes.size());
+            return;
+        case PrefixCachePrecision::F16: {
+            outBytes.resize(n * sizeof(std::uint16_t));
+            for (std::size_t i = 0; i < n; ++i) {
+                const float clamped = std::isfinite(src[i]) ? std::clamp(src[i], -65504.0F, 65504.0F) : 0.0F;
+                const std::uint16_t h = Gguf::float32ToFp16(clamped);
+                std::memcpy(outBytes.data() + i * sizeof(std::uint16_t), &h, sizeof(h));
+            }
+            return;
+        }
+        case PrefixCachePrecision::Q8_0: {
+            const std::size_t blocks = (n + Gguf::q80BlockElements - 1) / Gguf::q80BlockElements;
+            outBytes.resize(blocks * sizeof(Gguf::BlockQ80));
+            std::array<float, Gguf::q80BlockElements> tile { };
+            for (std::size_t b = 0; b < blocks; ++b) {
+                tile.fill(0.0F);
+                const std::size_t start = b * Gguf::q80BlockElements;
+                const std::size_t take = std::min(Gguf::q80BlockElements, n - start);
+                for (std::size_t i = 0; i < take; ++i)
+                    tile[i] = src[start + i];
+                Gguf::BlockQ80 blk { };
+                Gguf::quantizeQ80(tile, blk);
+                std::memcpy(outBytes.data() + b * sizeof(blk), &blk, sizeof(blk));
+            }
+            return;
+        }
+        case PrefixCachePrecision::Q4_0: {
+            const std::size_t blocks = (n + Gguf::q40BlockElements - 1) / Gguf::q40BlockElements;
+            outBytes.resize(blocks * sizeof(Gguf::BlockQ40));
+            std::array<float, Gguf::q40BlockElements> tile { };
+            for (std::size_t b = 0; b < blocks; ++b) {
+                tile.fill(0.0F);
+                const std::size_t start = b * Gguf::q40BlockElements;
+                const std::size_t take = std::min(Gguf::q40BlockElements, n - start);
+                for (std::size_t i = 0; i < take; ++i)
+                    tile[i] = src[start + i];
+                Gguf::BlockQ40 blk { };
+                Gguf::quantizeQ40(tile, blk);
+                std::memcpy(outBytes.data() + b * sizeof(blk), &blk, sizeof(blk));
+            }
+            return;
+        }
+        }
+    }
+
+    /// @brief Unpacks a host-stored `F32`, `F16`, `Q8_0`, or `Q4_0` payload into `dst` (`REQ-009`, `GGUF-003`).
+    /// @param[in] elementCount Logical float count to restore.
+    /// @param[in] bytes Packed byte slice.
+    /// @param[in] precision Storage precision used when packing.
+    /// @param[out] dst Output float vector (resized to `elementCount`).
+    /// @throws std::bad_alloc if resizing `dst` fails.
+    void unpackFloatBuffer(
+        std::size_t elementCount,
+        std::span<const std::byte> bytes,
+        PrefixCachePrecision precision,
+        std::vector<float>& dst)
+    {
+        dst.resize(elementCount);
+        // Exhaustive switch without default: (-Werror=switch enforces coverage, ISO/IEC 14882:2024).
+        switch (precision) {
+        case PrefixCachePrecision::F32:
+            if (elementCount > 0)
+                std::memcpy(dst.data(), bytes.data(), elementCount * sizeof(float));
+            return;
+        case PrefixCachePrecision::F16:
+            for (std::size_t i = 0; i < elementCount; ++i) {
+                std::uint16_t h = 0;
+                std::memcpy(&h, bytes.data() + i * sizeof(std::uint16_t), sizeof(h));
+                dst[i] = Gguf::fp16ToFloat32(h);
+            }
+            return;
+        case PrefixCachePrecision::Q8_0: {
+            const std::size_t blocks = (elementCount + Gguf::q80BlockElements - 1) / Gguf::q80BlockElements;
+            std::array<float, Gguf::q80BlockElements> tile { };
+            for (std::size_t b = 0; b < blocks; ++b) {
+                Gguf::BlockQ80 blk { };
+                std::memcpy(&blk, bytes.data() + b * sizeof(blk), sizeof(blk));
+                Gguf::dequantizeQ80(blk, tile);
+                const std::size_t start = b * Gguf::q80BlockElements;
+                const std::size_t take = std::min(Gguf::q80BlockElements, elementCount - start);
+                for (std::size_t i = 0; i < take; ++i)
+                    dst[start + i] = tile[i];
+            }
+            return;
+        }
+        case PrefixCachePrecision::Q4_0: {
+            const std::size_t blocks = (elementCount + Gguf::q40BlockElements - 1) / Gguf::q40BlockElements;
+            std::array<float, Gguf::q40BlockElements> tile { };
+            for (std::size_t b = 0; b < blocks; ++b) {
+                Gguf::BlockQ40 blk { };
+                std::memcpy(&blk, bytes.data() + b * sizeof(blk), sizeof(blk));
+                Gguf::dequantizeQ40(blk, tile);
+                const std::size_t start = b * Gguf::q40BlockElements;
+                const std::size_t take = std::min(Gguf::q40BlockElements, elementCount - start);
+                for (std::size_t i = 0; i < take; ++i)
+                    dst[start + i] = tile[i];
+            }
+            return;
+        }
+        }
+    }
+
+    /// @brief Checks whether `prefix` is a strict token-for-token prefix of `full`.
+    /// @param[in] prefix Candidate prefix token sequence.
+    /// @param[in] full Complete prompt token sequence.
+    /// @return `true` if `1 <= prefix.size() < full.size()` and all leading tokens match.
+    /// @throws None (noexcept).
+    [[nodiscard]] bool isStrictPrefix(
+        std::span<const std::uint32_t> prefix,
+        std::span<const std::uint32_t> full) noexcept
+    {
+        if (prefix.empty() || prefix.size() >= full.size())
+            return false;
+        return std::equal(prefix.begin(), prefix.end(), full.begin());
+    }
+
 } // namespace
 
 Qwen35ModelRunner::Qwen35ModelRunner(std::shared_ptr<Compute::Backend> backend, Qwen35RunnerOptions options) noexcept
@@ -620,6 +754,147 @@ std::expected<void, APIError> Qwen35ModelRunner::resetStates()
             return std::unexpected(runnerError(std::string(Compute::describeError(up.error())), "conv_reset_failed"));
         if (const auto up = m_backend->upload(layer.ssmState, stateZeroBytes); !up)
             return std::unexpected(runnerError(std::string(Compute::describeError(up.error())), "state_reset_failed"));
+    }
+    return { };
+}
+
+void Qwen35ModelRunner::clearPrefixCache() noexcept
+{
+    m_prefixCache.clear();
+    m_prefixCacheStats.cachedEntries = 0;
+    m_prefixCacheStats.cachedBytes = 0;
+}
+
+std::expected<void, APIError> Qwen35ModelRunner::capturePrefixSnapshot(
+    std::span<const std::uint32_t> prefixTokens)
+{
+    if (m_options.prefixCacheSlots == 0 || prefixTokens.empty())
+        return { };
+
+    // Avoid storing duplicate snapshots for identical prefixes.
+    for (auto& existing : m_prefixCache) {
+        if (existing.tokens.size() == prefixTokens.size()
+            && std::equal(existing.tokens.begin(), existing.tokens.end(), prefixTokens.begin())) {
+            existing.lastUsedTick = ++m_prefixCacheTick;
+            return { };
+        }
+    }
+
+    const std::size_t S = prefixTokens.size();
+    const std::size_t keyDim = static_cast<std::size_t>(m_config.ssmGroupCount) * m_config.ssmStateSize;
+    const std::size_t valDim = static_cast<std::size_t>(m_config.ssmTimeStepRank) * m_config.ssmStateSize;
+    const std::size_t convDim = keyDim * 2 + valDim;
+    const std::size_t convElems = convDim * static_cast<std::size_t>(m_config.ssmConvKernel - 1);
+    const std::size_t stateElems = static_cast<std::size_t>(m_config.ssmTimeStepRank) * m_config.ssmStateSize * m_config.ssmStateSize;
+    const std::size_t kvDim = static_cast<std::size_t>(m_config.numKVHeads) * m_config.headDim;
+    const std::size_t kvElems = S * kvDim;
+    const std::size_t mtpKvElems = (S > 0 ? S - 1 : 0) * kvDim;
+    const std::size_t hidden = m_config.hiddenDim;
+
+    std::vector<float> scratch;
+    auto downloadAndPack = [&](Compute::BufferId buf, std::size_t count, PackedTensor& dst, std::size_t& bytesAcc) -> std::expected<void, APIError> {
+        dst.elementCount = count;
+        if (count == 0) {
+            dst.bytes.clear();
+            return { };
+        }
+        scratch.resize(count);
+        if (const auto dl = m_backend->download(buf, std::as_writable_bytes(std::span(scratch))); !dl)
+            return std::unexpected(runnerError(std::string(Compute::describeError(dl.error())), "prefix_cache_download_failed"));
+        packFloatBuffer(scratch, m_options.prefixCachePrecision, dst.bytes);
+        bytesAcc += dst.bytes.size();
+        return { };
+    };
+
+    PrefixSnapshot snap;
+    snap.tokens.assign(prefixTokens.begin(), prefixTokens.end());
+    snap.lastUsedTick = ++m_prefixCacheTick;
+
+    for (const auto& layer : m_layers) {
+        if (layer.isRecurrent) {
+            PackedTensor cs;
+            PackedTensor ss;
+            if (auto ok = downloadAndPack(layer.convState, convElems, cs, snap.totalBytes); !ok)
+                return std::unexpected(ok.error());
+            if (auto ok = downloadAndPack(layer.ssmState, stateElems, ss, snap.totalBytes); !ok)
+                return std::unexpected(ok.error());
+            snap.convStates.push_back(std::move(cs));
+            snap.ssmStates.push_back(std::move(ss));
+        } else {
+            PackedTensor kc;
+            PackedTensor vc;
+            if (auto ok = downloadAndPack(layer.kCache, kvElems, kc, snap.totalBytes); !ok)
+                return std::unexpected(ok.error());
+            if (auto ok = downloadAndPack(layer.vCache, kvElems, vc, snap.totalBytes); !ok)
+                return std::unexpected(ok.error());
+            snap.kCaches.push_back(std::move(kc));
+            snap.vCaches.push_back(std::move(vc));
+        }
+    }
+
+    if (m_mtp.loaded) {
+        if (auto ok = downloadAndPack(m_mtp.kCache, mtpKvElems, snap.mtpKCache, snap.totalBytes); !ok)
+            return std::unexpected(ok.error());
+        if (auto ok = downloadAndPack(m_mtp.vCache, mtpKvElems, snap.mtpVCache, snap.totalBytes); !ok)
+            return std::unexpected(ok.error());
+        if (auto ok = downloadAndPack(m_bufMtpLastHidden, hidden, snap.mtpLastHidden, snap.totalBytes); !ok)
+            return std::unexpected(ok.error());
+    }
+
+    while (m_prefixCache.size() >= m_options.prefixCacheSlots) {
+        const auto lruIt = std::min_element(
+            m_prefixCache.begin(),
+            m_prefixCache.end(),
+            [](const PrefixSnapshot& a, const PrefixSnapshot& b) noexcept {
+                return a.lastUsedTick < b.lastUsedTick;
+            });
+        m_prefixCacheStats.cachedBytes -= lruIt->totalBytes;
+        m_prefixCache.erase(lruIt);
+    }
+
+    m_prefixCacheStats.cachedBytes += snap.totalBytes;
+    m_prefixCache.push_back(std::move(snap));
+    m_prefixCacheStats.cachedEntries = m_prefixCache.size();
+    return { };
+}
+
+std::expected<void, APIError> Qwen35ModelRunner::restorePrefixSnapshot(const PrefixSnapshot& snap)
+{
+    std::vector<float> scratch;
+    auto unpackAndUpload = [&](const PackedTensor& src, Compute::BufferId dst) -> std::expected<void, APIError> {
+        if (src.elementCount == 0)
+            return { };
+        unpackFloatBuffer(src.elementCount, src.bytes, m_options.prefixCachePrecision, scratch);
+        if (const auto up = m_backend->upload(dst, std::as_bytes(std::span(scratch))); !up)
+            return std::unexpected(runnerError(std::string(Compute::describeError(up.error())), "prefix_cache_upload_failed"));
+        return { };
+    };
+
+    std::size_t recIdx = 0;
+    std::size_t attnIdx = 0;
+    for (const auto& layer : m_layers) {
+        if (layer.isRecurrent) {
+            if (auto ok = unpackAndUpload(snap.convStates[recIdx], layer.convState); !ok)
+                return std::unexpected(ok.error());
+            if (auto ok = unpackAndUpload(snap.ssmStates[recIdx], layer.ssmState); !ok)
+                return std::unexpected(ok.error());
+            ++recIdx;
+        } else {
+            if (auto ok = unpackAndUpload(snap.kCaches[attnIdx], layer.kCache); !ok)
+                return std::unexpected(ok.error());
+            if (auto ok = unpackAndUpload(snap.vCaches[attnIdx], layer.vCache); !ok)
+                return std::unexpected(ok.error());
+            ++attnIdx;
+        }
+    }
+
+    if (m_mtp.loaded) {
+        if (auto ok = unpackAndUpload(snap.mtpKCache, m_mtp.kCache); !ok)
+            return std::unexpected(ok.error());
+        if (auto ok = unpackAndUpload(snap.mtpVCache, m_mtp.vCache); !ok)
+            return std::unexpected(ok.error());
+        if (auto ok = unpackAndUpload(snap.mtpLastHidden, m_bufMtpLastHidden); !ok)
+            return std::unexpected(ok.error());
     }
     return { };
 }
@@ -1397,9 +1672,33 @@ std::expected<TokenUsage, APIError> Qwen35ModelRunner::generateStreaming(
             "context_length_exceeded"));
     }
 
-    if (auto ok = resetStates(); !ok)
-        return std::unexpected(ok.error());
-    m_lastMtpStats = MtpStats { };
+    // Build sorted unique prefix cache checkpoint boundaries strictly < promptIds.size().
+    std::vector<std::size_t> checkpoints;
+    if (m_options.prefixCacheSlots > 0 && promptIds.size() >= 2) {
+        if (turns.front().role == "system") {
+            std::string sysText;
+            sysText.append("<|im_start|>system\n");
+            sysText.append(turns.front().content);
+            sysText.append("<|im_end|>\n");
+            const auto sysIds = m_tokenizer->encode(sysText);
+            if (isStrictPrefix(sysIds, promptIds))
+                checkpoints.push_back(sysIds.size());
+        }
+        std::string historyText;
+        for (const auto& turn : turns) {
+            historyText.append("<|im_start|>");
+            historyText.append(turn.role);
+            historyText.push_back('\n');
+            historyText.append(turn.content);
+            historyText.append("<|im_end|>\n");
+        }
+        const auto historyIds = m_tokenizer->encode(historyText);
+        if (isStrictPrefix(historyIds, promptIds))
+            checkpoints.push_back(historyIds.size());
+        checkpoints.push_back(promptIds.size() - 1);
+        std::sort(checkpoints.begin(), checkpoints.end());
+        checkpoints.erase(std::unique(checkpoints.begin(), checkpoints.end()), checkpoints.end());
+    }
 
     const std::size_t hidden = m_config.hiddenDim;
     const std::size_t hiddenBytes = hidden * sizeof(float);
@@ -1408,9 +1707,44 @@ std::expected<TokenUsage, APIError> Qwen35ModelRunner::generateStreaming(
     std::size_t mtpPos = 0;
     std::size_t offset = 0;
 
+    // Look up longest matching cached prefix snapshot strictly shorter than promptIds.
+    PrefixSnapshot* bestSnap = nullptr;
+    if (m_options.prefixCacheSlots > 0) {
+        for (auto& entry : m_prefixCache) {
+            if (!isStrictPrefix(entry.tokens, promptIds))
+                continue;
+            if (!bestSnap || entry.tokens.size() > bestSnap->tokens.size())
+                bestSnap = &entry;
+        }
+    }
+
+    if (bestSnap) {
+        if (auto ok = restorePrefixSnapshot(*bestSnap); !ok)
+            return std::unexpected(ok.error());
+        bestSnap->lastUsedTick = ++m_prefixCacheTick;
+        offset = bestSnap->tokens.size();
+        pos = offset;
+        mtpPos = offset - 1;
+        ++m_prefixCacheStats.hits;
+        m_prefixCacheStats.tokensReused += offset;
+    } else {
+        if (auto ok = resetStates(); !ok)
+            return std::unexpected(ok.error());
+        ++m_prefixCacheStats.misses;
+    }
+    m_lastMtpStats = MtpStats { };
+
+    std::size_t cpIdx = 0;
+    while (cpIdx < checkpoints.size() && checkpoints[cpIdx] <= offset)
+        ++cpIdx;
+
     while (offset < promptIds.size()) {
         const std::size_t remaining = promptIds.size() - offset;
-        const std::size_t chunk = std::min(remaining, maxPrefillBatch);
+        std::size_t chunk = std::min(remaining, maxPrefillBatch);
+        const std::size_t nextCp = (cpIdx < checkpoints.size()) ? checkpoints[cpIdx] : 0;
+        if (nextCp > offset && offset + chunk > nextCp)
+            chunk = nextCp - offset;
+        const bool hitCheckpoint = (nextCp > offset && offset + chunk == nextCp);
         const bool isLast = (offset + chunk == promptIds.size());
         if (chunk == 1) {
             if (auto ok = forwardToken(promptIds[offset], pos, isLast || m_mtp.loaded); !ok)
@@ -1456,6 +1790,11 @@ std::expected<TokenUsage, APIError> Qwen35ModelRunner::generateStreaming(
         }
         offset += chunk;
         pos += chunk;
+        if (hitCheckpoint) {
+            if (auto ok = capturePrefixSnapshot(std::span<const std::uint32_t>(promptIds.data(), offset)); !ok)
+                return std::unexpected(ok.error());
+            ++cpIdx;
+        }
     }
 
     const std::uint64_t defaultMax = 256;

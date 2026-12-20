@@ -1,7 +1,9 @@
 // REQ-007, REQ-009, REQ-010, REQ-011 / GGUF-003.
 #include "gguf/Quant.hpp"
 
+#include <algorithm>
 #include <bit>
+#include <cmath>
 #include <cstdint>
 
 namespace Gguf {
@@ -55,6 +57,102 @@ float fp16ToFloat32(std::uint16_t bits) noexcept
 
     const std::uint32_t exp32 = (exponent + (127U - 15U)) << 23;
     return std::bit_cast<float>(sign | exp32 | (mantissa << 13));
+}
+
+std::uint16_t float32ToFp16(float value) noexcept
+{
+    const std::uint32_t fBits = std::bit_cast<std::uint32_t>(value);
+    const std::uint16_t sign = static_cast<std::uint16_t>((fBits >> 16) & 0x8000U);
+    const std::uint32_t absBits = fBits & 0x7FFFFFFFU;
+
+    // NaN or Infinity.
+    if (absBits >= 0x7F800000U) {
+        if (absBits > 0x7F800000U)
+            return static_cast<std::uint16_t>(sign | 0x7E00U); // Quiet NaN.
+        return static_cast<std::uint16_t>(sign | 0x7C00U); // +/- Infinity.
+    }
+
+    // Overflow beyond largest finite binary16 (65504.0).
+    if (absBits > 0x477FE000U)
+        return static_cast<std::uint16_t>(sign | 0x7C00U);
+
+    // Subnormal or underflow in binary16.
+    if (absBits < 0x38800000U) {
+        if (absBits < 0x33000000U)
+            return sign; // Underflow to signed zero.
+        const std::uint32_t exp = (absBits >> 23) & 0xFFU;
+        const std::uint32_t shift = 113U - exp;
+        const std::uint32_t sig = (absBits & 0x007FFFFFU) | 0x00800000U;
+        const std::uint32_t rounded = (sig + (1U << (shift + 12U)) - 1U + ((sig >> (shift + 13U)) & 1U)) >> (shift + 13U);
+        return static_cast<std::uint16_t>(sign | static_cast<std::uint16_t>(rounded));
+    }
+
+    const std::uint32_t hExp = ((absBits >> 23) - 112U) << 10;
+    const std::uint32_t hMant = (absBits >> 13) & 0x03FFU;
+    const std::uint32_t rem = absBits & 0x1FFFU;
+    std::uint32_t result = sign | hExp | hMant;
+    // Round-to-nearest-even at bit 12.
+    if (rem > 0x1000U || (rem == 0x1000U && (result & 1U) != 0U))
+        ++result;
+    return static_cast<std::uint16_t>(result);
+}
+
+void quantizeQ40(std::span<const float, q40BlockElements> input, BlockQ40& block) noexcept
+{
+    float amax = 0.0F;
+    float maxVal = 0.0F;
+    for (std::size_t i = 0; i < q40BlockElements; ++i) {
+        const float v = std::isfinite(input[i]) ? input[i] : 0.0F;
+        const float a = std::fabs(v);
+        if (a > amax) {
+            amax = a;
+            maxVal = v;
+        }
+    }
+
+    const float d = maxVal / -8.0F;
+    const float id = (d != 0.0F) ? (1.0F / d) : 0.0F;
+    block.d = float32ToFp16(d);
+
+    for (std::size_t i = 0; i < q40BlockElements / 2; ++i) {
+        const float v0 = std::isfinite(input[i]) ? input[i] : 0.0F;
+        const float v1 = std::isfinite(input[i + q40BlockElements / 2]) ? input[i + q40BlockElements / 2] : 0.0F;
+        const float q0f = std::clamp(v0 * id + 8.5F, 0.0F, 15.0F);
+        const float q1f = std::clamp(v1 * id + 8.5F, 0.0F, 15.0F);
+        const auto q0 = static_cast<std::uint8_t>(q0f);
+        const auto q1 = static_cast<std::uint8_t>(q1f);
+        block.qs[i] = static_cast<std::uint8_t>(q0 | static_cast<std::uint8_t>(q1 << 4));
+    }
+}
+
+void dequantizeQ40(const BlockQ40& block, std::span<float, q40BlockElements> output) noexcept
+{
+    const float d = fp16ToFloat32(block.d);
+    for (std::size_t i = 0; i < q40BlockElements / 2; ++i) {
+        const int x0 = static_cast<int>(block.qs[i] & 0x0FU) - 8;
+        const int x1 = static_cast<int>(block.qs[i] >> 4) - 8;
+        output[i] = static_cast<float>(x0) * d;
+        output[i + q40BlockElements / 2] = static_cast<float>(x1) * d;
+    }
+}
+
+void quantizeQ80(std::span<const float, q80BlockElements> input, BlockQ80& block) noexcept
+{
+    float amax = 0.0F;
+    for (std::size_t i = 0; i < q80BlockElements; ++i) {
+        const float v = std::isfinite(input[i]) ? input[i] : 0.0F;
+        amax = std::max(amax, std::fabs(v));
+    }
+
+    const float d = amax / 127.0F;
+    const float id = (d != 0.0F) ? (1.0F / d) : 0.0F;
+    block.d = float32ToFp16(d);
+
+    for (std::size_t i = 0; i < q80BlockElements; ++i) {
+        const float v = std::isfinite(input[i]) ? input[i] : 0.0F;
+        const float scaled = std::clamp(v * id, -127.0F, 127.0F);
+        block.qs[i] = static_cast<std::int8_t>(std::lrintf(scaled));
+    }
 }
 
 void dequantizeQ80(const BlockQ80& block, std::span<float, q80BlockElements> output) noexcept

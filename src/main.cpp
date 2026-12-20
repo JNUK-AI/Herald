@@ -50,6 +50,8 @@ struct CliOptions {
     std::string kernelProfileOverride { }; ///< Optional explicit profile (`"generic"`, `"x86_64/generic"`, `"amd/zen3"`, `"amd/gfx1200"`).
     bool enableMtp { true }; ///< Enables MTP speculative decoding when weights exist (`REQ-009`).
     std::size_t mtpDraftTokens { 2 }; ///< Speculative draft count per step (`[1, 3]`).
+    std::size_t prefixCacheSlots { 4 }; ///< Maximum cached prefix snapshots (`0` disables prefix caching).
+    Herald::PrefixCachePrecision prefixCachePrecision { Herald::PrefixCachePrecision::F16 }; ///< Prefix cache storage precision.
     std::size_t maxContextTokens { 2048 }; ///< Maximum KV cache context length (`[64, 262144]`, `REQ-009`).
     bool enableThinking { false }; ///< Default Qwen3.5 thinking mode when request omits `enable_thinking` (`REQ-009`).
     std::size_t maxConnections { 16 }; ///< Worker thread count serving concurrent TCP connections (`REQ-004`).
@@ -63,7 +65,8 @@ void printUsage()
 {
     std::cout << "Usage: herald [--host <ipv4>] [--port <port>] [--api-key <token>] [--model <gguf-path>] "
                  "[--backend auto|opencl|cpu] [--kernel-profile auto|generic|x86_64/generic|amd/zen3|amd/gfx1200] "
-                 "[--max-context <64..262144>] [--enable-thinking] [--max-connections <n>] [--read-timeout-ms <ms>] "
+                 "[--max-context <64..262144>] [--enable-thinking] [--prefix-cache-type f16|q8_0|q4_0|f32] "
+                 "[--prefix-cache-slots <0..64>] [--no-prefix-cache] [--max-connections <n>] [--read-timeout-ms <ms>] "
                  "[--no-mtp] [--mtp-drafts <1..3>]\n";
 }
 
@@ -127,6 +130,27 @@ void printUsage()
             opts.maxContextTokens = maxCtx;
         } else if (arg == "--enable-thinking") {
             opts.enableThinking = true;
+        } else if (arg == "--prefix-cache-type" && i + 1 < argc) {
+            const std::string_view typeStr(argv[++i]);
+            if (typeStr == "f32")
+                opts.prefixCachePrecision = Herald::PrefixCachePrecision::F32;
+            else if (typeStr == "f16")
+                opts.prefixCachePrecision = Herald::PrefixCachePrecision::F16;
+            else if (typeStr == "q8_0")
+                opts.prefixCachePrecision = Herald::PrefixCachePrecision::Q8_0;
+            else if (typeStr == "q4_0")
+                opts.prefixCachePrecision = Herald::PrefixCachePrecision::Q4_0;
+            else
+                return std::nullopt;
+        } else if (arg == "--prefix-cache-slots" && i + 1 < argc) {
+            const std::string_view valStr(argv[++i]);
+            std::size_t slots = 0;
+            const auto [ptr, ec] = std::from_chars(valStr.data(), valStr.data() + valStr.size(), slots);
+            if (ec != std::errc { } || ptr != valStr.data() + valStr.size() || slots > 64)
+                return std::nullopt;
+            opts.prefixCacheSlots = slots;
+        } else if (arg == "--no-prefix-cache") {
+            opts.prefixCacheSlots = 0;
         } else if (arg == "--max-connections" && i + 1 < argc) {
             const std::string_view valStr(argv[++i]);
             std::size_t maxConn = 0;
@@ -219,6 +243,8 @@ int main(int argc, char* argv[])
         runnerOpts.enableThinking = opts->enableThinking;
         runnerOpts.enableMtp = opts->enableMtp;
         runnerOpts.mtpDraftTokens = opts->mtpDraftTokens;
+        runnerOpts.prefixCacheSlots = opts->prefixCacheSlots;
+        runnerOpts.prefixCachePrecision = opts->prefixCachePrecision;
         auto loaded = Herald::Qwen35ModelRunner::loadFromFile(*opts->modelPath, std::move(backend), runnerOpts);
         if (!loaded) {
             std::cerr << "Failed to load Qwen3.5 model: " << loaded.error().message << '\n';
@@ -226,9 +252,23 @@ int main(int argc, char* argv[])
         }
         qwenRunner = std::move(*loaded);
         activeRunner = qwenRunner.get();
+        const std::string_view pcName = [&]() noexcept -> std::string_view {
+            switch (opts->prefixCachePrecision) {
+            case Herald::PrefixCachePrecision::F32:
+                return "f32";
+            case Herald::PrefixCachePrecision::F16:
+                return "f16";
+            case Herald::PrefixCachePrecision::Q8_0:
+                return "q8_0";
+            case Herald::PrefixCachePrecision::Q4_0:
+                return "q4_0";
+            }
+            return "f16";
+        }();
         std::cout << "Loaded Qwen3.5 GGUF v3 model (" << qwenRunner->config().numLayers
                   << " trunk layers, vocab=" << qwenRunner->config().vocabSize
                   << ", max_ctx=" << opts->maxContextTokens
+                  << ", prefix_cache=" << (opts->prefixCacheSlots > 0 ? (std::to_string(opts->prefixCacheSlots) + "x" + std::string(pcName)) : "disabled")
                   << ", MTP=" << (qwenRunner->mtpActive() ? ("enabled (drafts=" + std::to_string(opts->mtpDraftTokens) + ")") : "disabled")
                   << ")\n";
     }

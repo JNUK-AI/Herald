@@ -41,11 +41,23 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
         }
     }
 
+    if (size >= sizeof(Gguf::BlockQ40)) {
+        Gguf::BlockQ40 blk { };
+        std::memcpy(&blk, data, sizeof(blk));
+        std::array<float, Gguf::q40BlockElements> out { };
+        Gguf::dequantizeQ40(blk, out);
+        Gguf::BlockQ40 re { };
+        Gguf::quantizeQ40(out, re);
+        Gguf::dequantizeQ40(re, out);
+    }
     if (size >= sizeof(Gguf::BlockQ80)) {
         Gguf::BlockQ80 blk { };
         std::memcpy(&blk, data, sizeof(blk));
         std::array<float, Gguf::q80BlockElements> out { };
         Gguf::dequantizeQ80(blk, out);
+        Gguf::BlockQ80 re { };
+        Gguf::quantizeQ80(out, re);
+        Gguf::dequantizeQ80(re, out);
     }
     if (size >= sizeof(Gguf::BlockQ4K)) {
         Gguf::BlockQ4K blk { };

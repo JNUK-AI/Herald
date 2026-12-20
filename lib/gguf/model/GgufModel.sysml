@@ -65,6 +65,7 @@ package GgufTypes {
         enum f32;
         enum f16;
         enum bf16;
+        enum q4_0;
         enum q8_0;
         enum q4_k;
         enum q5_k;
@@ -142,7 +143,7 @@ package GgufRequirements {
     }
 
     requirement def <'GGUF-003'> Q4KAndQ6KDequantRequirement {
-        doc /* The library shall define exact zero-padding layouts and dequantization routines for 256-element Q4_K (144-byte), Q5_K (176-byte), and Q6_K (210-byte) super-blocks, plus 32-element Q8_0 (34-byte) blocks required by Qwen3.5-4B MTP (blk.32.nextn.eh_proj.weight). */
+        doc /* The library shall define exact zero-padding layouts and dequantization routines for 256-element Q4_K (144-byte), Q5_K (176-byte), and Q6_K (210-byte) super-blocks, plus 32-element Q8_0 (34-byte) and Q4_0 (18-byte) blocks and IEEE-754 float32ToFp16 / quantizeQ80 / quantizeQ40 encoders required by Qwen3.5-4B MTP and quantized prefix state caching. */
         @NormativeRef {
             spec_name = "GGUF v3";
             clause = "K-Quant Super-Blocks (Q4_K, Q5_K, Q6_K, QK_K = 256) and Q8_0 (QK8_0 = 32)";
@@ -238,7 +239,7 @@ package GgufVerification {
     }
 
     verification def VerifyGGUF003_Q4KAndQ6KDequant {
-        doc /* Discharged by static_assert block sizes (144/176/210/34 bytes) and GgufTest numerical checks for fp16ToFloat32, dequantizeQ4K, dequantizeQ5K, dequantizeQ6K, and dequantizeQ80. */
+        doc /* Discharged by static_assert block sizes (144/176/210/34/18 bytes) and GgufTest numerical checks for fp16ToFloat32, float32ToFp16, dequantizeQ4K, dequantizeQ5K, dequantizeQ6K, quantizeQ80/dequantizeQ80, and quantizeQ40/dequantizeQ40. */
         @VerificationTrace {
             requirementId = "GGUF-003";
             subsystem = "gguf";

@@ -1009,6 +1009,108 @@ void testModelCardSamplingAndThinking()
     }
 }
 
+/// @brief Verifies hybrid prefix state caching (`F32`, `F16`, `Q8_0`, `Q4_0`), exact `F32` parity, and LRU eviction (`REQ-009`).
+/// @throws None (aborts via `expect` on failure).
+void testPrefixStateCaching()
+{
+    const auto gguf = buildSyntheticQwen35Gguf(true);
+
+    const std::string turn1 = R"({"model":"qwen3.5","messages":[{"role":"system","content":"be brief"},{"role":"user","content":"hi"}],"max_tokens":5,"temperature":0.0})";
+    const std::string turn2 = R"({"model":"qwen3.5","messages":[{"role":"system","content":"be brief"},{"role":"user","content":"hi"},{"role":"assistant","content":"ok"},{"role":"user","content":"bye"}],"max_tokens":5,"temperature":0.0})";
+    const std::string altUser = R"({"model":"qwen3.5","messages":[{"role":"system","content":"be brief"},{"role":"user","content":"next"}],"max_tokens":5,"temperature":0.0})";
+
+    auto extractReply = [](const Herald::HandledResponse& r) -> std::tuple<std::string, std::uint64_t, std::uint64_t> {
+        expect(r.status == Http::StatusCode::Ok, "prefix cache request returns 200 OK");
+        const auto j = Json::parse(extractBody(r.wireBytes));
+        expect(j.has_value(), "prefix cache JSON valid");
+        return {
+            j->find("choices")->asArray()[0].find("message")->find("content")->asString(),
+            static_cast<std::uint64_t>(j->find("usage")->find("prompt_tokens")->asNumber()),
+            static_cast<std::uint64_t>(j->find("usage")->find("completion_tokens")->asNumber())
+        };
+    };
+
+    // 1. Bit-exact F32 parity with both MTP disabled and MTP enabled.
+    for (const bool withMtp : { false, true }) {
+        auto cpuRef = std::make_shared<Compute::CpuBackend>();
+        auto cpuCached = std::make_shared<Compute::CpuBackend>();
+        Herald::Qwen35RunnerOptions refOpts;
+        refOpts.maxContextTokens = 64;
+        refOpts.enableMtp = withMtp;
+        refOpts.mtpDraftTokens = 2;
+        refOpts.prefixCacheSlots = 0;
+
+        Herald::Qwen35RunnerOptions cacheOpts = refOpts;
+        cacheOpts.prefixCacheSlots = 8;
+        cacheOpts.prefixCachePrecision = Herald::PrefixCachePrecision::F32;
+
+        auto refRunner = Herald::Qwen35ModelRunner::loadFromBuffer(gguf, cpuRef, refOpts);
+        auto cacheRunner = Herald::Qwen35ModelRunner::loadFromBuffer(gguf, cpuCached, cacheOpts);
+        expect(refRunner.has_value() && cacheRunner.has_value(), "load ref and F32 prefix-cached runners");
+
+        Herald::InferenceServer refServer(**refRunner);
+        Herald::InferenceServer cacheServer(**cacheRunner);
+
+        for (const std::string& reqBody : { turn1, turn2, altUser, turn1 }) {
+            const auto rRef = extractReply(refServer.handleRawRequest(makePostRequest(reqBody)));
+            const auto rCache = extractReply(cacheServer.handleRawRequest(makePostRequest(reqBody)));
+            expect(rRef == rCache, "F32 prefix cache matches cold prefill verbatim");
+        }
+        const auto stats = (*cacheRunner)->prefixCacheStats();
+        expect(stats.hits >= 3U && stats.tokensReused > 0U, "F32 prefix cache recorded hits and reused tokens");
+        (*cacheRunner)->clearPrefixCache();
+        expect((*cacheRunner)->prefixCacheStats().cachedEntries == 0U
+                && (*cacheRunner)->prefixCacheStats().cachedBytes == 0U,
+            "clearPrefixCache resets entry and byte counts");
+    }
+
+    // 2. Quantized precision sweep: F32 > F16 > Q8_0 > Q4_0 footprint with cache hits.
+    std::array<std::size_t, 4> footprints { };
+    const std::array<Herald::PrefixCachePrecision, 4> modes {
+        Herald::PrefixCachePrecision::F32,
+        Herald::PrefixCachePrecision::F16,
+        Herald::PrefixCachePrecision::Q8_0,
+        Herald::PrefixCachePrecision::Q4_0
+    };
+    for (std::size_t i = 0; i < modes.size(); ++i) {
+        auto cpu = std::make_shared<Compute::CpuBackend>();
+        Herald::Qwen35RunnerOptions opts;
+        opts.maxContextTokens = 64;
+        opts.enableMtp = true;
+        opts.mtpDraftTokens = 2;
+        opts.prefixCacheSlots = 8;
+        opts.prefixCachePrecision = modes[i];
+        auto runner = Herald::Qwen35ModelRunner::loadFromBuffer(gguf, cpu, opts);
+        expect(runner.has_value(), "load prefix cache precision runner");
+        Herald::InferenceServer server(**runner);
+
+        (void)extractReply(server.handleRawRequest(makePostRequest(turn1)));
+        (void)extractReply(server.handleRawRequest(makePostRequest(turn1)));
+        const auto stats = (*runner)->prefixCacheStats();
+        expect(stats.hits >= 1U && stats.tokensReused > 0U && stats.cachedBytes > 0U,
+            "quantized prefix cache records hit and positive footprint");
+        footprints[i] = stats.cachedBytes;
+    }
+    expect(footprints[0] > footprints[1] && footprints[1] > footprints[2] && footprints[2] > footprints[3],
+        "prefix cache footprint strictly decreases F32 > F16 > Q8_0 > Q4_0");
+
+    // 3. LRU capacity cap (prefixCacheSlots = 1).
+    {
+        auto cpu = std::make_shared<Compute::CpuBackend>();
+        Herald::Qwen35RunnerOptions opts;
+        opts.maxContextTokens = 64;
+        opts.enableMtp = false;
+        opts.prefixCacheSlots = 1;
+        opts.prefixCachePrecision = Herald::PrefixCachePrecision::F16;
+        auto runner = Herald::Qwen35ModelRunner::loadFromBuffer(gguf, cpu, opts);
+        expect(runner.has_value(), "load LRU=1 prefix cache runner");
+        Herald::InferenceServer server(**runner);
+        (void)extractReply(server.handleRawRequest(makePostRequest(turn1)));
+        (void)extractReply(server.handleRawRequest(makePostRequest(turn2)));
+        expect((*runner)->prefixCacheStats().cachedEntries == 1U, "LRU eviction enforces prefixCacheSlots=1");
+    }
+}
+
 /// @brief Entry point for Herald core server end-to-end tests (`REQ-001`..`REQ-011`).
 /// @return `EXIT_SUCCESS` when all assertions pass.
 /// @throws None (aborts via `expect` on assertion failure).
@@ -1022,6 +1124,7 @@ int main()
     testSyntheticQwen35EndToEnd();
     testSyntheticQwen35MtpEquivalence();
     testModelCardSamplingAndThinking();
+    testPrefixStateCaching();
     testLiveQwen35PioneerIfAvailable();
     std::cout << "herald_tests PASSED\n";
     return EXIT_SUCCESS;

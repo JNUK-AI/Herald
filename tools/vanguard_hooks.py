@@ -70,6 +70,7 @@ def extra_abi_checks(source_root: pathlib.Path, abi_counts: dict[str, int]) -> N
     gguf_quant = (source_root / "lib" / "gguf" / "include" / "gguf" / "Quant.hpp").read_text(encoding="utf-8")
     gguf_types = (source_root / "lib" / "gguf" / "include" / "gguf" / "Types.hpp").read_text(encoding="utf-8")
     expected_blocks = {
+        "BlockQ40": ("q40BlockBytes", 18),
         "BlockQ80": ("q80BlockBytes", 34),
         "BlockQ4K": ("q4KBlockBytes", 144),
         "BlockQ5K": ("q5KBlockBytes", 176),
