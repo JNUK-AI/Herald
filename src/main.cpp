@@ -64,6 +64,7 @@ struct CliOptions {
     int readTimeoutMs { 30000 }; ///< Per-socket read/write timeout in milliseconds (`REQ-008`).
     int keepAliveTimeoutMs { 5000 }; ///< Idle wait between keep-alive requests in milliseconds (`REQ-017`).
     std::size_t maxKeepAliveRequests { 64 }; ///< Maximum sequential requests per persistent connection (`REQ-017`).
+    bool logRequests { false }; ///< Emit compact JSON access log lines to `stderr` (`REQ-018`).
     bool showHelp { false }; ///< Print usage and exit cleanly when `true`.
 };
 
@@ -76,7 +77,7 @@ void printUsage()
                  "[--max-context <64..262144>] [--enable-thinking] [--kv-cache-type f16|q8_0|q4_0|f32] [--prefix-cache-type f16|q8_0|q4_0|f32] "
                  "[--prefix-cache-slots <0..64>] [--no-prefix-cache] [--max-connections <n>] [--max-queued <0..64>] "
                  "[--queue-timeout-ms <0..600000>] [--read-timeout-ms <ms>] [--cors-origin <origin>] "
-                 "[--keep-alive-timeout-ms <0..600000>] [--max-keep-alive-requests <1..1024>] [--no-mtp] [--mtp-drafts <1..3>]\n";
+                 "[--keep-alive-timeout-ms <0..600000>] [--max-keep-alive-requests <1..1024>] [--log-requests] [--no-mtp] [--mtp-drafts <1..3>]\n";
 }
 
 /// @brief Parses CLI arguments into `CliOptions`.
@@ -221,6 +222,8 @@ void printUsage()
             if (ec != std::errc { } || ptr != valStr.data() + valStr.size() || maxKa < 1 || maxKa > 1024)
                 return std::nullopt;
             opts.maxKeepAliveRequests = maxKa;
+        } else if (arg == "--log-requests") {
+            opts.logRequests = true;
         } else if (arg == "--no-mtp") {
             opts.enableMtp = false;
         } else if (arg == "--mtp-drafts" && i + 1 < argc) {
@@ -350,6 +353,7 @@ int main(int argc, char* argv[])
     Herald::ServerConfig config;
     config.bearerToken = opts->apiKey;
     config.corsOrigin = opts->corsOrigin;
+    config.logRequests = opts->logRequests;
     if (opts->modelId && !opts->modelId->empty()) {
         config.modelId = *opts->modelId;
     } else if (opts->modelPath) {

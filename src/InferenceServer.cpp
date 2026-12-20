@@ -3,8 +3,13 @@
 
 #include "http/ResponseWriter.hpp"
 #include "sse/SSEEncoder.hpp"
+#include "json/Serializer.hpp"
+#include "json/Value.hpp"
 
 #include <chrono>
+#include <cmath>
+#include <iostream>
+#include <sstream>
 #include <string>
 #include <utility>
 
@@ -22,7 +27,203 @@ namespace {
         return secs > 0 ? static_cast<std::uint64_t>(secs) : 0;
     }
 
+    /// @brief RAII scope guard decrementing an atomic in-flight request counter (`REQ-018`).
+    class ActiveRequestGuard {
+    public:
+        /// @brief Increments `counter` on entry.
+        /// @param[in,out] counter Atomic counter tracking active HTTP requests.
+        /// @throws None (noexcept).
+        explicit ActiveRequestGuard(std::atomic<std::uint64_t>& counter) noexcept
+            : m_counter(counter)
+        {
+            m_counter.fetch_add(1, std::memory_order_relaxed);
+        }
+
+        /// @brief Decrements `counter` on scope exit.
+        /// @throws None (noexcept).
+        ~ActiveRequestGuard() noexcept
+        {
+            m_counter.fetch_sub(1, std::memory_order_relaxed);
+        }
+
+        ActiveRequestGuard(const ActiveRequestGuard&) = delete;
+        ActiveRequestGuard& operator=(const ActiveRequestGuard&) = delete;
+
+    private:
+        std::atomic<std::uint64_t>& m_counter; ///< Tracked active request counter.
+    };
+
+    /// @brief Maps an `EndpointRoute` to its canonical Prometheus label (`REQ-018`).
+    /// @param[in] route Matched endpoint route.
+    /// @return Static lowercase route label.
+    /// @throws None (noexcept).
+    [[nodiscard]] std::string_view routeLabel(EndpointRoute route) noexcept
+    {
+        switch (route) {
+        case EndpointRoute::ChatCompletions:
+            return "chat_completions";
+        case EndpointRoute::Models:
+            return "models";
+        case EndpointRoute::Health:
+            return "health";
+        case EndpointRoute::Metrics:
+            return "metrics";
+        case EndpointRoute::OptionsPreflight:
+            return "options";
+        }
+        return "unknown";
+    }
+
 } // namespace
+
+void InferenceServer::recordTelemetry(
+    Http::StatusCode status,
+    std::string_view route,
+    std::uint64_t durationUs,
+    std::optional<std::uint64_t> ttftUs,
+    std::uint64_t promptTokens,
+    std::uint64_t completionTokens) noexcept
+{
+    switch (status) {
+    case Http::StatusCode::Ok:
+        m_status200.fetch_add(1, std::memory_order_relaxed);
+        break;
+    case Http::StatusCode::NoContent:
+        m_status204.fetch_add(1, std::memory_order_relaxed);
+        break;
+    case Http::StatusCode::BadRequest:
+        m_status400.fetch_add(1, std::memory_order_relaxed);
+        break;
+    case Http::StatusCode::Unauthorized:
+        m_status401.fetch_add(1, std::memory_order_relaxed);
+        break;
+    case Http::StatusCode::NotFound:
+        m_status404.fetch_add(1, std::memory_order_relaxed);
+        break;
+    case Http::StatusCode::MethodNotAllowed:
+        m_status405.fetch_add(1, std::memory_order_relaxed);
+        break;
+    case Http::StatusCode::TooManyRequests:
+        m_status429.fetch_add(1, std::memory_order_relaxed);
+        break;
+    case Http::StatusCode::InternalServerError:
+        m_status500.fetch_add(1, std::memory_order_relaxed);
+        break;
+    }
+
+    if (route == "chat_completions")
+        m_routeChat.fetch_add(1, std::memory_order_relaxed);
+    else if (route == "models")
+        m_routeModels.fetch_add(1, std::memory_order_relaxed);
+    else if (route == "health")
+        m_routeHealth.fetch_add(1, std::memory_order_relaxed);
+    else if (route == "metrics")
+        m_routeMetrics.fetch_add(1, std::memory_order_relaxed);
+    else if (route == "options")
+        m_routeOptions.fetch_add(1, std::memory_order_relaxed);
+    else
+        m_routeUnknown.fetch_add(1, std::memory_order_relaxed);
+
+    m_requestDurationUsTotal.fetch_add(durationUs, std::memory_order_relaxed);
+    m_requestDurationCount.fetch_add(1, std::memory_order_relaxed);
+    if (ttftUs) {
+        m_ttftUsTotal.fetch_add(*ttftUs, std::memory_order_relaxed);
+        m_ttftCount.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (promptTokens > 0)
+        m_promptTokensTotal.fetch_add(promptTokens, std::memory_order_relaxed);
+    if (completionTokens > 0)
+        m_completionTokensTotal.fetch_add(completionTokens, std::memory_order_relaxed);
+}
+
+std::string InferenceServer::renderPrometheusMetrics() const
+{
+    const auto nowSecs = nowEpochSeconds();
+    const auto uptime = (nowSecs >= m_startedAt) ? (nowSecs - m_startedAt) : 0ULL;
+    const RunnerTelemetry rt = m_modelRunner.telemetrySnapshot();
+    const double reqDurSum = static_cast<double>(m_requestDurationUsTotal.load(std::memory_order_relaxed)) / 1e6;
+    const double ttftSum = static_cast<double>(m_ttftUsTotal.load(std::memory_order_relaxed)) / 1e6;
+
+    std::ostringstream out;
+    out << "# HELP herald_up Server process availability.\n"
+        << "# TYPE herald_up gauge\n"
+        << "herald_up 1\n"
+        << "# HELP herald_uptime_seconds Seconds since server startup.\n"
+        << "# TYPE herald_uptime_seconds gauge\n"
+        << "herald_uptime_seconds " << uptime << "\n"
+        << "# HELP herald_http_requests_in_flight Currently executing HTTP requests.\n"
+        << "# TYPE herald_http_requests_in_flight gauge\n"
+        << "herald_http_requests_in_flight " << m_activeRequests.load(std::memory_order_relaxed) << "\n"
+        << "# HELP herald_http_requests_total Completed HTTP requests by status code.\n"
+        << "# TYPE herald_http_requests_total counter\n"
+        << "herald_http_requests_total{status=\"200\"} " << m_status200.load(std::memory_order_relaxed) << "\n"
+        << "herald_http_requests_total{status=\"204\"} " << m_status204.load(std::memory_order_relaxed) << "\n"
+        << "herald_http_requests_total{status=\"400\"} " << m_status400.load(std::memory_order_relaxed) << "\n"
+        << "herald_http_requests_total{status=\"401\"} " << m_status401.load(std::memory_order_relaxed) << "\n"
+        << "herald_http_requests_total{status=\"404\"} " << m_status404.load(std::memory_order_relaxed) << "\n"
+        << "herald_http_requests_total{status=\"405\"} " << m_status405.load(std::memory_order_relaxed) << "\n"
+        << "herald_http_requests_total{status=\"429\"} " << m_status429.load(std::memory_order_relaxed) << "\n"
+        << "herald_http_requests_total{status=\"500\"} " << m_status500.load(std::memory_order_relaxed) << "\n"
+        << "# HELP herald_http_route_requests_total Completed HTTP requests by matched route.\n"
+        << "# TYPE herald_http_route_requests_total counter\n"
+        << "herald_http_route_requests_total{route=\"chat_completions\"} " << m_routeChat.load(std::memory_order_relaxed) << "\n"
+        << "herald_http_route_requests_total{route=\"models\"} " << m_routeModels.load(std::memory_order_relaxed) << "\n"
+        << "herald_http_route_requests_total{route=\"health\"} " << m_routeHealth.load(std::memory_order_relaxed) << "\n"
+        << "herald_http_route_requests_total{route=\"metrics\"} " << m_routeMetrics.load(std::memory_order_relaxed) << "\n"
+        << "herald_http_route_requests_total{route=\"options\"} " << m_routeOptions.load(std::memory_order_relaxed) << "\n"
+        << "herald_http_route_requests_total{route=\"unknown\"} " << m_routeUnknown.load(std::memory_order_relaxed) << "\n"
+        << "# HELP herald_request_duration_seconds Total request latency in seconds.\n"
+        << "# TYPE herald_request_duration_seconds summary\n"
+        << "herald_request_duration_seconds_sum " << reqDurSum << "\n"
+        << "herald_request_duration_seconds_count " << m_requestDurationCount.load(std::memory_order_relaxed) << "\n"
+        << "# HELP herald_prompt_tokens_total Cumulative prompt tokens processed.\n"
+        << "# TYPE herald_prompt_tokens_total counter\n"
+        << "herald_prompt_tokens_total " << m_promptTokensTotal.load(std::memory_order_relaxed) << "\n"
+        << "# HELP herald_completion_tokens_total Cumulative completion tokens generated.\n"
+        << "# TYPE herald_completion_tokens_total counter\n"
+        << "herald_completion_tokens_total " << m_completionTokensTotal.load(std::memory_order_relaxed) << "\n"
+        << "# HELP herald_ttft_seconds Time to first token in seconds.\n"
+        << "# TYPE herald_ttft_seconds summary\n"
+        << "herald_ttft_seconds_sum " << ttftSum << "\n"
+        << "herald_ttft_seconds_count " << m_ttftCount.load(std::memory_order_relaxed) << "\n"
+        << "# HELP herald_admission_in_flight Active runner execution slots held.\n"
+        << "# TYPE herald_admission_in_flight gauge\n"
+        << "herald_admission_in_flight " << rt.admission.inFlight << "\n"
+        << "# HELP herald_admission_queued Callers currently waiting in the FIFO admission queue.\n"
+        << "# TYPE herald_admission_queued gauge\n"
+        << "herald_admission_queued " << rt.admission.queued << "\n"
+        << "# HELP herald_admission_admitted_total Requests admitted by admission path.\n"
+        << "# TYPE herald_admission_admitted_total counter\n"
+        << "herald_admission_admitted_total{path=\"immediate\"} " << rt.admission.admittedImmediate << "\n"
+        << "herald_admission_admitted_total{path=\"queued\"} " << rt.admission.admittedQueued << "\n"
+        << "# HELP herald_admission_rejected_total Requests rejected by the admission queue.\n"
+        << "# TYPE herald_admission_rejected_total counter\n"
+        << "herald_admission_rejected_total{reason=\"queue_full\"} " << rt.admission.rejectedQueueFull << "\n"
+        << "herald_admission_rejected_total{reason=\"timeout\"} " << rt.admission.rejectedTimeout << "\n"
+        << "herald_admission_rejected_total{reason=\"shutdown\"} " << rt.admission.rejectedShutdown << "\n"
+        << "# HELP herald_prefix_cache_hits_total Prefix state cache hits.\n"
+        << "# TYPE herald_prefix_cache_hits_total counter\n"
+        << "herald_prefix_cache_hits_total " << rt.prefixCacheHits << "\n"
+        << "# HELP herald_prefix_cache_misses_total Prefix state cache misses.\n"
+        << "# TYPE herald_prefix_cache_misses_total counter\n"
+        << "herald_prefix_cache_misses_total " << rt.prefixCacheMisses << "\n"
+        << "# HELP herald_prefix_cache_tokens_reused_total Prompt tokens skipped via prefix cache hits.\n"
+        << "# TYPE herald_prefix_cache_tokens_reused_total counter\n"
+        << "herald_prefix_cache_tokens_reused_total " << rt.prefixCacheTokensReused << "\n"
+        << "# HELP herald_prefix_cache_entries Resident prefix cache snapshots.\n"
+        << "# TYPE herald_prefix_cache_entries gauge\n"
+        << "herald_prefix_cache_entries " << rt.prefixCacheEntries << "\n"
+        << "# HELP herald_prefix_cache_bytes Resident prefix cache packed bytes.\n"
+        << "# TYPE herald_prefix_cache_bytes gauge\n"
+        << "herald_prefix_cache_bytes " << rt.prefixCacheBytes << "\n"
+        << "# HELP herald_mtp_drafts_proposed_total Cumulative MTP speculative drafts proposed.\n"
+        << "# TYPE herald_mtp_drafts_proposed_total counter\n"
+        << "herald_mtp_drafts_proposed_total " << rt.mtpDraftsProposedTotal << "\n"
+        << "# HELP herald_mtp_drafts_accepted_total Cumulative MTP speculative drafts accepted.\n"
+        << "# TYPE herald_mtp_drafts_accepted_total counter\n"
+        << "herald_mtp_drafts_accepted_total " << rt.mtpDraftsAcceptedTotal << "\n";
+    return out.str();
+}
 
 InferenceServer::InferenceServer(ModelRunner& modelRunner, ServerConfig config)
     : m_modelRunner(modelRunner)
@@ -54,6 +255,8 @@ HandledResponse InferenceServer::handleRawRequestWithSink(
     RequestState state = RequestState::Init;
     Http::ResponseWriter writer;
     SSE::StreamEncoder sseEncoder;
+    ActiveRequestGuard activeGuard(m_activeRequests);
+    const auto reqStart = std::chrono::steady_clock::now();
 
     Http::Request httpReq;
     EndpointRoute route = EndpointRoute::ChatCompletions;
@@ -62,6 +265,7 @@ HandledResponse InferenceServer::handleRawRequestWithSink(
     ModelRunner::GenerationOutput genOut;
     APIError currentError;
     std::string responseBody;
+    std::string responseContentType { "application/json" };
     std::string wireBytes;
     bool slotHeld = false;
     bool headersSent = false;
@@ -71,6 +275,10 @@ HandledResponse InferenceServer::handleRawRequestWithSink(
     bool parsedHttpOk = false;
     bool isPreflight = false;
     bool keepAliveResp = false;
+    std::string_view matchedRouteLabel { "unknown" };
+    std::optional<std::uint64_t> ttftUs { };
+    std::uint64_t logPromptTokens = 0;
+    std::uint64_t logCompletionTokens = 0;
     Http::StatusCode finalStatus = Http::StatusCode::Ok;
 
     std::vector<Http::Header> corsHeaders;
@@ -124,11 +332,18 @@ HandledResponse InferenceServer::handleRawRequestWithSink(
             } else {
                 parsedHttpOk = true;
                 route = res->route;
+                matchedRouteLabel = routeLabel(route);
                 httpReq = std::move(res->request);
                 if (route == EndpointRoute::OptionsPreflight) {
                     // RFC 9110 §9.3.7 / REQ-017: answer CORS preflight immediately with 204 No Content.
                     isPreflight = true;
                     finalStatus = Http::StatusCode::NoContent;
+                    state = RequestState::SendResponse;
+                } else if (route == EndpointRoute::Metrics) {
+                    // REQ-018: expose unauthenticated Prometheus metrics in text exposition format 0.0.4.
+                    responseContentType = "text/plain; version=0.0.4; charset=utf-8";
+                    responseBody = renderPrometheusMetrics();
+                    finalStatus = Http::StatusCode::Ok;
                     state = RequestState::SendResponse;
                 } else if (route == EndpointRoute::Health) {
                     // REQ-012 / ParseHTTP_Health: liveness probe bypasses auth and JSON parsing.
@@ -237,6 +452,8 @@ HandledResponse InferenceServer::handleRawRequestWithSink(
                     state = RequestState::SendError;
                 } else {
                     genOut = std::move(*res);
+                    logPromptTokens = genOut.usage.promptTokens;
+                    logCompletionTokens = genOut.usage.completionTokens;
                     state = RequestState::Serialize;
                 }
                 break;
@@ -262,6 +479,12 @@ HandledResponse InferenceServer::handleRawRequestWithSink(
                     headersSent = true;
                     finalStatus = Http::StatusCode::Ok;
                     streamedIncrementally = true;
+                    if (!ttftUs) {
+                        const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+                            std::chrono::steady_clock::now() - reqStart)
+                                                 .count();
+                        ttftUs = elapsed > 0 ? static_cast<std::uint64_t>(elapsed) : 0ULL;
+                    }
                 }
 
                 if (ev.isFinal) {
@@ -309,6 +532,10 @@ HandledResponse InferenceServer::handleRawRequestWithSink(
                     currentError = std::move(res.error());
                 state = RequestState::SendError;
                 break;
+            }
+            if (res.has_value()) {
+                logPromptTokens = res->promptTokens;
+                logCompletionTokens = res->completionTokens;
             }
 
             if (!headersSent) {
@@ -546,7 +773,7 @@ HandledResponse InferenceServer::handleRawRequestWithSink(
                 }
             } else {
                 const bool useKeepAlive = allowKeepAlive && parsedHttpOk && Http::wantsKeepAlive(httpReq);
-                auto written = writer.writeResponse(Http::StatusCode::Ok, "application/json", responseBody, corsHeaders, useKeepAlive);
+                auto written = writer.writeResponse(Http::StatusCode::Ok, responseContentType, responseBody, corsHeaders, useKeepAlive);
                 if (written) {
                     emitWire(*written);
                     headersSent = writer.headersCommitted();
@@ -581,6 +808,49 @@ HandledResponse InferenceServer::handleRawRequestWithSink(
 
         case RequestState::Done:
             break;
+        }
+    }
+
+    const auto rawDurationUs = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - reqStart)
+                                   .count();
+    const std::uint64_t durationUs = rawDurationUs > 0 ? static_cast<std::uint64_t>(rawDurationUs) : 0ULL;
+    recordTelemetry(finalStatus, matchedRouteLabel, durationUs, ttftUs, logPromptTokens, logCompletionTokens);
+
+    if (m_config.logRequests || m_config.accessLogSink) {
+        const double durationMs = static_cast<double>(durationUs) / 1000.0;
+        const double durationSec = static_cast<double>(durationUs) / 1e6;
+        const double tokPerSec = (logCompletionTokens > 0 && durationSec > 0.0)
+            ? (static_cast<double>(logCompletionTokens) / durationSec)
+            : 0.0;
+        std::string_view logPath = "/";
+        if (parsedHttpOk) {
+            logPath = httpReq.target;
+            if (const std::size_t qpos = logPath.find('?'); qpos != std::string_view::npos)
+                logPath = logPath.substr(0, qpos);
+        }
+        Json::Value::Object logObj;
+        logObj.emplace_back("ts", Json::Value(static_cast<std::int64_t>(nowEpochSeconds())));
+        logObj.emplace_back("method", Json::Value(parsedHttpOk ? Http::methodName(httpReq.method) : std::string_view("INVALID")));
+        logObj.emplace_back("path", Json::Value(logPath));
+        logObj.emplace_back("status", Json::Value(static_cast<std::int64_t>(static_cast<std::uint16_t>(finalStatus))));
+        logObj.emplace_back("stream", Json::Value(chatReq.stream));
+        logObj.emplace_back("duration_ms", Json::Value(std::isfinite(durationMs) ? durationMs : 0.0));
+        if (ttftUs)
+            logObj.emplace_back("ttft_ms", Json::Value(static_cast<double>(*ttftUs) / 1000.0));
+        else
+            logObj.emplace_back("ttft_ms", Json::Value(nullptr));
+        logObj.emplace_back("prompt_tokens", Json::Value(static_cast<std::int64_t>(logPromptTokens)));
+        logObj.emplace_back("completion_tokens", Json::Value(static_cast<std::int64_t>(logCompletionTokens)));
+        logObj.emplace_back("tokens_per_sec", Json::Value(std::isfinite(tokPerSec) ? tokPerSec : 0.0));
+        if (auto serializedLog = Json::serialize(Json::Value(std::move(logObj)))) {
+            if (m_config.accessLogSink) {
+                m_config.accessLogSink(*serializedLog);
+            } else {
+                std::lock_guard<std::mutex> lock(m_logMutex);
+                std::clog << *serializedLog << '\n'
+                          << std::flush;
+            }
         }
     }
 

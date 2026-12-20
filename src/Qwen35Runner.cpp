@@ -831,6 +831,8 @@ void Qwen35ModelRunner::clearPrefixCache() noexcept
     m_prefixCache.clear();
     m_prefixCacheStats.cachedEntries = 0;
     m_prefixCacheStats.cachedBytes = 0;
+    m_prefixCacheEntriesAtomic.store(0, std::memory_order_relaxed);
+    m_prefixCacheBytesAtomic.store(0, std::memory_order_relaxed);
 }
 
 std::expected<void, APIError> Qwen35ModelRunner::capturePrefixSnapshot(
@@ -935,6 +937,8 @@ std::expected<void, APIError> Qwen35ModelRunner::capturePrefixSnapshot(
     m_prefixCacheStats.cachedBytes += snap.totalBytes;
     m_prefixCache.push_back(std::move(snap));
     m_prefixCacheStats.cachedEntries = m_prefixCache.size();
+    m_prefixCacheEntriesAtomic.store(m_prefixCacheStats.cachedEntries, std::memory_order_relaxed);
+    m_prefixCacheBytesAtomic.store(m_prefixCacheStats.cachedBytes, std::memory_order_relaxed);
     return { };
 }
 
@@ -1849,6 +1853,20 @@ AdmissionStats Qwen35ModelRunner::admissionStats() const noexcept
     return m_admission.stats();
 }
 
+RunnerTelemetry Qwen35ModelRunner::telemetrySnapshot() const noexcept
+{
+    return RunnerTelemetry {
+        .admission = m_admission.stats(),
+        .prefixCacheHits = m_prefixCacheHitsAtomic.load(std::memory_order_relaxed),
+        .prefixCacheMisses = m_prefixCacheMissesAtomic.load(std::memory_order_relaxed),
+        .prefixCacheTokensReused = m_prefixCacheTokensReusedAtomic.load(std::memory_order_relaxed),
+        .prefixCacheEntries = m_prefixCacheEntriesAtomic.load(std::memory_order_relaxed),
+        .prefixCacheBytes = m_prefixCacheBytesAtomic.load(std::memory_order_relaxed),
+        .mtpDraftsProposedTotal = m_mtpDraftsProposedTotal.load(std::memory_order_relaxed),
+        .mtpDraftsAcceptedTotal = m_mtpDraftsAcceptedTotal.load(std::memory_order_relaxed)
+    };
+}
+
 std::expected<ModelRunner::GenerationOutput, APIError> Qwen35ModelRunner::generate(
     const ChatCompletionRequest& request)
 {
@@ -1932,10 +1950,13 @@ std::expected<TokenUsage, APIError> Qwen35ModelRunner::generateStreaming(
         mtpPos = offset - 1;
         ++m_prefixCacheStats.hits;
         m_prefixCacheStats.tokensReused += offset;
+        m_prefixCacheHitsAtomic.fetch_add(1, std::memory_order_relaxed);
+        m_prefixCacheTokensReusedAtomic.fetch_add(offset, std::memory_order_relaxed);
     } else {
         if (auto ok = resetStates(); !ok)
             return std::unexpected(ok.error());
         ++m_prefixCacheStats.misses;
+        m_prefixCacheMissesAtomic.fetch_add(1, std::memory_order_relaxed);
     }
     m_lastMtpStats = MtpStats { };
 
@@ -2245,6 +2266,7 @@ std::expected<TokenUsage, APIError> Qwen35ModelRunner::generateStreaming(
             }
 
             m_lastMtpStats.draftsProposed += draftCount;
+            m_mtpDraftsProposedTotal.fetch_add(draftCount, std::memory_order_relaxed);
 
             // 3. Verify [lastAccepted, draft_0, ..., draft_{draftCount-1}] in one trunk forwardBatchVerify pass.
             verifyIds[0] = pendingTokens.back();
@@ -2309,6 +2331,7 @@ std::expected<TokenUsage, APIError> Qwen35ModelRunner::generateStreaming(
             }
 
             m_lastMtpStats.draftsAccepted += accepted;
+            m_mtpDraftsAcceptedTotal.fetch_add(accepted, std::memory_order_relaxed);
 
             // 4. Emit accepted drafts followed by the bonus/corrected token, enforcing EOS/stop/maxGen per token.
             pendingTokens.clear();

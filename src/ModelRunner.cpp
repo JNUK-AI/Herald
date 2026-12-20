@@ -191,6 +191,11 @@ AdmissionStats DeterministicModelRunner::admissionStats() const noexcept
     return m_admission.stats();
 }
 
+RunnerTelemetry DeterministicModelRunner::telemetrySnapshot() const noexcept
+{
+    return RunnerTelemetry { .admission = m_admission.stats() };
+}
+
 std::expected<ModelRunner::GenerationOutput, APIError> DeterministicModelRunner::generate(
     const ChatCompletionRequest& request)
 {

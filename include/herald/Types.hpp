@@ -27,11 +27,15 @@ inline constexpr std::string_view modelsPath { "/v1/models" };
 /// @brief Canonical unauthenticated liveness probe path (`REQ-012`).
 inline constexpr std::string_view healthPath { "/health" };
 
-/// @brief Recognized HTTP endpoint routes served by Herald (`REQ-001`, `REQ-012`).
+/// @brief Canonical unauthenticated Prometheus text exposition endpoint (`REQ-018`).
+inline constexpr std::string_view metricsPath { "/metrics" };
+
+/// @brief Recognized HTTP endpoint routes served by Herald (`REQ-001`, `REQ-012`, `REQ-017`, `REQ-018`).
 enum class EndpointRoute : std::uint8_t {
     ChatCompletions, ///< `POST /v1/chat/completions` (authenticated when configured).
     Models, ///< `GET /v1/models` (authenticated when configured).
     Health, ///< `GET /health` (unauthenticated liveness probe).
+    Metrics, ///< `GET /metrics` (unauthenticated Prometheus text exposition, `REQ-018`).
     OptionsPreflight ///< `OPTIONS` CORS preflight on a known route (`REQ-017`).
 };
 

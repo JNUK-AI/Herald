@@ -136,6 +136,12 @@ package HeraldBlocks {
             :>> supports_http11_keep_alive = true;
             :>> rejects_te_cl_smuggling = true;
         }
+        attribute operational_telemetry : OperationalTelemetryProfile {
+            :>> exposes_prometheus_metrics = true;
+            :>> reports_admission_and_cache_stats = true;
+            :>> reports_token_and_latency_counters = true;
+            :>> emits_structured_json_access_logs = true;
+        }
         port http : HttpPort;
 
         part req_handler : RequestHandler;
@@ -166,5 +172,6 @@ package HeraldBlocks {
         assert satisfy requirement req015 : StructuredOutputsRequirement by structured_outputs;
         assert satisfy requirement req016 : ReasoningContentExtractionRequirement by reasoning_extraction;
         assert satisfy requirement req017 : HttpTransportErgonomicsRequirement by http_transport;
+        assert satisfy requirement req018 : OperationalTelemetryRequirement by operational_telemetry;
     }
 }

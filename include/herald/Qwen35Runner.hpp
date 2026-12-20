@@ -171,6 +171,9 @@ public:
     /// @throws None (noexcept).
     [[nodiscard]] AdmissionStats admissionStats() const noexcept;
 
+    /// @copydoc ModelRunner::telemetrySnapshot
+    [[nodiscard]] RunnerTelemetry telemetrySnapshot() const noexcept override;
+
     /// @copydoc ModelRunner::generate
     [[nodiscard]] std::expected<GenerationOutput, APIError> generate(
         const ChatCompletionRequest& request) override;
@@ -575,6 +578,14 @@ private:
     std::vector<PrefixSnapshot> m_prefixCache; ///< Bounded LRU cache of host-packed prefix snapshots.
     std::uint64_t m_prefixCacheTick { 0 }; ///< Monotonic LRU counter.
     PrefixCacheStats m_prefixCacheStats { }; ///< Cumulative cache hit/miss and footprint stats.
+
+    std::atomic<std::uint64_t> m_prefixCacheHitsAtomic { 0 }; ///< Lock-free prefix hit counter (`REQ-018`).
+    std::atomic<std::uint64_t> m_prefixCacheMissesAtomic { 0 }; ///< Lock-free prefix miss counter (`REQ-018`).
+    std::atomic<std::uint64_t> m_prefixCacheTokensReusedAtomic { 0 }; ///< Lock-free reused token counter (`REQ-018`).
+    std::atomic<std::size_t> m_prefixCacheEntriesAtomic { 0 }; ///< Lock-free cache entry gauge (`REQ-018`).
+    std::atomic<std::size_t> m_prefixCacheBytesAtomic { 0 }; ///< Lock-free cache byte gauge (`REQ-018`).
+    std::atomic<std::uint64_t> m_mtpDraftsProposedTotal { 0 }; ///< Lock-free cumulative MTP proposed drafts (`REQ-018`).
+    std::atomic<std::uint64_t> m_mtpDraftsAcceptedTotal { 0 }; ///< Lock-free cumulative MTP accepted drafts (`REQ-018`).
 
     std::vector<std::string> m_vocabPieces; ///< Lazily decoded raw byte strings per token ID (`REQ-015`).
     std::vector<std::uint8_t> m_vocabFlags; ///< Per-token flags: bit 0 = stop token, bit 1 = special/control (`REQ-015`).

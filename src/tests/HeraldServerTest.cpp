@@ -1826,7 +1826,77 @@ void testHttpTransportErgonomics()
     }
 }
 
-/// @brief Entry point for Herald core server end-to-end tests (`REQ-001`..`REQ-017`).
+/// @brief Verifies unauthenticated `GET /metrics` Prometheus exposition and structured JSON access logging (`REQ-018`).
+/// @throws None (aborts via `expect` on assertion failure).
+void testOperationalTelemetry()
+{
+    std::vector<std::string> logs;
+    Herald::DeterministicModelRunner runner(2, "hello world");
+    Herald::ServerConfig cfg;
+    cfg.bearerToken = "secret";
+    cfg.accessLogSink = [&logs](std::string_view line) { logs.emplace_back(line); };
+    Herald::InferenceServer server(runner, cfg);
+
+    // 1. POST /metrics returns 405 Method Not Allowed.
+    const auto badVerb = server.handleRawRequest("POST /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    expect(badVerb.status == Http::StatusCode::MethodNotAllowed, "POST /metrics returns 405");
+
+    // 2. Execute unauth 401, health 200, non-streaming 200, and streaming 200.
+    const auto unauth = server.handleRawRequest(makePostRequest(
+        R"({"model":"m","messages":[{"role":"user","content":"hi"}]})"));
+    expect(unauth.status == Http::StatusCode::Unauthorized, "unauth chat returns 401");
+
+    const auto health = server.handleRawRequest("GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    expect(health.status == Http::StatusCode::Ok, "GET /health returns 200");
+
+    const auto ns = server.handleRawRequest(makePostRequest(
+        R"({"model":"m","messages":[{"role":"user","content":"one two"}]})",
+        "Bearer secret"));
+    expect(ns.status == Http::StatusCode::Ok, "non-streaming completion returns 200");
+
+    const auto st = server.handleRawRequest(makePostRequest(
+        R"({"model":"m","messages":[{"role":"user","content":"three"}],"stream":true})",
+        "Bearer secret"));
+    expect(st.status == Http::StatusCode::Ok && st.doneEmitted, "streaming completion returns 200 + [DONE]");
+
+    // 3. Scrape unauthenticated GET /metrics and verify exact Prometheus exposition and counters.
+    const auto metricsResp = server.handleRawRequest("GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    expect(metricsResp.status == Http::StatusCode::Ok, "GET /metrics succeeds unauthenticated");
+    expect(metricsResp.wireBytes.find("Content-Type: text/plain; version=0.0.4; charset=utf-8\r\n") != std::string::npos,
+        "GET /metrics advertises Prometheus 0.0.4 content type");
+    const std::string_view mBody = extractBody(metricsResp.wireBytes);
+    expect(mBody.find("# HELP herald_up ") != std::string_view::npos
+            && mBody.find("# TYPE herald_up gauge\nherald_up 1\n") != std::string_view::npos
+            && mBody.find("herald_http_requests_in_flight 1\n") != std::string_view::npos
+            && mBody.find("herald_http_requests_total{status=\"200\"} 3\n") != std::string_view::npos
+            && mBody.find("herald_http_requests_total{status=\"401\"} 1\n") != std::string_view::npos
+            && mBody.find("herald_http_requests_total{status=\"405\"} 1\n") != std::string_view::npos
+            && mBody.find("herald_prompt_tokens_total 3\n") != std::string_view::npos
+            && mBody.find("herald_completion_tokens_total 4\n") != std::string_view::npos
+            && mBody.find("herald_admission_admitted_total{path=\"immediate\"} 2\n") != std::string_view::npos,
+        "Prometheus counters match exact request/token/admission totals");
+
+    // 4. Verify structured compact JSON access log records.
+    expect(logs.size() == 6, "one access log record emitted per request");
+    for (const auto& line : logs) {
+        expect(line.find('\n') == std::string::npos, "access log is single-line compact JSON");
+        const auto parsed = Json::parse(line);
+        expect(parsed.has_value() && parsed->isObject(), "access log parses as RFC 8259 JSON object");
+        expect(parsed->find("method") && parsed->find("path") && parsed->find("status")
+                && parsed->find("duration_ms") && parsed->find("tokens_per_sec"),
+            "access log contains required telemetry fields");
+    }
+    const auto nsLog = Json::parse(logs[3]);
+    expect(nsLog.has_value()
+            && nsLog->find("method")->asString() == "POST"
+            && nsLog->find("path")->asString() == "/v1/chat/completions"
+            && static_cast<int>(nsLog->find("status")->asNumber()) == 200
+            && static_cast<int>(nsLog->find("prompt_tokens")->asNumber()) == 2
+            && static_cast<int>(nsLog->find("completion_tokens")->asNumber()) == 2,
+        "access log matches non-streaming completion telemetry");
+}
+
+/// @brief Entry point for Herald core server end-to-end tests (`REQ-001`..`REQ-018`).
 /// @return `EXIT_SUCCESS` when all assertions pass.
 /// @throws None (aborts via `expect` on assertion failure).
 int main()
@@ -1846,6 +1916,7 @@ int main()
     testStructuredOutputs();
     testReasoningContentExtraction();
     testHttpTransportErgonomics();
+    testOperationalTelemetry();
     testLiveQwen35PioneerIfAvailable();
     std::cout << "herald_tests PASSED\n";
     return EXIT_SUCCESS;

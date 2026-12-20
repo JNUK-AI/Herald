@@ -29,6 +29,18 @@ struct AdmissionStats {
     std::size_t queued { 0 }; ///< Current number of callers waiting in the FIFO queue.
 };
 
+/// @brief Lock-free snapshot of runner operational telemetry for `GET /metrics` (`REQ-018`).
+struct RunnerTelemetry {
+    AdmissionStats admission { }; ///< Bounded FIFO admission queue counters (`REQ-014`).
+    std::uint64_t prefixCacheHits { 0 }; ///< Cumulative prefix cache hits (`REQ-009`).
+    std::uint64_t prefixCacheMisses { 0 }; ///< Cumulative prefix cache misses (`REQ-009`).
+    std::uint64_t prefixCacheTokensReused { 0 }; ///< Cumulative prompt tokens skipped via prefix cache (`REQ-009`).
+    std::size_t prefixCacheEntries { 0 }; ///< Resident prefix snapshots in host memory.
+    std::size_t prefixCacheBytes { 0 }; ///< Resident packed bytes in prefix cache.
+    std::uint64_t mtpDraftsProposedTotal { 0 }; ///< Cumulative MTP draft tokens proposed (`REQ-009`).
+    std::uint64_t mtpDraftsAcceptedTotal { 0 }; ///< Cumulative MTP draft tokens accepted (`REQ-009`).
+};
+
 /// @brief Zero-allocation bounded FIFO slot admission queue (`REQ-004`, `REQ-008`, `REQ-014`).
 /// @details Uses a monotonic ticket sequence and pre-reserved backing storage so `acquire()`
 ///          performs zero heap allocations and wakes waiters promptly on `release()` or `shutdown()`
@@ -103,6 +115,11 @@ public:
     /// @brief Cancels and wakes any callers waiting in the admission queue during shutdown (`REQ-014`).
     /// @throws None (noexcept).
     virtual void cancelQueuedSlots() noexcept { }
+
+    /// @brief Returns a lock-free operational telemetry snapshot (`REQ-018`).
+    /// @return `RunnerTelemetry` counters suitable for Prometheus exposition.
+    /// @throws None (noexcept).
+    [[nodiscard]] virtual RunnerTelemetry telemetrySnapshot() const noexcept { return { }; }
 
     /// @brief Runs generation for a validated `ChatCompletionRequest` (`Generate`, `REQ-005`, `REQ-006`).
     /// @param[in] request Validated chat completion request.
@@ -195,6 +212,9 @@ public:
     /// @return `AdmissionStats` snapshot.
     /// @throws None (noexcept).
     [[nodiscard]] AdmissionStats admissionStats() const noexcept;
+
+    /// @copydoc ModelRunner::telemetrySnapshot
+    [[nodiscard]] RunnerTelemetry telemetrySnapshot() const noexcept override;
 
     /// @brief Deterministically generates token events honoring `maxTokens` and `stop` (`REQ-005`, `REQ-006`).
     /// @param[in] request Validated chat completion request.

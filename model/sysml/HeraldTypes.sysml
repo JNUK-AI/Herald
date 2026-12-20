@@ -293,6 +293,14 @@ package HeraldTypes {
         attribute rejects_te_cl_smuggling : Boolean;
     }
 
+    attribute def OperationalTelemetryProfile {
+        doc /* Prometheus text exposition metrics and structured JSON access logging profile (REQ-018). */
+        attribute exposes_prometheus_metrics : Boolean;
+        attribute reports_admission_and_cache_stats : Boolean;
+        attribute reports_token_and_latency_counters : Boolean;
+        attribute emits_structured_json_access_logs : Boolean;
+    }
+
     attribute def VerificationRecord {
         doc /* Structured verification status and evidence record attached to each verification def. */
         attribute verdict : String;

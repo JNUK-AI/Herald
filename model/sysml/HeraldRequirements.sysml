@@ -451,6 +451,27 @@ package HeraldRequirements {
         }
     }
 
+    requirement def <'REQ-018'> OperationalTelemetryRequirement {
+        doc /* The server shall expose unauthenticated GET /metrics in Prometheus text exposition format (0.0.4) with lock-free request, status, token, latency, admission, prefix-cache, and MTP counters, and optionally emit structured compact RFC 8259 JSON access logs. */
+        @NormativeRef {
+            spec_name = "RFC 9110";
+            clause = "§9.3.1 GET, §15.3.1 200 OK, §15.5.6 405 Method Not Allowed";
+            uri = "https://www.rfc-editor.org/rfc/rfc9110#section-9.3.1";
+        }
+        @NormativeRef {
+            spec_name = "RFC 8259";
+            clause = "§4 Objects (structured JSON access log records)";
+            uri = "https://www.rfc-editor.org/rfc/rfc8259#section-4";
+        }
+        subject telemetry : OperationalTelemetryProfile;
+        require constraint {
+            telemetry.exposes_prometheus_metrics
+            and telemetry.reports_admission_and_cache_stats
+            and telemetry.reports_token_and_latency_counters
+            and telemetry.emits_structured_json_access_logs
+        }
+    }
+
     dependency req001_standards from AcceptPostRequirement to OpenAIChatCompletionsSpec, RFC9110_HTTPSemantics, RFC9112_HTTP11, RFC8259_JSON;
     dependency req002_standards from ResponseSchemaRequirement to OpenAIChatCompletionsSpec, RFC9110_HTTPSemantics, RFC8259_JSON, JSONSchemaDraft07;
     dependency req003_standards from StreamSSERequirement to WHATWG_HTML_SSE, OpenAIChatCompletionsSpec, RFC9112_HTTP11, JSONSchemaDraft07;
@@ -468,4 +489,5 @@ package HeraldRequirements {
     dependency req015_standards from StructuredOutputsRequirement to OpenAIChatCompletionsSpec, RFC8259_JSON, JSONSchemaDraft07;
     dependency req016_standards from ReasoningContentExtractionRequirement to OpenAIChatCompletionsSpec, Qwen35_ModelSpec, JSONSchemaDraft07;
     dependency req017_standards from HttpTransportErgonomicsRequirement to RFC9112_HTTP11, RFC9110_HTTPSemantics;
+    dependency req018_standards from OperationalTelemetryRequirement to RFC9110_HTTPSemantics, RFC8259_JSON;
 }

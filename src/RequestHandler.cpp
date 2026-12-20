@@ -52,7 +52,7 @@ std::expected<RoutedHttpRequest, APIError> RequestHandler::parseAndRouteHttp(
         path = path.substr(0, qpos);
 
     if (corsEnabled && parsed->method == Http::Method::Options
-        && (path == chatCompletionsPath || path == modelsPath || path == healthPath)) {
+        && (path == chatCompletionsPath || path == modelsPath || path == healthPath || path == metricsPath)) {
         // RFC 9110 §9.3.7 / REQ-017: route CORS preflight unauthenticated on known paths.
         return RoutedHttpRequest { .route = EndpointRoute::OptionsPreflight, .request = std::move(*parsed) };
     }
@@ -91,6 +91,18 @@ std::expected<RoutedHttpRequest, APIError> RequestHandler::parseAndRouteHttp(
                 "method_not_allowed"));
         }
         return RoutedHttpRequest { .route = EndpointRoute::Health, .request = std::move(*parsed) };
+    }
+
+    if (path == metricsPath) {
+        if (parsed->method != Http::Method::Get) {
+            // RFC 9110 §15.5.6: non-GET verb on /metrics returns 405 Method Not Allowed.
+            return std::unexpected(makeApiError(
+                Http::StatusCode::MethodNotAllowed,
+                "Only HTTP GET is allowed on /metrics",
+                "invalid_request_error",
+                "method_not_allowed"));
+        }
+        return RoutedHttpRequest { .route = EndpointRoute::Metrics, .request = std::move(*parsed) };
     }
 
     // RFC 9110 §15.5.5: unknown request target path returns 404 Not Found.

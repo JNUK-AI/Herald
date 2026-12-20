@@ -395,4 +395,27 @@ package HeraldVerification {
             verify req017 : HttpTransportErgonomicsRequirement;
         }
     }
+
+    verification def VerifyREQ018_OperationalTelemetry {
+        doc /* Discharged by herald_tests (testOperationalTelemetry) and live gfx1200 /metrics + --log-requests verification. */
+        @VerificationTrace {
+            requirementId = "REQ-018";
+            subsystem = "http";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "include/herald/ModelRunner.hpp, include/herald/InferenceServer.hpp, src/InferenceServer.cpp, src/Qwen35Runner.cpp, src/RequestHandler.cpp, src/main.cpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "model/tla/HeraldServer.tla";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+        }
+        subject server : InferenceServer;
+        attribute result : VerificationRecord {
+            :>> verdict = "pass";
+            :>> evidence = "Unauthenticated GET /metrics Prometheus exposition (0.0.4) with lock-free counters and structured compact JSON access logging (--log-requests) verified";
+        }
+        objective {
+            verify req018 : OperationalTelemetryRequirement;
+        }
+    }
 }
