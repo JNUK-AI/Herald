@@ -174,6 +174,22 @@ struct ChoiceDelta {
     std::optional<FinishReason> finishReason { }; ///< Terminal reason on the final chunk only.
 };
 
+/// @brief OpenAI `response_format.type` output mode (`REQ-015`).
+enum class ResponseFormatType : std::uint8_t {
+    Text, ///< Unconstrained plain text response (default).
+    JsonObject, ///< Constrained to any valid RFC 8259 JSON object (`{ ... }`).
+    JsonSchema ///< Constrained to the supplied JSON Schema Draft-07 specification.
+};
+
+/// @brief Validated OpenAI `response_format` directive (`REQ-015`).
+struct ResponseFormat {
+    ResponseFormatType type { ResponseFormatType::Text }; ///< Selected output format mode.
+    std::optional<std::string> schemaName { }; ///< Required schema identifier when `type == JsonSchema`.
+    std::optional<std::string> schemaDescription { }; ///< Optional human-readable schema description.
+    std::optional<std::string> schemaJson { }; ///< Optional compact JSON Schema Draft-07 string.
+    bool strict { true }; ///< Enforces strict schema adherence when `true`.
+};
+
 /// @brief Validated OpenAI chat completion request (`HeraldTypes::ChatCompletionRequest`, `REQ-001`).
 struct ChatCompletionRequest {
     std::string model; ///< Target model identifier.
@@ -192,6 +208,7 @@ struct ChatCompletionRequest {
     std::vector<ToolDefinition> tools { }; ///< Optional OpenAI function tool definitions (`REQ-013`).
     ToolChoiceMode toolChoiceMode { ToolChoiceMode::Auto }; ///< Tool selection policy (`REQ-013`).
     std::optional<std::string> forcedToolName { }; ///< Function name when `toolChoiceMode == Function` (`REQ-013`).
+    ResponseFormat responseFormat { }; ///< Optional structured output format directive (`REQ-015`).
     std::vector<std::string> stop; ///< Up to `maxStopSequences` (`4`) stop strings.
 };
 

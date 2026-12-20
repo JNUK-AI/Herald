@@ -206,7 +206,11 @@ std::expected<ModelRunner::GenerationOutput, APIError> DeterministicModelRunner:
     for (const auto& msg : request.messages)
         promptTokens += splitPseudoTokens(msg.content).size();
 
-    const auto fullTokens = splitPseudoTokens(m_replyText);
+    const bool jsonMode = (request.responseFormat.type == ResponseFormatType::JsonObject
+        || request.responseFormat.type == ResponseFormatType::JsonSchema);
+    const auto fullTokens = jsonMode
+        ? std::vector<std::string> { R"({"ok":true})" }
+        : splitPseudoTokens(m_replyText);
     const std::uint64_t limit = request.maxTokens.value_or(static_cast<std::uint64_t>(fullTokens.size()));
 
     GenerationOutput output;

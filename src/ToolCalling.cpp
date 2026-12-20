@@ -148,6 +148,13 @@ FormattedChatPrompt formatQwen35ChatPrompt(
         }
     }
 
+    if (!toolsActive && request.responseFormat.type == ResponseFormatType::JsonSchema && request.responseFormat.schemaJson) {
+        if (!mergedSystem.empty())
+            mergedSystem.append("\n\n");
+        mergedSystem.append("Respond ONLY with valid JSON conforming to the following JSON Schema:\n");
+        mergedSystem.append(*request.responseFormat.schemaJson);
+    }
+
     if (toolsActive) {
         out.append("<|im_start|>system\n");
         out.append("# Tools\n\nYou have access to the following functions:\n\n<tools>");

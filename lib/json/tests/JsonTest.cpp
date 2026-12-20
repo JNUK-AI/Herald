@@ -1,3 +1,4 @@
+#include "json/Constraint.hpp"
 #include "json/Parser.hpp"
 #include "json/Schema.hpp"
 #include "json/Serializer.hpp"
@@ -245,12 +246,177 @@ void testSchemaValidation()
 /// @details Runs RFC 8259 parsing, error, serialization, and Draft-07 subset validation tests.
 /// @return `EXIT_SUCCESS` when all assertions pass.
 /// @throws None (aborts via `expect` on assertion failure).
+/// @brief Verifies byte-level mask parity between `allowedFirstBytes()` and `canFeed()`.
+/// @param[in] constraint Active constraint state to probe across all 256 byte values.
+/// @param[in] label Descriptive assertion label.
+/// @throws None.
+void expectMaskParity(const Json::JsonConstraint& constraint, std::string_view label)
+{
+    const auto mask = constraint.allowedFirstBytes();
+    for (std::size_t b = 0; b < 256; ++b) {
+        const char ch = static_cast<char>(b);
+        const bool maskBit = (mask[b >> 6] & (std::uint64_t { 1 } << (b & 63U))) != 0;
+        const bool feedOk = constraint.canFeed(std::string_view(&ch, 1));
+        expect(maskBit == feedOk, label);
+    }
+}
+
+/// @brief Feeds `input` byte-by-byte, verifying every byte is accepted and final completeness matches.
+/// @param[in,out] constraint Constraint under test.
+/// @param[in] input Full candidate JSON string.
+/// @param[in] shouldComplete Expected `isComplete()` value at end of `input`.
+/// @param[in] label Descriptive assertion label.
+/// @throws None.
+void expectAccepts(Json::JsonConstraint& constraint, std::string_view input, bool shouldComplete, std::string_view label)
+{
+    constraint.reset();
+    for (std::size_t i = 0; i < input.size(); ++i) {
+        const std::string_view slice = input.substr(i, 1);
+        expect(constraint.canFeed(slice), label);
+        expect(constraint.feed(slice), label);
+    }
+    expect(constraint.isComplete() == shouldComplete, label);
+}
+
+/// @brief Verifies `JsonConstraint::jsonObject()`, `fromSchema()`, and Draft-07 parity (`REQ-015`, `JSON-005`).
+/// @throws None.
+void testConstraints()
+{
+    // 1. Generic jsonObject() accepting nested structures, escapes, and split UTF-8.
+    auto obj = Json::JsonConstraint::jsonObject();
+    expect(!obj.isComplete(), "empty jsonObject not complete");
+    expectMaskParity(obj, "jsonObject initial mask parity");
+    expect(!obj.canFeed("prose"), "jsonObject rejects leading prose");
+    expect(!obj.canFeed("[1,2]"), "jsonObject rejects top-level array");
+
+    const std::string nested = R"({"msg":"hi\n\"🌍\"\u0041","arr":[1,-2.5,true,false,null,{}],"n":0})";
+    expectAccepts(obj, nested, true, "jsonObject accepts nested JSON");
+    const auto parsedNested = Json::parse(nested);
+    expect(parsedNested.has_value(), "accepted nested JSON parses");
+    expectMaskParity(obj, "jsonObject post-complete mask parity");
+    expect(!obj.canFeed("x"), "jsonObject rejects trailing token");
+
+    // Incomplete prefix must fail isComplete().
+    expectAccepts(obj, R"({"a":1)", false, "jsonObject incomplete");
+
+    // 2. Closed strict object schema with required, string/num/enum/bool/array/nullable.
+    const auto schemaVal = Json::parse(R"({
+        "$defs": {
+            "status": { "type": "string", "enum": ["ok", "warn"] }
+        },
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "age", "status"],
+        "properties": {
+            "name": { "type": "string", "minLength": 2, "maxLength": 8 },
+            "age": { "type": "integer", "minimum": 0, "maximum": 120 },
+            "score": { "type": "number", "minimum": -1.5, "maximum": 100.0 },
+            "status": { "$ref": "#/$defs/status" },
+            "active": { "type": "boolean" },
+            "tag": { "const": "v1" },
+            "note": { "anyOf": [{ "type": "string" }, { "type": "null" }] },
+            "nums": { "type": "array", "minItems": 1, "maxItems": 2, "items": { "type": "integer" } }
+        }
+    })");
+    expect(schemaVal.has_value(), "constraint test schema parses");
+    auto compiled = Json::JsonConstraint::fromSchema(*schemaVal);
+    expect(compiled.has_value(), "constraint schema compiles");
+
+    const std::string goodDoc = R"({"name":"Ada","age":36,"score":-1.25,"status":"ok","active":true,"tag":"v1","note":null,"nums":[1,2]})";
+    expectAccepts(*compiled, goodDoc, true, "schema accepts valid doc");
+    const auto goodParsed = Json::parse(goodDoc);
+    expect(goodParsed.has_value(), "schema output parses");
+    expect(Json::validate(*goodParsed, *schemaVal).has_value(), "schema output passes Draft-07 validate");
+
+    // Reject missing required, unknown prop, out-of-range int, bad enum, too short string, > maxItems.
+    compiled->reset();
+    expect(!compiled->canFeed(R"({"name":"Ada"})") || !([&]() {
+        auto c = *compiled;
+        const bool fed = c.feed(R"({"name":"Ada"})");
+        return fed && c.isComplete();
+    })(),
+        "schema rejects incomplete required set");
+    compiled->reset();
+    expect(!compiled->canFeed(R"({"extra":1})"), "schema rejects additional property");
+    compiled->reset();
+    expect(!compiled->canFeed(R"({"name":"A")"), "schema rejects string shorter than minLength");
+    compiled->reset();
+    expect(!compiled->canFeed(R"({"age":-1})"), "schema rejects negative integer when minimum=0");
+    compiled->reset();
+    expect(!compiled->canFeed(R"({"age":121})"), "schema rejects integer > maximum");
+    compiled->reset();
+    expect(!compiled->canFeed(R"({"age":1.5})"), "schema rejects float for integer");
+    compiled->reset();
+    expect(!compiled->canFeed(R"({"status":"bad"})"), "schema rejects invalid enum");
+    compiled->reset();
+    expect(!compiled->canFeed(R"({"nums":[1,2,3]})"), "schema rejects array > maxItems");
+    compiled->reset();
+    expect(!compiled->canFeed(R"({"nums":[]})"), "schema rejects array < minItems");
+    compiled->reset();
+    expectMaskParity(*compiled, "compiled schema initial mask parity");
+
+    // Open object with typed additionalProperties.
+    const auto openSchema = Json::parse(R"({
+        "type": "object",
+        "properties": { "a": { "type": "integer" } },
+        "additionalProperties": { "type": "boolean" }
+    })");
+    expect(openSchema.has_value(), "open schema parses");
+    auto openC = Json::JsonConstraint::fromSchema(*openSchema);
+    expect(openC.has_value(), "open schema compiles");
+    expectAccepts(*openC, R"({"a":1,"b":true,"c":false})", true, "open schema accepts typed extra keys");
+    openC->reset();
+    expect(!openC->canFeed(R"({"a":1,"a":2})"), "open schema rejects duplicate declared key");
+    openC->reset();
+    expect(!openC->canFeed(R"({"extra":"nope"})"), "open schema rejects wrong additionalProperties type");
+
+    // Error diagnostics & describeConstraintError.
+    expect(!Json::describeConstraintError(Json::ConstraintErrorCode::InvalidSchema).empty(), "describe InvalidSchema");
+    expect(!Json::describeConstraintError(Json::ConstraintErrorCode::UnsupportedSchema).empty(), "describe UnsupportedSchema");
+    expect(!Json::describeConstraintError(Json::ConstraintErrorCode::MaxDepthExceeded).empty(), "describe MaxDepthExceeded");
+
+    const auto badType = Json::parse(R"({"type":"bogus"})");
+    expect(!Json::JsonConstraint::fromSchema(*badType).has_value(), "reject bogus type");
+    const auto badRange = Json::parse(R"({"type":"integer","minimum":5,"maximum":1})");
+    expect(!Json::JsonConstraint::fromSchema(*badRange).has_value(), "reject min > max");
+    const auto badEnum = Json::parse(R"({"enum":[]})");
+    expect(!Json::JsonConstraint::fromSchema(*badEnum).has_value(), "reject empty enum");
+    const auto badRef = Json::parse(R"({"$ref":"#/$defs/missing"})");
+    expect(!Json::JsonConstraint::fromSchema(*badRef).has_value(), "reject missing $ref");
+    const auto deepSchema = Json::parse(R"({"type":"array","items":{"type":"array","items":{"type":"integer"}}})");
+    expect(!Json::JsonConstraint::fromSchema(*deepSchema, 1).has_value(), "reject schema exceeding maxDepth");
+
+    // Root-level integer bounds, type array shorthand, and copy/move operations.
+    const auto intSchema = Json::parse(R"({"type":"integer","minimum":10,"maximum":20})");
+    expect(intSchema.has_value(), "root int schema parses");
+    auto intC = Json::JsonConstraint::fromSchema(*intSchema);
+    expect(intC.has_value(), "root int schema compiles");
+    expect(!intC->canFeed("0"), "root int rejects 0 below minimum 10");
+    expectAccepts(*intC, "15", true, "root int accepts 15 and completes immediately");
+
+    auto copyC(*intC);
+    copyC = *intC;
+    auto moveC(std::move(copyC));
+    moveC = std::move(*intC);
+    expect(moveC.isComplete(), "copy/move preserves complete state");
+
+    const auto typeArrSchema = Json::parse(R"({"type":["string","null"]})");
+    expect(typeArrSchema.has_value(), "type array schema parses");
+    auto typeArrC = Json::JsonConstraint::fromSchema(*typeArrSchema);
+    expect(typeArrC.has_value(), "type array schema compiles");
+    expectAccepts(*typeArrC, "null", true, "type array accepts null");
+    expectAccepts(*typeArrC, R"("hi")", true, "type array accepts string");
+    typeArrC->reset();
+    expect(!typeArrC->canFeed("123"), "type array rejects integer");
+}
+
 int main()
 {
     testParseValid();
     testParseErrors();
     testSerialize();
     testSchemaValidation();
+    testConstraints();
     std::cout << "json_tests PASSED\n";
     return EXIT_SUCCESS;
 }

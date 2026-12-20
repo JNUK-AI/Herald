@@ -1516,7 +1516,65 @@ void testBoundedAdmissionQueue()
     }
 }
 
-/// @brief Entry point for Herald core server end-to-end tests (`REQ-001`..`REQ-014`).
+/// @brief Verifies `response_format` validation, prompt injection, and structured output responses (`REQ-015`).
+/// @throws None (aborts via `expect` on assertion failure).
+void testStructuredOutputs()
+{
+    Herald::DeterministicModelRunner runner(4, "plain text reply");
+    Herald::InferenceServer server(runner);
+
+    // 1. Reject invalid response_format shapes with 400 Bad Request.
+    for (const std::string_view badBody : {
+             R"({"model":"qwen3.5","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"xml"}})",
+             R"({"model":"qwen3.5","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_schema"}})",
+             R"({"model":"qwen3.5","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_schema","json_schema":{"name":""}}})",
+             R"({"model":"qwen3.5","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_schema","json_schema":{"name":"bad","schema":{"type":"integer","minimum":10,"maximum":2}}}})",
+             R"({"model":"qwen3.5","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_schema","json_schema":{"name":"bad_ref","schema":{"$ref":"#/$defs/missing"}}}})" }) {
+        const auto resp = server.handleRawRequest(makePostRequest(badBody));
+        expect(resp.status == Http::StatusCode::BadRequest, "invalid response_format returns 400");
+    }
+
+    // 2. Accept text, json_object, and json_schema (non-streaming and streaming).
+    const auto textResp = server.handleRawRequest(makePostRequest(
+        R"({"model":"qwen3.5","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"text"}})"));
+    expect(textResp.status == Http::StatusCode::Ok, "response_format=text returns 200 OK");
+
+    const auto objResp = server.handleRawRequest(makePostRequest(
+        R"({"model":"qwen3.5","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_object"}})"));
+    expect(objResp.status == Http::StatusCode::Ok, "response_format=json_object returns 200 OK");
+    const auto objJson = Json::parse(extractBody(objResp.wireBytes));
+    expect(objJson.has_value(), "json_object envelope parses");
+    const std::string objContent = objJson->find("choices")->asArray()[0].find("message")->find("content")->asString();
+    const auto parsedObjContent = Json::parse(objContent);
+    expect(parsedObjContent.has_value() && parsedObjContent->isObject(), "json_object content is valid JSON object");
+
+    const std::string schemaStr = R"({"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false})";
+    const auto schemaResp = server.handleRawRequest(makePostRequest(
+        R"({"model":"qwen3.5","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_schema","json_schema":{"name":"status","schema":)"
+        + schemaStr + R"(,"strict":true}}})"));
+    expect(schemaResp.status == Http::StatusCode::Ok, "response_format=json_schema returns 200 OK");
+    const auto schemaEnv = Json::parse(extractBody(schemaResp.wireBytes));
+    expect(schemaEnv.has_value(), "json_schema envelope parses");
+    const std::string schemaContent = schemaEnv->find("choices")->asArray()[0].find("message")->find("content")->asString();
+    const auto parsedSchemaContent = Json::parse(schemaContent);
+    const auto parsedSchemaDoc = Json::parse(schemaStr);
+    expect(parsedSchemaContent.has_value() && parsedSchemaDoc.has_value(), "json_schema content and schema parse");
+    expect(Json::validate(*parsedSchemaContent, *parsedSchemaDoc).has_value(), "json_schema output validates against schema");
+
+    // 3. Prompt formatter injects schema instruction when json_schema is requested without tools.
+    Herald::ChatCompletionRequest promptReq;
+    promptReq.model = "qwen3.5";
+    promptReq.messages.push_back(Herald::ChatMessage { .role = Herald::MessageRole::User, .content = "Return status" });
+    promptReq.responseFormat.type = Herald::ResponseFormatType::JsonSchema;
+    promptReq.responseFormat.schemaName = "status";
+    promptReq.responseFormat.schemaJson = schemaStr;
+    const auto formatted = Herald::formatQwen35ChatPrompt(promptReq, false);
+    expect(formatted.fullPrompt.find("Respond ONLY with valid JSON conforming to the following JSON Schema:") != std::string::npos
+            && formatted.fullPrompt.find(schemaStr) != std::string::npos,
+        "formatQwen35ChatPrompt injects JSON schema instruction");
+}
+
+/// @brief Entry point for Herald core server end-to-end tests (`REQ-001`..`REQ-015`).
 /// @return `EXIT_SUCCESS` when all assertions pass.
 /// @throws None (aborts via `expect` on assertion failure).
 int main()
@@ -1533,6 +1591,7 @@ int main()
     testClientCompatibilityEndpoints();
     testToolCallingEndToEnd();
     testBoundedAdmissionQueue();
+    testStructuredOutputs();
     testLiveQwen35PioneerIfAvailable();
     std::cout << "herald_tests PASSED\n";
     return EXIT_SUCCESS;

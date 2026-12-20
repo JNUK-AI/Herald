@@ -1,6 +1,6 @@
 package JsonStandards {
-    doc /* Standalone normative standards catalog for the reusable JSON codec and Draft-07 subset validator.
-           Scoped strictly to Herald requirements REQ-001, REQ-002, REQ-004, REQ-005, REQ-006, REQ-007, REQ-010, and REQ-011. */
+    doc /* Standalone normative standards catalog for the reusable JSON codec, Draft-07 subset validator, and constrained decoding engine.
+           Scoped strictly to Herald requirements REQ-001, REQ-002, REQ-004, REQ-005, REQ-006, REQ-007, REQ-010, REQ-011, and REQ-015. */
     private import ScalarValues::*;
 
     item def NormativeSpecification {
@@ -57,7 +57,7 @@ package JsonStandards {
 }
 
 package JsonTypes {
-    doc /* Value types and enumerations for the standalone JSON library (REQ-001, REQ-002, REQ-004, REQ-005, REQ-006, REQ-010, REQ-011). */
+    doc /* Value types and enumerations for the standalone JSON library (REQ-001, REQ-002, REQ-004, REQ-005, REQ-006, REQ-010, REQ-011, REQ-015). */
     private import ScalarValues::*;
 
     enum def JsonValueKind {
@@ -92,10 +92,17 @@ package JsonTypes {
         attribute third_party_dep_count : Natural;
         attribute has_herald_back_deps : Boolean;
     }
+
+    attribute def ConstrainedDecodingProfile {
+        doc /* Token-level incremental JSON and Draft-07 schema constrained decoding profile (REQ-015). */
+        attribute guarantees_rfc8259_syntax : Boolean;
+        attribute enforces_schema_constraints : Boolean;
+        attribute gates_eos_on_completeness : Boolean;
+    }
 }
 
 package JsonRequirements {
-    doc /* Scoped requirements for lib/json derived from Herald REQ-001, REQ-002, REQ-004, REQ-005, REQ-006, REQ-007, REQ-010, and REQ-011. */
+    doc /* Scoped requirements for lib/json derived from Herald REQ-001, REQ-002, REQ-004, REQ-005, REQ-006, REQ-007, REQ-010, REQ-011, and REQ-015. */
     private import JsonTypes::*;
     private import JsonStandards::*;
 
@@ -155,14 +162,35 @@ package JsonRequirements {
         }
     }
 
+    requirement def <'JSON-005'> ConstrainedJsonDecodingRequirement {
+        doc /* The constrained decoding engine shall enforce incremental RFC 8259 syntax and Draft-07 schema constraints byte-by-byte and permit EOS only when the root JSON value is complete. */
+        @NormativeRef {
+            spec_name = "RFC 8259";
+            clause = "§2 JSON Grammar (incremental syntax enforcement)";
+            uri = "https://www.rfc-editor.org/rfc/rfc8259#section-2";
+        }
+        @NormativeRef {
+            spec_name = "JSON Schema Draft-07";
+            clause = "draft-handrews-json-schema-01 (schema-constrained decoding)";
+            uri = "https://json-schema.org/draft-07/json-schema-release-notes";
+        }
+        subject decoding : ConstrainedDecodingProfile;
+        require constraint {
+            decoding.guarantees_rfc8259_syntax
+            and decoding.enforces_schema_constraints
+            and decoding.gates_eos_on_completeness
+        }
+    }
+
     dependency json001_standards from Rfc8259ParseRequirement to RFC8259_JSON;
     dependency json002_standards from CompactSingleLineSerializeRequirement to RFC8259_JSON;
     dependency json003_standards from Draft07SubsetValidationRequirement to JSONSchemaDraft07;
     dependency json004_standards from StdlibOnlyIsolationRequirement to ISO_IEC_14882_2024_Cpp23;
+    dependency json005_standards from ConstrainedJsonDecodingRequirement to RFC8259_JSON, JSONSchemaDraft07;
 }
 
 package JsonBlocks {
-    doc /* Structural contract for the standalone JsonCodecAndValidator component (REQ-001, REQ-002, REQ-004, REQ-005, REQ-006, REQ-010, REQ-011). */
+    doc /* Structural contract for the standalone JsonCodecAndValidator component (REQ-001, REQ-002, REQ-004, REQ-005, REQ-006, REQ-010, REQ-011, REQ-015). */
     private import JsonTypes::*;
     private import JsonRequirements::*;
 
@@ -172,16 +200,18 @@ package JsonBlocks {
         item serialized_doc : JsonDocument;
         attribute validation_profile : SchemaValidationProfile;
         attribute implementation : LibraryImplementationProfile;
+        attribute constrained_decoding : ConstrainedDecodingProfile;
 
         assert satisfy requirement json001 : Rfc8259ParseRequirement by parsed_doc;
         assert satisfy requirement json002 : CompactSingleLineSerializeRequirement by serialized_doc;
         assert satisfy requirement json003 : Draft07SubsetValidationRequirement by validation_profile;
         assert satisfy requirement json004 : StdlibOnlyIsolationRequirement by implementation;
+        assert satisfy requirement json005 : ConstrainedJsonDecodingRequirement by constrained_decoding;
     }
 }
 
 package JsonVerification {
-    doc /* Verification objectives for lib/json requirements JSON-001..JSON-004 (REQ-001, REQ-002, REQ-004, REQ-005, REQ-006, REQ-007, REQ-010, REQ-011). */
+    doc /* Verification objectives for lib/json requirements JSON-001..JSON-005 (REQ-001, REQ-002, REQ-004, REQ-005, REQ-006, REQ-007, REQ-010, REQ-011, REQ-015). */
     private import JsonRequirements::*;
     private import JsonBlocks::*;
     private import JsonStandards::*;
@@ -259,6 +289,25 @@ package JsonVerification {
         subject codec : JsonCodecAndValidator;
         objective {
             verify json004 : StdlibOnlyIsolationRequirement;
+        }
+    }
+
+    verification def VerifyJSON005_ConstrainedJsonDecoding {
+        doc /* Discharged by JsonTest covering incremental RFC 8259 and Draft-07 schema constraints, 256-byte mask parity, and TLC EosSoundnessInv / NeverDeadWhileMaskedInv. */
+        @VerificationTrace {
+            requirementId = "JSON-005";
+            subsystem = "json";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "lib/json/include, lib/json/src";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "lib/json/model/JsonConstraint.tla";
+            runtimeTest = "lib/json/tests/JsonTest.cpp";
+        }
+        subject codec : JsonCodecAndValidator;
+        objective {
+            verify json005 : ConstrainedJsonDecodingRequirement;
         }
     }
 }

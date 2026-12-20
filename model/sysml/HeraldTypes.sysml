@@ -267,6 +267,14 @@ package HeraldTypes {
         attribute wakes_waiters_on_shutdown : Boolean;
     }
 
+    attribute def StructuredOutputProfile {
+        doc /* OpenAI response_format structured output and token-level constrained decoding profile (REQ-015). */
+        attribute supports_text_format : Boolean;
+        attribute supports_json_object : Boolean;
+        attribute supports_json_schema : Boolean;
+        attribute enforces_token_level_constraints : Boolean;
+    }
+
     attribute def VerificationRecord {
         doc /* Structured verification status and evidence record attached to each verification def. */
         attribute verdict : String;

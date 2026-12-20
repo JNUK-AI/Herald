@@ -5,6 +5,7 @@
 #include "gguf/Reader.hpp"
 #include "herald/ModelRunner.hpp"
 #include "tokenizer/BpeTokenizer.hpp"
+#include "json/Constraint.hpp"
 
 #include <atomic>
 #include <cstddef>
@@ -410,48 +411,59 @@ private:
         std::uint32_t id { 0 }; ///< Vocabulary token index.
     };
 
-    /// @brief Extracts top penalized candidates from on-device `m_bufLogits` (`REQ-009`).
-    /// @details Downloads only 4 bytes for unpenalized greedy decoding; falls back to full host
-    ///          logits when `topK > 512` or the filtered GPU candidate count overflows `512`.
+    /// @brief Extracts top penalized candidates from on-device `m_bufLogits`, optionally filtered by `constraint` (`REQ-009`, `REQ-015`).
+    /// @details Downloads only 4 bytes for unconstrained unpenalized greedy decoding; falls back to
+    ///          full host logits when `topK > 512`, filtered GPU candidates overflow `512`, or no
+    ///          top-512 token satisfies `constraint`.
     /// @param[in] params Active sampling hyperparameters.
     /// @param[in] seenTokens Distinct tokens already emitted in the current completion.
     /// @param[in] extraSeen Additional speculative draft tokens preceding the current position.
-    /// @param[out] outCandidates Sorted candidate list (descending logit, ascending token ID).
+    /// @param[out] outCandidates Filtered candidate list sorted descending by penalized logit.
+    /// @param[in] constraint Optional active JSON constraint automaton (`nullptr` for unconstrained decoding).
     /// @return Empty expected on success, or `APIError`.
     /// @throws std::bad_alloc if allocating candidate buffers fails.
     [[nodiscard]] std::expected<void, APIError> extractPenalizedCandidates(
         const SamplingParams& params,
         const std::unordered_set<std::uint32_t>& seenTokens,
         std::span<const std::uint32_t> extraSeen,
-        std::vector<SampleCandidate>& outCandidates);
+        std::vector<SampleCandidate>& outCandidates,
+        const Json::JsonConstraint* constraint = nullptr);
 
-    /// @brief Builds a normalized `top_p` / `top_k` / `presence_penalty` distribution from `m_bufLogits` (`REQ-009`).
+    /// @brief Builds a normalized `top_p` / `top_k` / `presence_penalty` distribution from `m_bufLogits` (`REQ-009`, `REQ-015`).
     /// @param[in] params Active sampling hyperparameters.
     /// @param[in] seenTokens Distinct tokens already emitted in the current completion.
     /// @param[in] extraSeen Additional speculative draft tokens preceding the current position.
     /// @param[out] distOut Normalized `(tokenId, probability)` pairs summing to `1.0`.
+    /// @param[in] constraint Optional active JSON constraint automaton (`nullptr` for unconstrained decoding).
     /// @return Empty expected on success, or `APIError`.
     /// @throws std::bad_alloc if allocating distribution storage fails.
     [[nodiscard]] std::expected<void, APIError> buildSamplingDistribution(
         const SamplingParams& params,
         const std::unordered_set<std::uint32_t>& seenTokens,
         std::span<const std::uint32_t> extraSeen,
-        std::vector<std::pair<std::uint32_t, double>>& distOut);
+        std::vector<std::pair<std::uint32_t, double>>& distOut,
+        const Json::JsonConstraint* constraint = nullptr);
 
-    /// @brief Samples the next token directly from on-device `m_bufLogits` (`REQ-009`).
-    /// @details Applies `presence_penalty`, `top_k`, `temperature`, and `top_p` consistently with
-    ///          MTP draft/verify distribution extraction.
+    /// @brief Samples the next token directly from on-device `m_bufLogits` (`REQ-009`, `REQ-015`).
+    /// @details Applies `presence_penalty`, `top_k`, `temperature`, `top_p`, and optional
+    ///          `Json::JsonConstraint` masking consistently across greedy and sampled decoding.
     /// @param[in] params Active sampling hyperparameters.
     /// @param[in] seenTokens Distinct tokens already emitted in the current completion.
     /// @param[in] extraSeen Additional speculative draft tokens preceding the current position.
     /// @param[in,out] rng PRNG used when `params.temperature > 0.0`.
+    /// @param[in] constraint Optional active JSON constraint automaton (`nullptr` for unconstrained decoding).
     /// @return Selected token ID, or `APIError`.
     /// @throws std::bad_alloc if fallback host download fails.
     [[nodiscard]] std::expected<std::uint32_t, APIError> sampleNextTokenOnDevice(
         const SamplingParams& params,
         const std::unordered_set<std::uint32_t>& seenTokens,
         std::span<const std::uint32_t> extraSeen,
-        std::mt19937_64& rng);
+        std::mt19937_64& rng,
+        const Json::JsonConstraint* constraint = nullptr);
+
+    /// @brief Lazily caches decoded token byte strings and stop/special flags for constrained decoding (`REQ-015`).
+    /// @throws std::bad_alloc if cache allocation fails.
+    void ensureVocabPiecesCached();
 
     std::shared_ptr<Compute::Backend> m_backend; ///< Active compute backend (CPU or OpenCL).
     Qwen35RunnerOptions m_options; ///< Runtime limits and formatting flags.
@@ -563,6 +575,10 @@ private:
     std::vector<PrefixSnapshot> m_prefixCache; ///< Bounded LRU cache of host-packed prefix snapshots.
     std::uint64_t m_prefixCacheTick { 0 }; ///< Monotonic LRU counter.
     PrefixCacheStats m_prefixCacheStats { }; ///< Cumulative cache hit/miss and footprint stats.
+
+    std::vector<std::string> m_vocabPieces; ///< Lazily decoded raw byte strings per token ID (`REQ-015`).
+    std::vector<std::uint8_t> m_vocabFlags; ///< Per-token flags: bit 0 = stop token, bit 1 = special/control (`REQ-015`).
+    std::optional<std::uint32_t> m_thinkCloseTokenId { }; ///< Cached token ID for `</think>` (`REQ-015`).
 
     // Optional MTP speculative decoding scratch buffers (`m_mtp.loaded == true`).
     Compute::BufferId m_bufMtpLastHidden { Compute::invalidBufferId }; ///< Saved last trunk hidden state across prefill chunks `[hiddenDim]`.

@@ -14,6 +14,7 @@ add_library(json STATIC
     src/Parser.cpp
     src/Serializer.cpp
     src/Schema.cpp
+    src/Constraint.cpp
 )
 
 target_include_directories(json

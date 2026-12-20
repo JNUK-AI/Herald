@@ -212,6 +212,61 @@
         { "type": "null" }
       ]
     },
+    "response_format": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type"],
+          "properties": {
+            "type": { "type": "string", "const": "text" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type"],
+          "properties": {
+            "type": { "type": "string", "const": "json_object" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "json_schema"],
+          "properties": {
+            "type": { "type": "string", "const": "json_schema" },
+            "json_schema": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["name"],
+              "properties": {
+                "name": { "type": "string", "minLength": 1 },
+                "description": {
+                  "anyOf": [
+                    { "type": "string" },
+                    { "type": "null" }
+                  ]
+                },
+                "schema": {
+                  "anyOf": [
+                    { "type": "object" },
+                    { "type": "null" }
+                  ]
+                },
+                "strict": {
+                  "anyOf": [
+                    { "type": "boolean" },
+                    { "type": "null" }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        { "type": "null" }
+      ]
+    },
     "stop": {
       "anyOf": [
         { "type": "string" },

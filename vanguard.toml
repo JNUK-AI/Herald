@@ -153,6 +153,7 @@ sources = [
     "lib/json/src/Parser.cpp",
     "lib/json/src/Serializer.cpp",
     "lib/json/src/Schema.cpp",
+    "lib/json/src/Constraint.cpp",
     "lib/json/tests/JsonTest.cpp",
 ]
 libs = []
@@ -214,6 +215,7 @@ sources = [
     "lib/json/src/Parser.cpp",
     "lib/json/src/Serializer.cpp",
     "lib/json/src/Schema.cpp",
+    "lib/json/src/Constraint.cpp",
     "lib/http/src/Types.cpp",
     "lib/http/src/Parser.cpp",
     "lib/http/src/ResponseWriter.cpp",

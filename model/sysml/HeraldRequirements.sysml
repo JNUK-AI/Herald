@@ -378,6 +378,32 @@ package HeraldRequirements {
         }
     }
 
+    requirement def <'REQ-015'> StructuredOutputsRequirement {
+        doc /* The server shall accept OpenAI response_format (text, json_object, json_schema), validate supplied schemas before dispatch, and enforce token-level constrained decoding so generated outputs conform to RFC 8259 and the requested JSON Schema Draft-07 contract. */
+        @NormativeRef {
+            spec_name = "OpenAI Chat Completions API";
+            clause = "response_format (text, json_object, json_schema)";
+            uri = "https://platform.openai.com/docs/api-reference/chat";
+        }
+        @NormativeRef {
+            spec_name = "RFC 8259";
+            clause = "§2 JSON Grammar";
+            uri = "https://www.rfc-editor.org/rfc/rfc8259#section-2";
+        }
+        @NormativeRef {
+            spec_name = "JSON Schema Draft-07";
+            clause = "draft-handrews-json-schema-01 (schema-constrained decoding)";
+            uri = "https://json-schema.org/draft-07/json-schema-release-notes";
+        }
+        subject structured : StructuredOutputProfile;
+        require constraint {
+            structured.supports_text_format
+            and structured.supports_json_object
+            and structured.supports_json_schema
+            and structured.enforces_token_level_constraints
+        }
+    }
+
     dependency req001_standards from AcceptPostRequirement to OpenAIChatCompletionsSpec, RFC9110_HTTPSemantics, RFC9112_HTTP11, RFC8259_JSON;
     dependency req002_standards from ResponseSchemaRequirement to OpenAIChatCompletionsSpec, RFC9110_HTTPSemantics, RFC8259_JSON, JSONSchemaDraft07;
     dependency req003_standards from StreamSSERequirement to WHATWG_HTML_SSE, OpenAIChatCompletionsSpec, RFC9112_HTTP11, JSONSchemaDraft07;
@@ -392,4 +418,5 @@ package HeraldRequirements {
     dependency req012_standards from ClientCompatibilityEndpointsRequirement to OpenAIChatCompletionsSpec, RFC9110_HTTPSemantics, RFC6750_BearerToken, RFC8259_JSON, JSONSchemaDraft07;
     dependency req013_standards from ToolCallingRequirement to OpenAIChatCompletionsSpec, Qwen35_ModelSpec, JSONSchemaDraft07, RFC8259_JSON;
     dependency req014_standards from BoundedAdmissionQueueRequirement to RFC6585_HTTPStatusCodes, POSIX_2024_Interface, ISO_IEC_14882_2024_Cpp23;
+    dependency req015_standards from StructuredOutputsRequirement to OpenAIChatCompletionsSpec, RFC8259_JSON, JSONSchemaDraft07;
 }

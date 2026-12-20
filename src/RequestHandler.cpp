@@ -3,6 +3,7 @@
 
 #include "herald/Schemas.hpp"
 #include "http/Parser.hpp"
+#include "json/Constraint.hpp"
 #include "json/Parser.hpp"
 #include "json/Schema.hpp"
 #include "json/Serializer.hpp"
@@ -527,6 +528,68 @@ std::expected<ChatCompletionRequest, APIError> RequestHandler::validateParams(co
             }
             req.toolChoiceMode = ToolChoiceMode::Function;
             req.forcedToolName = wanted;
+        }
+    }
+
+    if (const auto* rfNode = root.find("response_format"); rfNode && !rfNode->isNull()) {
+        const auto* typeNode = rfNode->find("type");
+        if (!rfNode->isObject() || !typeNode || !typeNode->isString()) {
+            return std::unexpected(makeApiError(
+                Http::StatusCode::BadRequest,
+                "Parameter 'response_format' must be an object with string field 'type'",
+                "invalid_request_error",
+                "invalid_value",
+                "response_format"));
+        }
+        const std::string_view rfType = typeNode->asString();
+        if (rfType == "text") {
+            req.responseFormat.type = ResponseFormatType::Text;
+        } else if (rfType == "json_object") {
+            req.responseFormat.type = ResponseFormatType::JsonObject;
+        } else if (rfType == "json_schema") {
+            const auto* jsNode = rfNode->find("json_schema");
+            const auto* nameNode = jsNode ? jsNode->find("name") : nullptr;
+            if (!jsNode || !jsNode->isObject() || !nameNode || !nameNode->isString() || nameNode->asString().empty()) {
+                return std::unexpected(makeApiError(
+                    Http::StatusCode::BadRequest,
+                    "Parameter 'response_format.json_schema.name' must be a non-empty string",
+                    "invalid_request_error",
+                    "invalid_value",
+                    "response_format"));
+            }
+            req.responseFormat.type = ResponseFormatType::JsonSchema;
+            req.responseFormat.schemaName = nameNode->asString();
+            if (const auto* descNode = jsNode->find("description"); descNode && descNode->isString())
+                req.responseFormat.schemaDescription = descNode->asString();
+            if (const auto* strictNode = jsNode->find("strict"); strictNode && strictNode->isBool())
+                req.responseFormat.strict = strictNode->asBool();
+            if (const auto* schemaNode = jsNode->find("schema"); schemaNode && !schemaNode->isNull()) {
+                if (!schemaNode->isObject()) {
+                    return std::unexpected(makeApiError(
+                        Http::StatusCode::BadRequest,
+                        "Parameter 'response_format.json_schema.schema' must be an object",
+                        "invalid_request_error",
+                        "invalid_schema",
+                        "response_format"));
+                }
+                if (auto compiled = Json::JsonConstraint::fromSchema(*schemaNode); !compiled) {
+                    return std::unexpected(makeApiError(
+                        Http::StatusCode::BadRequest,
+                        "Invalid response_format schema: " + compiled.error().detail,
+                        "invalid_request_error",
+                        "invalid_schema",
+                        "response_format"));
+                }
+                if (auto ser = Json::serialize(*schemaNode); ser)
+                    req.responseFormat.schemaJson = std::move(*ser);
+            }
+        } else {
+            return std::unexpected(makeApiError(
+                Http::StatusCode::BadRequest,
+                "Parameter 'response_format.type' must be 'text', 'json_object', or 'json_schema'",
+                "invalid_request_error",
+                "invalid_value",
+                "response_format"));
         }
     }
 

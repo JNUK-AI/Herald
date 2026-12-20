@@ -3,6 +3,7 @@
 #include "herald/ToolCalling.hpp"
 
 #include "gguf/Quant.hpp"
+#include "json/Parser.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -1569,11 +1570,34 @@ std::expected<void, APIError> Qwen35ModelRunner::forwardBatchVerify(
     return matMat(m_bufVerifyLogits, m_lmHead, m_bufBNorm, batch);
 }
 
+void Qwen35ModelRunner::ensureVocabPiecesCached()
+{
+    if (!m_vocabPieces.empty() || !m_tokenizer)
+        return;
+    const std::size_t vocab = m_config.vocabSize;
+    m_vocabPieces.resize(vocab);
+    m_vocabFlags.assign(vocab, 0);
+    m_thinkCloseTokenId = m_tokenizer->findTokenId("</think>");
+    for (std::uint32_t id = 0; id < vocab; ++id) {
+        if (m_tokenizer->isStopToken(id)) {
+            m_vocabFlags[id] |= 1U;
+            continue;
+        }
+        const auto skipped = m_tokenizer->decodeToken(id, true);
+        if (!skipped || skipped->empty()) {
+            m_vocabFlags[id] |= 2U;
+            continue;
+        }
+        m_vocabPieces[id] = *skipped;
+    }
+}
+
 std::expected<void, APIError> Qwen35ModelRunner::extractPenalizedCandidates(
     const SamplingParams& params,
     const std::unordered_set<std::uint32_t>& seenTokens,
     std::span<const std::uint32_t> extraSeen,
-    std::vector<SampleCandidate>& outCandidates)
+    std::vector<SampleCandidate>& outCandidates,
+    const Json::JsonConstraint* constraint)
 {
     outCandidates.clear();
     const std::size_t vocab = m_config.vocabSize;
@@ -1586,14 +1610,26 @@ std::expected<void, APIError> Qwen35ModelRunner::extractPenalizedCandidates(
     const bool hasPenalty = std::abs(params.presencePenalty) > 1e-6 && (!seenTokens.empty() || !extraSeen.empty());
     const bool isGreedy = (params.temperature <= 1e-6);
 
-    // Fast path: unpenalized greedy decoding downloads only 4 bytes from device memory.
-    if (isGreedy && !hasPenalty) {
+    // Fast path: unconstrained, unpenalized greedy decoding downloads only 4 bytes from device memory.
+    if (!constraint && isGreedy && !hasPenalty) {
         std::uint32_t bestId = 0;
         if (!m_backend->download(m_bufArgmaxIdx, std::as_writable_bytes(std::span(&bestId, 1))))
             return std::unexpected(runnerError("Failed to download argmax token ID"));
         outCandidates.push_back(SampleCandidate { .logit = 0.0F, .id = bestId });
         return { };
     }
+
+    auto isTokenAllowed = [&](std::uint32_t id) -> bool {
+        if (!constraint)
+            return true;
+        const std::uint8_t flags = m_vocabFlags[id];
+        if ((flags & 1U) != 0)
+            return constraint->isComplete();
+        if ((flags & 2U) != 0)
+            return false;
+        const auto& piece = m_vocabPieces[id];
+        return !piece.empty() && constraint->canFeed(piece);
+    };
 
     constexpr std::size_t maxFiltered = 512;
     const float margin = (isGreedy ? 0.0F : 16.0F * static_cast<float>(params.temperature))
@@ -1602,8 +1638,9 @@ std::expected<void, APIError> Qwen35ModelRunner::extractPenalizedCandidates(
     std::uint32_t count = 0;
 
     if (!useFallback) {
+        const float tier1Margin = constraint ? std::max(margin, 16.0F) : margin;
         if (auto ok = m_backend->filterLogitsAbove(
-                m_bufTopVals, m_bufTopIds, m_bufTopCount, m_bufLogits, m_bufArgmaxVal, vocab, margin, maxFiltered);
+                m_bufTopVals, m_bufTopIds, m_bufTopCount, m_bufLogits, m_bufArgmaxVal, vocab, tier1Margin, maxFiltered);
             !ok) {
             return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
         }
@@ -1620,43 +1657,109 @@ std::expected<void, APIError> Qwen35ModelRunner::extractPenalizedCandidates(
         ? 1U
         : std::min<std::size_t>(vocab, params.topK ? static_cast<std::size_t>(*params.topK) : 256U);
 
-    if (useFallback) {
-        std::vector<float> logits(vocab, 0.0F);
-        if (!m_backend->download(m_bufLogits, std::as_writable_bytes(std::span(logits))))
-            return std::unexpected(runnerError("Failed to download fallback logits"));
+    if (!useFallback) {
+        std::array<float, maxFiltered> vals { };
+        std::array<std::uint32_t, maxFiltered> ids { };
+        if (!m_backend->download(m_bufTopVals, std::as_writable_bytes(std::span(vals.data(), count)))
+            || !m_backend->download(m_bufTopIds, std::as_writable_bytes(std::span(ids.data(), count)))) {
+            return std::unexpected(runnerError("Failed to download filtered logit candidates"));
+        }
+
         const float pen = static_cast<float>(params.presencePenalty);
-        outCandidates.resize(vocab);
+        outCandidates.reserve(count);
+        for (std::size_t i = 0; i < count; ++i) {
+            const float val = hasPenalty && isSeenToken(ids[i], seenTokens, extraSeen) ? (vals[i] - pen) : vals[i];
+            outCandidates.push_back(SampleCandidate { .logit = val, .id = ids[i] });
+        }
+        // Atomic append order on GPU is nondeterministic; sort deterministically by (logit desc, id asc).
+        std::sort(outCandidates.begin(), outCandidates.end(), better);
+
+        if (constraint) {
+            std::vector<SampleCandidate> allowed;
+            allowed.reserve(std::min(outCandidates.size(), targetCap));
+            for (const auto& c : outCandidates) {
+                if (isTokenAllowed(c.id)) {
+                    allowed.push_back(c);
+                    if (isGreedy || allowed.size() >= targetCap)
+                        break;
+                }
+            }
+            if (!allowed.empty()) {
+                outCandidates = std::move(allowed);
+                return { };
+            }
+            // No top-512 candidate satisfied the constraint; fall through to full-vocab scan.
+            outCandidates.clear();
+        } else {
+            if (outCandidates.size() > targetCap)
+                outCandidates.resize(targetCap);
+            return { };
+        }
+    }
+
+    // Tier 2: full-vocab host scan (with 256-bit first-byte mask when constrained).
+    std::vector<float> logits(vocab, 0.0F);
+    if (!m_backend->download(m_bufLogits, std::as_writable_bytes(std::span(logits))))
+        return std::unexpected(runnerError("Failed to download fallback logits"));
+    const float pen = static_cast<float>(params.presencePenalty);
+
+    if (constraint) {
+        const auto firstByteMask = constraint->allowedFirstBytes();
+        const bool canStop = constraint->isComplete();
+        outCandidates.reserve(std::min<std::size_t>(vocab, 256U));
         for (std::size_t i = 0; i < vocab; ++i) {
             const auto id = static_cast<std::uint32_t>(i);
+            const std::uint8_t flags = m_vocabFlags[id];
+            if ((flags & 1U) != 0) {
+                if (!canStop)
+                    continue;
+            } else {
+                if ((flags & 2U) != 0)
+                    continue;
+                const auto& piece = m_vocabPieces[id];
+                if (piece.empty())
+                    continue;
+                const auto first = static_cast<unsigned char>(piece.front());
+                if ((firstByteMask[first >> 6] & (std::uint64_t { 1 } << (first & 63U))) == 0)
+                    continue;
+                if (!constraint->canFeed(piece))
+                    continue;
+            }
             const float val = hasPenalty && isSeenToken(id, seenTokens, extraSeen) ? (logits[i] - pen) : logits[i];
-            outCandidates[i] = SampleCandidate { .logit = val, .id = id };
+            outCandidates.push_back(SampleCandidate { .logit = val, .id = id });
         }
-        std::partial_sort(
-            outCandidates.begin(),
-            outCandidates.begin() + static_cast<std::ptrdiff_t>(targetCap),
-            outCandidates.end(),
-            better);
-        outCandidates.resize(targetCap);
+        if (outCandidates.empty()) {
+            // Defensive guard for tiny synthetic vocabularies missing required JSON characters.
+            if (canStop && m_tokenizer && m_tokenizer->eosTokenId()) {
+                outCandidates.push_back(SampleCandidate { .logit = 0.0F, .id = *m_tokenizer->eosTokenId() });
+                return { };
+            }
+            std::uint32_t bestId = 0;
+            for (std::size_t i = 1; i < vocab; ++i) {
+                if (logits[i] > logits[bestId])
+                    bestId = static_cast<std::uint32_t>(i);
+            }
+            outCandidates.push_back(SampleCandidate { .logit = logits[bestId], .id = bestId });
+            return { };
+        }
+        const std::size_t keep = std::min(outCandidates.size(), targetCap);
+        std::partial_sort(outCandidates.begin(), outCandidates.begin() + static_cast<std::ptrdiff_t>(keep), outCandidates.end(), better);
+        outCandidates.resize(keep);
         return { };
     }
 
-    std::array<float, maxFiltered> vals { };
-    std::array<std::uint32_t, maxFiltered> ids { };
-    if (!m_backend->download(m_bufTopVals, std::as_writable_bytes(std::span(vals.data(), count)))
-        || !m_backend->download(m_bufTopIds, std::as_writable_bytes(std::span(ids.data(), count)))) {
-        return std::unexpected(runnerError("Failed to download filtered logit candidates"));
+    outCandidates.resize(vocab);
+    for (std::size_t i = 0; i < vocab; ++i) {
+        const auto id = static_cast<std::uint32_t>(i);
+        const float val = hasPenalty && isSeenToken(id, seenTokens, extraSeen) ? (logits[i] - pen) : logits[i];
+        outCandidates[i] = SampleCandidate { .logit = val, .id = id };
     }
-
-    const float pen = static_cast<float>(params.presencePenalty);
-    outCandidates.resize(count);
-    for (std::size_t i = 0; i < count; ++i) {
-        const float val = hasPenalty && isSeenToken(ids[i], seenTokens, extraSeen) ? (vals[i] - pen) : vals[i];
-        outCandidates[i] = SampleCandidate { .logit = val, .id = ids[i] };
-    }
-    // Atomic append order on GPU is nondeterministic; sort deterministically by (logit desc, id asc).
-    std::sort(outCandidates.begin(), outCandidates.end(), better);
-    if (outCandidates.size() > targetCap)
-        outCandidates.resize(targetCap);
+    std::partial_sort(
+        outCandidates.begin(),
+        outCandidates.begin() + static_cast<std::ptrdiff_t>(targetCap),
+        outCandidates.end(),
+        better);
+    outCandidates.resize(targetCap);
     return { };
 }
 
@@ -1664,11 +1767,12 @@ std::expected<void, APIError> Qwen35ModelRunner::buildSamplingDistribution(
     const SamplingParams& params,
     const std::unordered_set<std::uint32_t>& seenTokens,
     std::span<const std::uint32_t> extraSeen,
-    std::vector<std::pair<std::uint32_t, double>>& distOut)
+    std::vector<std::pair<std::uint32_t, double>>& distOut,
+    const Json::JsonConstraint* constraint)
 {
     distOut.clear();
     std::vector<SampleCandidate> candidates;
-    if (auto ok = extractPenalizedCandidates(params, seenTokens, extraSeen, candidates); !ok)
+    if (auto ok = extractPenalizedCandidates(params, seenTokens, extraSeen, candidates, constraint); !ok)
         return std::unexpected(ok.error());
 
     if (params.temperature <= 1e-6 || candidates.size() == 1) {
@@ -1705,10 +1809,11 @@ std::expected<std::uint32_t, APIError> Qwen35ModelRunner::sampleNextTokenOnDevic
     const SamplingParams& params,
     const std::unordered_set<std::uint32_t>& seenTokens,
     std::span<const std::uint32_t> extraSeen,
-    std::mt19937_64& rng)
+    std::mt19937_64& rng,
+    const Json::JsonConstraint* constraint)
 {
     std::vector<std::pair<std::uint32_t, double>> dist;
-    if (auto ok = buildSamplingDistribution(params, seenTokens, extraSeen, dist); !ok)
+    if (auto ok = buildSamplingDistribution(params, seenTokens, extraSeen, dist, constraint); !ok)
         return std::unexpected(ok.error());
     if (dist.size() == 1)
         return dist[0].first;
@@ -1928,6 +2033,38 @@ std::expected<TokenUsage, APIError> Qwen35ModelRunner::generateStreaming(
     if (toolsActive)
         toolParser.emplace(request.tools, std::to_string(effectiveSeed));
 
+    std::optional<Json::JsonConstraint> jsonConstraint;
+    if (!toolsActive && request.responseFormat.type == ResponseFormatType::JsonObject) {
+        ensureVocabPiecesCached();
+        jsonConstraint.emplace(Json::JsonConstraint::jsonObject());
+    } else if (!toolsActive && request.responseFormat.type == ResponseFormatType::JsonSchema) {
+        ensureVocabPiecesCached();
+        if (request.responseFormat.schemaJson) {
+            const auto parsedSchema = Json::parse(*request.responseFormat.schemaJson);
+            if (!parsedSchema) {
+                return std::unexpected(makeApiError(
+                    Http::StatusCode::BadRequest,
+                    "Failed to parse response_format schema",
+                    "invalid_request_error",
+                    "invalid_schema",
+                    "response_format"));
+            }
+            auto compiled = Json::JsonConstraint::fromSchema(*parsedSchema);
+            if (!compiled) {
+                return std::unexpected(makeApiError(
+                    Http::StatusCode::BadRequest,
+                    "Invalid response_format schema: " + compiled.error().detail,
+                    "invalid_request_error",
+                    "invalid_schema",
+                    "response_format"));
+            }
+            jsonConstraint.emplace(std::move(*compiled));
+        } else {
+            jsonConstraint.emplace(Json::JsonConstraint::jsonObject());
+        }
+    }
+    bool constraintActive = jsonConstraint.has_value() && !effectiveThinking;
+
     auto emitToken = [&](std::uint32_t nextId) -> std::expected<bool, APIError> {
         ++completionTokens;
         seenTokens.insert(nextId);
@@ -1939,6 +2076,22 @@ std::expected<TokenUsage, APIError> Qwen35ModelRunner::generateStreaming(
         const auto piece = m_tokenizer->decodeToken(nextId, true);
         if (!piece)
             return std::unexpected(runnerError(std::string(Tokenizer::describeError(piece.error()))));
+
+        if (jsonConstraint) {
+            if (constraintActive) {
+                (void)jsonConstraint->feed(*piece);
+            } else {
+                const std::size_t prevLen = accumulated.size();
+                if (m_thinkCloseTokenId && nextId == *m_thinkCloseTokenId) {
+                    constraintActive = true;
+                } else if (const std::size_t closePos = (accumulated + *piece).find("</think>"); closePos != std::string::npos) {
+                    constraintActive = true;
+                    const std::size_t afterPos = closePos + 8;
+                    if (afterPos > prevLen && afterPos - prevLen < piece->size())
+                        (void)jsonConstraint->feed(std::string_view(*piece).substr(afterPos - prevLen));
+                }
+            }
+        }
 
         std::string emit = *piece;
         accumulated.append(emit);
@@ -2001,9 +2154,11 @@ std::expected<TokenUsage, APIError> Qwen35ModelRunner::generateStreaming(
         return 0.0;
     };
 
-    if (!m_mtp.loaded || maxGen == 0) {
+    const bool useMtp = m_mtp.loaded && !jsonConstraint.has_value() && maxGen > 0;
+    if (!useMtp || maxGen == 0) {
         for (std::uint64_t step = 0; step < maxGen && pos < m_options.maxContextTokens; ++step) {
-            const auto sampled = sampleNextTokenOnDevice(sampling, seenTokens, { }, rng);
+            const Json::JsonConstraint* activeConstraint = (jsonConstraint && constraintActive) ? &(*jsonConstraint) : nullptr;
+            const auto sampled = sampleNextTokenOnDevice(sampling, seenTokens, { }, rng, activeConstraint);
             if (!sampled)
                 return std::unexpected(sampled.error());
             const std::uint32_t nextId = *sampled;

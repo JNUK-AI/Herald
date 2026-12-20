@@ -360,3 +360,57 @@ def test_tool_calling_schemas_req013():
                 "tools": [{"type": "invalid", "function": {"name": "f"}}],
             }
         )
+
+
+def test_response_format_schemas_req015():
+    for fmt in (
+        {"type": "text"},
+        {"type": "json_object"},
+        {"type": "json_schema", "json_schema": {"name": "answer"}},
+        {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "person",
+                "description": "Structured person record",
+                "schema": {
+                    "type": "object",
+                    "properties": {"name": {"type": "string"}, "age": {"type": "integer"}},
+                    "required": ["name"],
+                    "additionalProperties": False,
+                },
+                "strict": True,
+            },
+        },
+        {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "nullable_opt",
+                "description": None,
+                "schema": None,
+                "strict": None,
+            },
+        },
+        None,
+    ):
+        validate_request(
+            {
+                "model": "qwen3.5",
+                "messages": [{"role": "user", "content": "hi"}],
+                "response_format": fmt,
+            }
+        )
+
+    for bad_fmt in (
+        {"type": "xml"},
+        {"type": "json_schema"},
+        {"type": "json_schema", "json_schema": {"name": ""}},
+        {"type": "text", "extra": 1},
+    ):
+        with pytest.raises(fastjsonschema.JsonSchemaException):
+            validate_request(
+                {
+                    "model": "qwen3.5",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "response_format": bad_fmt,
+                }
+            )

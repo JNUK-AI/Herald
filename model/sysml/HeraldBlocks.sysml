@@ -118,6 +118,12 @@ package HeraldBlocks {
             :>> enforces_wait_timeout = true;
             :>> wakes_waiters_on_shutdown = true;
         }
+        attribute structured_outputs : StructuredOutputProfile {
+            :>> supports_text_format = true;
+            :>> supports_json_object = true;
+            :>> supports_json_schema = true;
+            :>> enforces_token_level_constraints = true;
+        }
         port http : HttpPort;
 
         part req_handler : RequestHandler;
@@ -145,5 +151,6 @@ package HeraldBlocks {
         assert satisfy requirement req012 : ClientCompatibilityEndpointsRequirement by client_compatibility;
         assert satisfy requirement req013 : ToolCallingRequirement by tool_calling;
         assert satisfy requirement req014 : BoundedAdmissionQueueRequirement by admission_queue;
+        assert satisfy requirement req015 : StructuredOutputsRequirement by structured_outputs;
     }
 }

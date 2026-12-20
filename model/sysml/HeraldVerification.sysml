@@ -326,4 +326,27 @@ package HeraldVerification {
             verify req014 : BoundedAdmissionQueueRequirement;
         }
     }
+
+    verification def VerifyREQ015_StructuredOutputs {
+        doc /* Discharged by JsonConstraint.tla (TLC), json_tests, test_schemas.py (test_response_format_schemas_req015), herald_tests (testStructuredOutputs), and live Qwen3.5-4B gfx1200 verification. */
+        @VerificationTrace {
+            requirementId = "REQ-015";
+            subsystem = "runner";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "lib/json/include/json/Constraint.hpp, lib/json/src/Constraint.cpp, include/herald/RequestHandler.hpp, src/RequestHandler.cpp, src/Qwen35Runner.cpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "lib/json/model/JsonConstraint.tla";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+        }
+        subject server : InferenceServer;
+        attribute result : VerificationRecord {
+            :>> verdict = "pass";
+            :>> evidence = "response_format (text, json_object, json_schema) schema validation and byte-level PDA token-level constrained decoding verified";
+        }
+        objective {
+            verify req015 : StructuredOutputsRequirement;
+        }
+    }
 }
