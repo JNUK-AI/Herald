@@ -2,6 +2,7 @@
 
 #include "compute/Backend.hpp"
 #include "gguf/ShardedFile.hpp"
+#include "herald/DFlash2Drafter.hpp"
 #include "herald/ModelRunner.hpp"
 #include "speculative/NgramProposer.hpp"
 #include "tokenizer/BpeTokenizer.hpp"
@@ -90,6 +91,7 @@ struct Qwen4ExpRunnerOptions {
     std::size_t mtpDraftTokens { 2 }; ///< Speculative draft token count per MTP step (`[1, 3]`, `REQ-019`).
     double mtpPMin { 0.15 }; ///< Minimum top-1 probability to chain additional MTP drafts (`REQ-019`).
     std::size_t pipelineWindows { 1 }; ///< Speculative pipeline windows (`1` or `2`, `REQ-019`).
+    std::string dflashModelPath { }; ///< Optional DFlash2 draft GGUF v3 path (`REQ-021`; overrides `blk.40` MTP).
     bool enableQsa { true }; ///< Enables QSA sparse FlashAttention when indexer weights exist (`REQ-008`, `REQ-019`).
     Speculative::NgramConfig specConfig { }; ///< Optional draftless SAM/PLD or n-gram speculative decoding (`REQ-020`).
 };
@@ -226,6 +228,11 @@ public:
     /// @return `true` if MTP speculative decoding is active.
     /// @throws None (noexcept).
     [[nodiscard]] bool mtpActive() const noexcept { return m_mtpActive; }
+
+    /// @brief Returns `true` when DFlash2 parallel block speculative decoding is active (`REQ-021`).
+    /// @return `true` if a DFlash2 draft model is loaded and enabled.
+    /// @throws None (noexcept).
+    [[nodiscard]] bool dflashActive() const noexcept { return m_dflash != nullptr; }
 
     /// @brief Returns `true` when QSA sparse FlashAttention indexer weights are loaded and active (`REQ-019`).
     /// @return `true` if QSA sparse attention is active.
@@ -569,6 +576,9 @@ private:
         Compute::BufferId bufMtpEhIn { Compute::invalidBufferId }; ///< Single-token MTP `[e_norm; h_norm]` concat `[hcCount * 2 * hiddenDim]`.
         Compute::BufferId bufBatchMtpENorm { Compute::invalidBufferId }; ///< Batched MTP embedding norm scratch `[B, hiddenDim]`.
         Compute::BufferId bufBatchMtpEhIn { Compute::invalidBufferId }; ///< Batched MTP `[e_norm; h_norm]` concat `[B, hcCount * 2 * hiddenDim]`.
+        Compute::BufferId bufDflashMeanTmp { Compute::invalidBufferId }; ///< Scratch `[maxBatch, hiddenDim]` for DFlash2 tap (`REQ-021`).
+        Compute::BufferId bufDflashConcat { Compute::invalidBufferId }; ///< Concatenated `[maxBatch, nTarget * hiddenDim]` (`REQ-021`).
+        std::size_t dflashBufBatchCap { 0 }; ///< Allocated batch capacity of DFlash2 tap buffers.
 
         // QSA sparse indexer scratch buffers (allocated only when `m_qsaActive`, REQ-019).
         Compute::BufferId bufIdxKRaw { Compute::invalidBufferId }; ///< Single-token raw indexer key `[idxDim]`.
@@ -1169,8 +1179,39 @@ private:
     bool m_qsaActive { false }; ///< `true` when QSA sparse FlashAttention indexer is loaded and enabled (`REQ-019`).
     std::optional<MtpBlock> m_mtp; ///< Owned native Qwen4 MTP (`blk.<numLayers>`) weights and KV cache (`REQ-019`).
     MtpStats m_lastMtpStats { }; ///< MTP draft acceptance counters from the last request (`REQ-019`).
+    /// @brief Ensures DFlash2 tap buffers exist on `dev` for `batch` tokens (`REQ-021`).
+    /// @param[in,out] dev Device slot needing tap scratch.
+    /// @param[in] batch Required token count.
+    /// @return Empty expected on success, or `500` `APIError`.
+    /// @throws None (noexcept).
+    [[nodiscard]] std::expected<void, APIError> ensureDflashTapBuffers(DeviceSlot& dev, std::size_t batch) noexcept;
+
+    /// @brief Taps layer `il` input residual via `hcStreamMean` into `m_dflashTapHost` (`REQ-021`).
+    /// @param[in,out] dev Device slot running layer `il`.
+    /// @param[in] il Trunk layer index.
+    /// @param[in] resHcBuf Device residual stream buffer `[batch, hcDim]`.
+    /// @param[in] batch Token count.
+    /// @return Empty expected on success, or `500` `APIError`.
+    /// @throws std::bad_alloc if staging buffer allocation fails.
+    [[nodiscard]] std::expected<void, APIError> tapDflashLayer(
+        DeviceSlot& dev,
+        std::size_t il,
+        Compute::BufferId resHcBuf,
+        std::size_t batch);
+
+    /// @brief Uploads committed tapped features from `m_dflashTapHost` into DFlash2 KV cache (`REQ-021`).
+    /// @param[in] count Number of committed tokens (`<= tapped batch`).
+    /// @param[in] startPos Absolute sequence position of token `0`.
+    /// @return Empty expected on success, or `500` `APIError`.
+    /// @throws None (noexcept).
+    [[nodiscard]] std::expected<void, APIError> flushDflashTap(std::size_t count, std::size_t startPos) noexcept;
+
     std::atomic<std::uint64_t> m_mtpDraftsProposedTotal { 0 }; ///< Lock-free cumulative MTP proposed drafts (`REQ-018`, `REQ-019`).
     std::atomic<std::uint64_t> m_mtpDraftsAcceptedTotal { 0 }; ///< Lock-free cumulative MTP accepted drafts (`REQ-018`, `REQ-019`).
+    std::unique_ptr<DFlash2Drafter> m_dflash; ///< Optional DFlash2 parallel block drafter (`REQ-021`).
+    std::vector<int> m_dflashLayerSlot; ///< Maps trunk layer index to DFlash2 tap slot (`-1` if unused).
+    std::vector<float> m_dflashTapHost; ///< Host interleaved target features `[batch, nTarget * hiddenDim]`.
+    std::vector<float> m_dflashMeanHost; ///< Reusable host staging `[batch, hiddenDim]` for one tapped layer.
 };
 
 } // namespace Herald

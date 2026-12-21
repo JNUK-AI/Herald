@@ -205,4 +205,12 @@ package HeraldStandards {
         :>> version = "2024";
         :>> uri = "https://arxiv.org/abs/2411.10666";
     }
+
+    item DFlash2_Spec : NormativeSpecification {
+        doc /* RadixArk DFlash2 parallel block-diffusion speculative decoding with grouped dynamic convolutions and low-rank candidate path selector. */
+        :>> identifier = "DFlash2";
+        :>> title = "DFlash2 Parallel Block-Diffusion Speculative Decoding";
+        :>> version = "2.0";
+        :>> uri = "https://huggingface.co/RadixArk";
+    }
 }

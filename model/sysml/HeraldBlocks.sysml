@@ -168,6 +168,13 @@ package HeraldBlocks {
             :>> enforces_zero_refeed_rollback = true;
             :>> enforces_bounded_index_memory = true;
         }
+        attribute dflash2_speculation : DFlash2SpeculationProfile {
+            :>> supports_dflash2_gguf = true;
+            :>> supports_target_layer_tapping = true;
+            :>> supports_dynamic_grouped_conv = true;
+            :>> supports_low_rank_path_selector = true;
+            :>> preserves_exact_greedy_output = true;
+        }
         port http : HttpPort;
 
         part req_handler : RequestHandler;
@@ -201,5 +208,6 @@ package HeraldBlocks {
         assert satisfy requirement req018 : OperationalTelemetryRequirement by operational_telemetry;
         assert satisfy requirement req019 : MultiArchitectureGGUFRequirement by multi_arch_model;
         assert satisfy requirement req020 : DraftlessSpeculativeDecodingRequirement by draftless_speculation;
+        assert satisfy requirement req021 : DFlash2BlockSpeculativeRequirement by dflash2_speculation;
     }
 }

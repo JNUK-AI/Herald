@@ -779,6 +779,7 @@ void Qwen4ExpModelRunner::releaseBuffers() noexcept
         }
         m_mtp.reset();
     }
+    m_dflash.reset();
     for (auto& d : m_devices) {
         if (!d.backend)
             continue;
@@ -895,6 +896,9 @@ void Qwen4ExpModelRunner::releaseBuffers() noexcept
         freeBuf(b, d.bufBatchIdxQ);
         freeBuf(b, d.bufBatchQsaSelIdx);
         freeBuf(b, d.bufBatchQsaSelCnt);
+        freeBuf(b, d.bufDflashMeanTmp);
+        freeBuf(b, d.bufDflashConcat);
+        d.dflashBufBatchCap = 0;
         d.batchAllocated = false;
     }
 }
@@ -1853,7 +1857,9 @@ std::expected<std::unique_ptr<Qwen4ExpModelRunner>, APIError> Qwen4ExpModelRunne
         // TP mode requires device-resident MoE shards; skip MTP cleanly if VRAM cannot fit blk.40 experts.
         const bool loadMtpMoe = mtpMoeSupported
             && (!anyGpu || perRankUsed + mtpShardMoeNeed <= minGpuBudget);
-        const bool hasMtpTensors = options.enableMtp && c.numMtpLayers >= 1 && loadMtpMoe
+        if (!options.dflashModelPath.empty())
+            return std::unexpected(runnerError("DFlash2 is not supported in tensor-parallel mode", "unsupported_mode"));
+        const bool hasMtpTensors = options.enableMtp && options.dflashModelPath.empty() && c.numMtpLayers >= 1 && loadMtpMoe
             && runner->m_model->findTensor(mtpPfx + "nextn.enorm.weight").has_value()
             && runner->m_model->findTensor(mtpPfx + "nextn.hnorm.weight").has_value()
             && runner->m_model->findTensor(mtpPfx + "nextn.eh_proj.weight").has_value()
@@ -2410,7 +2416,7 @@ std::expected<std::unique_ptr<Qwen4ExpModelRunner>, APIError> Qwen4ExpModelRunne
 
     // Optionally load native Qwen4 NextN/MTP (`blk.<numLayers>`) on output device in PP mode (REQ-019).
     const std::string mtpPfx = "blk." + std::to_string(c.numLayers) + ".";
-    const bool hasMtpTensors = options.enableMtp && c.numMtpLayers >= 1
+    const bool hasMtpTensors = options.enableMtp && options.dflashModelPath.empty() && c.numMtpLayers >= 1
         && runner->m_model->findTensor(mtpPfx + "nextn.enorm.weight").has_value()
         && runner->m_model->findTensor(mtpPfx + "nextn.hnorm.weight").has_value()
         && runner->m_model->findTensor(mtpPfx + "nextn.eh_proj.weight").has_value()
@@ -2588,6 +2594,28 @@ std::expected<std::unique_ptr<Qwen4ExpModelRunner>, APIError> Qwen4ExpModelRunne
         runner->m_mtpActive = true;
     }
 
+    // Optionally load RadixArk DFlash2 parallel block-diffusion drafter on output device (REQ-021).
+    if (!options.dflashModelPath.empty()) {
+        auto dflash = DFlash2Drafter::loadFromFile(
+            options.dflashModelPath,
+            runner->m_devices[runner->m_outputDeviceIdx].backend);
+        if (!dflash)
+            return std::unexpected(dflash.error());
+        const DFlash2Config& dc = (*dflash)->config();
+        if (dc.hiddenDim != c.hiddenDim)
+            return std::unexpected(runnerError("DFlash2 hiddenDim does not match target model", "invalid_dflash_config"));
+        if (dc.targetLayers.empty())
+            return std::unexpected(runnerError("DFlash2 target_layers is empty", "invalid_dflash_config"));
+        runner->m_dflashLayerSlot.assign(c.numLayers, -1);
+        for (std::size_t slotIdx = 0; slotIdx < dc.targetLayers.size(); ++slotIdx) {
+            const std::uint32_t tl = dc.targetLayers[slotIdx];
+            if (tl >= c.numLayers)
+                return std::unexpected(runnerError("DFlash2 target_layer index out of range", "invalid_dflash_config"));
+            runner->m_dflashLayerSlot[tl] = static_cast<int>(slotIdx);
+        }
+        runner->m_dflash = std::move(*dflash);
+    }
+
     if (runner->m_qsaActive && c.indexerHeadCount > 0 && c.indexerKeyLength > 0 && c.indexerCompressRatio > 0 && c.indexerTopK > 0) {
         const std::size_t idxDim = c.indexerKeyLength;
         const std::size_t idxHeads = c.indexerHeadCount;
@@ -2725,6 +2753,102 @@ void Qwen4ExpModelRunner::resetState() noexcept
     }
     m_tokHistory.clear();
     m_liveTokens.clear();
+    if (m_dflash)
+        m_dflash->reset();
+}
+
+std::expected<void, APIError> Qwen4ExpModelRunner::ensureDflashTapBuffers(
+    DeviceSlot& dev,
+    std::size_t batch) noexcept
+{
+    if (!m_dflash || batch == 0)
+        return { };
+    if (batch <= dev.dflashBufBatchCap)
+        return { };
+    const std::size_t hidden = m_config.hiddenDim;
+    const std::size_t nTarget = m_dflash->config().targetLayers.size();
+    const bool isOutDev = (&dev == &m_devices[m_outputDeviceIdx]);
+    auto releaseBuf = [](Compute::Backend& backend, Compute::BufferId& id) noexcept {
+        if (id != Compute::invalidBufferId) {
+            (void)backend.free(id);
+            id = Compute::invalidBufferId;
+        }
+    };
+    releaseBuf(*dev.backend, dev.bufDflashMeanTmp);
+    if (isOutDev)
+        releaseBuf(*dev.backend, dev.bufDflashConcat);
+    auto meanId = dev.backend->allocate(batch * hidden * sizeof(float));
+    if (!meanId) {
+        dev.dflashBufBatchCap = 0;
+        return std::unexpected(runnerError("Failed to allocate DFlash2 mean tap buffer", "alloc_failed"));
+    }
+    dev.bufDflashMeanTmp = *meanId;
+    if (isOutDev) {
+        auto concatId = dev.backend->allocate(batch * nTarget * hidden * sizeof(float));
+        if (!concatId) {
+            releaseBuf(*dev.backend, dev.bufDflashMeanTmp);
+            dev.dflashBufBatchCap = 0;
+            return std::unexpected(runnerError("Failed to allocate DFlash2 concat tap buffer", "alloc_failed"));
+        }
+        dev.bufDflashConcat = *concatId;
+    }
+    dev.dflashBufBatchCap = batch;
+    return { };
+}
+
+std::expected<void, APIError> Qwen4ExpModelRunner::tapDflashLayer(
+    DeviceSlot& dev,
+    std::size_t il,
+    Compute::BufferId resHcBuf,
+    std::size_t batch)
+{
+    if (!m_dflash || il >= m_dflashLayerSlot.size())
+        return { };
+    const int slot = m_dflashLayerSlot[il];
+    if (slot < 0)
+        return { };
+    if (auto ok = ensureDflashTapBuffers(dev, batch); !ok)
+        return ok;
+    const std::size_t hidden = m_config.hiddenDim;
+    const std::size_t nTarget = m_dflash->config().targetLayers.size();
+    if (auto ok = dev.backend->hcStreamMean(dev.bufDflashMeanTmp, resHcBuf, m_config.hcCount, hidden, batch); !ok)
+        return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+    const std::size_t meanElems = batch * hidden;
+    const std::size_t concatElems = batch * nTarget * hidden;
+    if (m_dflashMeanHost.size() < meanElems)
+        m_dflashMeanHost.resize(meanElems);
+    if (m_dflashTapHost.size() < concatElems)
+        m_dflashTapHost.resize(concatElems);
+    if (!dev.backend->download(dev.bufDflashMeanTmp, std::as_writable_bytes(std::span<float>(m_dflashMeanHost.data(), meanElems))))
+        return std::unexpected(runnerError("Failed to download DFlash2 mean tap", "download_failed"));
+    const std::size_t slotOff = static_cast<std::size_t>(slot) * hidden;
+    const std::size_t rowStride = nTarget * hidden;
+    for (std::size_t t = 0; t < batch; ++t) {
+        std::memcpy(
+            m_dflashTapHost.data() + t * rowStride + slotOff,
+            m_dflashMeanHost.data() + t * hidden,
+            hidden * sizeof(float));
+    }
+    return { };
+}
+
+std::expected<void, APIError> Qwen4ExpModelRunner::flushDflashTap(
+    std::size_t count,
+    std::size_t startPos) noexcept
+{
+    if (!m_dflash || count == 0)
+        return { };
+    const std::size_t hidden = m_config.hiddenDim;
+    const std::size_t nTarget = m_dflash->config().targetLayers.size();
+    const std::size_t elems = count * nTarget * hidden;
+    if (elems > m_dflashTapHost.size())
+        return std::unexpected(runnerError("DFlash2 tap buffer underflow", "dflash_tap_underflow"));
+    DeviceSlot& outDev = m_devices[m_outputDeviceIdx];
+    if (auto ok = ensureDflashTapBuffers(outDev, count); !ok)
+        return ok;
+    if (!outDev.backend->upload(outDev.bufDflashConcat, std::as_bytes(std::span<const float>(m_dflashTapHost.data(), elems))))
+        return std::unexpected(runnerError("Failed to upload DFlash2 concat tap", "upload_failed"));
+    return m_dflash->injectTargetFeatures(outDev.bufDflashConcat, count, startPos);
 }
 
 std::expected<void, APIError> Qwen4ExpModelRunner::capturePrefixSnapshot(std::span<const std::uint32_t> prefixTokens)
@@ -3447,6 +3571,11 @@ std::expected<void, APIError> Qwen4ExpModelRunner::forwardToken(
             normReady = false;
         }
         DeviceSlot& dev = m_devices[curDev];
+
+        if (m_dflash && il < m_dflashLayerSlot.size() && m_dflashLayerSlot[il] >= 0) {
+            if (auto ok = tapDflashLayer(dev, il, dev.bufResHc, 1); !ok)
+                return std::unexpected(ok.error());
+        }
 
         if (l.hasPle) {
             if (l.pleConvRingDev != Compute::invalidBufferId) {
@@ -4459,6 +4588,11 @@ std::expected<void, APIError> Qwen4ExpModelRunner::forwardPrefillBatch(
         }
         DeviceSlot& dev = m_devices[curDev];
 
+        if (m_dflash && il < m_dflashLayerSlot.size() && m_dflashLayerSlot[il] >= 0) {
+            if (auto ok = tapDflashLayer(dev, il, dev.bufBatchResHc, batch); !ok)
+                return std::unexpected(ok.error());
+        }
+
         if (l.hasPle) {
             if (l.pleConvRingDev != Compute::invalidBufferId) {
                 if (auto ok = runPleLayerBatchDevice(dev, l, tokens, m_tokHistory); !ok)
@@ -4764,6 +4898,10 @@ std::expected<void, APIError> Qwen4ExpModelRunner::runPrefillLayerRange(
     bool normReady = false;
     for (std::size_t il = layerBegin; il < layerEnd; ++il) {
         LayerWeights& l = m_layers[il];
+        if (m_dflash && il < m_dflashLayerSlot.size() && m_dflashLayerSlot[il] >= 0) {
+            if (auto ok = tapDflashLayer(dev, il, dev.bufBatchResHc, batch); !ok)
+                return std::unexpected(ok.error());
+        }
         if (l.hasPle) {
             if (auto ok = runPleLayerBatchDevice(dev, l, tokens, priorHistory); !ok)
                 return std::unexpected(ok.error());
@@ -5860,6 +5998,11 @@ std::expected<void, APIError> Qwen4ExpModelRunner::forwardBatchVerify(
             normReady = false;
         }
         DeviceSlot& dev = m_devices[curDev];
+
+        if (m_dflash && il < m_dflashLayerSlot.size() && m_dflashLayerSlot[il] >= 0) {
+            if (auto ok = tapDflashLayer(dev, il, dev.bufBatchResHc, batch); !ok)
+                return ok;
+        }
 
         if (l.hasPle) {
             if (auto ok = dev.backend->download(dev.bufBatchResHc, std::as_writable_bytes(std::span(m_hBatchResHc))); !ok)
@@ -7037,8 +7180,9 @@ std::expected<TokenUsage, APIError> Qwen4ExpModelRunner::generateStreaming(
     const auto prefillStart = std::chrono::steady_clock::now();
 
     // Prefix state cache lookup: reuse longest strict prefix snapshot across turns (REQ-018, REQ-019).
+    // Bypass when DFlash2 is active because PrefixSnapshot does not yet store DFlash2 KV state (REQ-021).
     std::size_t startPos = 0;
-    if (m_options.prefixCacheSlots > 0 && promptIds.size() > 1) {
+    if (!m_dflash && m_options.prefixCacheSlots > 0 && promptIds.size() > 1) {
         const PrefixSnapshot* best = nullptr;
         for (const auto& snap : m_prefixCache) {
             const std::size_t len = snap.tokens.size();
@@ -7095,6 +7239,15 @@ std::expected<TokenUsage, APIError> Qwen4ExpModelRunner::generateStreaming(
             }
         }
     }
+    if (canPipeline2Gpu && m_dflash) {
+        // Keep 2-GPU chunk-pipelined prefill enabled only when every DFlash2 tapped layer lives on device 1.
+        for (const std::uint32_t tl : m_dflash->config().targetLayers) {
+            if (tl >= m_layers.size() || m_layers[tl].deviceIdx != 1) {
+                canPipeline2Gpu = false;
+                break;
+            }
+        }
+    }
 
     std::size_t cur = startPos;
     while (cur < promptIds.size()) {
@@ -7139,6 +7292,8 @@ std::expected<TokenUsage, APIError> Qwen4ExpModelRunner::generateStreaming(
                 handoff[1].resize(maxChunk * hcDim);
                 std::expected<void, APIError> stage1Res { };
                 std::thread stage1Thread;
+                PipeChunk prevStage1 { };
+                bool hasPrevStage1 = false;
                 auto joinStage1 = [&]() {
                     if (stage1Thread.joinable())
                         stage1Thread.join();
@@ -7157,6 +7312,15 @@ std::expected<TokenUsage, APIError> Qwen4ExpModelRunner::generateStreaming(
                         m_liveTokens.clear();
                         return std::unexpected(s0Res.error());
                     }
+                    if (m_dflash && hasPrevStage1) {
+                        // Stage 1 for prevStage1 finished and dev 1 is idle; flush its tapped features before launching chunk ci.
+                        if (auto ok = flushDflashTap(prevStage1.len, prevStage1.pos); !ok) {
+                            m_liveTokens.clear();
+                            return std::unexpected(ok.error());
+                        }
+                    }
+                    prevStage1 = ch;
+                    hasPrevStage1 = true;
                     stage1Thread = std::thread([this, ci, ch, chTokens, priorView, &handoff, &stage1Res]() {
                         stage1Res = runPrefillLayerRange(
                             1, m_layers.size() - m_perDeviceLayerCounts[1], m_layers.size(),
@@ -7167,6 +7331,12 @@ std::expected<TokenUsage, APIError> Qwen4ExpModelRunner::generateStreaming(
                 if (!stage1Res) {
                     m_liveTokens.clear();
                     return std::unexpected(stage1Res.error());
+                }
+                if (m_dflash && hasPrevStage1) {
+                    if (auto ok = flushDflashTap(prevStage1.len, prevStage1.pos); !ok) {
+                        m_liveTokens.clear();
+                        return std::unexpected(ok.error());
+                    }
                 }
                 for (std::size_t p = cur; p < spanEnd; ++p) {
                     m_tokHistory.push_back(promptIds[p]);
@@ -7197,17 +7367,23 @@ std::expected<TokenUsage, APIError> Qwen4ExpModelRunner::generateStreaming(
                 return std::unexpected(ok.error());
             }
         }
+        if (m_dflash) {
+            if (auto ok = flushDflashTap(chunk.size(), cur); !ok) {
+                m_liveTokens.clear();
+                return std::unexpected(ok.error());
+            }
+        }
         for (const std::uint32_t tok : chunk)
             m_liveTokens.push_back(tok);
         cur = end;
-        if (m_options.prefixCacheSlots > 0 && !isLast) {
+        if (!m_dflash && m_options.prefixCacheSlots > 0 && !isLast) {
             if ((sysEnd >= 256 && cur == sysEnd) || (histEnd >= 512 && histEnd > sysEnd && cur == histEnd)) {
                 if (auto ok = capturePrefixSnapshot(std::span<const std::uint32_t>(promptIds.data(), cur)); !ok)
                     return std::unexpected(ok.error());
             }
         }
     }
-    if (m_options.prefixCacheSlots > 0) {
+    if (!m_dflash && m_options.prefixCacheSlots > 0) {
         // Cache the full prompt state so follow-up turns sharing this prefix skip re-prefill.
         if (auto ok = capturePrefixSnapshot(promptIds); !ok)
             return std::unexpected(ok.error());
@@ -7299,10 +7475,178 @@ std::expected<TokenUsage, APIError> Qwen4ExpModelRunner::generateStreaming(
     const bool useDraftless = m_options.specConfig.enabled()
         && Speculative::supportsDraftless(reqTemp, false)
         && maxNew > 1;
-    const bool useMtp = m_mtpActive && m_mtp && !useDraftless && maxNew > 1;
+    const bool useDflash = dflashActive() && (reqTemp <= 0.0F) && !useDraftless && maxNew > 1;
+    const bool useMtp = m_mtpActive && m_mtp && !useDraftless && !useDflash && maxNew > 1;
     std::optional<std::chrono::steady_clock::time_point> decodeStart { };
 
-    if (useMtp) {
+    if (useDflash) {
+        // RadixArk DFlash2 parallel block-diffusion greedy speculative decoding (REQ-021).
+        const DFlash2TokEmbdView tokView {
+            .data = m_tokEmbd.data,
+            .type = m_tokEmbd.type,
+            .rowBytes = m_tokEmbd.rowBytes,
+            .cols = m_tokEmbd.ne0,
+            .vocabSize = m_config.vocabSize
+        };
+        auto t0Id = sampleNextToken(request, uniqueSeenIds, 0);
+        if (!t0Id)
+            return std::unexpected(t0Id.error());
+        std::uint32_t anchor = *t0Id;
+        if (auto ok = emitDecodedToken(anchor); !ok)
+            return std::unexpected(ok.error());
+
+        std::array<std::uint32_t, kMaxSpecBatch> verifyIds { };
+        std::vector<std::uint32_t> evalSeen;
+
+        while (!cancelled && !hitStop && generated.size() < maxNew && pos < m_options.maxContextTokens) {
+            if (!decodeStart)
+                decodeStart = std::chrono::steady_clock::now();
+            const std::uint64_t remainingGen = maxNew - generated.size();
+            const std::size_t remainingCtx = m_options.maxContextTokens - pos;
+            if (remainingGen <= 1 || remainingCtx <= 1) {
+                if (auto ok = forwardToken(anchor, pos, true); !ok) {
+                    m_liveTokens.clear();
+                    return std::unexpected(ok.error());
+                }
+                if (auto ok = flushDflashTap(1, pos); !ok) {
+                    m_liveTokens.clear();
+                    return std::unexpected(ok.error());
+                }
+                m_liveTokens.push_back(anchor);
+                ++pos;
+                auto nextId = sampleNextToken(request, uniqueSeenIds, generated.size());
+                if (!nextId)
+                    return std::unexpected(nextId.error());
+                if (auto ok = emitDecodedToken(*nextId); !ok)
+                    return std::unexpected(ok.error());
+                break;
+            }
+
+            const std::size_t maxDrafts = std::min<std::size_t>({ m_dflash->config().blockSize > 1 ? static_cast<std::size_t>(m_dflash->config().blockSize - 1) : 0ULL,
+                static_cast<std::size_t>(remainingGen - 1),
+                remainingCtx - 1 });
+            auto drafts = (maxDrafts > 0)
+                ? m_dflash->draftBlock(anchor, pos, tokView, m_lmHead.id, m_lmHead.type, m_config.vocabSize, m_options.mtpPMin, maxDrafts)
+                : std::expected<std::vector<std::uint32_t>, APIError>(std::vector<std::uint32_t> { });
+            if (!drafts) {
+                m_liveTokens.clear();
+                return std::unexpected(drafts.error());
+            }
+
+            if (drafts->empty()) {
+                if (auto ok = forwardToken(anchor, pos, true); !ok) {
+                    m_liveTokens.clear();
+                    return std::unexpected(ok.error());
+                }
+                if (auto ok = flushDflashTap(1, pos); !ok) {
+                    m_liveTokens.clear();
+                    return std::unexpected(ok.error());
+                }
+                m_liveTokens.push_back(anchor);
+                ++pos;
+                auto nextId = sampleNextToken(request, uniqueSeenIds, generated.size());
+                if (!nextId)
+                    return std::unexpected(nextId.error());
+                anchor = *nextId;
+                if (auto ok = emitDecodedToken(anchor); !ok)
+                    return std::unexpected(ok.error());
+                continue;
+            }
+
+            // Verify drafted block in sub-batches of up to kMaxSpecBatch tokens (REQ-020, REQ-021).
+            std::size_t offset = 0;
+            std::uint32_t curAnchor = anchor;
+            std::uint32_t nextAnchor = anchor;
+            while (offset < drafts->size() && !cancelled && !hitStop && generated.size() < maxNew && pos < m_options.maxContextTokens) {
+                const std::uint64_t remGenSub = maxNew - generated.size();
+                const std::size_t remCtxSub = m_options.maxContextTokens - pos;
+                if (remGenSub <= 1 || remCtxSub <= 1)
+                    break;
+                const std::size_t subDrafts = std::min<std::size_t>({ drafts->size() - offset,
+                    kMaxSpecBatch - 1,
+                    static_cast<std::size_t>(remGenSub - 1),
+                    remCtxSub - 1 });
+                verifyIds[0] = curAnchor;
+                for (std::size_t k = 0; k < subDrafts; ++k)
+                    verifyIds[k + 1] = (*drafts)[offset + k];
+
+                m_lastMtpStats.draftsProposed += subDrafts;
+                m_mtpDraftsProposedTotal.fetch_add(subDrafts, std::memory_order_relaxed);
+
+                if (auto ok = forwardBatchVerify(std::span<const std::uint32_t>(verifyIds.data(), subDrafts + 1), pos); !ok) {
+                    m_liveTokens.clear();
+                    return std::unexpected(ok.error());
+                }
+
+                const std::size_t baseCommittedSeen = uniqueSeenIds.size();
+                evalSeen.assign(uniqueSeenIds.begin(), uniqueSeenIds.end());
+                auto appendEvalUnique = [&](std::uint32_t tok) {
+                    if (uniqueSeenSet.find(tok) != uniqueSeenSet.end())
+                        return;
+                    for (std::size_t i = baseCommittedSeen; i < evalSeen.size(); ++i) {
+                        if (evalSeen[i] == tok)
+                            return;
+                    }
+                    evalSeen.push_back(tok);
+                };
+                DeviceSlot& outDev = m_devices[m_outputDeviceIdx];
+                std::size_t accepted = 0;
+                std::uint32_t bonusToken = 0;
+                for (std::size_t s = 0; s <= subDrafts; ++s) {
+                    if (s > 0)
+                        appendEvalUnique((*drafts)[offset + s - 1]);
+                    if (auto e = outDev.backend->copyFloatSlice(outDev.bufLogits, outDev.bufVerifyLogits, s * m_config.vocabSize, m_config.vocabSize); !e)
+                        return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
+                    if (hasPenaltiesReq)
+                        outDev.uploadedSeenCount = std::min(outDev.uploadedSeenCount, baseCommittedSeen);
+                    auto tId = sampleNextToken(request, evalSeen, generated.size() + s);
+                    if (!tId)
+                        return std::unexpected(tId.error());
+                    if (s < subDrafts && *tId == (*drafts)[offset + s]) {
+                        ++accepted;
+                        continue;
+                    }
+                    bonusToken = *tId;
+                    break;
+                }
+                if (hasPenaltiesReq)
+                    outDev.uploadedSeenCount = std::min(outDev.uploadedSeenCount, baseCommittedSeen);
+
+                m_lastMtpStats.draftsAccepted += accepted;
+                m_mtpDraftsAcceptedTotal.fetch_add(accepted, std::memory_order_relaxed);
+
+                for (std::size_t s = 0; s < accepted && !cancelled && !hitStop && generated.size() < maxNew; ++s) {
+                    if (auto ok = emitDecodedToken((*drafts)[offset + s]); !ok)
+                        return std::unexpected(ok.error());
+                }
+                if (!cancelled && !hitStop && generated.size() < maxNew) {
+                    if (auto ok = emitDecodedToken(bonusToken); !ok)
+                        return std::unexpected(ok.error());
+                }
+                if (accepted < subDrafts) {
+                    if (auto ok = restoreSpecStep(accepted, subDrafts + 1); !ok) {
+                        m_liveTokens.clear();
+                        return std::unexpected(ok.error());
+                    }
+                }
+                if (auto ok = flushDflashTap(accepted + 1, pos); !ok) {
+                    m_liveTokens.clear();
+                    return std::unexpected(ok.error());
+                }
+                pos += (accepted + 1);
+                for (std::size_t s = 0; s <= accepted; ++s)
+                    m_liveTokens.push_back(verifyIds[s]);
+                nextAnchor = bonusToken;
+                if (accepted == subDrafts && (offset + subDrafts) < drafts->size() && bonusToken == (*drafts)[offset + subDrafts]) {
+                    curAnchor = bonusToken;
+                    offset += subDrafts + 1;
+                    continue;
+                }
+                break;
+            }
+            anchor = nextAnchor;
+        }
+    } else if (useMtp) {
         // Native Qwen4 blk.40 MTP speculative decoding (greedy + Leviathan stochastic resampling, REQ-019).
         const bool isGreedy = (reqTemp <= 0.0F);
         const std::size_t hcDim = static_cast<std::size_t>(m_config.hcCount) * m_config.hiddenDim;

@@ -464,4 +464,27 @@ package HeraldVerification {
             verify req020 : DraftlessSpeculativeDecodingRequirement;
         }
     }
+
+    verification def VerifyREQ021_DFlash2BlockSpeculative {
+        doc /* Discharged by herald_tests (testDFlash2SyntheticDraftAndParity) and live dual-gfx1200 verification with dflash2-Qwen4-35B-A3B-Q8_0.gguf. */
+        @VerificationTrace {
+            requirementId = "REQ-021";
+            subsystem = "speculative";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "include/herald/DFlash2Drafter.hpp, src/DFlash2Drafter.cpp, include/herald/Qwen4ExpRunner.hpp, src/Qwen4ExpRunner.cpp, src/main.cpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "model/tla/HeraldServer.tla";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+        }
+        subject server : InferenceServer;
+        attribute result : VerificationRecord {
+            :>> verdict = "pass";
+            :>> evidence = "DFlash2 GGUF v3 loader, target-layer hcStreamMean tapping, grouped dynamic causal conv, low-rank candidate path selector, exact greedy rollback verification (testDFlash2SyntheticDraftAndParity), and live Qwen4-35B-A3B + dflash2-Q8_0.gguf verified";
+        }
+        objective {
+            verify req021 : DFlash2BlockSpeculativeRequirement;
+        }
+    }
 }

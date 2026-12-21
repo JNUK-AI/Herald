@@ -105,7 +105,7 @@ def test_all_requirements_linked_to_normative_standards():
         req_text, r"\brequirement\s+def\s+<'([^']+)'>\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{"
     )
     assert len(req_blocks) >= 11
-    assert len(catalog) == 22
+    assert len(catalog) == 23
 
     used_standards: set[str] = set()
     for match, body in req_blocks:

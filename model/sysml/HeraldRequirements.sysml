@@ -554,6 +554,38 @@ package HeraldRequirements {
         }
     }
 
+    requirement def <'REQ-021'> DFlash2BlockSpeculativeRequirement {
+        doc /* The server shall optionally load a DFlash2 parallel block-diffusion draft GGUF v3 model (--dflash-model), tap configured target trunk layers via stream-mean pooling, execute grouped dynamic causal convolutions and low-rank candidate path selection, verify drafted blocks against the target model with exact rollback, and preserve bit-exact greedy equivalence. */
+        @NormativeRef {
+            spec_name = "DFlash2";
+            clause = "Parallel block-diffusion drafting, dynamic grouped conv, and low-rank path selector";
+            uri = "https://huggingface.co/RadixArk";
+        }
+        @NormativeRef {
+            spec_name = "GGUF v3";
+            clause = "dflash architecture metadata and Q8_0 tensor loading";
+            uri = "https://github.com/ggml-org/ggml/blob/master/docs/gguf.md";
+        }
+        @NormativeRef {
+            spec_name = "Qwen4-35B-A3B";
+            clause = "Target layer hidden-state tapping and shared LM head drafting";
+            uri = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF";
+        }
+        @NormativeRef {
+            spec_name = "ISO/IEC 14882:2024";
+            clause = "C++23 standard library exclusive implementation";
+            uri = "https://www.iso.org/standard/83626.html";
+        }
+        subject dflash : DFlash2SpeculationProfile;
+        require constraint {
+            dflash.supports_dflash2_gguf
+            and dflash.supports_target_layer_tapping
+            and dflash.supports_dynamic_grouped_conv
+            and dflash.supports_low_rank_path_selector
+            and dflash.preserves_exact_greedy_output
+        }
+    }
+
     dependency req001_standards from AcceptPostRequirement to OpenAIChatCompletionsSpec, RFC9110_HTTPSemantics, RFC9112_HTTP11, RFC8259_JSON;
     dependency req002_standards from ResponseSchemaRequirement to OpenAIChatCompletionsSpec, RFC9110_HTTPSemantics, RFC8259_JSON, JSONSchemaDraft07;
     dependency req003_standards from StreamSSERequirement to WHATWG_HTML_SSE, OpenAIChatCompletionsSpec, RFC9112_HTTP11, JSONSchemaDraft07;
@@ -574,4 +606,5 @@ package HeraldRequirements {
     dependency req018_standards from OperationalTelemetryRequirement to RFC9110_HTTPSemantics, RFC8259_JSON;
     dependency req019_standards from MultiArchitectureGGUFRequirement to GGUF_v3_Spec, Qwen35_ModelSpec, Qwen4_35B_A3B_Model;
     dependency req020_standards from DraftlessSpeculativeDecodingRequirement to SAM_Decoding_Spec, ISO_IEC_14882_2024_Cpp23, Qwen35_ModelSpec, Qwen4_35B_A3B_Model;
+    dependency req021_standards from DFlash2BlockSpeculativeRequirement to DFlash2_Spec, GGUF_v3_Spec, Qwen4_35B_A3B_Model, ISO_IEC_14882_2024_Cpp23;
 }

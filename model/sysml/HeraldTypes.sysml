@@ -337,6 +337,15 @@ package HeraldTypes {
         attribute enforces_bounded_index_memory : Boolean;
     }
 
+    attribute def DFlash2SpeculationProfile {
+        doc /* DFlash2 parallel block-diffusion speculative decoding guarantees profile (REQ-021). */
+        attribute supports_dflash2_gguf : Boolean;
+        attribute supports_target_layer_tapping : Boolean;
+        attribute supports_dynamic_grouped_conv : Boolean;
+        attribute supports_low_rank_path_selector : Boolean;
+        attribute preserves_exact_greedy_output : Boolean;
+    }
+
     attribute def VerificationRecord {
         doc /* Structured verification status and evidence record attached to each verification def. */
         attribute verdict : String;

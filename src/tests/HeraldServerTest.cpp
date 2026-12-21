@@ -1,4 +1,4 @@
-// REQ-001, REQ-002, REQ-003, REQ-004, REQ-005, REQ-006, REQ-007, REQ-009, REQ-010, REQ-011.
+// REQ-001, REQ-002, REQ-003, REQ-004, REQ-005, REQ-006, REQ-007, REQ-009, REQ-010, REQ-011, REQ-021.
 #include "compute/CpuBackend.hpp"
 #include "gguf/Quant.hpp"
 #include "gguf/Types.hpp"
@@ -21,6 +21,8 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <future>
 #include <iostream>
 #include <limits>
@@ -3311,7 +3313,238 @@ void testQwen4ExpDualDevicePipelinedPrefill()
         "pipelined prefill frees all buffers with zero leaks");
 }
 
-/// @brief Entry point for Herald core server end-to-end tests (`REQ-001`..`REQ-020`).
+/// @brief Builds a minimal synthetic `dflash` GGUF v3 draft model matching `buildSyntheticQwen4ExpGguf` (`REQ-021`).
+/// @details Uses 1 transformer block, `block_size = 4`, `hidden = 8`, `ffn = 16`, `qHeads = 2`,
+///          `kvHeads = 1`, `headDim = 4`, `conv_kernel_size = 2`, `conv_group_size = 4`,
+///          `selector_rank = 4`, `selector_top_k = 2`, and `target_layers = [0, 1]`.
+/// @return Complete GGUF v3 binary image.
+/// @throws std::bad_alloc if buffer allocation fails.
+std::vector<std::byte> buildSyntheticDFlash2Gguf()
+{
+    constexpr std::uint32_t layers = 1;
+    constexpr std::uint32_t blockSize = 4;
+    constexpr std::uint32_t hidden = 8;
+    constexpr std::uint32_t ffn = 16;
+    constexpr std::uint32_t qHeads = 2;
+    constexpr std::uint32_t kvHeads = 1;
+    constexpr std::uint32_t headDim = 4;
+    constexpr std::uint32_t ropeDim = 4;
+    constexpr std::uint32_t convK = 2;
+    constexpr std::uint32_t convGroup = 4;
+    constexpr std::uint32_t nGroups = hidden / convGroup;
+    constexpr std::uint32_t convDyn = 2U * convK * nGroups;
+    constexpr std::uint32_t selRank = 4;
+    constexpr std::uint32_t selTopK = 2;
+    constexpr std::uint32_t vocab = 8;
+    constexpr std::uint32_t nTarget = 2;
+
+    struct TensorSpec {
+        std::string name;
+        std::vector<std::uint64_t> dims;
+        std::uint64_t offset;
+        std::vector<std::byte> bytes;
+    };
+
+    std::vector<TensorSpec> specs;
+    std::uint64_t curOff = 0;
+    auto addTensor = [&](std::string name, std::vector<std::uint64_t> dims, float fillVal) {
+        std::uint64_t count = 1;
+        for (const auto d : dims)
+            count *= d;
+        while ((curOff % 32) != 0)
+            ++curOff;
+        std::vector<float> vals(count, fillVal);
+        std::vector<std::byte> raw(count * sizeof(float));
+        std::memcpy(raw.data(), vals.data(), raw.size());
+        specs.push_back(TensorSpec {
+            .name = std::move(name),
+            .dims = std::move(dims),
+            .offset = curOff,
+            .bytes = std::move(raw) });
+        curOff += count * sizeof(float);
+    };
+
+    addTensor("fc.weight", { nTarget * hidden, hidden }, 0.02F);
+    addTensor("enc.output_norm.weight", { hidden }, 1.0F);
+    addTensor("output_norm.weight", { hidden }, 1.0F);
+    addTensor("selector_hidden.weight", { hidden, selRank }, 0.03F);
+    addTensor("selector_predecessor.weight", { selRank, vocab }, 0.04F);
+    addTensor("selector_successor.weight", { selRank, vocab }, 0.04F);
+
+    for (std::uint32_t i = 0; i < layers; ++i) {
+        const std::string pfx = "blk." + std::to_string(i) + ".";
+        addTensor(pfx + "attn_norm.weight", { hidden }, 1.0F);
+        addTensor(pfx + "attn_conv_base", { hidden, convK, 2U }, 0.1F);
+        addTensor(pfx + "attn_conv_proj.weight", { hidden, convDyn }, 0.02F);
+        addTensor(pfx + "attn_q.weight", { hidden, qHeads * headDim }, 0.02F);
+        addTensor(pfx + "attn_k.weight", { hidden, kvHeads * headDim }, 0.02F);
+        addTensor(pfx + "attn_v.weight", { hidden, kvHeads * headDim }, 0.02F);
+        addTensor(pfx + "attn_output.weight", { qHeads * headDim, hidden }, 0.02F);
+        addTensor(pfx + "attn_q_norm.weight", { headDim }, 1.0F);
+        addTensor(pfx + "attn_k_norm.weight", { headDim }, 1.0F);
+        addTensor(pfx + "ffn_norm.weight", { hidden }, 1.0F);
+        addTensor(pfx + "ffn_conv_base", { hidden, convK, 2U }, 0.1F);
+        addTensor(pfx + "ffn_conv_proj.weight", { hidden, convDyn }, 0.02F);
+        addTensor(pfx + "ffn_gate.weight", { hidden, ffn }, 0.02F);
+        addTensor(pfx + "ffn_up.weight", { hidden, ffn }, 0.02F);
+        addTensor(pfx + "ffn_down.weight", { ffn, hidden }, 0.02F);
+    }
+
+    std::vector<std::byte> out;
+    auto pushU32 = [&](std::uint32_t v) {
+        const auto* p = reinterpret_cast<const std::byte*>(&v);
+        out.insert(out.end(), p, p + sizeof(v));
+    };
+    auto pushU64 = [&](std::uint64_t v) {
+        const auto* p = reinterpret_cast<const std::byte*>(&v);
+        out.insert(out.end(), p, p + sizeof(v));
+    };
+    auto pushF32 = [&](float v) {
+        const auto* p = reinterpret_cast<const std::byte*>(&v);
+        out.insert(out.end(), p, p + sizeof(v));
+    };
+    auto pushStr = [&](std::string_view s) {
+        pushU64(s.size());
+        const auto* p = reinterpret_cast<const std::byte*>(s.data());
+        out.insert(out.end(), p, p + s.size());
+    };
+    auto kvStr = [&](std::string_view k, std::string_view v) {
+        pushStr(k);
+        pushU32(8U);
+        pushStr(v);
+    };
+    auto kvU32 = [&](std::string_view k, std::uint32_t v) {
+        pushStr(k);
+        pushU32(4U);
+        pushU32(v);
+    };
+    auto kvF32 = [&](std::string_view k, float v) {
+        pushStr(k);
+        pushU32(6U);
+        pushF32(v);
+    };
+    auto kvU32Arr = [&](std::string_view k, const std::vector<std::uint32_t>& vals) {
+        pushStr(k);
+        pushU32(9U);
+        pushU32(4U);
+        pushU64(vals.size());
+        for (const auto v : vals)
+            pushU32(v);
+    };
+
+    constexpr std::uint64_t kvCount = 19U;
+    pushU32(0x46554747U); // "GGUF"
+    pushU32(3U);
+    pushU64(specs.size());
+    pushU64(kvCount);
+
+    kvStr("general.architecture", "dflash");
+    kvU32("dflash.block_count", layers);
+    kvU32("dflash.block_size", blockSize);
+    kvU32("dflash.embedding_length", hidden);
+    kvU32("dflash.feed_forward_length", ffn);
+    kvU32("dflash.attention.head_count", qHeads);
+    kvU32("dflash.attention.head_count_kv", kvHeads);
+    kvU32("dflash.attention.key_length", headDim);
+    kvU32("dflash.rope.dimension_count", ropeDim);
+    kvF32("dflash.rope.freq_base", 10000000.0F);
+    kvF32("dflash.attention.layer_norm_rms_epsilon", 1e-6F);
+    kvU32("dflash.conv_kernel_size", convK);
+    kvU32("dflash.conv_group_size", convGroup);
+    kvU32("dflash.selector_rank", selRank);
+    kvU32("dflash.selector_top_k", selTopK);
+    kvF32("dflash.logit_scale", 1.0F);
+    kvU32("dflash.attention.sliding_window", 64U);
+    kvU32("tokenizer.ggml.mask_token_id", 0U);
+    kvU32Arr("dflash.target_layers", { 0U, 1U });
+
+    for (const auto& t : specs) {
+        pushStr(t.name);
+        pushU32(static_cast<std::uint32_t>(t.dims.size()));
+        for (const auto d : t.dims)
+            pushU64(d);
+        pushU32(static_cast<std::uint32_t>(Gguf::TensorType::F32));
+        pushU64(t.offset);
+    }
+
+    while ((out.size() % 32) != 0)
+        out.push_back(std::byte { 0 });
+    const std::size_t dataBase = out.size();
+    out.resize(dataBase + curOff, std::byte { 0 });
+    for (const auto& t : specs)
+        std::memcpy(out.data() + dataBase + t.offset, t.bytes.data(), t.bytes.size());
+
+    return out;
+}
+
+/// @brief Verifies DFlash2 synthetic drafting, greedy parity, and zero buffer leaks (`REQ-021`).
+/// @details Loads a minimal `dflash` GGUF v3 drafter alongside the synthetic `qwen4exp` model on
+///          `CpuBackend`, confirms drafts are proposed and accepted/rejected cleanly, and asserts
+///          exact greedy output parity against baseline decoding.
+/// @throws None (aborts via `expect` on assertion failure).
+void testDFlash2SyntheticDraftAndParity()
+{
+    const auto targetGguf = buildSyntheticQwen4ExpGguf();
+    const auto dflashGguf = buildSyntheticDFlash2Gguf();
+    const std::filesystem::path dflashPath = "/tmp/herald_test_dflash2.gguf";
+    {
+        std::ofstream ofs(dflashPath, std::ios::binary | std::ios::trunc);
+        expect(ofs.is_open(), "create synthetic dflash2 temp file");
+        ofs.write(reinterpret_cast<const char*>(dflashGguf.data()), static_cast<std::streamsize>(dflashGguf.size()));
+        expect(ofs.good(), "write synthetic dflash2 temp file");
+    }
+
+    const std::string body = R"({"model":"qwen4exp-synth","messages":[{"role":"user","content":"hi ok"}],"max_tokens":8,"temperature":0.0,"seed":42,"stream":false})";
+
+    auto cpuBase = std::make_shared<Compute::CpuBackend>();
+    Herald::Qwen4ExpRunnerOptions baseOpts;
+    baseOpts.maxContextTokens = 64;
+    baseOpts.maxPrefillBatch = 4;
+    baseOpts.prefixCacheSlots = 0;
+    baseOpts.gpuMoeLayers = 2;
+    baseOpts.enableMtp = false;
+    auto baseRunner = Herald::Qwen4ExpModelRunner::loadFromBuffer(targetGguf, cpuBase, baseOpts);
+    expect(baseRunner.has_value(), "load dflash2 parity baseline runner");
+    Herald::InferenceServer baseServer(**baseRunner);
+    const auto baseResp = baseServer.handleRawRequest(makePostRequest(body));
+    expect(baseResp.status == Http::StatusCode::Ok, "dflash2 baseline HTTP 200");
+    const std::string baseText = Json::parse(extractBody(baseResp.wireBytes))
+                                     ->find("choices")
+                                     ->asArray()[0]
+                                     .find("message")
+                                     ->find("content")
+                                     ->asString();
+
+    auto cpuDflash = std::make_shared<Compute::CpuBackend>();
+    Herald::Qwen4ExpRunnerOptions dfOpts = baseOpts;
+    dfOpts.mtpPMin = 0.0;
+    dfOpts.dflashModelPath = dflashPath.string();
+    auto dfRunner = Herald::Qwen4ExpModelRunner::loadFromBuffer(targetGguf, cpuDflash, dfOpts);
+    std::error_code rmEc;
+    std::filesystem::remove(dflashPath, rmEc);
+    expect(dfRunner.has_value(), "load qwen4exp runner with synthetic DFlash2 drafter");
+    expect((*dfRunner)->dflashActive(), "dflashActive() reports true");
+    expect(!(*dfRunner)->mtpActive(), "mtpActive() suppressed when DFlash2 active");
+
+    Herald::InferenceServer dfServer(**dfRunner);
+    const auto dfResp = dfServer.handleRawRequest(makePostRequest(body));
+    expect(dfResp.status == Http::StatusCode::Ok, "dflash2 HTTP 200");
+    const std::string dfText = Json::parse(extractBody(dfResp.wireBytes))
+                                   ->find("choices")
+                                   ->asArray()[0]
+                                   .find("message")
+                                   ->find("content")
+                                   ->asString();
+    expect((*dfRunner)->lastMtpStats().draftsProposed > 0, "DFlash2 proposed > 0 drafts");
+    expect(dfText == baseText, "DFlash2 greedy output matches baseline verbatim");
+
+    dfRunner->reset();
+    baseRunner->reset();
+    expect(cpuBase->liveBufferCount() == 0 && cpuDflash->liveBufferCount() == 0,
+        "DFlash2 frees all backend buffers with zero leaks");
+}
+
+/// @brief Entry point for Herald core server end-to-end tests (`REQ-001`..`REQ-021`).
 /// @return `EXIT_SUCCESS` when all assertions pass.
 /// @throws None (aborts via `expect` on assertion failure).
 int main()
@@ -3338,6 +3571,7 @@ int main()
     testQwen4ExpMtpEquivalence();
     testQwen4ExpQsaSparseAttention();
     testQwen4ExpDualDevicePipelinedPrefill();
+    testDFlash2SyntheticDraftAndParity();
     testLiveQwen35PioneerIfAvailable();
     std::cout << "herald_tests PASSED\n";
     return EXIT_SUCCESS;

@@ -36,6 +36,7 @@ add_library(herald_core STATIC
     src/ModelRunner.cpp
     src/ToolCalling.cpp
     src/Qwen35Runner.cpp
+    src/DFlash2Drafter.cpp
     src/Qwen4ExpRunner.cpp
     src/InferenceServer.cpp
     src/TcpServer.cpp
