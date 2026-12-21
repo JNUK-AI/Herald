@@ -27,6 +27,8 @@ using ClBitfield = ClULong;
 using ClDeviceType = ClBitfield;
 /// @brief OpenCL memory flags bitmask (`cl_mem_flags`).
 using ClMemFlags = ClBitfield;
+/// @brief OpenCL buffer map flags bitmask (`cl_map_flags`).
+using ClMapFlags = ClBitfield;
 /// @brief OpenCL command-queue properties bitmask (`cl_command_queue_properties`).
 using ClQueueProperties = ClBitfield;
 /// @brief OpenCL platform info enum (`cl_platform_info`).
@@ -67,6 +69,12 @@ inline constexpr ClDeviceType clDeviceTypeGpu { 1ULL << 2 };
 inline constexpr ClDeviceType clDeviceTypeAll { 0xFFFFFFFFULL };
 /// @brief OpenCL read/write buffer flag (`CL_MEM_READ_WRITE`).
 inline constexpr ClMemFlags clMemReadWrite { 1ULL << 0 };
+/// @brief OpenCL host-accessible pinned buffer flag (`CL_MEM_ALLOC_HOST_PTR`).
+inline constexpr ClMemFlags clMemAllocHostPtr { 1ULL << 4 };
+/// @brief OpenCL map-for-read flag (`CL_MAP_READ`).
+inline constexpr ClMapFlags clMapRead { 1ULL << 0 };
+/// @brief OpenCL map-for-write flag (`CL_MAP_WRITE`).
+inline constexpr ClMapFlags clMapWrite { 1ULL << 1 };
 /// @brief OpenCL platform name query constant (`CL_PLATFORM_NAME`).
 inline constexpr ClPlatformInfo clPlatformName { 0x0902U };
 /// @brief OpenCL device global memory size query constant (`CL_DEVICE_GLOBAL_MEM_SIZE`).
@@ -110,6 +118,10 @@ struct ApiTable {
     ClInt (*enqueueWriteBuffer)(ClCommandQueue, ClMem, ClBool, std::size_t, std::size_t, const void*, ClUInt, const ClEvent*, ClEvent*) { nullptr };
     /// @brief Pointer to `clEnqueueCopyBuffer` (OpenCL 1.2 device-to-device copy).
     ClInt (*enqueueCopyBuffer)(ClCommandQueue, ClMem, ClMem, std::size_t, std::size_t, std::size_t, ClUInt, const ClEvent*, ClEvent*) { nullptr };
+    /// @brief Pointer to `clEnqueueMapBuffer` (OpenCL 1.2 host mapping for pinned staging).
+    void* (*enqueueMapBuffer)(ClCommandQueue, ClMem, ClBool, ClMapFlags, std::size_t, std::size_t, ClUInt, const ClEvent*, ClEvent*, ClInt*) { nullptr };
+    /// @brief Pointer to `clEnqueueUnmapMemObject` (OpenCL 1.2 host unmapping).
+    ClInt (*enqueueUnmapMemObject)(ClCommandQueue, ClMem, void*, ClUInt, const ClEvent*, ClEvent*) { nullptr };
     /// @brief Pointer to `clCreateProgramWithSource`.
     ClProgram (*createProgramWithSource)(ClContext, ClUInt, const char**, const std::size_t*, ClInt*) { nullptr };
     /// @brief Pointer to `clBuildProgram`.
@@ -133,7 +145,7 @@ struct ApiTable {
 ///          on destruction (`ClosedReleasesAllInv`).
 class Library {
 public:
-    /// @brief Dynamically loads OpenCL and resolves all 21 OpenCL 1.2 entry points.
+    /// @brief Dynamically loads OpenCL and resolves all 25 OpenCL 1.2 entry points.
     /// @param[in] customPath Optional explicit shared-library path; empty searches `libOpenCL.so.1` and `libOpenCL.so`.
     /// @return Loaded `Library` on success, or `Compute::ErrorCode::NotSupported` if unavailable.
     /// @throws std::bad_alloc if copying `customPath` fails.

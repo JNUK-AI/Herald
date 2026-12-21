@@ -761,6 +761,130 @@ __kernel void herald_amd_gfx1200_matmat_small_q6_k(
     }
 }
 
+/// @brief Wave32 register-tiled small-batch `Q8_0` matrix multiplication (`B <= 15`, `REQ-008`, `REQ-019`, `OCL-005`).
+/// @details Processes 4 `Q8_0` blocks per Wave32 iteration (`34` B / `32` elems, 2-byte aligned `vload_half`
+///          + `vload4` on `char` weights with no 4-byte integer casts) and tiles up to 8 output tokens
+///          per pass using scalar accumulators (`a0..a7`, zero LDS, zero barriers, zero scratch spills).
+///          Reads the entire weight matrix once for `batch <= 8`.
+///          Must be launched as `global = rows * 32, local = 32` with `(cols % 32) == 0`.
+/// @param[out] dst Output matrix `[batch, rows]` floats.
+/// @param[in] weights Row-major `Q8_0` weight tensor (`rows * (cols / 32) * 34` bytes).
+/// @param[in] mat Input activation matrix `[batch, cols]` floats.
+/// @param[in] rows Number of output rows.
+/// @param[in] cols Inner dimension (multiple of `32`).
+/// @param[in] batch Number of input tokens (`>= 1`).
+__kernel void herald_amd_gfx1200_matmat_small_q8_0(
+    __global float* dst,
+    __global const uchar* weights,
+    __global const float* mat,
+    uint rows,
+    uint cols,
+    uint batch)
+{
+    uint r = (uint)get_group_id(0);
+    if (r >= rows) {
+        return;
+    }
+    uint l = (uint)get_local_id(0);
+    uint blk_lane = l >> 3;
+    uint sub = (l & 7u) * 4u;
+    uint blocks_per_row = cols / 32u;
+    __global const uchar* row_ptr = weights + ((size_t)r * (size_t)blocks_per_row * 34u);
+
+    for (uint t0 = 0u; t0 < batch; t0 += 8u) {
+        uint cnt = min(8u, batch - t0);
+        __global const float* x0 = mat + (size_t)(t0 + 0u) * (size_t)cols;
+        __global const float* x1 = (cnt >= 2u) ? (mat + (size_t)(t0 + 1u) * (size_t)cols) : x0;
+        __global const float* x2 = (cnt >= 3u) ? (mat + (size_t)(t0 + 2u) * (size_t)cols) : x0;
+        __global const float* x3 = (cnt >= 4u) ? (mat + (size_t)(t0 + 3u) * (size_t)cols) : x0;
+        __global const float* x4 = (cnt >= 5u) ? (mat + (size_t)(t0 + 4u) * (size_t)cols) : x0;
+        __global const float* x5 = (cnt >= 6u) ? (mat + (size_t)(t0 + 5u) * (size_t)cols) : x0;
+        __global const float* x6 = (cnt >= 7u) ? (mat + (size_t)(t0 + 6u) * (size_t)cols) : x0;
+        __global const float* x7 = (cnt == 8u) ? (mat + (size_t)(t0 + 7u) * (size_t)cols) : x0;
+
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+
+        for (uint b = blk_lane; b < blocks_per_row; b += 4u) {
+            __global const uchar* blk = row_ptr + (size_t)b * 34u;
+            float d = vload_half(0, (__global const half*)blk);
+            char4 q4 = vload4(0, (__global const char*)(blk + 2u) + sub);
+            float4 w4 = (float4)((float)q4.x, (float)q4.y, (float)q4.z, (float)q4.w) * d;
+            uint v_off = b * 32u + sub;
+
+            a0 += dot(w4, vload4(0, x0 + v_off));
+            if (cnt >= 2u) {
+                a1 += dot(w4, vload4(0, x1 + v_off));
+            }
+            if (cnt >= 3u) {
+                a2 += dot(w4, vload4(0, x2 + v_off));
+            }
+            if (cnt >= 4u) {
+                a3 += dot(w4, vload4(0, x3 + v_off));
+            }
+            if (cnt >= 5u) {
+                a4 += dot(w4, vload4(0, x4 + v_off));
+            }
+            if (cnt >= 6u) {
+                a5 += dot(w4, vload4(0, x5 + v_off));
+            }
+            if (cnt >= 7u) {
+                a6 += dot(w4, vload4(0, x6 + v_off));
+            }
+            if (cnt == 8u) {
+                a7 += dot(w4, vload4(0, x7 + v_off));
+            }
+        }
+
+        a0 = herald_amd_gfx1200_wave32_sum(a0);
+        if (l == 0u) {
+            dst[(size_t)(t0 + 0u) * (size_t)rows + (size_t)r] = a0;
+        }
+        if (cnt >= 2u) {
+            a1 = herald_amd_gfx1200_wave32_sum(a1);
+            if (l == 0u) {
+                dst[(size_t)(t0 + 1u) * (size_t)rows + (size_t)r] = a1;
+            }
+        }
+        if (cnt >= 3u) {
+            a2 = herald_amd_gfx1200_wave32_sum(a2);
+            if (l == 0u) {
+                dst[(size_t)(t0 + 2u) * (size_t)rows + (size_t)r] = a2;
+            }
+        }
+        if (cnt >= 4u) {
+            a3 = herald_amd_gfx1200_wave32_sum(a3);
+            if (l == 0u) {
+                dst[(size_t)(t0 + 3u) * (size_t)rows + (size_t)r] = a3;
+            }
+        }
+        if (cnt >= 5u) {
+            a4 = herald_amd_gfx1200_wave32_sum(a4);
+            if (l == 0u) {
+                dst[(size_t)(t0 + 4u) * (size_t)rows + (size_t)r] = a4;
+            }
+        }
+        if (cnt >= 6u) {
+            a5 = herald_amd_gfx1200_wave32_sum(a5);
+            if (l == 0u) {
+                dst[(size_t)(t0 + 5u) * (size_t)rows + (size_t)r] = a5;
+            }
+        }
+        if (cnt >= 7u) {
+            a6 = herald_amd_gfx1200_wave32_sum(a6);
+            if (l == 0u) {
+                dst[(size_t)(t0 + 6u) * (size_t)rows + (size_t)r] = a6;
+            }
+        }
+        if (cnt == 8u) {
+            a7 = herald_amd_gfx1200_wave32_sum(a7);
+            if (l == 0u) {
+                dst[(size_t)(t0 + 7u) * (size_t)rows + (size_t)r] = a7;
+            }
+        }
+    }
+}
+
 /// @brief Stage 1 of Split-K FlashDecoding GQA attention for `head_dim == 256` (`REQ-009`, `OCL-002`).
 /// @brief Stage 1 of Wave32 `ds_bpermute` GQA-grouped Split-K FlashDecoding (`REQ-009`, `REQ-019`, `OCL-005`).
 /// @details Partitions `[0, seq_len)` across `split_k` workgroups per query head using zero LDS and

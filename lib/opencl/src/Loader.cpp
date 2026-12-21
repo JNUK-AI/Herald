@@ -28,7 +28,7 @@ namespace {
         return true;
     }
 
-    /// @brief Resolves all 21 required OpenCL 1.2 entry points into `api`.
+    /// @brief Resolves all 25 required OpenCL 1.2 entry points into `api`.
     /// @param[in] handle Shared-library handle returned by `dlopen`.
     /// @param[out] api Table to populate.
     /// @return `true` if every required symbol resolved, otherwise `false`.
@@ -50,6 +50,8 @@ namespace {
             && resolveSymbol(handle, "clEnqueueReadBuffer", api.enqueueReadBuffer)
             && resolveSymbol(handle, "clEnqueueWriteBuffer", api.enqueueWriteBuffer)
             && resolveSymbol(handle, "clEnqueueCopyBuffer", api.enqueueCopyBuffer)
+            && resolveSymbol(handle, "clEnqueueMapBuffer", api.enqueueMapBuffer)
+            && resolveSymbol(handle, "clEnqueueUnmapMemObject", api.enqueueUnmapMemObject)
             && resolveSymbol(handle, "clCreateProgramWithSource", api.createProgramWithSource)
             && resolveSymbol(handle, "clBuildProgram", api.buildProgram)
             && resolveSymbol(handle, "clGetProgramBuildInfo", api.getProgramBuildInfo)

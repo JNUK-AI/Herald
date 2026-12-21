@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <optional>
 #include <vector>
@@ -343,7 +344,8 @@ std::expected<std::unique_ptr<OpenCLBackend>, Compute::ErrorCode> OpenCLBackend:
             || !makeKernel("herald_amd_gfx1200_moe_dedup_matvec_q6_k", backend->m_kMoeDedupMatVecQ6K)
             || !makeKernel("herald_amd_gfx1200_moe_dedup_matvec_iq4_xs", backend->m_kMoeDedupMatVecIQ4XS)
             || !makeKernel("herald_amd_gfx1200_qsa_score_pools_wmma", backend->m_kQsaScorePoolsWmma)
-            || !makeKernel("herald_amd_gfx1200_qsa_score_pools_wave32", backend->m_kQsaScorePoolsWave32)) {
+            || !makeKernel("herald_amd_gfx1200_qsa_score_pools_wave32", backend->m_kQsaScorePoolsWave32)
+            || !makeKernel("herald_amd_gfx1200_matmat_small_q8_0", backend->m_kMatMatSmallQ80)) {
             return std::unexpected(Compute::ErrorCode::BackendFailure);
         }
     }
@@ -369,6 +371,24 @@ std::expected<std::unique_ptr<OpenCLBackend>, Compute::ErrorCode> OpenCLBackend:
     backend->m_gqaPartialDenom = bApi.createBuffer(backend->m_context, clMemReadWrite, 64 * 16 * sizeof(float), nullptr, &err);
     if (err != clSuccess || !backend->m_gqaPartialDenom)
         return std::unexpected(Compute::ErrorCode::BackendFailure);
+
+    // Optional persistent pinned/mapped staging buffer (64 KiB) for low-latency small PCIe transfers (REQ-008, OCL-001).
+    // Larger transfers bypass host memcpy so ROCm DMA streams directly from the caller buffer.
+    if (bApi.enqueueMapBuffer && bApi.enqueueUnmapMemObject) {
+        constexpr std::size_t stagingBytes = 64ULL * 1024ULL;
+        ClInt pinErr = clSuccess;
+        ClMem pinBuf = bApi.createBuffer(backend->m_context, clMemReadWrite | clMemAllocHostPtr, stagingBytes, nullptr, &pinErr);
+        if (pinErr == clSuccess && pinBuf) {
+            void* mapped = bApi.enqueueMapBuffer(backend->m_queue, pinBuf, clTrue, clMapRead | clMapWrite, 0, stagingBytes, 0, nullptr, nullptr, &pinErr);
+            if (pinErr == clSuccess && mapped) {
+                backend->m_pinnedBuf = pinBuf;
+                backend->m_pinnedPtr = static_cast<std::byte*>(mapped);
+                backend->m_pinnedSize = stagingBytes;
+            } else if (bApi.releaseMemObject) {
+                (void)bApi.releaseMemObject(pinBuf);
+            }
+        }
+    }
 
     backend->m_info = Compute::BackendInfo {
         .kind = Compute::BackendKind::OpenCL,
@@ -516,6 +536,19 @@ OpenCLBackend::~OpenCLBackend() noexcept
     relKernel(m_kMoeDedupMatVecQ6K);
     relKernel(m_kMoeDedupMatVecIQ4XS);
 
+    relKernel(m_kMatMatSmallQ80);
+    if (m_pinnedBuf) {
+        if (m_pinnedPtr && api.enqueueUnmapMemObject && m_queue)
+            (void)api.enqueueUnmapMemObject(m_queue, m_pinnedBuf, m_pinnedPtr, 0, nullptr, nullptr);
+        if (m_queue && api.finish)
+            (void)api.finish(m_queue);
+        if (api.releaseMemObject)
+            (void)api.releaseMemObject(m_pinnedBuf);
+        m_pinnedBuf = nullptr;
+        m_pinnedPtr = nullptr;
+        m_pinnedSize = 0;
+    }
+
     if (m_argmaxVals && api.releaseMemObject)
         (void)api.releaseMemObject(m_argmaxVals);
     if (m_argmaxIds && api.releaseMemObject)
@@ -645,7 +678,14 @@ std::expected<void, Compute::ErrorCode> OpenCLBackend::upload(
         return std::unexpected(Compute::ErrorCode::OutOfBounds);
     if (src.empty())
         return { };
-    if (m_lib.api().enqueueWriteBuffer(m_queue, it->second.handle, clTrue, dstOffset, src.size(), src.data(), 0, nullptr, nullptr) != clSuccess)
+    const auto& api = m_lib.api();
+    if (m_pinnedPtr && src.size() <= m_pinnedSize) {
+        std::memcpy(m_pinnedPtr, src.data(), src.size());
+        if (api.enqueueWriteBuffer(m_queue, it->second.handle, clTrue, dstOffset, src.size(), m_pinnedPtr, 0, nullptr, nullptr) != clSuccess)
+            return std::unexpected(Compute::ErrorCode::BackendFailure);
+        return { };
+    }
+    if (api.enqueueWriteBuffer(m_queue, it->second.handle, clTrue, dstOffset, src.size(), src.data(), 0, nullptr, nullptr) != clSuccess)
         return std::unexpected(Compute::ErrorCode::BackendFailure);
     return { };
 }
@@ -662,7 +702,14 @@ std::expected<void, Compute::ErrorCode> OpenCLBackend::download(
         return std::unexpected(Compute::ErrorCode::OutOfBounds);
     if (dst.empty())
         return { };
-    if (m_lib.api().enqueueReadBuffer(m_queue, it->second.handle, clTrue, srcOffset, dst.size(), dst.data(), 0, nullptr, nullptr) != clSuccess)
+    const auto& api = m_lib.api();
+    if (m_pinnedPtr && dst.size() <= m_pinnedSize) {
+        if (api.enqueueReadBuffer(m_queue, it->second.handle, clTrue, srcOffset, dst.size(), m_pinnedPtr, 0, nullptr, nullptr) != clSuccess)
+            return std::unexpected(Compute::ErrorCode::BackendFailure);
+        std::memcpy(dst.data(), m_pinnedPtr, dst.size());
+        return { };
+    }
+    if (api.enqueueReadBuffer(m_queue, it->second.handle, clTrue, srcOffset, dst.size(), dst.data(), 0, nullptr, nullptr) != clSuccess)
         return std::unexpected(Compute::ErrorCode::BackendFailure);
     return { };
 }
@@ -2932,6 +2979,17 @@ std::expected<void, Compute::ErrorCode> OpenCLBackend::matMatQ80(
     const auto r = static_cast<ClUInt>(rows);
     const auto c = static_cast<ClUInt>(cols);
     const auto b = static_cast<ClUInt>(batch);
+    if (m_kMatMatSmallQ80 && (batch < 16 || !m_kMatMatWmmaQ80 || (cols % 64) != 0)) {
+        if (!setArg(api, m_kMatMatSmallQ80, 0, *dBuf)
+            || !setArg(api, m_kMatMatSmallQ80, 1, *wBuf)
+            || !setArg(api, m_kMatMatSmallQ80, 2, *mBuf)
+            || !setArg(api, m_kMatMatSmallQ80, 3, r)
+            || !setArg(api, m_kMatMatSmallQ80, 4, c)
+            || !setArg(api, m_kMatMatSmallQ80, 5, b)) {
+            return std::unexpected(Compute::ErrorCode::BackendFailure);
+        }
+        return launch1DWithLocal(m_kMatMatSmallQ80, rows * 32, 32);
+    }
     if (m_kMatMatWmmaQ80 && batch >= 16 && (cols % 64) == 0) {
         if (!setArg(api, m_kMatMatWmmaQ80, 0, *dBuf)
             || !setArg(api, m_kMatMatWmmaQ80, 1, *wBuf)

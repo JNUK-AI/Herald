@@ -148,3 +148,36 @@
 | `tp_8q1kv` | 32K | `133.14 ms` | **`1.093 ms`** | **121.8×** | `144.95 ms` | **`13.11 ms`** | **4.3× faster** (`56.08 ms`) |
 
 - **Decode scorer (`qsa_score_topk_dec`, `B = 1`, `s = 32768`):** `147.1 → 134.6 us` (`pp_16q2kv`), `144.5 → 132.7 us` (`tp_8q1kv`).
+
+---
+
+## Optimization C — RDNA 4 `Q8_0` `matmat_small` & 64 KiB Pinned PCIe Staging (`lib/opencl/` only)
+
+- **Changes:**
+  1. Added `herald_amd_gfx1200_matmat_small_q8_0` (1 Wave32/row, 4 `Q8_0` blocks/iter, 2-byte-aligned `vload_half` + `vload4`, 8-token scalar-accumulator tiles `a0..a7`, zero LDS/barriers) dispatched for `batch < 16` (or non-WMMA shapes). RDNA 4 overrides: `44 → 45` (`127` total OpenCL kernels).
+  2. Added `clEnqueueMapBuffer` / `clEnqueueUnmapMemObject` to `OpenCL::ApiTable` (`21 → 25` entry points) and a persistent `64 KiB` `CL_MEM_ALLOC_HOST_PTR` mapped staging buffer for small transfers (`<= 64 KiB`). Larger transfers bypass host `memcpy` so ROCm DMA streams directly from the caller buffer without regression (a `16 MiB` staging test regressed `16 MiB` upload/download by ~20% due to uncached `memcpy` overhead and was capped to `64 KiB`).
+
+### `Q8_0` Dense `matmat` Before vs After (`amd/gfx1200`)
+
+| Shape | B | Before | After | Speedup | After `% bw_max` |
+|---|---:|---:|---:|---:|---:|
+| `4096×2048` | 2 | `72.3 us` | **`65.4 us`** | **1.1×** | 46.4% |
+| `4096×2048` | 4 | `78.6 us` | **`77.2 us`** | **1.0×** | 39.3% |
+| `4096×2048` | 8 | `154.1 us` | **`106.8 us`** | **1.4×** | 28.4% |
+| `8192×2048` | 2 | `84.7 us` | **`76.2 us`** | **1.1×** | 79.6% |
+| `8192×2048` | 4 | `153.2 us` | **`123.8 us`** | **1.2×** | 49.0% |
+| `8192×2048` | 8 | `301.7 us` | **`187.3 us`** | **1.6×** | 32.4% |
+| `32768×2048` | 2 | `480.5 us` | **`310.7 us`** | **1.5×** | 78.1% |
+| `32768×2048` | 4 | `932.8 us` | **`423.3 us`** | **2.2×** | 57.3% |
+| `32768×2048` | 8 | `1,835.2 us` | **`702.5 us`** | **2.6×** | 34.5% |
+
+### PCIe Transfer Before vs After (`64 KiB` Pinned Staging)
+
+| Size | Upload Before | Upload After | Download Before | Download After |
+|---|---:|---:|---:|---:|
+| `8 KiB` | `17.1 us` | **`16.0 us`** (-6.4%) | `14.7 us` | **`14.4 us`** (-2.0%) |
+| `32 KiB` | `26.4 us` | **`24.5 us`** (-7.2%) | `23.4 us` | **`21.9 us`** (-6.4%) |
+| `256 KiB` | `98.7 us` | `97.4 us` | `114.7 us` | `114.8 us` |
+| `1 MiB` | `369.4 us` | `369.3 us` | `465.4 us` | `464.4 us` |
+| `4 MiB` | `1,399.3 us` | `1,388.0 us` | `1,782.0 us` | `1,787.8 us` |
+| `16 MiB` | `5,427.7 us` | `5,433.8 us` | `7,047.2 us` | `7,057.9 us` |

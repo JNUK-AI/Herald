@@ -2146,6 +2146,54 @@ void testLiveOracleParityIfAvailable(Compute::KernelProfile profile)
             for (auto id : { gBPool, gBQ1, gBI1, gBC1, gBQ40, gBI40, gBC40, gBQA, gBKA, gBVA })
                 (void)gpu.free(id);
         }
+
+        // Optimization C: matMatQ80 small-batch RDNA 4 override (B = 2, 4, 8, 12) + pinned upload/download round-trip.
+        {
+            constexpr std::size_t qRows = 67;
+            constexpr std::size_t qCols = 256;
+            constexpr std::size_t qMaxB = 12;
+            const std::size_t qBlocks = qRows * (qCols / 32);
+            std::vector<Gguf::BlockQ80> qW(qBlocks);
+            for (std::size_t b = 0; b < qBlocks; ++b) {
+                qW[b].d = 0x2C00U;
+                for (std::size_t j = 0; j < 32; ++j)
+                    qW[b].qs[j] = static_cast<std::int8_t>(static_cast<int>((b * 7U + j * 13U) % 63U) - 31);
+            }
+            std::vector<float> qX(qMaxB * qCols);
+            for (std::size_t i = 0; i < qX.size(); ++i)
+                qX[i] = 0.05F * std::sin(static_cast<float>(i) * 0.023F + 0.17F);
+            auto cQW = *cpu.allocate(qW.size() * sizeof(Gguf::BlockQ80));
+            auto gQW = *gpu.allocate(qW.size() * sizeof(Gguf::BlockQ80));
+            auto cQX = uploadFloats(cpu, qX), gQX = uploadFloats(gpu, qX);
+            auto cQO = *cpu.allocate(qMaxB * qRows * sizeof(float));
+            auto gQO = *gpu.allocate(qMaxB * qRows * sizeof(float));
+            expect(cpu.upload(cQW, std::as_bytes(std::span(qW))).has_value()
+                    && gpu.upload(gQW, std::as_bytes(std::span(qW))).has_value(),
+                "upload Opt-C Q8_0 weights");
+            for (const std::size_t qb : { std::size_t { 2 }, std::size_t { 4 }, std::size_t { 8 }, std::size_t { 12 } }) {
+                expect(cpu.matMatQ80(cQO, cQW, cQX, qRows, qCols, qb).has_value()
+                        && gpu.matMatQ80(gQO, gQW, gQX, qRows, qCols, qb).has_value(),
+                    "Opt-C matMatQ80 ok");
+                checkParity(downloadFloats(gpu, gQO, qb * qRows), downloadFloats(cpu, cQO, qb * qRows), "Opt-C matMatQ80 parity", 5e-3F);
+            }
+            for (auto id : { cQW, cQX, cQO })
+                (void)cpu.free(id);
+            for (auto id : { gQW, gQX, gQO })
+                (void)gpu.free(id);
+
+            // Pinned staging round-trip (64 B, 8 KiB, 4 MiB) + non-zero offset check.
+            for (const std::size_t nBytes : { std::size_t { 64 }, std::size_t { 8192 }, std::size_t { 4ULL * 1024ULL * 1024ULL } }) {
+                std::vector<std::byte> srcBytes(nBytes), dstBytes(nBytes, std::byte { 0 });
+                for (std::size_t i = 0; i < nBytes; ++i)
+                    srcBytes[i] = static_cast<std::byte>((i * 37U + 13U) & 0xFFU);
+                auto devBuf = *gpu.allocate(nBytes + 64);
+                expect(gpu.upload(devBuf, srcBytes, 64).has_value()
+                        && gpu.download(devBuf, dstBytes, 64).has_value(),
+                    "pinned staging upload/download ok");
+                expect(dstBytes == srcBytes, "pinned staging byte-for-byte parity");
+                (void)gpu.free(devBuf);
+            }
+        }
     }
 
     expect(gpu.liveBufferCount() == 0, "no leaked OpenCL buffers");

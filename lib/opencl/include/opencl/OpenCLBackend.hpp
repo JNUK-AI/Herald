@@ -952,6 +952,7 @@ private:
     ClKernel m_kMatMatSmallQ4K { nullptr }; ///< `herald_amd_gfx1200_matmat_small_q4_k` kernel.
     ClKernel m_kMatMatSmallQ5K { nullptr }; ///< `herald_amd_gfx1200_matmat_small_q5_k` kernel.
     ClKernel m_kMatMatSmallQ6K { nullptr }; ///< `herald_amd_gfx1200_matmat_small_q6_k` kernel.
+    ClKernel m_kMatMatSmallQ80 { nullptr }; ///< `herald_amd_gfx1200_matmat_small_q8_0` kernel (`OCL-005`).
     ClKernel m_kMatMatWmmaQ4K { nullptr }; ///< `herald_amd_gfx1200_matmat_wmma_q4_k` kernel (`OCL-005`).
     ClKernel m_kMatMatWmmaQ5K { nullptr }; ///< `herald_amd_gfx1200_matmat_wmma_q5_k` kernel (`OCL-005`).
     ClKernel m_kMatMatWmmaQ6K { nullptr }; ///< `herald_amd_gfx1200_matmat_wmma_q6_k` kernel (`OCL-005`).
@@ -1003,6 +1004,9 @@ private:
     ClKernel m_kGqaBatchSparseRDNA4 { nullptr }; ///< `herald_amd_gfx1200_gqa_batch_sparse` Wave32 override (`OCL-005`).
     ClMem m_qsaScoresBuf { nullptr }; ///< Lazily grown internal QSA score scratch `[batch * maxPools]` floats.
     std::size_t m_qsaScoresCap { 0 }; ///< Capacity of `m_qsaScoresBuf` in bytes.
+    ClMem m_pinnedBuf { nullptr }; ///< Persistent host-accessible `CL_MEM_ALLOC_HOST_PTR` staging buffer.
+    std::byte* m_pinnedPtr { nullptr }; ///< Mapped host pointer for `m_pinnedBuf`, or `nullptr` if unavailable.
+    std::size_t m_pinnedSize { 0 }; ///< Size of `m_pinnedBuf` in bytes.
     ClKernel m_kMoeMatVecQ5KSmallK { nullptr }; ///< `herald_amd_gfx1200_moe_matvec_q5_k_smallk` half-warp K=512 kernel (`OCL-005`).
     ClKernel m_kMoeDedupSwiGluQ4K { nullptr }; ///< `herald_amd_gfx1200_moe_dedup_swiglu_q4_k` CSR small-batch kernel (`OCL-005`).
     ClKernel m_kMoeDedupSwiGluQ5K { nullptr }; ///< `herald_amd_gfx1200_moe_dedup_swiglu_q5_k` CSR small-batch kernel (`OCL-005`).
