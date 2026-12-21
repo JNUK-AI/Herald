@@ -2668,7 +2668,10 @@ std::expected<TokenUsage, APIError> Qwen4ExpModelRunner::generateStreaming(
     if (onToken)
         (void)onToken(TokenEvent { .text = { }, .isFinal = true, .finishReason = reason });
 
-    const auto usage = makeTokenUsage(promptIds.size(), generated.size());
+    const auto usage = makeTokenUsage(
+        promptIds.size(),
+        generated.size(),
+        static_cast<std::uint64_t>(startPos));
     if (!usage)
         return std::unexpected(runnerError("Token usage overflow", "usage_overflow"));
     return *usage;

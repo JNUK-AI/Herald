@@ -1996,6 +1996,7 @@ std::expected<TokenUsage, APIError> Qwen35ModelRunner::generateStreaming(
         ++m_prefixCacheStats.misses;
         m_prefixCacheMissesAtomic.fetch_add(1, std::memory_order_relaxed);
     }
+    const std::uint64_t cachedPromptTokens = static_cast<std::uint64_t>(offset);
     m_lastMtpStats = MtpStats { };
 
     std::size_t cpIdx = 0;
@@ -2443,7 +2444,10 @@ std::expected<TokenUsage, APIError> Qwen35ModelRunner::generateStreaming(
     if (!cancelled && onToken)
         (void)onToken(TokenEvent { .text = "", .isFinal = true, .finishReason = reason });
 
-    const auto usage = makeTokenUsage(static_cast<std::uint64_t>(promptIds.size()), completionTokens);
+    const auto usage = makeTokenUsage(
+        static_cast<std::uint64_t>(promptIds.size()),
+        completionTokens,
+        cachedPromptTokens);
     if (!usage)
         return std::unexpected(runnerError("Token usage accounting overflow", "usage_overflow"));
     return *usage;

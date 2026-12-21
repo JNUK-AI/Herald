@@ -401,7 +401,15 @@ const Json::Value& chatCompletionResponseSchema()
                     "properties": {
                         "prompt_tokens": { "type": "integer", "minimum": 0 },
                         "completion_tokens": { "type": "integer", "minimum": 0 },
-                        "total_tokens": { "type": "integer", "minimum": 0 }
+                        "total_tokens": { "type": "integer", "minimum": 0 },
+                        "prompt_tokens_details": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["cached_tokens"],
+                            "properties": {
+                                "cached_tokens": { "type": "integer", "minimum": 0 }
+                            }
+                        }
                     }
                 }
             }
@@ -483,7 +491,15 @@ const Json::Value& chatCompletionChunkSchema()
                             "properties": {
                                 "prompt_tokens": { "type": "integer", "minimum": 0 },
                                 "completion_tokens": { "type": "integer", "minimum": 0 },
-                                "total_tokens": { "type": "integer", "minimum": 0 }
+                                "total_tokens": { "type": "integer", "minimum": 0 },
+                                "prompt_tokens_details": {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "required": ["cached_tokens"],
+                                    "properties": {
+                                        "cached_tokens": { "type": "integer", "minimum": 0 }
+                                    }
+                                }
                             }
                         },
                         { "type": "null" }

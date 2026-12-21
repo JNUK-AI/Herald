@@ -14,9 +14,10 @@ namespace Herald {
 std::expected<std::string, APIError> ResponseSerializer::serializeResponse(
     const ChatCompletionResponse& response) const
 {
-    // REQ-005 / REQ005_UsageAccountingInv: reject overflow or mismatched total before emitting HTTP 200.
+    // REQ-005 / REQ005_UsageAccountingInv: reject overflow, mismatched total, or cached > prompt before emitting HTTP 200.
     if (response.usage.promptTokens > std::numeric_limits<std::uint64_t>::max() - response.usage.completionTokens
-        || response.usage.totalTokens != response.usage.promptTokens + response.usage.completionTokens) {
+        || response.usage.totalTokens != response.usage.promptTokens + response.usage.completionTokens
+        || response.usage.cachedTokens > response.usage.promptTokens) {
         return std::unexpected(makeApiError(
             Http::StatusCode::InternalServerError,
             "Token usage accounting invariant violated",
@@ -58,10 +59,14 @@ std::expected<std::string, APIError> ResponseSerializer::serializeResponse(
         choices.emplace_back(std::move(choiceObj));
     }
 
+    Json::Value::Object promptDetailsObj;
+    promptDetailsObj.emplace_back("cached_tokens", Json::Value(static_cast<std::int64_t>(response.usage.cachedTokens)));
+
     Json::Value::Object usageObj;
     usageObj.emplace_back("prompt_tokens", Json::Value(static_cast<std::int64_t>(response.usage.promptTokens)));
     usageObj.emplace_back("completion_tokens", Json::Value(static_cast<std::int64_t>(response.usage.completionTokens)));
     usageObj.emplace_back("total_tokens", Json::Value(static_cast<std::int64_t>(response.usage.totalTokens)));
+    usageObj.emplace_back("prompt_tokens_details", Json::Value(std::move(promptDetailsObj)));
 
     Json::Value::Object rootObj;
     rootObj.emplace_back("id", Json::Value(response.id));
@@ -144,17 +149,21 @@ std::expected<std::string, APIError> ResponseSerializer::serializeChunk(
     if (chunk.usage) {
         // REQ-005 / REQ005_UsageAccountingInv: validate trailing stream usage chunk before emitting.
         if (chunk.usage->promptTokens > std::numeric_limits<std::uint64_t>::max() - chunk.usage->completionTokens
-            || chunk.usage->totalTokens != chunk.usage->promptTokens + chunk.usage->completionTokens) {
+            || chunk.usage->totalTokens != chunk.usage->promptTokens + chunk.usage->completionTokens
+            || chunk.usage->cachedTokens > chunk.usage->promptTokens) {
             return std::unexpected(makeApiError(
                 Http::StatusCode::InternalServerError,
                 "Token usage accounting invariant violated",
                 "server_error",
                 "usage_invariant_violation"));
         }
+        Json::Value::Object promptDetailsObj;
+        promptDetailsObj.emplace_back("cached_tokens", Json::Value(static_cast<std::int64_t>(chunk.usage->cachedTokens)));
         Json::Value::Object usageObj;
         usageObj.emplace_back("prompt_tokens", Json::Value(static_cast<std::int64_t>(chunk.usage->promptTokens)));
         usageObj.emplace_back("completion_tokens", Json::Value(static_cast<std::int64_t>(chunk.usage->completionTokens)));
         usageObj.emplace_back("total_tokens", Json::Value(static_cast<std::int64_t>(chunk.usage->totalTokens)));
+        usageObj.emplace_back("prompt_tokens_details", Json::Value(std::move(promptDetailsObj)));
         rootObj.emplace_back("usage", Json::Value(std::move(usageObj)));
     }
 

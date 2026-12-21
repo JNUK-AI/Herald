@@ -150,13 +150,29 @@ def test_response_schema_and_req005_req006():
                 "finish_reason": "stop",
             }
         ],
-        "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12},
+        "usage": {
+            "prompt_tokens": 10,
+            "completion_tokens": 2,
+            "total_tokens": 12,
+            "prompt_tokens_details": {"cached_tokens": 4},
+        },
     }
     validate_response(resp)
     # REQ-005 usage accounting invariant
     assert resp["usage"]["total_tokens"] == (
         resp["usage"]["prompt_tokens"] + resp["usage"]["completion_tokens"]
     )
+    assert resp["usage"]["prompt_tokens_details"]["cached_tokens"] <= resp["usage"]["prompt_tokens"]
+
+    bad_cached = json.loads(json.dumps(resp))
+    bad_cached["usage"]["prompt_tokens_details"]["cached_tokens"] = -1
+    with pytest.raises(fastjsonschema.JsonSchemaException):
+        validate_response(bad_cached)
+
+    bad_details_extra = json.loads(json.dumps(resp))
+    bad_details_extra["usage"]["prompt_tokens_details"]["extra"] = 1
+    with pytest.raises(fastjsonschema.JsonSchemaException):
+        validate_response(bad_details_extra)
     # REQ-006 finish reason
     assert resp["choices"][0]["finish_reason"] in {
         "stop",
@@ -275,9 +291,24 @@ def test_models_and_health_and_stream_usage_schemas_req012():
         "created": 1734640000,
         "model": "m",
         "choices": [],
-        "usage": {"prompt_tokens": 8, "completion_tokens": 4, "total_tokens": 12},
+        "usage": {
+            "prompt_tokens": 8,
+            "completion_tokens": 4,
+            "total_tokens": 12,
+            "prompt_tokens_details": {"cached_tokens": 6},
+        },
     }
     validate_chunk(usage_chunk)
+
+    bad_usage_chunk = json.loads(json.dumps(usage_chunk))
+    bad_usage_chunk["usage"]["prompt_tokens_details"]["cached_tokens"] = -1
+    with pytest.raises(fastjsonschema.JsonSchemaException):
+        validate_chunk(bad_usage_chunk)
+
+    bad_usage_chunk_extra = json.loads(json.dumps(usage_chunk))
+    bad_usage_chunk_extra["usage"]["prompt_tokens_details"]["unknown"] = True
+    with pytest.raises(fastjsonschema.JsonSchemaException):
+        validate_chunk(bad_usage_chunk_extra)
 
 
 def test_tool_calling_schemas_req013():

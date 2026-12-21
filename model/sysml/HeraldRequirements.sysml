@@ -129,20 +129,21 @@ package HeraldRequirements {
     }
 
     requirement def <'REQ-005'> UsageAccountingRequirement {
-        doc /* Non-streaming responses shall include usage{prompt_tokens, completion_tokens, total_tokens} with total = prompt + completion. */
+        doc /* Non-streaming responses and streaming responses (unless stream_options.include_usage is explicitly false) shall include usage{prompt_tokens, completion_tokens, total_tokens, prompt_tokens_details{cached_tokens}} with total = prompt + completion and cached_tokens <= prompt_tokens. */
         @NormativeRef {
             spec_name = "OpenAI Chat Completions API";
-            clause = "usage (prompt_tokens, completion_tokens, total_tokens)";
+            clause = "usage (prompt_tokens, completion_tokens, total_tokens, prompt_tokens_details.cached_tokens)";
             uri = "https://platform.openai.com/docs/api-reference/chat/object";
         }
         @NormativeRef {
             spec_name = "JSON Schema Draft-07";
-            clause = "draft-handrews-json-schema-01 (chat_completion_response.schema.json)";
+            clause = "draft-handrews-json-schema-01 (chat_completion_response.schema.json, chat_completion_chunk.schema.json)";
             uri = "https://json-schema.org/draft-07/json-schema-release-notes";
         }
         subject usage : TokenUsage;
         require constraint {
             usage.total_tokens == usage.prompt_tokens + usage.completion_tokens
+            and usage.cached_tokens <= usage.prompt_tokens
         }
     }
 
@@ -287,7 +288,7 @@ package HeraldRequirements {
     }
 
     requirement def <'REQ-012'> ClientCompatibilityEndpointsRequirement {
-        doc /* The server shall provide GET /v1/models (authenticated when Bearer auth is configured), unauthenticated GET /health, SSE stream_options.include_usage trailing usage chunks, and standard request fields (max_completion_tokens, seed, n=1, user). */
+        doc /* The server shall provide GET /v1/models (authenticated when Bearer auth is configured), unauthenticated GET /health, SSE trailing choices: [] usage chunks by default (honoring explicit stream_options.include_usage true/false), and standard request fields (max_completion_tokens, seed, n=1, user). */
         @NormativeRef {
             spec_name = "OpenAI Chat Completions API";
             clause = "GET /v1/models, stream_options.include_usage, seed, max_completion_tokens, n, user";

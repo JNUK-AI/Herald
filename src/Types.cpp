@@ -8,16 +8,18 @@ namespace Herald {
 
 std::expected<TokenUsage, Http::StatusCode> makeTokenUsage(
     std::uint64_t prompt,
-    std::uint64_t completion) noexcept
+    std::uint64_t completion,
+    std::uint64_t cached) noexcept
 {
-    // REQ-005 / REQ005_UsageAccountingInv: reject unsigned wraparound rather than emitting an invalid sum.
-    if (prompt > std::numeric_limits<std::uint64_t>::max() - completion)
+    // REQ-005 / REQ005_UsageAccountingInv: reject unsigned wraparound or cached > prompt.
+    if (prompt > std::numeric_limits<std::uint64_t>::max() - completion || cached > prompt)
         return std::unexpected(Http::StatusCode::InternalServerError);
 
     return TokenUsage {
         .promptTokens = prompt,
         .completionTokens = completion,
-        .totalTokens = prompt + completion
+        .totalTokens = prompt + completion,
+        .cachedTokens = cached
     };
 }
 

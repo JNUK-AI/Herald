@@ -131,9 +131,14 @@ void testNonStreamingSuccess()
     expect(lenJson->find("choices")->asArray()[0].find("finish_reason")->asString() == "length",
         "max_tokens produces finish_reason=length");
 
-    // Overflow guard in makeTokenUsage (REQ-005).
+    // Overflow and cached > prompt guards in makeTokenUsage (REQ-005).
     expect(!Herald::makeTokenUsage(std::numeric_limits<std::uint64_t>::max(), 1).has_value(),
         "makeTokenUsage rejects uint64 overflow");
+    const auto validCachedUsage = Herald::makeTokenUsage(10, 5, 4);
+    expect(validCachedUsage.has_value() && validCachedUsage->totalTokens == 15 && validCachedUsage->cachedTokens == 4,
+        "makeTokenUsage accepts cached <= prompt");
+    expect(!Herald::makeTokenUsage(10, 5, 11).has_value(),
+        "makeTokenUsage rejects cached > prompt");
 }
 
 /// @brief Tests streaming SSE wire framing, chunk schemas, and `[DONE]` termination (`REQ-003`, `REQ-006`).
@@ -155,6 +160,7 @@ void testStreamingSSE()
     expect(!remaining.empty(), "SSE body non-empty");
 
     bool sawDone = false;
+    bool sawUsage = false;
     std::size_t chunkCount = 0;
     while (!remaining.empty()) {
         const std::size_t sep = remaining.find("\n\n");
@@ -172,10 +178,24 @@ void testStreamingSSE()
             expect(chunkJson.has_value(), "SSE chunk is valid JSON");
             expect(Json::validate(*chunkJson, Herald::chatCompletionChunkSchema()).has_value(),
                 "SSE chunk matches chat_completion_chunk.schema.json");
+            if (const auto* u = chunkJson->find("usage"); u && u->isObject()) {
+                expect(chunkJson->find("choices")->asArray().empty(), "default SSE usage chunk has empty choices");
+                const auto p = static_cast<std::uint64_t>(u->find("prompt_tokens")->asNumber());
+                const auto c = static_cast<std::uint64_t>(u->find("completion_tokens")->asNumber());
+                const auto t = static_cast<std::uint64_t>(u->find("total_tokens")->asNumber());
+                expect(t == p + c, "default SSE usage chunk satisfies REQ-005");
+                const auto* details = u->find("prompt_tokens_details");
+                expect(details != nullptr && details->isObject(), "default SSE usage includes prompt_tokens_details");
+                const auto* cachedNode = details->find("cached_tokens");
+                expect(cachedNode != nullptr && cachedNode->isInteger()
+                        && static_cast<std::uint64_t>(cachedNode->asNumber()) <= p,
+                    "default SSE usage cached_tokens <= prompt_tokens");
+                sawUsage = true;
+            }
             ++chunkCount;
         }
     }
-    expect(sawDone && chunkCount >= 2, "SSE emitted chunks and terminal [DONE]");
+    expect(sawDone && sawUsage && chunkCount >= 2, "SSE emitted chunks, default usage chunk, and terminal [DONE]");
 }
 
 /// @brief Tests all error status codes `400`, `401`, `404`, `405`, `429`, and `500` (`REQ-004`).
@@ -1096,11 +1116,27 @@ void testPrefixStateCaching()
         expect(runner.has_value(), "load prefix cache precision runner");
         Herald::InferenceServer server(**runner);
 
-        (void)extractReply(server.handleRawRequest(makePostRequest(turn1)));
-        (void)extractReply(server.handleRawRequest(makePostRequest(turn1)));
+        const auto coldResp = server.handleRawRequest(makePostRequest(turn1));
+        expect(coldResp.status == Http::StatusCode::Ok, "cold prefix cache request succeeds");
+        const auto coldJson = Json::parse(extractBody(coldResp.wireBytes));
+        expect(coldJson.has_value(), "cold prefix cache response JSON parses");
+        const auto* coldUsage = coldJson->find("usage");
+        const auto coldCached = static_cast<std::uint64_t>(
+            coldUsage->find("prompt_tokens_details")->find("cached_tokens")->asNumber());
+        expect(coldCached == 0U, "cold request reports cached_tokens == 0");
+
+        const auto warmResp = server.handleRawRequest(makePostRequest(turn1));
+        expect(warmResp.status == Http::StatusCode::Ok, "warm prefix cache request succeeds");
+        const auto warmJson = Json::parse(extractBody(warmResp.wireBytes));
+        expect(warmJson.has_value(), "warm prefix cache response JSON parses");
+        const auto* warmUsage = warmJson->find("usage");
+        const auto warmPrompt = static_cast<std::uint64_t>(warmUsage->find("prompt_tokens")->asNumber());
+        const auto warmCached = static_cast<std::uint64_t>(
+            warmUsage->find("prompt_tokens_details")->find("cached_tokens")->asNumber());
+        expect(warmCached > 0U && warmCached < warmPrompt, "warm request reports 0 < cached_tokens < prompt_tokens");
         const auto stats = (*runner)->prefixCacheStats();
-        expect(stats.hits >= 1U && stats.tokensReused > 0U && stats.cachedBytes > 0U,
-            "quantized prefix cache records hit and positive footprint");
+        expect(stats.hits >= 1U && stats.tokensReused == warmCached && stats.cachedBytes > 0U,
+            "quantized prefix cache records hit, matching cached_tokens, and positive footprint");
         footprints[i] = stats.cachedBytes;
     }
     expect(footprints[0] > footprints[1] && footprints[1] > footprints[2] && footprints[2] > footprints[3],
@@ -1216,6 +1252,16 @@ void testClientCompatibilityEndpoints()
         const auto c = static_cast<std::uint64_t>(u->find("completion_tokens")->asNumber());
         const auto t = static_cast<std::uint64_t>(u->find("total_tokens")->asNumber());
         expect(t == p + c, "trailing stream usage satisfies REQ-005");
+
+        // 2b. Explicit stream_options.include_usage=false omits the trailing usage chunk while preserving [DONE].
+        const auto noUsageResp = server.handleRawRequest(makePostRequest(
+            R"({"model":"herald-test-model","messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":false},"max_completion_tokens":8})",
+            "Bearer secret-key"));
+        expect(noUsageResp.status == Http::StatusCode::Ok && noUsageResp.doneEmitted,
+            "stream_options.include_usage=false SSE completes with [DONE]");
+        const std::string noUsageBody = std::string(extractBody(noUsageResp.wireBytes));
+        expect(noUsageBody.ends_with("data: [DONE]\n\n"), "include_usage=false SSE ends with data: [DONE]\\n\\n");
+        expect(noUsageBody.find("\"usage\"") == std::string::npos, "include_usage=false SSE omits usage chunk");
 
         // 3. Invalid standard fields return 400.
         expectApiError(

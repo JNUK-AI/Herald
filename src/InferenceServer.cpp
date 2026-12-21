@@ -301,6 +301,7 @@ HandledResponse InferenceServer::handleRawRequestWithSink(
     std::string_view matchedRouteLabel { "unknown" };
     std::optional<std::uint64_t> ttftUs { };
     std::uint64_t logPromptTokens = 0;
+    std::uint64_t logCachedTokens = 0;
     std::uint64_t logCompletionTokens = 0;
     Http::StatusCode finalStatus = Http::StatusCode::Ok;
     std::string_view errorStage { };
@@ -486,6 +487,7 @@ HandledResponse InferenceServer::handleRawRequestWithSink(
                 } else {
                     genOut = std::move(*res);
                     logPromptTokens = genOut.usage.promptTokens;
+                    logCachedTokens = genOut.usage.cachedTokens;
                     logCompletionTokens = genOut.usage.completionTokens;
                     state = RequestState::Serialize;
                 }
@@ -569,6 +571,7 @@ HandledResponse InferenceServer::handleRawRequestWithSink(
             }
             if (res.has_value()) {
                 logPromptTokens = res->promptTokens;
+                logCachedTokens = res->cachedTokens;
                 logCompletionTokens = res->completionTokens;
             }
 
@@ -886,6 +889,7 @@ HandledResponse InferenceServer::handleRawRequestWithSink(
         else
             logObj.emplace_back("ttft_ms", Json::Value(nullptr));
         logObj.emplace_back("prompt_tokens", Json::Value(static_cast<std::int64_t>(logPromptTokens)));
+        logObj.emplace_back("cached_tokens", Json::Value(static_cast<std::int64_t>(logCachedTokens)));
         logObj.emplace_back("completion_tokens", Json::Value(static_cast<std::int64_t>(logCompletionTokens)));
         logObj.emplace_back("prefill_tokens_per_sec", Json::Value(std::isfinite(prefillTokPerSec) ? prefillTokPerSec : 0.0));
         logObj.emplace_back("decode_tokens_per_sec", Json::Value(std::isfinite(decodeTokPerSec) ? decodeTokPerSec : 0.0));

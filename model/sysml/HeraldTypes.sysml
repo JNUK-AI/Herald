@@ -73,10 +73,11 @@ package HeraldTypes {
     }
 
     attribute def TokenUsage {
-        doc /* Token accounting record for non-streaming responses (REQ-005). */
+        doc /* Token accounting record for non-streaming and streaming responses (REQ-005). */
         attribute prompt_tokens : Natural;
         attribute completion_tokens : Natural;
         attribute total_tokens : Natural;
+        attribute cached_tokens : Natural = 0;
     }
 
     item def ChatMessage {
@@ -117,7 +118,7 @@ package HeraldTypes {
         attribute seed : Integer[0..1];
         attribute n : Positive[0..1];
         attribute user : String[0..1];
-        attribute stream_include_usage : Boolean = false;
+        attribute stream_include_usage : Boolean = true;
         attribute temperature : Real[0..1];
         attribute top_p : Real[0..1];
         attribute min_p : Real[0..1];

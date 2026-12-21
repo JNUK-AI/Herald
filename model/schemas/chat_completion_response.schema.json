@@ -109,6 +109,17 @@
         "total_tokens": {
           "type": "integer",
           "minimum": 0
+        },
+        "prompt_tokens_details": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["cached_tokens"],
+          "properties": {
+            "cached_tokens": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
         }
       }
     }

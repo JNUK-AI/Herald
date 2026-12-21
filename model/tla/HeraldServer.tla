@@ -42,6 +42,7 @@ VARIABLES
     stream,
     include_usage,
     prompt_tokens,
+    cached_tokens,
     max_tokens,
     completion_tokens,
     total_tokens,
@@ -62,6 +63,7 @@ vars == <<
     stream,
     include_usage,
     prompt_tokens,
+    cached_tokens,
     max_tokens,
     completion_tokens,
     total_tokens,
@@ -83,6 +85,7 @@ Init ==
     /\ stream \in BOOLEAN
     /\ include_usage \in BOOLEAN
     /\ prompt_tokens \in 0..MaxPromptTokens
+    /\ cached_tokens \in 0..prompt_tokens
     /\ max_tokens \in 1..MaxCompletionBound
     /\ completion_tokens = 0
     /\ total_tokens = 0
@@ -99,7 +102,7 @@ Init ==
 StartParse ==
     /\ pc = "Init"
     /\ pc' = "ParseHTTP"
-    /\ UNCHANGED <<http_method, http_path, stream, include_usage, prompt_tokens, max_tokens,
+    /\ UNCHANGED <<http_method, http_path, stream, include_usage, prompt_tokens, cached_tokens, max_tokens,
                    completion_tokens, total_tokens, finish_reason, headers_sent,
                    sse_frames, done_emitted, response_valid, error_valid,
                    http_status, response_closed, dispatched>>
@@ -109,7 +112,7 @@ ParseHTTP_Accept ==
     /\ \/ (http_path = "/v1/chat/completions" /\ http_method = "POST")
        \/ (http_path = "/v1/models" /\ http_method = "GET")
     /\ pc' = "ValidateAuth"
-    /\ UNCHANGED <<http_method, http_path, stream, include_usage, prompt_tokens, max_tokens,
+    /\ UNCHANGED <<http_method, http_path, stream, include_usage, prompt_tokens, cached_tokens, max_tokens,
                    completion_tokens, total_tokens, finish_reason, headers_sent,
                    sse_frames, done_emitted, response_valid, error_valid,
                    http_status, response_closed, dispatched>>
@@ -121,7 +124,7 @@ ParseHTTP_Health ==
     /\ pc' = "SendResponse"
     /\ http_status' = 200
     /\ response_valid' = TRUE
-    /\ UNCHANGED <<http_method, http_path, stream, include_usage, prompt_tokens, max_tokens,
+    /\ UNCHANGED <<http_method, http_path, stream, include_usage, prompt_tokens, cached_tokens, max_tokens,
                    completion_tokens, total_tokens, finish_reason, headers_sent,
                    sse_frames, done_emitted, error_valid, response_closed,
                    dispatched>>
@@ -131,7 +134,7 @@ ParseHTTP_Malformed ==
     /\ pc' = "SendError"
     /\ http_status' = 400
     /\ error_valid' = TRUE
-    /\ UNCHANGED <<http_method, http_path, stream, include_usage, prompt_tokens, max_tokens,
+    /\ UNCHANGED <<http_method, http_path, stream, include_usage, prompt_tokens, cached_tokens, max_tokens,
                    completion_tokens, total_tokens, finish_reason, headers_sent,
                    sse_frames, done_emitted, response_valid, response_closed,
                    dispatched>>
@@ -142,7 +145,7 @@ ParseHTTP_NotFound ==
     /\ pc' = "SendError"
     /\ http_status' = 404
     /\ error_valid' = TRUE
-    /\ UNCHANGED <<http_method, http_path, stream, include_usage, prompt_tokens, max_tokens,
+    /\ UNCHANGED <<http_method, http_path, stream, include_usage, prompt_tokens, cached_tokens, max_tokens,
                    completion_tokens, total_tokens, finish_reason, headers_sent,
                    sse_frames, done_emitted, response_valid, response_closed,
                    dispatched>>
@@ -154,7 +157,7 @@ ParseHTTP_MethodNotAllowed ==
     /\ pc' = "SendError"
     /\ http_status' = 405
     /\ error_valid' = TRUE
-    /\ UNCHANGED <<http_method, http_path, stream, include_usage, prompt_tokens, max_tokens,
+    /\ UNCHANGED <<http_method, http_path, stream, include_usage, prompt_tokens, cached_tokens, max_tokens,
                    completion_tokens, total_tokens, finish_reason, headers_sent,
                    sse_frames, done_emitted, response_valid, response_closed,
                    dispatched>>
@@ -163,7 +166,7 @@ ValidateAuth_Accept ==
     /\ pc = "ValidateAuth"
     /\ http_path = "/v1/chat/completions"
     /\ pc' = "ParseJSON"
-    /\ UNCHANGED <<http_method, http_path, stream, include_usage, prompt_tokens, max_tokens,
+    /\ UNCHANGED <<http_method, http_path, stream, include_usage, prompt_tokens, cached_tokens, max_tokens,
                    completion_tokens, total_tokens, finish_reason, headers_sent,
                    sse_frames, done_emitted, response_valid, error_valid,
                    http_status, response_closed, dispatched>>
@@ -174,7 +177,7 @@ ValidateAuth_AcceptModels ==
     /\ pc' = "SendResponse"
     /\ http_status' = 200
     /\ response_valid' = TRUE
-    /\ UNCHANGED <<http_method, http_path, stream, include_usage, prompt_tokens, max_tokens,
+    /\ UNCHANGED <<http_method, http_path, stream, include_usage, prompt_tokens, cached_tokens, max_tokens,
                    completion_tokens, total_tokens, finish_reason, headers_sent,
                    sse_frames, done_emitted, error_valid, response_closed,
                    dispatched>>
@@ -184,7 +187,7 @@ ValidateAuth_Reject ==
     /\ pc' = "SendError"
     /\ http_status' = 401
     /\ error_valid' = TRUE
-    /\ UNCHANGED <<http_method, http_path, stream, include_usage, prompt_tokens, max_tokens,
+    /\ UNCHANGED <<http_method, http_path, stream, include_usage, prompt_tokens, cached_tokens, max_tokens,
                    completion_tokens, total_tokens, finish_reason, headers_sent,
                    sse_frames, done_emitted, response_valid, response_closed,
                    dispatched>>
@@ -192,7 +195,7 @@ ValidateAuth_Reject ==
 ParseJSON_Accept ==
     /\ pc = "ParseJSON"
     /\ pc' = "ValidateSchema"
-    /\ UNCHANGED <<http_method, http_path, stream, include_usage, prompt_tokens, max_tokens,
+    /\ UNCHANGED <<http_method, http_path, stream, include_usage, prompt_tokens, cached_tokens, max_tokens,
                    completion_tokens, total_tokens, finish_reason, headers_sent,
                    sse_frames, done_emitted, response_valid, error_valid,
                    http_status, response_closed, dispatched>>
@@ -202,7 +205,7 @@ ParseJSON_Reject ==
     /\ pc' = "SendError"
     /\ http_status' = 400
     /\ error_valid' = TRUE
-    /\ UNCHANGED <<http_method, http_path, stream, include_usage, prompt_tokens, max_tokens,
+    /\ UNCHANGED <<http_method, http_path, stream, include_usage, prompt_tokens, cached_tokens, max_tokens,
                    completion_tokens, total_tokens, finish_reason, headers_sent,
                    sse_frames, done_emitted, response_valid, response_closed,
                    dispatched>>
@@ -210,7 +213,7 @@ ParseJSON_Reject ==
 ValidateSchema_Accept ==
     /\ pc = "ValidateSchema"
     /\ pc' = "ValidateParams"
-    /\ UNCHANGED <<http_method, http_path, stream, include_usage, prompt_tokens, max_tokens,
+    /\ UNCHANGED <<http_method, http_path, stream, include_usage, prompt_tokens, cached_tokens, max_tokens,
                    completion_tokens, total_tokens, finish_reason, headers_sent,
                    sse_frames, done_emitted, response_valid, error_valid,
                    http_status, response_closed, dispatched>>
@@ -220,7 +223,7 @@ ValidateSchema_Reject ==
     /\ pc' = "SendError"
     /\ http_status' = 400
     /\ error_valid' = TRUE
-    /\ UNCHANGED <<http_method, http_path, stream, include_usage, prompt_tokens, max_tokens,
+    /\ UNCHANGED <<http_method, http_path, stream, include_usage, prompt_tokens, cached_tokens, max_tokens,
                    completion_tokens, total_tokens, finish_reason, headers_sent,
                    sse_frames, done_emitted, response_valid, response_closed,
                    dispatched>>
@@ -228,7 +231,7 @@ ValidateSchema_Reject ==
 ValidateParams_Accept ==
     /\ pc = "ValidateParams"
     /\ pc' = "Dispatch"
-    /\ UNCHANGED <<http_method, http_path, stream, include_usage, prompt_tokens, max_tokens,
+    /\ UNCHANGED <<http_method, http_path, stream, include_usage, prompt_tokens, cached_tokens, max_tokens,
                    completion_tokens, total_tokens, finish_reason, headers_sent,
                    sse_frames, done_emitted, response_valid, error_valid,
                    http_status, response_closed, dispatched>>
@@ -238,7 +241,7 @@ ValidateParams_Reject ==
     /\ pc' = "SendError"
     /\ http_status' = 400
     /\ error_valid' = TRUE
-    /\ UNCHANGED <<http_method, http_path, stream, include_usage, prompt_tokens, max_tokens,
+    /\ UNCHANGED <<http_method, http_path, stream, include_usage, prompt_tokens, cached_tokens, max_tokens,
                    completion_tokens, total_tokens, finish_reason, headers_sent,
                    sse_frames, done_emitted, response_valid, response_closed,
                    dispatched>>
@@ -247,7 +250,7 @@ Dispatch_Accept ==
     /\ pc = "Dispatch"
     /\ pc' = "Generate"
     /\ dispatched' = TRUE
-    /\ UNCHANGED <<http_method, http_path, stream, include_usage, prompt_tokens, max_tokens,
+    /\ UNCHANGED <<http_method, http_path, stream, include_usage, prompt_tokens, cached_tokens, max_tokens,
                    completion_tokens, total_tokens, finish_reason, headers_sent,
                    sse_frames, done_emitted, response_valid, error_valid,
                    http_status, response_closed>>
@@ -257,7 +260,7 @@ Dispatch_RateLimit ==
     /\ pc' = "SendError"
     /\ http_status' = 429
     /\ error_valid' = TRUE
-    /\ UNCHANGED <<http_method, http_path, stream, include_usage, prompt_tokens, max_tokens,
+    /\ UNCHANGED <<http_method, http_path, stream, include_usage, prompt_tokens, cached_tokens, max_tokens,
                    completion_tokens, total_tokens, finish_reason, headers_sent,
                    sse_frames, done_emitted, response_valid, response_closed,
                    dispatched>>
@@ -269,7 +272,7 @@ Generate_PreCommitError ==
     /\ pc' = "SendError"
     /\ http_status' = 500
     /\ error_valid' = TRUE
-    /\ UNCHANGED <<http_method, http_path, stream, include_usage, prompt_tokens, max_tokens,
+    /\ UNCHANGED <<http_method, http_path, stream, include_usage, prompt_tokens, cached_tokens, max_tokens,
                    completion_tokens, total_tokens, finish_reason, headers_sent,
                    sse_frames, done_emitted, response_valid, response_closed,
                    dispatched>>
@@ -280,7 +283,7 @@ Generate_NonStreamStep ==
     /\ completion_tokens < max_tokens
     /\ completion_tokens' = completion_tokens + 1
     /\ pc' = "Generate"
-    /\ UNCHANGED <<http_method, http_path, stream, include_usage, prompt_tokens, max_tokens,
+    /\ UNCHANGED <<http_method, http_path, stream, include_usage, prompt_tokens, cached_tokens, max_tokens,
                    total_tokens, finish_reason, headers_sent, sse_frames,
                    done_emitted, response_valid, error_valid, http_status,
                    response_closed, dispatched>>
@@ -292,7 +295,7 @@ Generate_NonStreamFinish ==
         /\ (completion_tokens = max_tokens => r = "length")
         /\ finish_reason' = r
     /\ pc' = "Serialize"
-    /\ UNCHANGED <<http_method, http_path, stream, include_usage, prompt_tokens, max_tokens,
+    /\ UNCHANGED <<http_method, http_path, stream, include_usage, prompt_tokens, cached_tokens, max_tokens,
                    completion_tokens, total_tokens, headers_sent, sse_frames,
                    done_emitted, response_valid, error_valid, http_status,
                    response_closed, dispatched>>
@@ -303,7 +306,7 @@ Generate_StreamEmit ==
     /\ pc' = "EncodeSSE"
     /\ headers_sent' = TRUE
     /\ http_status' = 200
-    /\ UNCHANGED <<http_method, http_path, stream, include_usage, prompt_tokens, max_tokens,
+    /\ UNCHANGED <<http_method, http_path, stream, include_usage, prompt_tokens, cached_tokens, max_tokens,
                    completion_tokens, total_tokens, finish_reason, sse_frames,
                    done_emitted, response_valid, error_valid, response_closed,
                    dispatched>>
@@ -314,7 +317,7 @@ EncodeSSE_Continue ==
     /\ completion_tokens' = completion_tokens + 1
     /\ sse_frames' = Append(sse_frames, "chunk")
     /\ pc' = "Generate"
-    /\ UNCHANGED <<http_method, http_path, stream, include_usage, prompt_tokens, max_tokens,
+    /\ UNCHANGED <<http_method, http_path, stream, include_usage, prompt_tokens, cached_tokens, max_tokens,
                    total_tokens, finish_reason, headers_sent, done_emitted,
                    response_valid, error_valid, http_status, response_closed,
                    dispatched>>
@@ -331,7 +334,7 @@ EncodeSSE_Finish ==
     /\ total_tokens' = prompt_tokens + completion_tokens
     /\ response_valid' = TRUE
     /\ pc' = "SendResponse"
-    /\ UNCHANGED <<http_method, http_path, stream, include_usage, prompt_tokens, max_tokens,
+    /\ UNCHANGED <<http_method, http_path, stream, include_usage, prompt_tokens, cached_tokens, max_tokens,
                    completion_tokens, headers_sent, error_valid, http_status,
                    response_closed, dispatched>>
 
@@ -341,7 +344,7 @@ Serialize_Complete ==
     /\ response_valid' = TRUE
     /\ http_status' = 200
     /\ pc' = "SendResponse"
-    /\ UNCHANGED <<http_method, http_path, stream, include_usage, prompt_tokens, max_tokens,
+    /\ UNCHANGED <<http_method, http_path, stream, include_usage, prompt_tokens, cached_tokens, max_tokens,
                    completion_tokens, finish_reason, headers_sent, sse_frames,
                    done_emitted, error_valid, response_closed, dispatched>>
 
@@ -349,7 +352,7 @@ SendResponse_Close ==
     /\ pc = "SendResponse"
     /\ response_closed' = TRUE
     /\ pc' = "Done"
-    /\ UNCHANGED <<http_method, http_path, stream, include_usage, prompt_tokens, max_tokens,
+    /\ UNCHANGED <<http_method, http_path, stream, include_usage, prompt_tokens, cached_tokens, max_tokens,
                    completion_tokens, total_tokens, finish_reason, headers_sent,
                    sse_frames, done_emitted, response_valid, error_valid,
                    http_status, dispatched>>
@@ -358,7 +361,7 @@ SendError_Close ==
     /\ pc = "SendError"
     /\ response_closed' = TRUE
     /\ pc' = "Done"
-    /\ UNCHANGED <<http_method, http_path, stream, include_usage, prompt_tokens, max_tokens,
+    /\ UNCHANGED <<http_method, http_path, stream, include_usage, prompt_tokens, cached_tokens, max_tokens,
                    completion_tokens, total_tokens, finish_reason, headers_sent,
                    sse_frames, done_emitted, response_valid, error_valid,
                    http_status, dispatched>>
@@ -407,6 +410,7 @@ TypeOK ==
     /\ stream \in BOOLEAN
     /\ include_usage \in BOOLEAN
     /\ prompt_tokens \in 0..MaxPromptTokens
+    /\ cached_tokens \in 0..prompt_tokens
     /\ max_tokens \in 1..MaxCompletionBound
     /\ completion_tokens \in 0..max_tokens
     /\ total_tokens \in 0..(MaxPromptTokens + MaxCompletionBound)
@@ -453,7 +457,7 @@ REQ004_ErrorSchemaInv ==
 
 REQ005_UsageAccountingInv ==
     (response_valid /\ http_path = "/v1/chat/completions") =>
-        total_tokens = prompt_tokens + completion_tokens
+        (total_tokens = prompt_tokens + completion_tokens /\ cached_tokens \leq prompt_tokens)
 
 REQ006_FinishReasonInv ==
     (response_valid /\ http_path = "/v1/chat/completions") =>

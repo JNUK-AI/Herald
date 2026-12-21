@@ -58,6 +58,7 @@ class State:
     stream: bool
     include_usage: bool
     prompt_tokens: int
+    cached_tokens: int
     max_tokens: int
     completion_tokens: int
     total_tokens: int
@@ -83,29 +84,31 @@ def initial_states() -> list[State]:
             for stream in (False, True):
                 for include_usage in (False, True):
                     for prompt in range(MAX_PROMPT_TOKENS + 1):
-                        for max_tok in range(1, MAX_COMPLETION_BOUND + 1):
-                            states.append(
-                                State(
-                                    pc="Init",
-                                    http_method=method,
-                                    http_path=path,
-                                    stream=stream,
-                                    include_usage=include_usage,
-                                    prompt_tokens=prompt,
-                                    max_tokens=max_tok,
-                                    completion_tokens=0,
-                                    total_tokens=0,
-                                    finish_reason="none",
-                                    headers_sent=False,
-                                    sse_frames=(),
-                                    done_emitted=False,
-                                    response_valid=False,
-                                    error_valid=False,
-                                    http_status=0,
-                                    response_closed=False,
-                                    dispatched=False,
+                        for cached in range(prompt + 1):
+                            for max_tok in range(1, MAX_COMPLETION_BOUND + 1):
+                                states.append(
+                                    State(
+                                        pc="Init",
+                                        http_method=method,
+                                        http_path=path,
+                                        stream=stream,
+                                        include_usage=include_usage,
+                                        prompt_tokens=prompt,
+                                        cached_tokens=cached,
+                                        max_tokens=max_tok,
+                                        completion_tokens=0,
+                                        total_tokens=0,
+                                        finish_reason="none",
+                                        headers_sent=False,
+                                        sse_frames=(),
+                                        done_emitted=False,
+                                        response_valid=False,
+                                        error_valid=False,
+                                        http_status=0,
+                                        response_closed=False,
+                                        dispatched=False,
+                                    )
                                 )
-                            )
     return states
 
 
@@ -271,7 +274,10 @@ def check_invariants(s: State) -> list[str]:
     if (
         s.response_valid
         and s.http_path == "/v1/chat/completions"
-        and s.total_tokens != s.prompt_tokens + s.completion_tokens
+        and (
+            s.total_tokens != s.prompt_tokens + s.completion_tokens
+            or s.cached_tokens > s.prompt_tokens
+        )
     ):
         fails.append("REQ005_UsageAccountingInv")
 

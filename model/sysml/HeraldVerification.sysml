@@ -98,13 +98,13 @@ package HeraldVerification {
     }
 
     verification def VerifyREQ005_UsageAccounting {
-        doc /* Discharged by TLA+ invariant REQ005_UsageAccountingInv, checked makeTokenUsage(), test_schemas.py, and herald_tests. */
+        doc /* Discharged by TLA+ invariant REQ005_UsageAccountingInv, checked makeTokenUsage() (incl. cached_tokens <= prompt_tokens), test_schemas.py, and herald_tests (covering non-streaming usage, default streaming usage chunk, explicit stream_options.include_usage=false opt-out, and prompt_tokens_details.cached_tokens across both runners). */
         @VerificationTrace {
             requirementId = "REQ-005";
             subsystem = "serializer";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/Types.hpp, src/Types.cpp, include/herald/ResponseSerializer.hpp, src/ResponseSerializer.cpp";
+            component = "include/herald/Types.hpp, src/Types.cpp, include/herald/ResponseSerializer.hpp, src/ResponseSerializer.cpp, src/Qwen35Runner.cpp, src/Qwen4ExpRunner.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -113,7 +113,7 @@ package HeraldVerification {
         subject server : InferenceServer;
         attribute result : VerificationRecord {
             :>> verdict = "pass";
-            :>> evidence = "HeraldServer.tla REQ005_UsageAccountingInv, test_schemas.py, herald_tests (incl. uint64 overflow rejection)";
+            :>> evidence = "HeraldServer.tla REQ005_UsageAccountingInv (incl. cached_tokens <= prompt_tokens), test_schemas.py, herald_tests (incl. uint64 overflow and cached > prompt rejection, default streaming usage chunk, include_usage=false opt-out, and prefix cache cached_tokens reporting)";
         }
         objective {
             verify req005 : UsageAccountingRequirement;
@@ -259,7 +259,7 @@ package HeraldVerification {
     }
 
     verification def VerifyREQ012_ClientCompatibilityEndpoints {
-        doc /* Discharged by HeraldServer.tla (GET /v1/models, GET /health, stream_options.include_usage), test_schemas.py, and herald_tests (testClientCompatibilityEndpoints). */
+        doc /* Discharged by HeraldServer.tla (GET /v1/models, GET /health, default and explicit stream_options.include_usage), test_schemas.py, and herald_tests (testClientCompatibilityEndpoints). */
         @VerificationTrace {
             requirementId = "REQ-012";
             subsystem = "http";
@@ -274,7 +274,7 @@ package HeraldVerification {
         subject server : InferenceServer;
         attribute result : VerificationRecord {
             :>> verdict = "pass";
-            :>> evidence = "GET /health (200 unauthenticated, 405 non-GET), GET /v1/models (200 OpenAI list, 401 auth, 405 non-GET), stream_options.include_usage trailing usage chunk, max_completion_tokens, seed, n=1, user verified via schemas, TLA+, and herald_tests";
+            :>> evidence = "GET /health (200 unauthenticated, 405 non-GET), GET /v1/models (200 OpenAI list, 401 auth, 405 non-GET), default streaming trailing usage chunk + explicit stream_options.include_usage=true/false, max_completion_tokens, seed, n=1, user verified via schemas, TLA+, and herald_tests";
         }
         objective {
             verify req012 : ClientCompatibilityEndpointsRequirement;
