@@ -645,6 +645,11 @@ void Qwen4ExpModelRunner::releaseBuffers() noexcept
         freeBuf(b, l.hcFfnUp.id);
         freeBuf(b, l.pleKey.id);
         freeBuf(b, l.pleValue.id);
+        freeBuf(b, l.pleNormKeyDev);
+        freeBuf(b, l.pleNormQueryDev);
+        freeBuf(b, l.pleNormConvDev);
+        freeBuf(b, l.pleConv1dDev);
+        freeBuf(b, l.pleConvRingDev);
         freeBuf(b, l.attnQkvGate.id);
         freeBuf(b, l.ssmBetaAlpha.id);
         freeBuf(b, l.ssmConv1d.id);
@@ -815,6 +820,8 @@ void Qwen4ExpModelRunner::releaseBuffers() noexcept
         freeBuf(b, d.bufPleEmb);
         freeBuf(b, d.bufPleKey);
         freeBuf(b, d.bufPleVal);
+        freeBuf(b, d.bufPleGated);
+        freeBuf(b, d.bufPleConvIn);
         freeBuf(b, d.bufLogits);
         freeBuf(b, d.bufArgmaxVal);
         freeBuf(b, d.bufArgmaxIdx);
@@ -864,6 +871,8 @@ void Qwen4ExpModelRunner::releaseBuffers() noexcept
         freeBuf(b, d.bufBatchPleEmb);
         freeBuf(b, d.bufBatchPleKey);
         freeBuf(b, d.bufBatchPleVal);
+        freeBuf(b, d.bufBatchPleGated);
+        freeBuf(b, d.bufBatchPleConvIn);
         freeBuf(b, d.bufBatchAllReduceF16);
         freeBuf(b, d.bufSsmSnapF16);
         for (int s = 0; s < 2; ++s) {
@@ -2121,7 +2130,17 @@ std::expected<std::unique_ptr<Qwen4ExpModelRunner>, APIError> Qwen4ExpModelRunne
             if (auto ok = loadHostF32(pfx + "ple_conv1d.weight", l.pleConv1d); !ok)
                 return std::unexpected(ok.error());
             const std::size_t histLen = static_cast<std::size_t>(c.pleConvKernel - 1) * c.pleNgramSize;
+            l.pleHistLen = histLen;
+            l.pleRingHead = 0;
             l.pleConvHistory.assign(histLen * hcDim, 0.0F);
+            if (!uploadF32VecOn(devB, l.pleNormKey, l.pleNormKeyDev)
+                || !uploadF32VecOn(devB, l.pleNormQuery, l.pleNormQueryDev)
+                || !uploadF32VecOn(devB, l.pleNormConv, l.pleNormConvDev)
+                || !uploadF32VecOn(devB, l.pleConv1d, l.pleConv1dDev)
+                || !uploadF32VecOn(devB, l.pleConvHistory, l.pleConvRingDev)) {
+                return std::unexpected(runnerError("Failed to upload on-device PLE tensors", "upload_failed"));
+            }
+            l.pleRingOnDevice = true;
         }
 
         if (l.isRecurrent) {
@@ -2367,7 +2386,9 @@ std::expected<std::unique_ptr<Qwen4ExpModelRunner>, APIError> Qwen4ExpModelRunne
             if (deviceHasPle[d] && pleTotalDim > 0) {
                 if (!allocF32On(devB, pleTotalDim, slot.bufPleEmb)
                     || !allocF32On(devB, hcDim, slot.bufPleKey)
-                    || !allocF32On(devB, c.hiddenDim, slot.bufPleVal)) {
+                    || !allocF32On(devB, c.hiddenDim, slot.bufPleVal)
+                    || !allocF32On(devB, hcDim, slot.bufPleGated)
+                    || !allocF32On(devB, hcDim, slot.bufPleConvIn)) {
                     return std::unexpected(runnerError("Failed to allocate PLE scratch buffers", "alloc_failed"));
                 }
             }
@@ -2689,8 +2710,18 @@ void Qwen4ExpModelRunner::resetState() noexcept
         } else if (l.hasQsa) {
             (void)b.upload(l.idxKRawRing, std::span<const std::byte>(zeros.data(), qsaRingBytes));
         }
-        if (l.hasPle)
+        if (l.hasPle) {
             std::fill(l.pleConvHistory.begin(), l.pleConvHistory.end(), 0.0F);
+            l.pleRingHead = 0;
+            if (l.pleConvRingDev != Compute::invalidBufferId) {
+                const std::size_t ringBytes = l.pleConvHistory.size() * sizeof(float);
+                std::vector<std::byte> ringZeros(ringBytes, std::byte { 0 });
+                (void)b.upload(l.pleConvRingDev, ringZeros);
+                l.pleRingOnDevice = true;
+            } else {
+                l.pleRingOnDevice = false;
+            }
+        }
     }
     m_tokHistory.clear();
     m_liveTokens.clear();
@@ -2793,7 +2824,7 @@ std::expected<void, APIError> Qwen4ExpModelRunner::capturePrefixSnapshot(std::sp
         return { };
     };
 
-    for (const auto& l : m_layers) {
+    for (auto& l : m_layers) {
         if (m_tensorParallel) {
             for (const auto& sh : l.shards) {
                 if (auto ok = captureOne(*m_devices[sh.deviceIdx].backend, l.isRecurrent, sh.convState, sh.ssmState, sh.kCache, sh.vCache); !ok)
@@ -2804,6 +2835,10 @@ std::expected<void, APIError> Qwen4ExpModelRunner::capturePrefixSnapshot(std::sp
                 return std::unexpected(ok.error());
         }
         if (l.hasPle) {
+            if (l.pleRingOnDevice) {
+                if (auto ok = syncPleRingToHost(m_devices[l.deviceIdx], l); !ok)
+                    return std::unexpected(ok.error());
+            }
             snap.totalBytes += l.pleConvHistory.size() * sizeof(float);
             snap.pleConvHistories.push_back(l.pleConvHistory);
         }
@@ -2947,8 +2982,11 @@ std::expected<void, APIError> Qwen4ExpModelRunner::restorePrefixSnapshot(const P
             if (auto ok = restoreOne(*m_devices[l.deviceIdx].backend, l.isRecurrent, l.convState, l.ssmState, l.kCache, l.vCache); !ok)
                 return std::unexpected(ok.error());
         }
-        if (l.hasPle)
+        if (l.hasPle) {
             l.pleConvHistory = snap.pleConvHistories[pleIdx++];
+            l.pleRingOnDevice = false;
+            l.pleRingHead = 0;
+        }
     }
     if (m_qsaActive && !snap.qsaRawRings.empty()) {
         std::size_t qIdx = 0;
@@ -3246,12 +3284,28 @@ std::expected<void, APIError> Qwen4ExpModelRunner::runMoeFfn(
             if (auto ok = dev.backend->moeMatVec(dev.bufMoeOut, layer.downExpsDev, layer.downExps.type, dev.bufMoeGate, dev.bufExpIds, hidden, ff, topK, true); !ok)
                 return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
         }
-        if (auto ok = matVec(dev, dev.bufShGate, layer.gateShexp, dev.bufMixed); !ok)
-            return std::unexpected(ok.error());
-        if (auto ok = matVec(dev, dev.bufShUp, layer.upShexp, dev.bufMixed); !ok)
-            return std::unexpected(ok.error());
-        if (auto ok = dev.backend->siluMul(dev.bufShGate, dev.bufShGate, dev.bufShUp, m_config.sharedExpertFfnDim); !ok)
-            return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+        bool shFused = false;
+        if (layer.gateShexp.type == layer.upShexp.type && layer.gateShexp.cols == hidden && (hidden % 256) == 0) {
+            std::expected<void, Compute::ErrorCode> fr = std::unexpected(Compute::ErrorCode::NotSupported);
+            if (layer.gateShexp.type == Gguf::TensorType::Q4_K)
+                fr = dev.backend->fusedSwiGluQ4K(dev.bufShGate, layer.gateShexp.id, layer.upShexp.id, dev.bufMixed, m_config.sharedExpertFfnDim, hidden);
+            else if (layer.gateShexp.type == Gguf::TensorType::Q5_K)
+                fr = dev.backend->fusedSwiGluQ5K(dev.bufShGate, layer.gateShexp.id, layer.upShexp.id, dev.bufMixed, m_config.sharedExpertFfnDim, hidden);
+            else if (layer.gateShexp.type == Gguf::TensorType::Q6_K)
+                fr = dev.backend->fusedSwiGluQ6K(dev.bufShGate, layer.gateShexp.id, layer.upShexp.id, dev.bufMixed, m_config.sharedExpertFfnDim, hidden);
+            if (fr)
+                shFused = true;
+            else if (fr.error() != Compute::ErrorCode::NotSupported)
+                return std::unexpected(runnerError(std::string(Compute::describeError(fr.error()))));
+        }
+        if (!shFused) {
+            if (auto ok = matVec(dev, dev.bufShGate, layer.gateShexp, dev.bufMixed); !ok)
+                return std::unexpected(ok.error());
+            if (auto ok = matVec(dev, dev.bufShUp, layer.upShexp, dev.bufMixed); !ok)
+                return std::unexpected(ok.error());
+            if (auto ok = dev.backend->siluMul(dev.bufShGate, dev.bufShGate, dev.bufShUp, m_config.sharedExpertFfnDim); !ok)
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+        }
         if (auto ok = matVec(dev, dev.bufBlockOut, layer.downShexp, dev.bufShGate); !ok)
             return std::unexpected(ok.error());
         if (auto ok = matVec(dev, dev.bufShGateScalar, layer.sharedGateWeightDev, dev.bufMixed); !ok)
@@ -3395,12 +3449,17 @@ std::expected<void, APIError> Qwen4ExpModelRunner::forwardToken(
         DeviceSlot& dev = m_devices[curDev];
 
         if (l.hasPle) {
-            if (auto ok = dev.backend->download(dev.bufResHc, std::as_writable_bytes(std::span(m_hResHc))); !ok)
-                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
-            if (auto ok = runPleLayer(dev, m_hResHc, l, tokenId); !ok)
-                return std::unexpected(ok.error());
-            if (auto ok = dev.backend->upload(dev.bufResHc, std::as_bytes(std::span(m_hResHc))); !ok)
-                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            if (l.pleConvRingDev != Compute::invalidBufferId) {
+                if (auto ok = runPleLayerDevice(dev, l, tokenId); !ok)
+                    return std::unexpected(ok.error());
+            } else {
+                if (auto ok = dev.backend->download(dev.bufResHc, std::as_writable_bytes(std::span(m_hResHc))); !ok)
+                    return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+                if (auto ok = runPleLayer(dev, m_hResHc, l, tokenId); !ok)
+                    return std::unexpected(ok.error());
+                if (auto ok = dev.backend->upload(dev.bufResHc, std::as_bytes(std::span(m_hResHc))); !ok)
+                    return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            }
             normReady = false;
         }
 
@@ -3441,9 +3500,7 @@ std::expected<void, APIError> Qwen4ExpModelRunner::forwardToken(
                 return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
             }
             // qwen4exp uses sigmoid output gating on GDN (unlike Qwen3.5's SiLU output gate).
-            if (auto ok = dev.backend->headRmsNorm(dev.bufGdnOut, dev.bufGdnOut, l.ssmNorm.id, m_config.ssmTimeStepRank, m_config.ssmStateSize, eps); !ok)
-                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
-            if (auto ok = dev.backend->sigmoidMul(dev.bufGdnOut, dev.bufGdnOut, dev.bufZGate, valDim); !ok)
+            if (auto ok = dev.backend->headRmsNormSigmoidMul(dev.bufGdnOut, dev.bufGdnOut, dev.bufZGate, l.ssmNorm.id, m_config.ssmTimeStepRank, m_config.ssmStateSize, eps); !ok)
                 return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
             if (auto ok = matVec(dev, dev.bufBlockOut, l.ssmOut, dev.bufGdnOut); !ok)
                 return std::unexpected(ok.error());
@@ -3711,7 +3768,9 @@ std::expected<void, APIError> Qwen4ExpModelRunner::ensureBatchBuffers(
     if (needsPle && pleTotalDim > 0) {
         if (!allocF32(B * pleTotalDim, dev.bufBatchPleEmb)
             || !allocF32(B * hcDim, dev.bufBatchPleKey)
-            || !allocF32(B * c.hiddenDim, dev.bufBatchPleVal)) {
+            || !allocF32(B * c.hiddenDim, dev.bufBatchPleVal)
+            || !allocF32(B * hcDim, dev.bufBatchPleGated)
+            || !allocF32(B * hcDim, dev.bufBatchPleConvIn)) {
             return std::unexpected(runnerError("Failed to allocate batched PLE scratch buffers", "alloc_failed"));
         }
     }
@@ -3792,6 +3851,192 @@ std::expected<void, APIError> Qwen4ExpModelRunner::runHcMixBatch(
     return runHcMixPostNormBatch(dev, downInject, up, batch);
 }
 
+std::expected<void, APIError> Qwen4ExpModelRunner::syncPleRingToHost(DeviceSlot& dev, LayerWeights& layer)
+{
+    if (!layer.pleRingOnDevice || layer.pleConvRingDev == Compute::invalidBufferId || layer.pleHistLen == 0)
+        return { };
+    const std::size_t hcDim = static_cast<std::size_t>(m_config.hcCount) * m_config.hiddenDim;
+    const std::size_t histLen = layer.pleHistLen;
+    std::vector<float> raw(histLen * hcDim);
+    if (auto ok = dev.backend->download(layer.pleConvRingDev, std::as_writable_bytes(std::span(raw))); !ok)
+        return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+    layer.pleConvHistory.resize(histLen * hcDim);
+    for (std::size_t k = 0; k < histLen; ++k) {
+        const std::size_t phys = (layer.pleRingHead + k) % histLen;
+        std::memcpy(layer.pleConvHistory.data() + k * hcDim, raw.data() + phys * hcDim, hcDim * sizeof(float));
+    }
+    layer.pleRingOnDevice = false;
+    return { };
+}
+
+std::expected<void, APIError> Qwen4ExpModelRunner::syncPleRingToDevice(DeviceSlot& dev, LayerWeights& layer) noexcept
+{
+    if (layer.pleRingOnDevice || layer.pleConvRingDev == Compute::invalidBufferId || layer.pleHistLen == 0)
+        return { };
+    if (auto ok = dev.backend->upload(layer.pleConvRingDev, std::as_bytes(std::span(layer.pleConvHistory))); !ok)
+        return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+    layer.pleRingHead = 0;
+    layer.pleRingOnDevice = true;
+    return { };
+}
+
+std::expected<void, APIError> Qwen4ExpModelRunner::runPleLayerDevice(
+    DeviceSlot& dev,
+    LayerWeights& layer,
+    std::uint32_t tokenId)
+{
+    const std::size_t hc = m_config.hcCount;
+    const std::size_t h = m_config.hiddenDim;
+    const std::size_t hcDim = hc * h;
+    const std::size_t nGram = m_config.pleNgramSize;
+    const std::size_t perGram = m_config.pleHeadsPerNgram;
+    const std::size_t headDim = m_config.pleEmbedDim;
+    const std::uint64_t eos = m_config.pleEosTokenId;
+
+    if (auto ok = syncPleRingToDevice(dev, layer); !ok)
+        return std::unexpected(ok.error());
+
+    std::array<std::uint64_t, 8> ctx { };
+    ctx[0] = tokenId;
+    bool cut = false;
+    for (std::size_t s = 1; s < nGram && s < ctx.size(); ++s) {
+        if (cut || s > m_tokHistory.size()) {
+            cut = true;
+            ctx[s] = eos;
+        } else {
+            const std::uint32_t prev = m_tokHistory[m_tokHistory.size() - s];
+            if (prev == eos) {
+                cut = true;
+                ctx[s] = eos;
+            } else {
+                ctx[s] = prev;
+            }
+        }
+    }
+    for (std::size_t n = 2; n <= nGram; ++n) {
+        std::uint64_t mixed = ctx[0] * m_config.pleMultipliers[0];
+        for (std::size_t j = 1; j < n; ++j)
+            mixed ^= ctx[j] * m_config.pleMultipliers[j];
+        const std::size_t baseHead = (n - 2) * perGram;
+        for (std::size_t g = 0; g < perGram; ++g) {
+            const std::size_t hi = baseHead + g;
+            const std::uint64_t row = (mixed % m_config.pleHeadVocabSizes[hi]) + m_config.pleHeadOffsets[hi];
+            if (row >= m_pleTable.ne1)
+                return std::unexpected(runnerError("PLE row index out of range", "invalid_ple_row"));
+            const std::byte* rowPtr = m_pleTable.data + static_cast<std::size_t>(row) * m_pleTable.rowBytes;
+            if (!dequantizeRow(rowPtr, m_pleTable.type, headDim, m_hPleEmb.data() + hi * headDim))
+                return std::unexpected(runnerError("Unsupported PLE table format", "unsupported_type"));
+        }
+    }
+
+    if (auto ok = dev.backend->upload(dev.bufPleEmb, std::as_bytes(std::span(m_hPleEmb))); !ok)
+        return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+    if (auto ok = matVec(dev, dev.bufPleKey, layer.pleKey, dev.bufPleEmb); !ok)
+        return std::unexpected(ok.error());
+    if (auto ok = matVec(dev, dev.bufPleVal, layer.pleValue, dev.bufPleEmb); !ok)
+        return std::unexpected(ok.error());
+    if (auto ok = dev.backend->pleNormGate(
+            dev.bufPleGated, dev.bufResHc, dev.bufPleKey, dev.bufPleVal,
+            layer.pleNormKeyDev, layer.pleNormQueryDev, hc, h, 1, m_config.rmsEps);
+        !ok) {
+        return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+    }
+    if (auto ok = dev.backend->groupedRmsNorm(dev.bufPleConvIn, dev.bufPleGated, layer.pleNormConvDev, hc, h, false, m_config.rmsEps, hc); !ok)
+        return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+    if (auto ok = dev.backend->pleCircularConv1dAdd(
+            dev.bufResHc, dev.bufPleGated, dev.bufPleConvIn, layer.pleConvRingDev, layer.pleConv1dDev,
+            hcDim, layer.pleHistLen, layer.pleRingHead, m_config.pleConvKernel, m_config.pleNgramSize, 1);
+        !ok) {
+        return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+    }
+    layer.pleRingHead = (layer.pleRingHead + 1) % layer.pleHistLen;
+    return { };
+}
+
+std::expected<void, APIError> Qwen4ExpModelRunner::runPleLayerBatchDevice(
+    DeviceSlot& dev,
+    LayerWeights& layer,
+    std::span<const std::uint32_t> tokens,
+    std::span<const std::uint32_t> priorHistory)
+{
+    const std::size_t batch = tokens.size();
+    const std::size_t hc = m_config.hcCount;
+    const std::size_t h = m_config.hiddenDim;
+    const std::size_t hcDim = hc * h;
+    const std::size_t nGram = m_config.pleNgramSize;
+    const std::size_t perGram = m_config.pleHeadsPerNgram;
+    const std::size_t headDim = m_config.pleEmbedDim;
+    const std::size_t pleTotalDim = m_config.pleHeadOffsets.size() * headDim;
+    const std::uint64_t eos = m_config.pleEosTokenId;
+
+    if (auto ok = syncPleRingToDevice(dev, layer); !ok)
+        return std::unexpected(ok.error());
+
+    std::vector<float> embBatch(batch * pleTotalDim);
+    for (std::size_t t = 0; t < batch; ++t) {
+        std::array<std::uint64_t, 8> ctx { };
+        ctx[0] = tokens[t];
+        bool cut = false;
+        const std::size_t totalPrev = priorHistory.size() + t;
+        for (std::size_t s = 1; s < nGram && s < ctx.size(); ++s) {
+            if (cut || s > totalPrev) {
+                cut = true;
+                ctx[s] = eos;
+            } else {
+                const std::size_t absIdx = totalPrev - s;
+                const std::uint32_t prev = (absIdx < priorHistory.size())
+                    ? priorHistory[absIdx]
+                    : tokens[absIdx - priorHistory.size()];
+                if (prev == eos) {
+                    cut = true;
+                    ctx[s] = eos;
+                } else {
+                    ctx[s] = prev;
+                }
+            }
+        }
+        float* embOut = embBatch.data() + t * pleTotalDim;
+        for (std::size_t n = 2; n <= nGram; ++n) {
+            std::uint64_t mixed = ctx[0] * m_config.pleMultipliers[0];
+            for (std::size_t j = 1; j < n; ++j)
+                mixed ^= ctx[j] * m_config.pleMultipliers[j];
+            const std::size_t baseHead = (n - 2) * perGram;
+            for (std::size_t g = 0; g < perGram; ++g) {
+                const std::size_t hi = baseHead + g;
+                const std::uint64_t row = (mixed % m_config.pleHeadVocabSizes[hi]) + m_config.pleHeadOffsets[hi];
+                if (row >= m_pleTable.ne1)
+                    return std::unexpected(runnerError("PLE row index out of range", "invalid_ple_row"));
+                const std::byte* rowPtr = m_pleTable.data + static_cast<std::size_t>(row) * m_pleTable.rowBytes;
+                if (!dequantizeRow(rowPtr, m_pleTable.type, headDim, embOut + hi * headDim))
+                    return std::unexpected(runnerError("Unsupported PLE table format", "unsupported_type"));
+            }
+        }
+    }
+
+    if (auto ok = dev.backend->upload(dev.bufBatchPleEmb, std::as_bytes(std::span(embBatch))); !ok)
+        return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+    if (auto ok = matMat(dev, dev.bufBatchPleKey, layer.pleKey, dev.bufBatchPleEmb, batch); !ok)
+        return std::unexpected(ok.error());
+    if (auto ok = matMat(dev, dev.bufBatchPleVal, layer.pleValue, dev.bufBatchPleEmb, batch); !ok)
+        return std::unexpected(ok.error());
+    if (auto ok = dev.backend->pleNormGate(
+            dev.bufBatchPleGated, dev.bufBatchResHc, dev.bufBatchPleKey, dev.bufBatchPleVal,
+            layer.pleNormKeyDev, layer.pleNormQueryDev, hc, h, batch, m_config.rmsEps);
+        !ok) {
+        return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+    }
+    if (auto ok = dev.backend->groupedRmsNorm(dev.bufBatchPleConvIn, dev.bufBatchPleGated, layer.pleNormConvDev, batch * hc, h, false, m_config.rmsEps, hc); !ok)
+        return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+    if (auto ok = dev.backend->pleCircularConv1dAdd(
+            dev.bufBatchResHc, dev.bufBatchPleGated, dev.bufBatchPleConvIn, layer.pleConvRingDev, layer.pleConv1dDev,
+            hcDim, layer.pleHistLen, layer.pleRingHead, m_config.pleConvKernel, m_config.pleNgramSize, batch);
+        !ok) {
+        return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+    }
+    layer.pleRingHead = (layer.pleRingHead + batch) % layer.pleHistLen;
+    return { };
+}
+
 std::expected<void, APIError> Qwen4ExpModelRunner::runPleLayerBatch(
     DeviceSlot& dev,
     std::vector<float>& resHcBatch,
@@ -3799,6 +4044,10 @@ std::expected<void, APIError> Qwen4ExpModelRunner::runPleLayerBatch(
     std::span<const std::uint32_t> tokens,
     bool captureSnaps)
 {
+    if (layer.pleRingOnDevice) {
+        if (auto ok = syncPleRingToHost(dev, layer); !ok)
+            return std::unexpected(ok.error());
+    }
     const std::size_t batch = tokens.size();
     const std::size_t hc = m_config.hcCount;
     const std::size_t h = m_config.hiddenDim;
@@ -4211,12 +4460,17 @@ std::expected<void, APIError> Qwen4ExpModelRunner::forwardPrefillBatch(
         DeviceSlot& dev = m_devices[curDev];
 
         if (l.hasPle) {
-            if (auto ok = dev.backend->download(dev.bufBatchResHc, std::as_writable_bytes(std::span(m_hBatchResHc))); !ok)
-                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
-            if (auto ok = runPleLayerBatch(dev, m_hBatchResHc, l, tokens); !ok)
-                return std::unexpected(ok.error());
-            if (auto ok = dev.backend->upload(dev.bufBatchResHc, std::as_bytes(std::span(m_hBatchResHc))); !ok)
-                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            if (l.pleConvRingDev != Compute::invalidBufferId) {
+                if (auto ok = runPleLayerBatchDevice(dev, l, tokens, m_tokHistory); !ok)
+                    return std::unexpected(ok.error());
+            } else {
+                if (auto ok = dev.backend->download(dev.bufBatchResHc, std::as_writable_bytes(std::span(m_hBatchResHc))); !ok)
+                    return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+                if (auto ok = runPleLayerBatch(dev, m_hBatchResHc, l, tokens); !ok)
+                    return std::unexpected(ok.error());
+                if (auto ok = dev.backend->upload(dev.bufBatchResHc, std::as_bytes(std::span(m_hBatchResHc))); !ok)
+                    return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            }
             normReady = false;
         }
 
@@ -4256,9 +4510,7 @@ std::expected<void, APIError> Qwen4ExpModelRunner::forwardPrefillBatch(
                 !ok) {
                 return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
             }
-            if (auto ok = dev.backend->headRmsNorm(dev.bufBatchGdnOut, dev.bufBatchGdnOut, l.ssmNorm.id, batch * m_config.ssmTimeStepRank, m_config.ssmStateSize, eps); !ok)
-                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
-            if (auto ok = dev.backend->sigmoidMul(dev.bufBatchGdnOut, dev.bufBatchGdnOut, dev.bufBatchZGate, batch * valDim); !ok)
+            if (auto ok = dev.backend->headRmsNormSigmoidMul(dev.bufBatchGdnOut, dev.bufBatchGdnOut, dev.bufBatchZGate, l.ssmNorm.id, batch * m_config.ssmTimeStepRank, m_config.ssmStateSize, eps); !ok)
                 return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
             if (auto ok = matMat(dev, dev.bufBatchBlockOut, l.ssmOut, dev.bufBatchGdnOut, batch); !ok)
                 return std::unexpected(ok.error());
@@ -4469,6 +4721,202 @@ std::expected<void, APIError> Qwen4ExpModelRunner::forwardPrefillBatch(
     return { };
 }
 
+std::expected<void, APIError> Qwen4ExpModelRunner::runPrefillLayerRange(
+    std::size_t devIdx,
+    std::size_t layerBegin,
+    std::size_t layerEnd,
+    std::span<const std::uint32_t> tokens,
+    std::size_t startPos,
+    bool isFirstStage,
+    bool isLastStage,
+    bool computeLogits,
+    std::span<float> hostResidual,
+    std::span<const std::uint32_t> priorHistory)
+{
+    const std::size_t batch = tokens.size();
+    const std::size_t hc = m_config.hcCount;
+    const std::size_t hidden = m_config.hiddenDim;
+    const std::size_t hcDim = hc * hidden;
+    const std::size_t keyDim = static_cast<std::size_t>(m_config.ssmGroupCount) * m_config.ssmStateSize;
+    const std::size_t valDim = static_cast<std::size_t>(m_config.ssmTimeStepRank) * m_config.ssmStateSize;
+    const std::size_t convDim = keyDim * 2 + valDim;
+    const std::size_t qDim = static_cast<std::size_t>(m_config.numQHeads) * m_config.headDim;
+    const float eps = m_config.rmsEps;
+    const float attnScale = 1.0F / std::sqrt(static_cast<float>(m_config.headDim));
+    DeviceSlot& dev = m_devices[devIdx];
+
+    if (isFirstStage) {
+        for (std::size_t t = 0; t < batch; ++t) {
+            const std::uint32_t tok = tokens[t];
+            if (tok >= m_config.vocabSize)
+                return std::unexpected(runnerError("Token ID out of range", "invalid_token"));
+            float* dst = hostResidual.data() + t * hcDim;
+            const std::byte* embRow = m_tokEmbd.data + static_cast<std::size_t>(tok) * m_tokEmbd.rowBytes;
+            if (!dequantizeRow(embRow, m_tokEmbd.type, hidden, dst))
+                return std::unexpected(runnerError("Unsupported token_embd type", "unsupported_type"));
+            for (std::size_t s = 1; s < hc; ++s)
+                std::memcpy(dst + s * hidden, dst, hidden * sizeof(float));
+        }
+    }
+    if (auto ok = dev.backend->upload(dev.bufBatchResHc, std::as_bytes(hostResidual.subspan(0, batch * hcDim))); !ok)
+        return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+
+    bool normReady = false;
+    for (std::size_t il = layerBegin; il < layerEnd; ++il) {
+        LayerWeights& l = m_layers[il];
+        if (l.hasPle) {
+            if (auto ok = runPleLayerBatchDevice(dev, l, tokens, priorHistory); !ok)
+                return std::unexpected(ok.error());
+            normReady = false;
+        }
+        if (normReady) {
+            if (auto ok = runHcMixPostNormBatch(dev, l.hcAttnDownInject, l.hcAttnUp, batch); !ok)
+                return std::unexpected(ok.error());
+        } else {
+            if (auto ok = runHcMixBatch(dev, l.hcAttnNormDev, l.hcAttnNormElems, l.hcAttnDownInject, l.hcAttnUp, batch); !ok)
+                return std::unexpected(ok.error());
+        }
+        if (l.isRecurrent) {
+            if (auto ok = matMat(dev, dev.bufBatchQkvGate, l.attnQkvGate, dev.bufBatchMixed, batch); !ok)
+                return std::unexpected(ok.error());
+            if (auto ok = dev.backend->copyFloatSliceBatch(dev.bufBatchQkv, dev.bufBatchQkvGate, convDim + valDim, 0, convDim, batch); !ok)
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            if (auto ok = dev.backend->copyFloatSliceBatch(dev.bufBatchZGate, dev.bufBatchQkvGate, convDim + valDim, convDim, valDim, batch); !ok)
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            if (auto ok = matMat(dev, dev.bufBatchBetaAlpha, l.ssmBetaAlpha, dev.bufBatchMixed, batch); !ok)
+                return std::unexpected(ok.error());
+            if (auto ok = dev.backend->copyFloatSliceBatch(dev.bufBatchBetaRaw, dev.bufBatchBetaAlpha, m_config.ssmTimeStepRank * 2, 0, m_config.ssmTimeStepRank, batch); !ok)
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            if (auto ok = dev.backend->copyFloatSliceBatch(dev.bufBatchAlphaRaw, dev.bufBatchBetaAlpha, m_config.ssmTimeStepRank * 2, m_config.ssmTimeStepRank, m_config.ssmTimeStepRank, batch); !ok)
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            if (auto ok = dev.backend->causalConv1dSiluBatch(dev.bufBatchConvOut, l.convState, dev.bufBatchQkv, l.ssmConv1d.id, convDim, m_config.ssmConvKernel, batch); !ok)
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            if (auto ok = dev.backend->deltaNetPrepareBatch(
+                    dev.bufBatchGdnQ, dev.bufBatchGdnK, dev.bufBatchGdnV, dev.bufBatchDecay, dev.bufBatchBeta,
+                    dev.bufBatchConvOut, dev.bufBatchAlphaRaw, dev.bufBatchBetaRaw, l.ssmDtBias.id, l.ssmA.id,
+                    m_config.ssmGroupCount, m_config.ssmTimeStepRank, m_config.ssmStateSize, eps, batch);
+                !ok) {
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            }
+            if (auto ok = dev.backend->gatedDeltaNetBatch(
+                    dev.bufBatchGdnOut, l.ssmState, dev.bufBatchGdnQ, dev.bufBatchGdnK, dev.bufBatchGdnV,
+                    dev.bufBatchDecay, dev.bufBatchBeta, m_config.ssmTimeStepRank, m_config.ssmStateSize, batch);
+                !ok) {
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            }
+            if (auto ok = dev.backend->headRmsNormSigmoidMul(dev.bufBatchGdnOut, dev.bufBatchGdnOut, dev.bufBatchZGate, l.ssmNorm.id, batch * m_config.ssmTimeStepRank, m_config.ssmStateSize, eps); !ok)
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            if (auto ok = matMat(dev, dev.bufBatchBlockOut, l.ssmOut, dev.bufBatchGdnOut, batch); !ok)
+                return std::unexpected(ok.error());
+        } else {
+            if (auto ok = matMat(dev, dev.bufBatchQFull, l.attnQ, dev.bufBatchMixed, batch); !ok)
+                return std::unexpected(ok.error());
+            if (auto ok = matMat(dev, dev.bufBatchK, l.attnK, dev.bufBatchMixed, batch); !ok)
+                return std::unexpected(ok.error());
+            if (auto ok = matMat(dev, dev.bufBatchV, l.attnV, dev.bufBatchMixed, batch); !ok)
+                return std::unexpected(ok.error());
+            if (auto ok = dev.backend->splitInterleaved(dev.bufBatchQ, dev.bufBatchQGate, dev.bufBatchQFull, batch * m_config.numQHeads, m_config.headDim); !ok)
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            if (auto ok = dev.backend->headRmsNormRope(dev.bufBatchQ, dev.bufBatchQ, l.attnQNorm.id, m_config.numQHeads, m_config.headDim, startPos, m_config.ropeFreqBase, m_config.ropeDim, batch, eps); !ok)
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            if (auto ok = dev.backend->kNormRopeKvStore(l.kCache, l.vCache, dev.bufBatchK, dev.bufBatchV, l.attnKNorm.id, m_config.numKVHeads, m_config.headDim, startPos, m_config.ropeFreqBase, m_config.ropeDim, batch, eps, m_options.kvCacheType); !ok)
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            if (l.hasQsa) {
+                const std::size_t idxDim = m_config.indexerKeyLength;
+                const std::size_t idxHeads = m_config.indexerHeadCount;
+                const std::size_t cr = m_config.indexerCompressRatio;
+                const std::size_t topPools = m_config.indexerTopK / cr;
+                const std::size_t maxSel = topPools * cr + (cr - 1);
+                if (auto ok = matMat(dev, dev.bufBatchIdxKRaw, l.indexKProj, dev.bufBatchMixed, batch); !ok)
+                    return std::unexpected(ok.error());
+                if (auto ok = dev.backend->qsaAppendAndPoolKeys(l.idxKPoolCache, l.idxKRawRing, dev.bufBatchIdxKRaw, l.indexKNorm.id, startPos, batch, idxDim, cr, 0, m_config.ropeFreqBase, m_config.ropeDim, eps); !ok)
+                    return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+                if (startPos + batch > m_config.indexerTopK) {
+                    if (auto ok = matMat(dev, dev.bufBatchIdxQ, l.indexQProj, dev.bufBatchMixed, batch); !ok)
+                        return std::unexpected(ok.error());
+                    if (auto ok = dev.backend->headRmsNormRope(dev.bufBatchIdxQ, dev.bufBatchIdxQ, l.indexQNorm.id, idxHeads, idxDim, startPos, m_config.ropeFreqBase, m_config.ropeDim, batch, eps); !ok)
+                        return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+                    if (auto ok = dev.backend->qsaScoreAndSelectTopK(dev.bufBatchQsaSelIdx, dev.bufBatchQsaSelCnt, dev.bufBatchIdxQ, l.idxKPoolCache, startPos, batch, idxHeads, idxDim, cr, m_config.indexerTopK); !ok)
+                        return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+                    if (auto ok = dev.backend->gqaAttentionBatchSparse(dev.bufBatchAttnOut, dev.bufBatchQ, l.kCache, l.vCache, dev.bufBatchQsaSelIdx, dev.bufBatchQsaSelCnt, maxSel, m_config.numQHeads, m_config.numKVHeads, m_config.headDim, batch, attnScale, m_options.kvCacheType); !ok)
+                        return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+                } else {
+                    if (auto ok = dev.backend->gqaAttentionBatch(dev.bufBatchAttnOut, dev.bufBatchQ, l.kCache, l.vCache, m_config.numQHeads, m_config.numKVHeads, m_config.headDim, startPos, batch, attnScale, m_options.kvCacheType); !ok)
+                        return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+                }
+            } else if (auto ok = dev.backend->gqaAttentionBatch(
+                           dev.bufBatchAttnOut, dev.bufBatchQ, l.kCache, l.vCache, m_config.numQHeads, m_config.numKVHeads,
+                           m_config.headDim, startPos, batch, attnScale, m_options.kvCacheType);
+                !ok) {
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            }
+            if (auto ok = dev.backend->sigmoidMul(dev.bufBatchAttnOut, dev.bufBatchAttnOut, dev.bufBatchQGate, batch * qDim); !ok)
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            if (auto ok = matMat(dev, dev.bufBatchBlockOut, l.attnOutput, dev.bufBatchAttnOut, batch); !ok)
+                return std::unexpected(ok.error());
+        }
+        if (auto ok = dev.backend->hcResidualInjectAndNorm(
+                dev.bufBatchResHc, dev.bufBatchHcIn, dev.bufBatchBlockOut, dev.bufBatchHcLo, l.hcFfnNormDev,
+                m_config.hcLowRank, hc, hidden, l.hcFfnNormElems == hidden, eps, hc, batch);
+            !ok) {
+            return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+        }
+        if (auto ok = runHcMixPostNormBatch(dev, l.hcFfnDownInject, l.hcFfnUp, batch); !ok)
+            return std::unexpected(ok.error());
+        if (auto ok = runMoeFfnBatch(dev, l, batch); !ok)
+            return std::unexpected(ok.error());
+        if (il + 1 < layerEnd && !m_layers[il + 1].hasPle) {
+            const LayerWeights& next = m_layers[il + 1];
+            if (auto ok = dev.backend->hcResidualInjectAndNorm(
+                    dev.bufBatchResHc, dev.bufBatchHcIn, dev.bufBatchBlockOut, dev.bufBatchHcLo, next.hcAttnNormDev,
+                    m_config.hcLowRank, hc, hidden, next.hcAttnNormElems == hidden, eps, hc, batch);
+                !ok) {
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            }
+            normReady = true;
+        } else {
+            if (auto ok = dev.backend->hcResidualInject(dev.bufBatchResHc, dev.bufBatchBlockOut, dev.bufBatchHcLo, m_config.hcLowRank, hc, hidden, batch); !ok)
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            normReady = false;
+        }
+    }
+
+    if (!isLastStage) {
+        if (auto ok = dev.backend->download(dev.bufBatchResHc, std::as_writable_bytes(hostResidual.subspan(0, batch * hcDim))); !ok)
+            return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+        return { };
+    }
+    if (!computeLogits && !m_mtpActive)
+        return { };
+
+    const std::size_t lastOffset = (batch - 1) * hcDim;
+    if (computeLogits) {
+        if (auto ok = dev.backend->copyFloatSlice(dev.bufResHc, dev.bufBatchResHc, lastOffset, hcDim); !ok)
+            return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+        if (auto ok = runHcMixDevice(dev, m_outputHcNormDev, m_outputHcNormElems, m_outputHcDown, m_outputHcUp); !ok)
+            return std::unexpected(ok.error());
+        if (auto ok = matVec(dev, dev.bufLogits, m_lmHead, dev.bufMixed); !ok)
+            return std::unexpected(ok.error());
+    }
+    if (m_mtpActive && m_mtp) {
+        if (auto ok = dev.backend->copyFloatSlice(dev.bufMtpChainHidden, dev.bufBatchResHc, lastOffset, hcDim); !ok)
+            return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+        if (startPos > 0) {
+            if (auto ok = runMtpForward(tokens.subspan(0, 1), false, false, startPos - 1, startPos, false); !ok)
+                return std::unexpected(ok.error());
+        }
+        if (batch > 1) {
+            const std::size_t kvBase = (startPos == 0) ? 0 : startPos;
+            const std::size_t ropeBase = (startPos == 0) ? 1 : (startPos + 1);
+            if (auto ok = runMtpForward(tokens.subspan(1), false, false, kvBase, ropeBase, false); !ok)
+                return std::unexpected(ok.error());
+        }
+        if (auto ok = dev.backend->copyBuffer(dev.bufMtpLastHidden, dev.bufMtpChainHidden, hcDim * sizeof(float)); !ok)
+            return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+    }
+    return { };
+}
+
 std::expected<void, APIError> Qwen4ExpModelRunner::parallelDevices(
     const std::function<std::expected<void, APIError>(std::size_t)>& task) noexcept
 {
@@ -4594,12 +5042,28 @@ std::expected<void, APIError> Qwen4ExpModelRunner::runMoeFfnShard(
     }
     if (auto ok = dev.backend->moeMatVec(dev.bufMoeOut, shard.downExpsDev, layer.downExps.type, dev.bufMoeGate, dev.bufExpIds, hidden, localFf, topK, true); !ok)
         return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
-    if (auto ok = matVec(dev, dev.bufShGate, shard.gateShexp, dev.bufMixed); !ok)
-        return std::unexpected(ok.error());
-    if (auto ok = matVec(dev, dev.bufShUp, shard.upShexp, dev.bufMixed); !ok)
-        return std::unexpected(ok.error());
-    if (auto ok = dev.backend->siluMul(dev.bufShGate, dev.bufShGate, dev.bufShUp, localShFfn); !ok)
-        return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+    bool shFused = false;
+    if (shard.gateShexp.type == shard.upShexp.type && shard.gateShexp.cols == hidden && (hidden % 256) == 0) {
+        std::expected<void, Compute::ErrorCode> fr = std::unexpected(Compute::ErrorCode::NotSupported);
+        if (shard.gateShexp.type == Gguf::TensorType::Q4_K)
+            fr = dev.backend->fusedSwiGluQ4K(dev.bufShGate, shard.gateShexp.id, shard.upShexp.id, dev.bufMixed, localShFfn, hidden);
+        else if (shard.gateShexp.type == Gguf::TensorType::Q5_K)
+            fr = dev.backend->fusedSwiGluQ5K(dev.bufShGate, shard.gateShexp.id, shard.upShexp.id, dev.bufMixed, localShFfn, hidden);
+        else if (shard.gateShexp.type == Gguf::TensorType::Q6_K)
+            fr = dev.backend->fusedSwiGluQ6K(dev.bufShGate, shard.gateShexp.id, shard.upShexp.id, dev.bufMixed, localShFfn, hidden);
+        if (fr)
+            shFused = true;
+        else if (fr.error() != Compute::ErrorCode::NotSupported)
+            return std::unexpected(runnerError(std::string(Compute::describeError(fr.error()))));
+    }
+    if (!shFused) {
+        if (auto ok = matVec(dev, dev.bufShGate, shard.gateShexp, dev.bufMixed); !ok)
+            return std::unexpected(ok.error());
+        if (auto ok = matVec(dev, dev.bufShUp, shard.upShexp, dev.bufMixed); !ok)
+            return std::unexpected(ok.error());
+        if (auto ok = dev.backend->siluMul(dev.bufShGate, dev.bufShGate, dev.bufShUp, localShFfn); !ok)
+            return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+    }
     if (auto ok = matVec(dev, dev.bufBlockOut, shard.downShexp, dev.bufShGate); !ok)
         return std::unexpected(ok.error());
     if (auto ok = matVec(dev, dev.bufShGateScalar, shard.sharedGateWeightDev, dev.bufMixed); !ok)
@@ -4773,9 +5237,7 @@ std::expected<void, APIError> Qwen4ExpModelRunner::forwardTokenTp(
                         !e) {
                         return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
                     }
-                    if (auto e = dev.backend->headRmsNorm(dev.bufGdnOut, dev.bufGdnOut, sh.ssmNorm.id, m_tpLocalSsmV, m_config.ssmStateSize, eps); !e)
-                        return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
-                    if (auto e = dev.backend->sigmoidMul(dev.bufGdnOut, dev.bufGdnOut, dev.bufZGate, localValDim); !e)
+                    if (auto e = dev.backend->headRmsNormSigmoidMul(dev.bufGdnOut, dev.bufGdnOut, dev.bufZGate, sh.ssmNorm.id, m_tpLocalSsmV, m_config.ssmStateSize, eps); !e)
                         return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
                     if (auto e = matVec(dev, dev.bufBlockOut, sh.ssmOut, dev.bufGdnOut); !e)
                         return e;
@@ -5050,9 +5512,7 @@ std::expected<void, APIError> Qwen4ExpModelRunner::forwardPrefillBatchTp(
                         !e) {
                         return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
                     }
-                    if (auto e = dev.backend->headRmsNorm(dev.bufBatchGdnOut, dev.bufBatchGdnOut, sh.ssmNorm.id, batch * m_tpLocalSsmV, m_config.ssmStateSize, eps); !e)
-                        return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
-                    if (auto e = dev.backend->sigmoidMul(dev.bufBatchGdnOut, dev.bufBatchGdnOut, dev.bufBatchZGate, batch * localValDim); !e)
+                    if (auto e = dev.backend->headRmsNormSigmoidMul(dev.bufBatchGdnOut, dev.bufBatchGdnOut, dev.bufBatchZGate, sh.ssmNorm.id, batch * m_tpLocalSsmV, m_config.ssmStateSize, eps); !e)
                         return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
                     if (auto e = matMat(dev, dev.bufBatchBlockOut, sh.ssmOut, dev.bufBatchGdnOut, batch); !e)
                         return e;
@@ -5324,8 +5784,11 @@ std::expected<void, APIError> Qwen4ExpModelRunner::restoreSpecStep(
     }
 
     for (auto& l : m_layers) {
-        if (l.hasPle && accepted < l.pleConvHistorySnaps.size())
+        if (l.hasPle && accepted < l.pleConvHistorySnaps.size()) {
             l.pleConvHistory = l.pleConvHistorySnaps[accepted];
+            l.pleRingOnDevice = false;
+            l.pleRingHead = 0;
+        }
     }
 
     const std::size_t drop = (batch - 1) - accepted;
@@ -5446,9 +5909,7 @@ std::expected<void, APIError> Qwen4ExpModelRunner::forwardBatchVerify(
                 !ok) {
                 return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
             }
-            if (auto ok = dev.backend->headRmsNorm(dev.bufBatchGdnOut, dev.bufBatchGdnOut, l.ssmNorm.id, batch * m_config.ssmTimeStepRank, m_config.ssmStateSize, eps); !ok)
-                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
-            if (auto ok = dev.backend->sigmoidMul(dev.bufBatchGdnOut, dev.bufBatchGdnOut, dev.bufBatchZGate, batch * valDim); !ok)
+            if (auto ok = dev.backend->headRmsNormSigmoidMul(dev.bufBatchGdnOut, dev.bufBatchGdnOut, dev.bufBatchZGate, l.ssmNorm.id, batch * m_config.ssmTimeStepRank, m_config.ssmStateSize, eps); !ok)
                 return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
             if (auto ok = matMat(dev, dev.bufBatchBlockOut, l.ssmOut, dev.bufBatchGdnOut, batch); !ok)
                 return ok;
@@ -5663,9 +6124,7 @@ std::expected<void, APIError> Qwen4ExpModelRunner::forwardBatchVerifyTp(
                         !e) {
                         return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
                     }
-                    if (auto e = dev.backend->headRmsNorm(dev.bufBatchGdnOut, dev.bufBatchGdnOut, sh.ssmNorm.id, batch * m_tpLocalSsmV, m_config.ssmStateSize, eps); !e)
-                        return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
-                    if (auto e = dev.backend->sigmoidMul(dev.bufBatchGdnOut, dev.bufBatchGdnOut, dev.bufBatchZGate, batch * localValDim); !e)
+                    if (auto e = dev.backend->headRmsNormSigmoidMul(dev.bufBatchGdnOut, dev.bufBatchGdnOut, dev.bufBatchZGate, sh.ssmNorm.id, batch * m_tpLocalSsmV, m_config.ssmStateSize, eps); !e)
                         return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
                     if (auto e = matMat(dev, dev.bufBatchBlockOut, sh.ssmOut, dev.bufBatchGdnOut, batch); !e)
                         return e;
@@ -6614,16 +7073,117 @@ std::expected<TokenUsage, APIError> Qwen4ExpModelRunner::generateStreaming(
 
     // Process prompt in chunks up to maxPrefillBatch, stopping cleanly at prefix-cache checkpoints (REQ-008, REQ-019).
     const std::size_t maxChunk = std::clamp<std::size_t>(m_options.maxPrefillBatch, 1, kMaxPrefillBatch);
+    // Check eligibility for dual-GPU chunk-pipelined prefill overlap (disjoint devices, layers, and on-device PLE/MoE).
+    std::size_t ppSplit = 0;
+    bool canPipeline2Gpu = (!m_tensorParallel && m_devices.size() == 2 && m_outputDeviceIdx == 1
+        && m_perDeviceLayerCounts[0] > 0 && m_perDeviceLayerCounts[1] > 0);
+    if (canPipeline2Gpu) {
+        for (std::size_t il = 0; il < m_layers.size(); ++il) {
+            if (m_layers[il].deviceIdx == 0) {
+                if (ppSplit != il) {
+                    canPipeline2Gpu = false;
+                    break;
+                }
+                ++ppSplit;
+            } else if (m_layers[il].deviceIdx != 1) {
+                canPipeline2Gpu = false;
+                break;
+            }
+            if (!m_layers[il].moeOnDevice || (m_layers[il].hasPle && m_layers[il].pleConvRingDev == Compute::invalidBufferId)) {
+                canPipeline2Gpu = false;
+                break;
+            }
+        }
+    }
+
     std::size_t cur = startPos;
     while (cur < promptIds.size()) {
-        std::size_t end = std::min(cur + maxChunk, promptIds.size());
+        // Compute contiguous span up to the next mid-prompt prefix snapshot boundary.
+        std::size_t spanEnd = promptIds.size();
         if (m_options.prefixCacheSlots > 0) {
             // Avoid splitting tiny prefill chunks below WMMA-efficient sizes for mid-prompt snapshots.
-            if (sysEnd >= 256 && sysEnd > cur && sysEnd < end)
-                end = sysEnd;
-            if (histEnd >= 512 && histEnd > sysEnd && histEnd > cur && histEnd < end)
-                end = histEnd;
+            if (sysEnd >= 256 && sysEnd > cur && sysEnd < spanEnd)
+                spanEnd = sysEnd;
+            if (histEnd >= 512 && histEnd > sysEnd && histEnd > cur && histEnd < spanEnd)
+                spanEnd = histEnd;
         }
+        const std::size_t spanLen = spanEnd - cur;
+        if (canPipeline2Gpu && spanLen > maxChunk) {
+            struct PipeChunk {
+                std::size_t pos { 0 };
+                std::size_t len { 0 };
+                bool isLast { false };
+            };
+            std::vector<PipeChunk> chunks;
+            for (std::size_t p = cur; p < spanEnd; p += maxChunk) {
+                const std::size_t n = std::min(maxChunk, spanEnd - p);
+                chunks.push_back(PipeChunk { .pos = p, .len = n, .isLast = (p + n == promptIds.size()) });
+            }
+            if (chunks.size() >= 2) {
+                if (auto ok = ensureKvCapacity(spanEnd); !ok) {
+                    m_liveTokens.clear();
+                    return std::unexpected(ok.error());
+                }
+                for (std::size_t d = 0; d < 2; ++d) {
+                    const bool needsPle = std::any_of(m_layers.begin(), m_layers.end(), [&](const LayerWeights& l) {
+                        return l.deviceIdx == d && l.hasPle;
+                    });
+                    if (auto ok = ensureBatchBuffers(m_devices[d], needsPle); !ok) {
+                        m_liveTokens.clear();
+                        return std::unexpected(ok.error());
+                    }
+                }
+                const std::size_t hcDim = static_cast<std::size_t>(m_config.hcCount) * m_config.hiddenDim;
+                std::array<std::vector<float>, 2> handoff;
+                handoff[0].resize(maxChunk * hcDim);
+                handoff[1].resize(maxChunk * hcDim);
+                std::expected<void, APIError> stage1Res { };
+                std::thread stage1Thread;
+                auto joinStage1 = [&]() {
+                    if (stage1Thread.joinable())
+                        stage1Thread.join();
+                };
+                for (std::size_t ci = 0; ci < chunks.size(); ++ci) {
+                    const PipeChunk ch = chunks[ci];
+                    const auto chTokens = std::span<const std::uint32_t>(promptIds.data() + ch.pos, ch.len);
+                    const auto priorView = std::span<const std::uint32_t>(promptIds.data(), ch.pos);
+                    auto s0Res = runPrefillLayerRange(0, 0, ppSplit, chTokens, ch.pos, true, false, false, handoff[ci & 1], priorView);
+                    joinStage1();
+                    if (!stage1Res) {
+                        m_liveTokens.clear();
+                        return std::unexpected(stage1Res.error());
+                    }
+                    if (!s0Res) {
+                        m_liveTokens.clear();
+                        return std::unexpected(s0Res.error());
+                    }
+                    stage1Thread = std::thread([this, ci, ch, chTokens, priorView, &handoff, &stage1Res]() {
+                        stage1Res = runPrefillLayerRange(
+                            1, m_layers.size() - m_perDeviceLayerCounts[1], m_layers.size(),
+                            chTokens, ch.pos, false, true, ch.isLast, handoff[ci & 1], priorView);
+                    });
+                }
+                joinStage1();
+                if (!stage1Res) {
+                    m_liveTokens.clear();
+                    return std::unexpected(stage1Res.error());
+                }
+                for (std::size_t p = cur; p < spanEnd; ++p) {
+                    m_tokHistory.push_back(promptIds[p]);
+                    m_liveTokens.push_back(promptIds[p]);
+                }
+                cur = spanEnd;
+                if (m_options.prefixCacheSlots > 0 && cur < promptIds.size()) {
+                    if ((sysEnd >= 256 && cur == sysEnd) || (histEnd >= 512 && histEnd > sysEnd && cur == histEnd)) {
+                        if (auto ok = capturePrefixSnapshot(std::span<const std::uint32_t>(promptIds.data(), cur)); !ok)
+                            return std::unexpected(ok.error());
+                    }
+                }
+                continue;
+            }
+        }
+
+        std::size_t end = std::min(cur + maxChunk, spanEnd);
         const bool isLast = (end == promptIds.size());
         const auto chunk = std::span<const std::uint32_t>(promptIds.data() + cur, end - cur);
         if (chunk.size() > 1) {

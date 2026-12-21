@@ -3260,6 +3260,57 @@ void testPipelineLayerPlacementOverflow()
     }
 }
 
+/// @brief Verifies bit-exact greedy parity for dual-device chunk-pipelined prefill (`REQ-008`, `REQ-019`).
+/// @details Forces multi-chunk prefill (`maxPrefillBatch = 4`) across 2 `CpuBackend` devices and
+///          verifies the pipelined output matches single-device execution verbatim.
+/// @throws None (aborts via `expect` on assertion failure).
+void testQwen4ExpDualDevicePipelinedPrefill()
+{
+    const auto gguf = buildSyntheticQwen4ExpGguf();
+    const std::string body = R"({"model":"qwen4exp-synth","messages":[{"role":"user","content":"abcdefghijklmnopqrstuvwx"}],"max_tokens":4,"temperature":0.0,"seed":42,"stream":false})";
+
+    auto cpuRef = std::make_shared<Compute::CpuBackend>();
+    Herald::Qwen4ExpRunnerOptions refOpts;
+    refOpts.maxContextTokens = 64;
+    refOpts.maxPrefillBatch = 4;
+    refOpts.prefixCacheSlots = 0;
+    refOpts.gpuMoeLayers = 2;
+    refOpts.enableMtp = false;
+    auto refRunner = Herald::Qwen4ExpModelRunner::loadFromBuffer(gguf, cpuRef, refOpts);
+    expect(refRunner.has_value(), "load single-device pipelined prefill baseline");
+    Herald::InferenceServer refServer(**refRunner);
+    const auto refResp = refServer.handleRawRequest(makePostRequest(body));
+    expect(refResp.status == Http::StatusCode::Ok, "single-device baseline HTTP 200");
+    const std::string refText = Json::parse(extractBody(refResp.wireBytes))
+                                    ->find("choices")
+                                    ->asArray()[0]
+                                    .find("message")
+                                    ->find("content")
+                                    ->asString();
+
+    auto d0 = std::make_shared<Compute::CpuBackend>();
+    auto d1 = std::make_shared<Compute::CpuBackend>();
+    Herald::Qwen4ExpRunnerOptions ppOpts = refOpts;
+    ppOpts.tensorParallel = false;
+    auto ppRunner = Herald::Qwen4ExpModelRunner::loadFromBuffer(
+        gguf, std::vector<std::shared_ptr<Compute::Backend>> { d0, d1 }, ppOpts);
+    expect(ppRunner.has_value() && (*ppRunner)->deviceCount() == 2, "load dual-device pipelined prefill runner");
+    Herald::InferenceServer ppServer(**ppRunner);
+    const auto ppResp = ppServer.handleRawRequest(makePostRequest(body));
+    expect(ppResp.status == Http::StatusCode::Ok, "dual-device pipelined prefill HTTP 200");
+    const std::string ppText = Json::parse(extractBody(ppResp.wireBytes))
+                                   ->find("choices")
+                                   ->asArray()[0]
+                                   .find("message")
+                                   ->find("content")
+                                   ->asString();
+    expect(ppText == refText, "dual-device pipelined prefill matches single-device greedy output verbatim");
+    ppRunner->reset();
+    refRunner->reset();
+    expect(cpuRef->liveBufferCount() == 0 && d0->liveBufferCount() == 0 && d1->liveBufferCount() == 0,
+        "pipelined prefill frees all buffers with zero leaks");
+}
+
 /// @brief Entry point for Herald core server end-to-end tests (`REQ-001`..`REQ-020`).
 /// @return `EXIT_SUCCESS` when all assertions pass.
 /// @throws None (aborts via `expect` on assertion failure).
@@ -3286,6 +3337,7 @@ int main()
     testQwen4ExpSyntheticForward();
     testQwen4ExpMtpEquivalence();
     testQwen4ExpQsaSparseAttention();
+    testQwen4ExpDualDevicePipelinedPrefill();
     testLiveQwen35PioneerIfAvailable();
     std::cout << "herald_tests PASSED\n";
     return EXIT_SUCCESS;

@@ -356,6 +356,14 @@ private:
         std::vector<float> pleNormQuery; ///< Grouped RMSNorm gamma `[hcDim]`.
         std::vector<float> pleNormConv; ///< Grouped RMSNorm gamma `[hcDim]`.
         std::vector<float> pleConv1d; ///< Dilated depthwise kernel `[hcDim * kernelSize]`, `F32`.
+        Compute::BufferId pleNormKeyDev { Compute::invalidBufferId }; ///< Device copy of `pleNormKey` (`REQ-019`).
+        Compute::BufferId pleNormQueryDev { Compute::invalidBufferId }; ///< Device copy of `pleNormQuery` (`REQ-019`).
+        Compute::BufferId pleNormConvDev { Compute::invalidBufferId }; ///< Device copy of `pleNormConv` (`REQ-019`).
+        Compute::BufferId pleConv1dDev { Compute::invalidBufferId }; ///< Device copy of `pleConv1d` (`REQ-019`).
+        Compute::BufferId pleConvRingDev { Compute::invalidBufferId }; ///< Circular device conv1d ring `[histLen * hcDim]`.
+        std::size_t pleHistLen { 0 }; ///< Logical circular ring length `(convKernel - 1) * ngramSize`.
+        std::size_t pleRingHead { 0 }; ///< Ring index pointing to the oldest history frame.
+        bool pleRingOnDevice { false }; ///< `true` when `pleConvRingDev` holds the canonical PLE history.
         std::vector<float> pleConvHistory; ///< Circular/shifted conv history `[histLen * hcDim]`.
         std::array<std::vector<float>, 3> pleConvHistorySnaps; ///< Speculative rollback snapshots for `pleConvHistory` (`REQ-020`).
 
@@ -485,6 +493,8 @@ private:
         Compute::BufferId bufPleEmb { Compute::invalidBufferId }; ///< PLE gathered embedding `[pleTotalDim]`.
         Compute::BufferId bufPleKey { Compute::invalidBufferId }; ///< PLE key output `[hcDim]`.
         Compute::BufferId bufPleVal { Compute::invalidBufferId }; ///< PLE value output `[hiddenDim]`.
+        Compute::BufferId bufPleGated { Compute::invalidBufferId }; ///< On-device PLE gated value `[hcDim]`.
+        Compute::BufferId bufPleConvIn { Compute::invalidBufferId }; ///< On-device PLE grouped-normed conv input `[hcDim]`.
         Compute::BufferId bufLogits { Compute::invalidBufferId }; ///< LM head output logits `[vocabSize]` (output device only).
         Compute::BufferId bufArgmaxVal { Compute::invalidBufferId }; ///< On-device argmax value `[1]` (output device only).
         Compute::BufferId bufArgmaxIdx { Compute::invalidBufferId }; ///< On-device argmax index `[1]` (output device only).
@@ -536,6 +546,8 @@ private:
         Compute::BufferId bufBatchPleEmb { Compute::invalidBufferId }; ///< `[B, pleTotalDim]`.
         Compute::BufferId bufBatchPleKey { Compute::invalidBufferId }; ///< `[B, hcDim]`.
         Compute::BufferId bufBatchPleVal { Compute::invalidBufferId }; ///< `[B, hiddenDim]`.
+        Compute::BufferId bufBatchPleGated { Compute::invalidBufferId }; ///< On-device batched PLE gated value `[B, hcDim]`.
+        Compute::BufferId bufBatchPleConvIn { Compute::invalidBufferId }; ///< On-device batched PLE conv input `[B, hcDim]`.
         Compute::BufferId bufBatchAllReduceF16 { Compute::invalidBufferId }; ///< Packed FP16 staging `[B * hiddenDim]` for TP All-Reduce (`REQ-008`, `REQ-019`).
         Compute::BufferId bufSsmSnapF16 { Compute::invalidBufferId }; ///< Reusable on-GPU FP16 snapshot scratch for `ssmState` (`REQ-019`).
         std::size_t ssmSnapF16Elems { 0 }; ///< Capacity of `bufSsmSnapF16` in `uint16_t` elements.
@@ -727,6 +739,69 @@ private:
         LayerWeights& layer,
         std::span<const std::uint32_t> tokens,
         bool captureSnaps = false);
+
+    /// @brief Unrolls `layer.pleConvRingDev` into canonical host `layer.pleConvHistory` (`REQ-019`).
+    /// @param[in,out] dev Device slot owning `layer`.
+    /// @param[in,out] layer Layer owning PLE ring state.
+    /// @return Empty expected on success, or `500` `APIError`.
+    /// @throws std::bad_alloc if staging buffer allocation fails.
+    [[nodiscard]] std::expected<void, APIError> syncPleRingToHost(DeviceSlot& dev, LayerWeights& layer);
+
+    /// @brief Uploads canonical host `layer.pleConvHistory` to `layer.pleConvRingDev` at head `0` (`REQ-019`).
+    /// @param[in,out] dev Device slot owning `layer`.
+    /// @param[in,out] layer Layer owning PLE ring state.
+    /// @return Empty expected on success, or `500` `APIError`.
+    /// @throws None (noexcept).
+    [[nodiscard]] std::expected<void, APIError> syncPleRingToDevice(DeviceSlot& dev, LayerWeights& layer) noexcept;
+
+    /// @brief Executes single-token Layer-1 PLE entirely on-device without downloading `bufResHc` (`REQ-008`, `REQ-019`).
+    /// @param[in,out] dev Device slot owning `layer`.
+    /// @param[in,out] layer PLE layer weights and circular ring state.
+    /// @param[in] tokenId Current token ID.
+    /// @return Empty expected on success, or `500` `APIError`.
+    /// @throws std::bad_alloc if host n-gram lookup buffer fails.
+    [[nodiscard]] std::expected<void, APIError> runPleLayerDevice(
+        DeviceSlot& dev,
+        LayerWeights& layer,
+        std::uint32_t tokenId);
+
+    /// @brief Executes batched Layer-1 PLE entirely on-device without downloading `bufBatchResHc` (`REQ-008`, `REQ-019`).
+    /// @param[in,out] dev Device slot owning `layer`.
+    /// @param[in,out] layer PLE layer weights and circular ring state.
+    /// @param[in] tokens Batch of token IDs.
+    /// @param[in] priorHistory Token history preceding `tokens[0]` (enables race-free pipelining).
+    /// @return Empty expected on success, or `500` `APIError`.
+    /// @throws std::bad_alloc if host n-gram lookup buffer fails.
+    [[nodiscard]] std::expected<void, APIError> runPleLayerBatchDevice(
+        DeviceSlot& dev,
+        LayerWeights& layer,
+        std::span<const std::uint32_t> tokens,
+        std::span<const std::uint32_t> priorHistory);
+
+    /// @brief Runs a contiguous pipeline stage `[layerBegin, layerEnd)` on one device slot (`REQ-008`, `REQ-019`).
+    /// @param[in] devIdx Device slot index owning all layers in `[layerBegin, layerEnd)`.
+    /// @param[in] layerBegin Inclusive starting layer index.
+    /// @param[in] layerEnd Exclusive ending layer index.
+    /// @param[in] tokens Token batch for this chunk.
+    /// @param[in] startPos Starting KV sequence position.
+    /// @param[in] isFirstStage If `true`, embeds `tokens` into `hostResidual` and uploads; otherwise uploads `hostResidual`.
+    /// @param[in] isLastStage If `true`, downloads final hidden or computes logits/MTP on the output device.
+    /// @param[in] computeLogits If `true` and `isLastStage`, computes logits for the last token.
+    /// @param[in,out] hostResidual Caller-owned handoff buffer `[batch * hcDim]`.
+    /// @param[in] priorHistory Read-only token history prior to `tokens[0]`.
+    /// @return Empty expected on success, or `500` `APIError`.
+    /// @throws std::bad_alloc if temporary host staging fails.
+    [[nodiscard]] std::expected<void, APIError> runPrefillLayerRange(
+        std::size_t devIdx,
+        std::size_t layerBegin,
+        std::size_t layerEnd,
+        std::span<const std::uint32_t> tokens,
+        std::size_t startPos,
+        bool isFirstStage,
+        bool isLastStage,
+        bool computeLogits,
+        std::span<float> hostResidual,
+        std::span<const std::uint32_t> priorHistory);
 
     /// @brief Lazily allocates speculative rollback snapshots and verification logits (`REQ-020`).
     /// @return Empty expected on success, or `500` `APIError`.

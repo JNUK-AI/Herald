@@ -898,6 +898,105 @@ void runF16HcSuite(Compute::Backend& backend, std::size_t targetBytes, BenchRepo
     }
 }
 
+/// @brief Benchmarks tiered `Q4_K` MoE decode (VRAM vs 50% pinned host) and on-device PLE (`REQ-008`, `REQ-019`).
+/// @param[in,out] backend Active compute backend.
+/// @param[in] targetBytes Target memory traffic per burst in bytes.
+/// @param[in,out] report Benchmark report collecting results.
+/// @throws std::bad_alloc if host staging allocation fails.
+void runTieredPleSuite(Compute::Backend& backend, std::size_t targetBytes, BenchReport& report)
+{
+    // 1. Tiered Q4_K MoE decode: 256 experts, top-8 active, 512x2048.
+    {
+        const std::size_t numExp = 256;
+        const std::size_t topK = 8;
+        const std::size_t rows = 512;
+        const std::size_t cols = 2048;
+        const std::size_t expBytes = rows * (cols / 256) * 144ULL;
+        const std::size_t halfExp = numExp / 2;
+        auto wVram = allocFilledWeights(backend, Gguf::TensorType::Q4_K, halfExp * expBytes);
+        auto wHost = backend.allocateTiered(halfExp * expBytes, Compute::MemoryTier::PinnedHostZeroCopy, true);
+        auto x = allocFilledFloats(backend, cols);
+        auto y = backend.allocate(topK * rows * sizeof(float));
+        auto idsBuf = backend.allocate(topK * sizeof(std::uint32_t));
+        auto rmBuf = backend.allocate(numExp * sizeof(std::int32_t));
+        if (wVram != Compute::invalidBufferId && wHost && x != Compute::invalidBufferId && y && idsBuf && rmBuf) {
+            std::vector<std::byte> tmp(halfExp * expBytes);
+            fillDeterministicPattern(tmp);
+            (void)backend.upload(*wHost, tmp);
+            const std::vector<std::uint32_t> eids { 0U, 10U, 42U, 120U, 130U, 160U, 200U, 250U };
+            std::vector<std::int32_t> remap(numExp);
+            for (std::size_t e = 0; e < numExp; ++e)
+                remap[e] = (e < halfExp) ? static_cast<std::int32_t>(e) : -static_cast<std::int32_t>(e - halfExp + 1);
+            (void)backend.upload(*idsBuf, std::as_bytes(std::span(eids)));
+            (void)backend.upload(*rmBuf, std::as_bytes(std::span(remap)));
+            const std::size_t traffic = topK * expBytes + (cols + topK * rows) * sizeof(float);
+            const std::size_t iters = itersFor(traffic, targetBytes, 5, 100);
+            const double us = timeKernelBurst(backend, *y, 3, iters, [&]() {
+                return backend.moeMatVecTiered(*y, wVram, *wHost, *rmBuf, Gguf::TensorType::Q4_K, x, *idsBuf, rows, cols, topK, false).has_value();
+            });
+            if (us > 0.0) {
+                const double sec = us * 1e-6;
+                const double gbps = static_cast<double>(traffic) / sec / 1e9;
+                const double pct = report.bwMaxGbps > 0.0 ? (gbps / report.bwMaxGbps) * 100.0 : 0.0;
+                recordAndPrint(report, BenchRecord { .suite = "ple_moe", .name = "moe_tiered_decode", .shape = "256e_50pct_Q4K", .batch = topK, .usPerIter = us, .gbps = gbps, .pctBwMax = pct, .gflops = 0.0 });
+            }
+        }
+        if (wVram != Compute::invalidBufferId)
+            (void)backend.free(wVram);
+        if (wHost)
+            (void)backend.free(*wHost);
+        if (x != Compute::invalidBufferId)
+            (void)backend.free(x);
+        if (y)
+            (void)backend.free(*y);
+        if (idsBuf)
+            (void)backend.free(*idsBuf);
+        if (rmBuf)
+            (void)backend.free(*rmBuf);
+    }
+
+    // 2. Exact Qwen4 on-device PLE (pleNormGate + pleCircularConv1dAdd).
+    const std::size_t hc = 4;
+    const std::size_t h = 2048;
+    const std::size_t hcDim = hc * h;
+    const std::size_t kern = 4;
+    const std::size_t dil = 3;
+    const std::size_t histLen = (kern - 1) * dil;
+    for (const std::size_t batch : { std::size_t { 1 }, std::size_t { 512 } }) {
+        auto resHc = allocFilledFloats(backend, batch * hcDim);
+        auto key = allocFilledFloats(backend, batch * hcDim);
+        auto val = allocFilledFloats(backend, batch * h);
+        auto kn = allocFilledFloats(backend, hcDim);
+        auto qn = allocFilledFloats(backend, hcDim);
+        auto gated = backend.allocate(batch * hcDim * sizeof(float));
+        auto convIn = allocFilledFloats(backend, batch * hcDim);
+        auto ring = allocFilledFloats(backend, histLen * hcDim);
+        auto cw = allocFilledFloats(backend, hcDim * kern);
+        if (resHc != Compute::invalidBufferId && key != Compute::invalidBufferId && val != Compute::invalidBufferId
+            && kn != Compute::invalidBufferId && qn != Compute::invalidBufferId && gated
+            && convIn != Compute::invalidBufferId && ring != Compute::invalidBufferId && cw != Compute::invalidBufferId) {
+            const std::size_t traffic = (batch * hcDim * 6 + hcDim * kern + histLen * hcDim) * sizeof(float);
+            const std::size_t iters = itersFor(traffic, targetBytes, 5, 100);
+            const double us = timeKernelBurst(backend, resHc, 3, iters, [&]() {
+                return backend.pleNormGate(*gated, resHc, key, val, kn, qn, hc, h, batch, 1e-6F).has_value()
+                    && backend.pleCircularConv1dAdd(resHc, *gated, convIn, ring, cw, hcDim, histLen, 0, kern, dil, batch).has_value();
+            });
+            if (us > 0.0) {
+                const double sec = us * 1e-6;
+                const double gbps = static_cast<double>(traffic) / sec / 1e9;
+                const double pct = report.bwMaxGbps > 0.0 ? (gbps / report.bwMaxGbps) * 100.0 : 0.0;
+                recordAndPrint(report, BenchRecord { .suite = "ple_moe", .name = "ple_on_device", .shape = "4x2048_k4d3", .batch = batch, .usPerIter = us, .gbps = gbps, .pctBwMax = pct, .gflops = 0.0 });
+            }
+        }
+        for (auto id : { resHc, key, val, kn, qn, convIn, ring, cw }) {
+            if (id != Compute::invalidBufferId)
+                (void)backend.free(id);
+        }
+        if (gated)
+            (void)backend.free(*gated);
+    }
+}
+
 /// @brief Writes `BenchReport` as formatted JSON.
 /// @param[in] report Report to serialize.
 /// @param[in] path Output file path.
@@ -997,6 +1096,8 @@ int main(int argc, char* argv[])
         runDenseSuite(*backend, targetBytes, report);
     if (suiteEnabled(opts->suite, "f16hc") || suiteEnabled(opts->suite, "dense"))
         runF16HcSuite(*backend, targetBytes, report);
+    if (suiteEnabled(opts->suite, "ple_moe") || suiteEnabled(opts->suite, "moe"))
+        runTieredPleSuite(*backend, targetBytes, report);
     if (suiteEnabled(opts->suite, "moe"))
         runMoeSuite(*backend, targetBytes, report);
     if (suiteEnabled(opts->suite, "attn"))
