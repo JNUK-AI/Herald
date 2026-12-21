@@ -520,6 +520,38 @@ package HeraldRequirements {
         }
     }
 
+    requirement def <'REQ-020'> DraftlessSpeculativeDecodingRequirement {
+        doc /* The server shall provide draftless speculative decoding (SAM/PLD online Suffix Automaton, ngram-simple, and ngram-map-k) in a reusable stdlib-only library (lib/speculative/) with bounded index memory, batched target verification, zero-refeed recurrent/PLE rollback, and bit-exact greedy equivalence. */
+        @NormativeRef {
+            spec_name = "SAM-Decoding / Prompt Lookup Decoding";
+            clause = "Online Suffix Automaton longest-suffix prompt lookup and draftless n-gram speculation";
+            uri = "https://arxiv.org/abs/2411.10666";
+        }
+        @NormativeRef {
+            spec_name = "ISO/IEC 14882:2024";
+            clause = "C++23 standard library exclusive implementation";
+            uri = "https://www.iso.org/standard/83626.html";
+        }
+        @NormativeRef {
+            spec_name = "Qwen3.5-4B";
+            clause = "Zero-refeed Gated DeltaNet and conv1d snapshot rollback verification";
+            uri = "https://huggingface.co/unsloth/Qwen3.5-4B-MTP-GGUF";
+        }
+        @NormativeRef {
+            spec_name = "Qwen4-35B-A3B";
+            clause = "Zero-refeed PP/TP Gated DeltaNet, conv1d, and PLE rollback verification";
+            uri = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF";
+        }
+        subject spec : DraftlessSpeculationProfile;
+        require constraint {
+            spec.supports_sam_pld
+            and spec.supports_ngram_simple_and_mapk
+            and spec.preserves_exact_greedy_output
+            and spec.enforces_zero_refeed_rollback
+            and spec.enforces_bounded_index_memory
+        }
+    }
+
     dependency req001_standards from AcceptPostRequirement to OpenAIChatCompletionsSpec, RFC9110_HTTPSemantics, RFC9112_HTTP11, RFC8259_JSON;
     dependency req002_standards from ResponseSchemaRequirement to OpenAIChatCompletionsSpec, RFC9110_HTTPSemantics, RFC8259_JSON, JSONSchemaDraft07;
     dependency req003_standards from StreamSSERequirement to WHATWG_HTML_SSE, OpenAIChatCompletionsSpec, RFC9112_HTTP11, JSONSchemaDraft07;
@@ -539,4 +571,5 @@ package HeraldRequirements {
     dependency req017_standards from HttpTransportErgonomicsRequirement to RFC9112_HTTP11, RFC9110_HTTPSemantics;
     dependency req018_standards from OperationalTelemetryRequirement to RFC9110_HTTPSemantics, RFC8259_JSON;
     dependency req019_standards from MultiArchitectureGGUFRequirement to GGUF_v3_Spec, Qwen35_ModelSpec, Qwen4_35B_A3B_Model;
+    dependency req020_standards from DraftlessSpeculativeDecodingRequirement to SAM_Decoding_Spec, ISO_IEC_14882_2024_Cpp23, Qwen35_ModelSpec, Qwen4_35B_A3B_Model;
 }

@@ -8,7 +8,7 @@ This document defines the mandatory engineering, modeling, documentation, style,
 
 The formal artifacts under `model/` are the **normative source of truth**:
 
-1. `model/sysml/` — OMG SysML v2.0 types, requirements (`REQ-001`..`REQ-019`, plus any future `REQ-XXX`), standards catalog (`HeraldStandards.sysml`), ports, composition, state machine, and verification objectives.
+1. `model/sysml/` — OMG SysML v2.0 types, requirements (`REQ-001`..`REQ-020`, plus any future `REQ-XXX`), standards catalog (`HeraldStandards.sysml`), ports, composition, state machine, and verification objectives.
 2. `model/schemas/` — OpenAI Chat Completions JSON Schemas (Draft-07, `draft-handrews-json-schema-01`).
 3. `model/tla/` — TLA+ formal specification (`HeraldServer.tla`, `HeraldServer.cfg`) verified by both Python BFS/SCC and official TLC.
 
@@ -73,7 +73,7 @@ python3 tools/install_hooks.py
 python3 tools/verify_all.py
 python3 tools/vanguard/vanguard.py sysml-verify . build
 
-# Quality gates & CTest (8 C++23 suites + 7 Vanguard gates)
+# Quality gates & CTest (9 C++23 suites + 7 Vanguard gates)
 python3 tools/vanguard/vanguard.py format .
 python3 tools/vanguard/vanguard.py dag .
 python3 tools/vanguard/vanguard.py ste100 .
@@ -266,7 +266,7 @@ Cite exact specifications, clauses, and model identifiers inline wherever a rule
 
 | Domain | Required Citation Format |
 |---|---|
-| Requirements | `REQ-001`..`REQ-019` (and any declared `REQ-XXX`) |
+| Requirements | `REQ-001`..`REQ-020` (and any declared `REQ-XXX`) |
 | HTTP semantics & status codes | `RFC 9110 §9.3.3`, `§15.3.1`, `§15.5.1`, `§15.5.2`, `§15.5.5`, `§15.5.6`, `§15.6.1`; `RFC 6585 §4` |
 | HTTP/1.1 framing & header commit | `RFC 9112 §6` |
 | Bearer authentication | `RFC 6750 §2.1`, `§3.1` |

@@ -197,4 +197,12 @@ package HeraldStandards {
         :>> version = "UD-Q4_K_M";
         :>> uri = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF";
     }
+
+    item SAM_Decoding_Spec : NormativeSpecification {
+        doc /* Draftless Suffix Automaton (SAM) and Prompt Lookup Decoding (PLD) speculative decoding reference. */
+        :>> identifier = "SAM-Decoding / Prompt Lookup Decoding";
+        :>> title = "SAM-Decoding: Speculative Decoding via Suffix Automaton & Prompt Lookup Decoding";
+        :>> version = "2024";
+        :>> uri = "https://arxiv.org/abs/2411.10666";
+    }
 }

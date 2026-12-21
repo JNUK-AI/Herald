@@ -244,7 +244,16 @@ std::string InferenceServer::renderPrometheusMetrics() const
         << "herald_mtp_drafts_proposed_total " << rt.mtpDraftsProposedTotal << "\n"
         << "# HELP herald_mtp_drafts_accepted_total Cumulative MTP speculative drafts accepted.\n"
         << "# TYPE herald_mtp_drafts_accepted_total counter\n"
-        << "herald_mtp_drafts_accepted_total " << rt.mtpDraftsAcceptedTotal << "\n";
+        << "herald_mtp_drafts_accepted_total " << rt.mtpDraftsAcceptedTotal << "\n"
+        << "# HELP herald_spec_drafts_proposed_total Cumulative draftless speculative drafts proposed.\n"
+        << "# TYPE herald_spec_drafts_proposed_total counter\n"
+        << "herald_spec_drafts_proposed_total " << rt.specDraftsProposedTotal << "\n"
+        << "# HELP herald_spec_drafts_accepted_total Cumulative draftless speculative drafts accepted.\n"
+        << "# TYPE herald_spec_drafts_accepted_total counter\n"
+        << "herald_spec_drafts_accepted_total " << rt.specDraftsAcceptedTotal << "\n"
+        << "# HELP herald_spec_drafts_examined_total Cumulative draftless speculative drafts examined.\n"
+        << "# TYPE herald_spec_drafts_examined_total counter\n"
+        << "herald_spec_drafts_examined_total " << rt.specDraftsExaminedTotal << "\n";
     return out.str();
 }
 

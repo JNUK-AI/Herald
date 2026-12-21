@@ -39,6 +39,9 @@ struct RunnerTelemetry {
     std::size_t prefixCacheBytes { 0 }; ///< Resident packed bytes in prefix cache.
     std::uint64_t mtpDraftsProposedTotal { 0 }; ///< Cumulative MTP draft tokens proposed (`REQ-009`).
     std::uint64_t mtpDraftsAcceptedTotal { 0 }; ///< Cumulative MTP draft tokens accepted (`REQ-009`).
+    std::uint64_t specDraftsProposedTotal { 0 }; ///< Cumulative draftless speculative tokens proposed (`REQ-020`).
+    std::uint64_t specDraftsAcceptedTotal { 0 }; ///< Cumulative draftless speculative tokens accepted (`REQ-020`).
+    std::uint64_t specDraftsExaminedTotal { 0 }; ///< Cumulative draftless speculative tokens compared (`REQ-020`).
 };
 
 /// @brief Zero-allocation bounded FIFO slot admission queue (`REQ-004`, `REQ-008`, `REQ-014`).

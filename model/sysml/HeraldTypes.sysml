@@ -324,6 +324,15 @@ package HeraldTypes {
         attribute synchronizes_live_tokens_across_decode : Boolean;
     }
 
+    attribute def DraftlessSpeculationProfile {
+        doc /* Draftless SAM/PLD and n-gram speculative decoding guarantees profile (REQ-020). */
+        attribute supports_sam_pld : Boolean;
+        attribute supports_ngram_simple_and_mapk : Boolean;
+        attribute preserves_exact_greedy_output : Boolean;
+        attribute enforces_zero_refeed_rollback : Boolean;
+        attribute enforces_bounded_index_memory : Boolean;
+    }
+
     attribute def VerificationRecord {
         doc /* Structured verification status and evidence record attached to each verification def. */
         attribute verdict : String;

@@ -576,6 +576,67 @@ void testSyntheticQwen35MtpEquivalence()
     expect(cpu->liveBufferCount() == 0, "synthetic Qwen3.5 MTP frees all backend buffers");
 }
 
+/// @brief Verifies draftless SAM/PLD and n-gram speculative decoding match greedy baseline verbatim on Qwen3.5 (`REQ-020`).
+/// @throws None (aborts via `expect` on assertion failure).
+void testDraftlessSpeculativeQwen35()
+{
+    const auto ggufBytes = buildSyntheticQwen35Gguf(false);
+    auto cpu = std::make_shared<Compute::CpuBackend>();
+
+    auto refRunner = Herald::Qwen35ModelRunner::loadFromBuffer(
+        ggufBytes,
+        cpu,
+        Herald::Qwen35RunnerOptions {
+            .maxConcurrent = 1,
+            .maxContextTokens = 64,
+            .enableThinking = false,
+            .enableMtp = false });
+    expect(refRunner.has_value(), "load Qwen3.5 draftless baseline");
+
+    const Herald::ChatCompletionRequest req {
+        .model = "qwen3.5-tiny",
+        .messages = { Herald::ChatMessage { .role = Herald::MessageRole::User, .content = "hi hi hi hi hi", .toolCalls = { } } },
+        .stream = false,
+        .maxTokens = 8,
+        .temperature = 0.0,
+        .topP = 1.0,
+        .stop = { }
+    };
+    const auto refOut = (*refRunner)->generate(req);
+    expect(refOut.has_value(), "Qwen3.5 draftless baseline succeeds");
+    std::string refText;
+    for (const auto& ev : refOut->events)
+        refText.append(ev.text);
+
+    for (const Speculative::NgramKind kind : { Speculative::NgramKind::Sam, Speculative::NgramKind::MapK, Speculative::NgramKind::Simple }) {
+        auto specRunner = Herald::Qwen35ModelRunner::loadFromBuffer(
+            ggufBytes,
+            cpu,
+            Herald::Qwen35RunnerOptions {
+                .maxConcurrent = 1,
+                .maxContextTokens = 64,
+                .enableThinking = false,
+                .enableMtp = false,
+                .specConfig = Speculative::NgramConfig { .kind = kind, .n = 2, .m = 8, .minHits = 1, .specK = 4 } });
+        expect(specRunner.has_value(), "load Qwen3.5 draftless speculative runner");
+        const auto specOut = (*specRunner)->generate(req);
+        expect(specOut.has_value(), "Qwen3.5 draftless generation succeeds");
+        std::string specText;
+        for (const auto& ev : specOut->events)
+            specText.append(ev.text);
+        expect(specText == refText, "Qwen3.5 draftless greedy output matches baseline verbatim");
+        expect(specOut->usage.promptTokens == refOut->usage.promptTokens
+                && specOut->usage.completionTokens == refOut->usage.completionTokens,
+            "Qwen3.5 draftless usage matches baseline");
+        expect((*specRunner)->telemetrySnapshot().specDraftsProposedTotal == (*specRunner)->lastSpecStats().proposed,
+            "Qwen3.5 telemetry matches lastSpecStats");
+        specRunner->reset();
+    }
+
+    refRunner->reset();
+    expect(cpu->liveBufferCount() == 0, "Qwen3.5 draftless frees all backend buffers");
+}
+
 /// @brief Runs live end-to-end `POST /v1/chat/completions` against Qwen3.5-4B on AMD `gfx1200` when available (`REQ-009`).
 /// @throws None (aborts via `expect` only when both model and OpenCL device are available).
 void testLiveQwen35PioneerIfAvailable()
@@ -2553,6 +2614,81 @@ void testQwen4ExpSyntheticForward()
             "TP=2 qwen4exp frees all buffers");
     }
 
+    // Verify draftless SAM/PLD speculative decoding matches greedy baseline verbatim on qwen4exp (PP and TP=2, REQ-020).
+    {
+        const auto specGguf = buildSyntheticQwen4ExpGguf(4U, 2U, 4U);
+        const std::string specBody = R"({"model":"qwen4exp-tiny","messages":[{"role":"user","content":"hi hi hi hi hi"}],"temperature":0.0,"max_tokens":10})";
+        const std::string specBody2 = R"({"model":"qwen4exp-tiny","messages":[{"role":"user","content":"hi hi hi hi hi"},{"role":"assistant","content":"ok"},{"role":"user","content":"hi hi hi hi hi"}],"temperature":0.0,"max_tokens":6})";
+
+        auto ppCpu = std::make_shared<Compute::CpuBackend>();
+        Herald::Qwen4ExpRunnerOptions ppRefOpts;
+        ppRefOpts.maxContextTokens = 128;
+        ppRefOpts.enableThinking = false;
+        ppRefOpts.maxPrefillBatch = 16;
+        ppRefOpts.gpuMoeLayers = 2;
+        ppRefOpts.moeThreads = 1;
+        auto ppRef = Herald::Qwen4ExpModelRunner::loadFromBuffer(specGguf, ppCpu, ppRefOpts);
+        expect(ppRef.has_value(), "load qwen4exp PP draftless reference");
+        Herald::InferenceServer ppRefServer(**ppRef);
+        const auto ppRefResp = ppRefServer.handleRawRequest(makePostRequest(specBody));
+        expect(ppRefResp.status == Http::StatusCode::Ok, "qwen4exp PP reference HTTP 200");
+        const std::string refText = Json::parse(extractBody(ppRefResp.wireBytes))
+                                        ->find("choices")
+                                        ->asArray()[0]
+                                        .find("message")
+                                        ->find("content")
+                                        ->asString();
+
+        Herald::Qwen4ExpRunnerOptions ppSpecOpts = ppRefOpts;
+        ppSpecOpts.specConfig = Speculative::NgramConfig { .kind = Speculative::NgramKind::Sam, .n = 2, .m = 8, .minHits = 1, .specK = 4 };
+        auto ppSpec = Herald::Qwen4ExpModelRunner::loadFromBuffer(specGguf, ppCpu, ppSpecOpts);
+        expect(ppSpec.has_value(), "load qwen4exp PP SAM/PLD runner");
+        Herald::InferenceServer ppSpecServer(**ppSpec);
+        const auto ppSpecResp = ppSpecServer.handleRawRequest(makePostRequest(specBody));
+        expect(ppSpecResp.status == Http::StatusCode::Ok, "qwen4exp PP SAM/PLD HTTP 200");
+        const std::string ppSpecText = Json::parse(extractBody(ppSpecResp.wireBytes))
+                                           ->find("choices")
+                                           ->asArray()[0]
+                                           .find("message")
+                                           ->find("content")
+                                           ->asString();
+        expect(ppSpecText == refText, "qwen4exp PP SAM/PLD matches greedy baseline verbatim");
+        const auto ppSpecResp2 = ppSpecServer.handleRawRequest(makePostRequest(specBody2));
+        expect(ppSpecResp2.status == Http::StatusCode::Ok, "qwen4exp PP SAM/PLD warm prefix cache HTTP 200");
+        const auto metricsResp = ppSpecServer.handleRawRequest("GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        expect(metricsResp.status == Http::StatusCode::Ok
+                && extractBody(metricsResp.wireBytes).find("herald_spec_drafts_proposed_total") != std::string::npos
+                && extractBody(metricsResp.wireBytes).find("herald_spec_drafts_accepted_total") != std::string::npos
+                && extractBody(metricsResp.wireBytes).find("herald_spec_drafts_examined_total") != std::string::npos,
+            "Prometheus /metrics exposes herald_spec_drafts_* counters");
+
+        auto sTp0 = std::make_shared<Compute::CpuBackend>();
+        auto sTp1 = std::make_shared<Compute::CpuBackend>();
+        Herald::Qwen4ExpRunnerOptions tpSpecOpts = ppSpecOpts;
+        tpSpecOpts.tensorParallel = true;
+        auto tpSpec = Herald::Qwen4ExpModelRunner::loadFromBuffer(
+            specGguf, std::vector<std::shared_ptr<Compute::Backend>> { sTp0, sTp1 }, tpSpecOpts);
+        expect(tpSpec.has_value(), "load qwen4exp TP=2 SAM/PLD runner");
+        Herald::InferenceServer tpSpecServer(**tpSpec);
+        const auto tpSpecResp = tpSpecServer.handleRawRequest(makePostRequest(specBody));
+        expect(tpSpecResp.status == Http::StatusCode::Ok, "qwen4exp TP=2 SAM/PLD HTTP 200");
+        const std::string tpSpecText = Json::parse(extractBody(tpSpecResp.wireBytes))
+                                           ->find("choices")
+                                           ->asArray()[0]
+                                           .find("message")
+                                           ->find("content")
+                                           ->asString();
+        expect(tpSpecText == refText, "qwen4exp TP=2 SAM/PLD matches greedy baseline verbatim");
+        const auto tpSpecResp2 = tpSpecServer.handleRawRequest(makePostRequest(specBody2));
+        expect(tpSpecResp2.status == Http::StatusCode::Ok, "qwen4exp TP=2 SAM/PLD warm prefix cache HTTP 200");
+
+        ppRef->reset();
+        ppSpec->reset();
+        tpSpec->reset();
+        expect(ppCpu->liveBufferCount() == 0 && sTp0->liveBufferCount() == 0 && sTp1->liveBufferCount() == 0,
+            "qwen4exp draftless SAM/PLD frees all buffers");
+    }
+
     // Verify Qwen4 native chat template formatting (reasoning effort + <tools> + assistant thinking history).
     Herald::ChatCompletionRequest q4Req;
     q4Req.model = "qwen4exp-tiny";
@@ -2583,7 +2719,7 @@ void testQwen4ExpSyntheticForward()
         "formatQwen4ChatPrompt closes think block when reasoning_effort=off");
 }
 
-/// @brief Entry point for Herald core server end-to-end tests (`REQ-001`..`REQ-019`).
+/// @brief Entry point for Herald core server end-to-end tests (`REQ-001`..`REQ-020`).
 /// @return `EXIT_SUCCESS` when all assertions pass.
 /// @throws None (aborts via `expect` on assertion failure).
 int main()
@@ -2595,6 +2731,7 @@ int main()
     testTcpServerHardening();
     testSyntheticQwen35EndToEnd();
     testSyntheticQwen35MtpEquivalence();
+    testDraftlessSpeculativeQwen35();
     testModelCardSamplingAndThinking();
     testPrefixStateCaching();
     testClientCompatibilityEndpoints();

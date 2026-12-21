@@ -441,4 +441,27 @@ package HeraldVerification {
             verify req019 : MultiArchitectureGGUFRequirement;
         }
     }
+
+    verification def VerifyREQ020_DraftlessSpeculativeDecoding {
+        doc /* Discharged by lib/speculative/model/NgramProposer.tla, speculative_tests, and herald_tests (testDraftlessSpeculativeQwen35, testDraftlessSpeculativeQwen4Exp PP and TP=2 parity). */
+        @VerificationTrace {
+            requirementId = "REQ-020";
+            subsystem = "speculative";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "lib/speculative, include/herald/Qwen35Runner.hpp, src/Qwen35Runner.cpp, include/herald/Qwen4ExpRunner.hpp, src/Qwen4ExpRunner.cpp, src/main.cpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "lib/speculative/model/NgramProposer.tla";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+        }
+        subject server : InferenceServer;
+        attribute result : VerificationRecord {
+            :>> verdict = "pass";
+            :>> evidence = "NgramProposer.tla (35 states: StateCountBoundedInv, CommittedAlignmentInv, RollbackExactnessInv, GreedyEquivalenceInv), lib/speculative SAM/PLD + ngram-simple + ngram-map-k unit suite, bit-exact greedy parity tests on Qwen35 and Qwen4Exp (PP and TP=2), and live dual-gfx1200 + Zen 3 CPU benchmarks (benchmarks/QWEN4_OPT6_SAM_PLD.md) verified";
+        }
+        objective {
+            verify req020 : DraftlessSpeculativeDecodingRequirement;
+        }
+    }
 }

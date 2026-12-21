@@ -3,6 +3,7 @@
 #include "compute/Backend.hpp"
 #include "gguf/ShardedFile.hpp"
 #include "herald/ModelRunner.hpp"
+#include "speculative/NgramProposer.hpp"
 #include "tokenizer/BpeTokenizer.hpp"
 
 #include <atomic>
@@ -76,6 +77,7 @@ struct Qwen4ExpRunnerOptions {
     bool tensorParallel { false }; ///< Enables multi-GPU tensor parallelism when `backends.size() >= 2` (`REQ-008`, `REQ-019`).
     std::size_t moeThreads { 0 }; ///< Worker threads for parallel top-K CPU MoE (`0` = auto up to 16).
     std::optional<std::uint64_t> seed { std::nullopt }; ///< Optional deterministic PRNG seed for sampling.
+    Speculative::NgramConfig specConfig { }; ///< Optional draftless SAM/PLD or n-gram speculative decoding (`REQ-020`).
 };
 
 /// @brief Multi-shard `qwen4exp` `ModelRunner` with Hyper-Connections, PLE n-gram table, and Sparse MoE (`REQ-019`).
@@ -171,6 +173,11 @@ public:
     /// @throws None (noexcept).
     [[nodiscard]] bool tensorParallelActive() const noexcept { return m_tensorParallel; }
 
+    /// @brief Returns draftless speculative counters from the most recent `generate`/`generateStreaming` call (`REQ-020`).
+    /// @return `Speculative::ProposerStats` record.
+    /// @throws None (noexcept).
+    [[nodiscard]] Speculative::ProposerStats lastSpecStats() const noexcept { return m_lastSpecStats; }
+
     /// @copydoc ModelRunner::tryAcquireSlot
     [[nodiscard]] bool tryAcquireSlot() noexcept override;
 
@@ -231,6 +238,8 @@ private:
         DeviceWeight ssmOut; ///< Column-sharded DeltaNet output `[hiddenDim, localValDim]`.
         Compute::BufferId convState { Compute::invalidBufferId }; ///< Sharded conv1d history.
         Compute::BufferId ssmState { Compute::invalidBufferId }; ///< Sharded DeltaNet state.
+        std::array<Compute::BufferId, 3> convStateSnaps { Compute::invalidBufferId, Compute::invalidBufferId, Compute::invalidBufferId }; ///< Speculative rollback snapshots for `convState` (`REQ-020`).
+        std::array<Compute::BufferId, 3> ssmStateSnaps { Compute::invalidBufferId, Compute::invalidBufferId, Compute::invalidBufferId }; ///< Speculative rollback snapshots for `ssmState` (`REQ-020`).
         DeviceWeight attnQ; ///< Row-sharded Q+gate `[localQDim * 2, hiddenDim]`.
         DeviceWeight attnK; ///< Row-sharded K `[localKvDim, hiddenDim]`.
         DeviceWeight attnV; ///< Row-sharded V `[localKvDim, hiddenDim]`.
@@ -277,6 +286,7 @@ private:
         std::vector<float> pleNormConv; ///< Grouped RMSNorm gamma `[hcDim]`.
         std::vector<float> pleConv1d; ///< Dilated depthwise kernel `[hcDim * kernelSize]`, `F32`.
         std::vector<float> pleConvHistory; ///< Circular/shifted conv history `[histLen * hcDim]`.
+        std::array<std::vector<float>, 3> pleConvHistorySnaps; ///< Speculative rollback snapshots for `pleConvHistory` (`REQ-020`).
 
         // Recurrent Gated DeltaNet weights & state.
         DeviceWeight attnQkvGate; ///< Fused `[qkv + z, hiddenDim]`.
@@ -288,6 +298,8 @@ private:
         DeviceWeight ssmOut; ///< Output projection `[hiddenDim, innerSize]`.
         Compute::BufferId convState { Compute::invalidBufferId }; ///< Device conv1d history buffer.
         Compute::BufferId ssmState { Compute::invalidBufferId }; ///< Device recurrent DeltaNet state buffer.
+        std::array<Compute::BufferId, 3> convStateSnaps { Compute::invalidBufferId, Compute::invalidBufferId, Compute::invalidBufferId }; ///< Speculative rollback snapshots for `convState` (`REQ-020`).
+        std::array<Compute::BufferId, 3> ssmStateSnaps { Compute::invalidBufferId, Compute::invalidBufferId, Compute::invalidBufferId }; ///< Speculative rollback snapshots for `ssmState` (`REQ-020`).
 
         // Full attention weights & KV cache.
         DeviceWeight attnQ; ///< `[numQHeads * headDim * 2, hiddenDim]`.
@@ -439,10 +451,14 @@ private:
         Compute::BufferId bufBatchPleKey { Compute::invalidBufferId }; ///< `[B, hcDim]`.
         Compute::BufferId bufBatchPleVal { Compute::invalidBufferId }; ///< `[B, hiddenDim]`.
         Compute::BufferId bufBatchAllReduceF16 { Compute::invalidBufferId }; ///< Packed FP16 staging `[B * hiddenDim]` for TP All-Reduce (`REQ-008`, `REQ-019`).
+        Compute::BufferId bufVerifyLogits { Compute::invalidBufferId }; ///< Batched verification logits `[kMaxSpecBatch * shardVocab]` (`REQ-020`).
     };
 
     /// @brief Maximum prompt token chunk processed in one batched prefill pass (`REQ-008`, `REQ-019`).
     static constexpr std::size_t kMaxPrefillBatch = 512;
+
+    /// @brief Maximum candidate window verified in one speculative forward pass (`REQ-020`).
+    static constexpr std::size_t kMaxSpecBatch = 4;
 
     /// @brief Private constructor; use `loadFromFile()` or `loadFromBuffer()`.
     /// @param[in] model Owning `ShardedModel`.
@@ -556,18 +572,52 @@ private:
         const DeviceWeight& up,
         std::size_t batch) noexcept;
 
-    /// @brief Executes batched PLE n-gram lookup/projection and sequential dilated conv1d updates (`REQ-019`).
+    /// @brief Executes batched PLE n-gram lookup/projection and sequential dilated conv1d updates (`REQ-019`, `REQ-020`).
     /// @param[in,out] dev Device slot owning `layer`.
     /// @param[in,out] resHcBatch Multi-stream residuals `[batch, hcCount * hiddenDim]`.
     /// @param[in,out] layer Layer owning PLE weights and conv history.
     /// @param[in] tokens Batch of token IDs.
+    /// @param[in] captureSnaps When `true`, saves `pleConvHistory` after steps `0..batch-2` for rollback.
     /// @return Empty expected on success, or `500` `APIError`.
     /// @throws std::bad_alloc if host staging buffers fail to resize.
     [[nodiscard]] std::expected<void, APIError> runPleLayerBatch(
         DeviceSlot& dev,
         std::vector<float>& resHcBatch,
         LayerWeights& layer,
-        std::span<const std::uint32_t> tokens);
+        std::span<const std::uint32_t> tokens,
+        bool captureSnaps = false);
+
+    /// @brief Lazily allocates speculative rollback snapshots and verification logits (`REQ-020`).
+    /// @return Empty expected on success, or `500` `APIError`.
+    /// @throws None (noexcept).
+    [[nodiscard]] std::expected<void, APIError> ensureSpecBuffers() noexcept;
+
+    /// @brief Runs batched speculative verification of `[t0, d_1..d_{k-1}]` capturing snapshots (`REQ-020`).
+    /// @param[in] tokens Candidate sequence (`2 <= tokens.size() <= kMaxSpecBatch`).
+    /// @param[in] startPos Sequence position of `tokens[0]`.
+    /// @return Empty expected on success, or `500` `APIError`.
+    /// @throws std::bad_alloc if host staging buffers fail to resize.
+    [[nodiscard]] std::expected<void, APIError> forwardBatchVerify(
+        std::span<const std::uint32_t> tokens,
+        std::size_t startPos);
+
+    /// @brief Tensor-parallel implementation of `forwardBatchVerify()` (`REQ-008`, `REQ-020`).
+    /// @param[in] tokens Candidate sequence (`2 <= tokens.size() <= kMaxSpecBatch`).
+    /// @param[in] startPos Sequence position of `tokens[0]`.
+    /// @return Empty expected on success, or `500` `APIError`.
+    /// @throws std::bad_alloc if host staging buffers fail to resize.
+    [[nodiscard]] std::expected<void, APIError> forwardBatchVerifyTp(
+        std::span<const std::uint32_t> tokens,
+        std::size_t startPos);
+
+    /// @brief Restores recurrent, PLE conv, and token-history state to snapshot `accepted` (`REQ-020`).
+    /// @param[in] accepted Number of accepted draft tokens (`0..batch-2`).
+    /// @param[in] batch Total candidate count passed to `forwardBatchVerify`.
+    /// @return Empty expected on success, or `500` `APIError`.
+    /// @throws None (noexcept).
+    [[nodiscard]] std::expected<void, APIError> restoreSpecStep(
+        std::size_t accepted,
+        std::size_t batch) noexcept;
 
     /// @brief Executes batched Sparse MoE on device or CPU fallback, writing to `dev.bufBatchBlockOut` (`REQ-019`).
     /// @param[in,out] dev Device slot owning `layer`.
@@ -828,6 +878,11 @@ private:
     std::atomic<std::size_t> m_prefixCacheEntriesAtomic { 0 }; ///< Lock-free resident snapshot gauge (`REQ-018`).
     std::atomic<std::size_t> m_prefixCacheBytesAtomic { 0 }; ///< Lock-free resident snapshot byte gauge (`REQ-018`).
     std::atomic<std::uint64_t> m_nextToolCallBatchId { 0 }; ///< Monotonic counter ensuring unique multi-turn tool call IDs (`REQ-013`).
+    bool m_specAllocated { false }; ///< `true` once speculative rollback and verify-logit buffers are allocated (`REQ-020`).
+    Speculative::ProposerStats m_lastSpecStats { }; ///< Draftless speculative counters from the last request (`REQ-020`).
+    std::atomic<std::uint64_t> m_specDraftsProposedTotal { 0 }; ///< Lock-free cumulative draftless proposed drafts (`REQ-018`, `REQ-020`).
+    std::atomic<std::uint64_t> m_specDraftsAcceptedTotal { 0 }; ///< Lock-free cumulative draftless accepted drafts (`REQ-018`, `REQ-020`).
+    std::atomic<std::uint64_t> m_specDraftsExaminedTotal { 0 }; ///< Lock-free cumulative draftless examined drafts (`REQ-018`, `REQ-020`).
 };
 
 } // namespace Herald

@@ -21,6 +21,7 @@ add_subdirectory(lib/json)
 add_subdirectory(lib/http)
 add_subdirectory(lib/gguf)
 add_subdirectory(lib/tokenizer)
+add_subdirectory(lib/speculative)
 add_subdirectory(lib/compute)
 add_subdirectory(lib/opencl)
 
@@ -49,6 +50,7 @@ target_link_libraries(herald_core
         http
         gguf
         tokenizer
+        speculative
         compute
         opencl
 )

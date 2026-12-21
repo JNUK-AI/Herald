@@ -783,30 +783,38 @@ std::expected<void, APIError> Qwen35ModelRunner::initialize(std::span<const std:
             .kCache = *kc,
             .vCache = *vc
         };
+    }
 
+    // Allocate snapshot rollback and verify-logit buffers whenever MTP or draftless speculation is enabled (REQ-009, REQ-020).
+    const std::size_t specDraftCount = m_options.specConfig.enabled() ? (m_options.specConfig.validated().specK - 1) : 0;
+    const std::size_t snapSlotCount = std::max(m_mtp.loaded ? m_mtpDraftCount : 0, specDraftCount);
+    if (snapSlotCount > 0) {
         const std::size_t convStateBytes = convDim * static_cast<std::size_t>(m_config.ssmConvKernel - 1) * sizeof(float);
         const std::size_t stateBytes = static_cast<std::size_t>(m_config.ssmTimeStepRank) * m_config.ssmStateSize * m_config.ssmStateSize * sizeof(float);
         for (auto& layer : m_layers) {
             if (!layer.isRecurrent)
                 continue;
-            for (std::size_t s = 0; s < m_mtpDraftCount; ++s) {
+            for (std::size_t s = 0; s < snapSlotCount; ++s) {
                 auto cs = allocTracked(convStateBytes);
                 auto ss = allocTracked(stateBytes);
                 if (!cs || !ss)
-                    return std::unexpected(runnerError("Failed to allocate MTP recurrent snapshots", "mtp_snap_alloc_failed"));
+                    return std::unexpected(runnerError("Failed to allocate speculative recurrent snapshots", "mtp_snap_alloc_failed"));
                 layer.convStateSnaps[s] = *cs;
                 layer.ssmStateSnaps[s] = *ss;
             }
         }
+        if (!allocF((maxMtpDrafts + 1) * m_config.vocabSize, m_bufVerifyLogits))
+            return std::unexpected(runnerError("Failed to allocate verify logit buffer", "mtp_scratch_alloc_failed"));
+    }
 
+    if (m_mtp.loaded) {
         if (!allocF(m_config.hiddenDim, m_bufMtpLastHidden)
             || !allocF(m_config.hiddenDim, m_bufMtpHidden)
             || !allocF(m_config.hiddenDim, m_bufMtpEmb)
             || !allocF(m_config.hiddenDim * 2, m_bufMtpConcat)
             || !allocF(maxPrefillBatch * m_config.hiddenDim, m_bufMtpBEmb)
             || !allocF(maxPrefillBatch * m_config.hiddenDim * 2, m_bufMtpBConcat)
-            || !allocF((maxMtpDrafts + 2) * m_config.hiddenDim, m_bufMtpBH)
-            || !allocF((maxMtpDrafts + 1) * m_config.vocabSize, m_bufVerifyLogits)) {
+            || !allocF((maxMtpDrafts + 2) * m_config.hiddenDim, m_bufMtpBH)) {
             return std::unexpected(runnerError("Failed to allocate MTP scratch buffers", "mtp_scratch_alloc_failed"));
         }
     }
@@ -1957,7 +1965,10 @@ RunnerTelemetry Qwen35ModelRunner::telemetrySnapshot() const noexcept
         .prefixCacheEntries = m_prefixCacheEntriesAtomic.load(std::memory_order_relaxed),
         .prefixCacheBytes = m_prefixCacheBytesAtomic.load(std::memory_order_relaxed),
         .mtpDraftsProposedTotal = m_mtpDraftsProposedTotal.load(std::memory_order_relaxed),
-        .mtpDraftsAcceptedTotal = m_mtpDraftsAcceptedTotal.load(std::memory_order_relaxed)
+        .mtpDraftsAcceptedTotal = m_mtpDraftsAcceptedTotal.load(std::memory_order_relaxed),
+        .specDraftsProposedTotal = m_specDraftsProposedTotal.load(std::memory_order_relaxed),
+        .specDraftsAcceptedTotal = m_specDraftsAcceptedTotal.load(std::memory_order_relaxed),
+        .specDraftsExaminedTotal = m_specDraftsExaminedTotal.load(std::memory_order_relaxed)
     };
 }
 
@@ -2290,8 +2301,104 @@ std::expected<TokenUsage, APIError> Qwen35ModelRunner::generateStreaming(
         return 0.0;
     };
 
+    m_lastSpecStats = { };
     const bool useMtp = m_mtp.loaded && !jsonConstraint.has_value() && maxGen > 0;
-    if (!useMtp || maxGen == 0) {
+    const bool useDraftless = !useMtp && m_options.specConfig.enabled()
+        && Speculative::supportsDraftless(sampling.temperature, jsonConstraint.has_value())
+        && maxGen > 1;
+    if (useDraftless) {
+        // Draftless SAM/PLD or n-gram greedy speculative decoding with zero-refeed rollback (REQ-020).
+        const Speculative::NgramConfig specCfg = m_options.specConfig.validated();
+        auto proposer = Speculative::NgramProposer::seeded(specCfg, promptIds);
+        std::optional<std::uint32_t> pendingTok;
+        std::array<std::uint32_t, maxMtpDrafts + 1> verifyIds { };
+        std::array<std::uint32_t, maxMtpDrafts> proposedDrafts { };
+
+        while (!stopLoop && completionTokens < maxGen && pos < m_options.maxContextTokens) {
+            std::uint32_t t0 = 0;
+            if (pendingTok) {
+                t0 = *pendingTok;
+                pendingTok.reset();
+            } else {
+                const auto sampled = sampleNextTokenOnDevice(greedySampling, seenTokens, { }, rng);
+                if (!sampled)
+                    return std::unexpected(sampled.error());
+                t0 = *sampled;
+            }
+            if (m_tokenizer->isStopToken(t0)) {
+                reason = FinishReason::Stop;
+                break;
+            }
+
+            // Observe t0 BEFORE proposing so the continuation predicts the token after t0 (REQ-020).
+            proposer.observe(std::span(&t0, 1));
+            const std::uint64_t remainingGen = maxGen - completionTokens;
+            const std::size_t remainingCtx = (m_options.maxContextTokens > pos + 1) ? (m_options.maxContextTokens - pos - 1) : 0;
+            const std::size_t kReq = std::min<std::size_t>(
+                specCfg.specK - 1,
+                std::min<std::size_t>(static_cast<std::size_t>(remainingGen > 0 ? remainingGen - 1 : 0), remainingCtx));
+            const std::vector<std::uint32_t> proposal = (kReq > 0) ? proposer.propose(kReq) : std::vector<std::uint32_t> { };
+
+            if (proposal.empty()) {
+                if (auto ok = emitToken(t0); !ok)
+                    return std::unexpected(ok.error());
+                if (!stopLoop && completionTokens < maxGen && pos < m_options.maxContextTokens) {
+                    if (auto ok = forwardToken(t0, pos++, true); !ok)
+                        return std::unexpected(ok.error());
+                }
+                continue;
+            }
+
+            const std::size_t kVer = proposal.size();
+            verifyIds[0] = t0;
+            for (std::size_t i = 0; i < kVer; ++i) {
+                verifyIds[i + 1] = proposal[i];
+                proposedDrafts[i] = proposal[i];
+            }
+            if (auto ok = forwardBatchVerify(std::span<const std::uint32_t>(verifyIds.data(), kVer + 1), pos); !ok)
+                return std::unexpected(ok.error());
+
+            std::size_t accepted = 0;
+            std::uint32_t nextCorrection = 0;
+            for (std::size_t s = 0; s <= kVer; ++s) {
+                if (auto ok = m_backend->copyFloatSlice(m_bufLogits, m_bufVerifyLogits, s * vocab, vocab); !ok)
+                    return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+                const std::span<const std::uint32_t> extraSeen(verifyIds.data(), s + 1);
+                const auto tId = sampleNextTokenOnDevice(greedySampling, seenTokens, extraSeen, rng);
+                if (!tId)
+                    return std::unexpected(tId.error());
+                if (s < kVer && *tId == proposedDrafts[s]) {
+                    ++accepted;
+                    continue;
+                }
+                nextCorrection = *tId;
+                break;
+            }
+
+            const std::size_t examined = std::min(accepted + 1, kVer);
+            proposer.recordAccept(accepted, examined);
+            m_lastSpecStats.proposed += kVer;
+            m_lastSpecStats.accepted += accepted;
+            m_lastSpecStats.examined += examined;
+            m_specDraftsProposedTotal.fetch_add(kVer, std::memory_order_relaxed);
+            m_specDraftsAcceptedTotal.fetch_add(accepted, std::memory_order_relaxed);
+            m_specDraftsExaminedTotal.fetch_add(examined, std::memory_order_relaxed);
+
+            if (accepted < kVer) {
+                if (auto ok = restoreRecurrentSnapshot(accepted); !ok)
+                    return std::unexpected(ok.error());
+            }
+            pendingTok = nextCorrection;
+            pos += (accepted + 1);
+            if (accepted > 0)
+                proposer.observe(std::span<const std::uint32_t>(proposedDrafts.data(), accepted));
+
+            for (std::size_t s = 0; s <= accepted && !stopLoop && completionTokens < maxGen; ++s) {
+                if (auto ok = emitToken(verifyIds[s]); !ok)
+                    return std::unexpected(ok.error());
+            }
+        }
+    } else if (!useMtp || maxGen == 0) {
         for (std::uint64_t step = 0; step < maxGen && pos < m_options.maxContextTokens; ++step) {
             const Json::JsonConstraint* activeConstraint = (jsonConstraint && constraintActive) ? &(*jsonConstraint) : nullptr;
             const auto sampled = sampleNextTokenOnDevice(sampling, seenTokens, { }, rng, activeConstraint);

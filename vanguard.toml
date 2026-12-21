@@ -78,6 +78,7 @@ flags = [
     "-I{source_root}/lib/http/include",
     "-I{source_root}/lib/gguf/include",
     "-I{source_root}/lib/tokenizer/include",
+    "-I{source_root}/lib/speculative/include",
     "-I{source_root}/lib/compute/include",
     "-I{source_root}/lib/opencl/include",
 ]
@@ -88,6 +89,7 @@ umbrella_header_dirs = [
     "lib/http/include",
     "lib/gguf/include",
     "lib/tokenizer/include",
+    "lib/speculative/include",
     "lib/compute/include",
     "lib/opencl/include",
 ]
@@ -116,6 +118,7 @@ include_dirs = [
     "lib/http/include",
     "lib/gguf/include",
     "lib/tokenizer/include",
+    "lib/speculative/include",
     "lib/compute/include",
     "lib/compute/kernels",
     "lib/opencl/include",
@@ -192,6 +195,14 @@ sources = [
 libs = []
 
 [[sanitizers.test_suites]]
+name = "speculative_asan_tests"
+sources = [
+    "lib/speculative/src/NgramProposer.cpp",
+    "lib/speculative/tests/SpeculativeTest.cpp",
+]
+libs = []
+
+[[sanitizers.test_suites]]
 name = "compute_asan_tests"
 sources = [
     "lib/gguf/src/Quant.cpp",
@@ -226,6 +237,7 @@ sources = [
     "lib/gguf/src/Quant.cpp",
     "lib/gguf/src/ShardedFile.cpp",
     "lib/tokenizer/src/BpeTokenizer.cpp",
+    "lib/speculative/src/NgramProposer.cpp",
     "lib/compute/src/CpuBackend.cpp",
     "lib/compute/kernels/generic/CoreKernels.cpp",
     "lib/compute/kernels/generic/QuantKernels.cpp",

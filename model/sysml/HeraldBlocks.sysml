@@ -159,6 +159,13 @@ package HeraldBlocks {
             :>> supports_multi_gpu_moe_offload = true;
             :>> synchronizes_live_tokens_across_decode = true;
         }
+        attribute draftless_speculation : DraftlessSpeculationProfile {
+            :>> supports_sam_pld = true;
+            :>> supports_ngram_simple_and_mapk = true;
+            :>> preserves_exact_greedy_output = true;
+            :>> enforces_zero_refeed_rollback = true;
+            :>> enforces_bounded_index_memory = true;
+        }
         port http : HttpPort;
 
         part req_handler : RequestHandler;
@@ -191,5 +198,6 @@ package HeraldBlocks {
         assert satisfy requirement req017 : HttpTransportErgonomicsRequirement by http_transport;
         assert satisfy requirement req018 : OperationalTelemetryRequirement by operational_telemetry;
         assert satisfy requirement req019 : MultiArchitectureGGUFRequirement by multi_arch_model;
+        assert satisfy requirement req020 : DraftlessSpeculativeDecodingRequirement by draftless_speculation;
     }
 }

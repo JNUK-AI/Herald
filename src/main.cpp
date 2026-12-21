@@ -8,6 +8,7 @@
 #include "herald/Qwen4ExpRunner.hpp"
 #include "herald/TcpServer.hpp"
 #include "opencl/OpenCLBackend.hpp"
+#include "speculative/NgramProposer.hpp"
 
 #include <atomic>
 #include <charconv>
@@ -57,6 +58,11 @@ struct CliOptions {
     std::string kernelProfileOverride { }; ///< Optional explicit profile (`"generic"`, `"x86_64/generic"`, `"amd/zen3"`, `"amd/gfx1200"`).
     bool enableMtp { true }; ///< Enables MTP speculative decoding when weights exist (`REQ-009`).
     std::size_t mtpDraftTokens { 2 }; ///< Speculative draft count per step (`[1, 3]`).
+    Speculative::NgramKind specType { Speculative::NgramKind::Off }; ///< Draftless speculative decoding strategy (`REQ-020`).
+    std::size_t specK { Speculative::maxSpecWindow }; ///< Total speculative verification window `[t0, d_1..d_{k-1}]` (`[2, 4]`, `REQ-020`).
+    std::optional<std::size_t> specN { std::nullopt }; ///< Exact key length or minimum SAM match (`std::nullopt` = strategy default, `REQ-020`).
+    std::size_t specM { Speculative::defaultContinuationLength }; ///< Maximum continuation length proposed per hit (`[1, 64]`, `REQ-020`).
+    std::uint32_t specMinHits { 1 }; ///< Minimum hits before trusting a `MapK` key (`REQ-020`).
     std::size_t prefixCacheSlots { 4 }; ///< Maximum cached prefix snapshots (`0` disables prefix caching).
     Herald::PrefixCachePrecision prefixCachePrecision { Herald::PrefixCachePrecision::F16 }; ///< Prefix cache storage precision.
     Compute::KvCacheType kvCacheType { Compute::KvCacheType::F16 }; ///< Active on-device KV cache storage format (`f16`, `q8_0`, `q4_0`, `f32`).
@@ -84,7 +90,8 @@ void printUsage()
                  "[--max-context <64..262144>] [--enable-thinking] [--kv-cache-type f16|q8_0|q4_0|f32] [--prefix-cache-type f16|q8_0|q4_0|f32] "
                  "[--prefix-cache-slots <0..64>] [--no-prefix-cache] [--max-connections <n>] [--max-queued <0..64>] "
                  "[--queue-timeout-ms <0..600000>] [--read-timeout-ms <ms>] [--cors-origin <origin>] "
-                 "[--keep-alive-timeout-ms <0..600000>] [--max-keep-alive-requests <1..1024>] [--gpus auto|N] [--split-mode layer|tensor] [--tensor-parallel] [--gpu-moe-layers auto|N] [--log-requests|--no-log-requests] [--no-mtp] [--mtp-drafts <1..3>]\n";
+                 "[--keep-alive-timeout-ms <0..600000>] [--max-keep-alive-requests <1..1024>] [--gpus auto|N] [--split-mode layer|tensor] [--tensor-parallel] [--gpu-moe-layers auto|N] [--log-requests|--no-log-requests] [--no-mtp] [--mtp-drafts <1..3>] "
+                 "[--spec-type off|pld|sam|prompt-lookup|ngram-simple|ngram-map-k] [--spec-k <2..4>] [--spec-n <2..64>] [--spec-m <1..64>] [--spec-min-hits <1..1000>]\n";
 }
 
 /// @brief Parses CLI arguments into `CliOptions`.
@@ -274,6 +281,39 @@ void printUsage()
             if (ec != std::errc { } || ptr != draftStr.data() + draftStr.size() || drafts < 1 || drafts > 3)
                 return std::nullopt;
             opts.mtpDraftTokens = drafts;
+        } else if (arg == "--spec-type" && i + 1 < argc) {
+            const auto parsed = Speculative::parseNgramKind(argv[++i]);
+            if (!parsed)
+                return std::nullopt;
+            opts.specType = *parsed;
+        } else if (arg == "--spec-k" && i + 1 < argc) {
+            const std::string_view valStr(argv[++i]);
+            std::size_t val = 0;
+            const auto [ptr, ec] = std::from_chars(valStr.data(), valStr.data() + valStr.size(), val);
+            if (ec != std::errc { } || ptr != valStr.data() + valStr.size() || val < 2 || val > Speculative::maxSpecWindow)
+                return std::nullopt;
+            opts.specK = val;
+        } else if (arg == "--spec-n" && i + 1 < argc) {
+            const std::string_view valStr(argv[++i]);
+            std::size_t val = 0;
+            const auto [ptr, ec] = std::from_chars(valStr.data(), valStr.data() + valStr.size(), val);
+            if (ec != std::errc { } || ptr != valStr.data() + valStr.size() || val < Speculative::minKeyLength || val > Speculative::maxKeyLength)
+                return std::nullopt;
+            opts.specN = val;
+        } else if (arg == "--spec-m" && i + 1 < argc) {
+            const std::string_view valStr(argv[++i]);
+            std::size_t val = 0;
+            const auto [ptr, ec] = std::from_chars(valStr.data(), valStr.data() + valStr.size(), val);
+            if (ec != std::errc { } || ptr != valStr.data() + valStr.size() || val < 1 || val > Speculative::maxContinuationLength)
+                return std::nullopt;
+            opts.specM = val;
+        } else if (arg == "--spec-min-hits" && i + 1 < argc) {
+            const std::string_view valStr(argv[++i]);
+            std::uint32_t val = 0;
+            const auto [ptr, ec] = std::from_chars(valStr.data(), valStr.data() + valStr.size(), val);
+            if (ec != std::errc { } || ptr != valStr.data() + valStr.size() || val < 1 || val > 1000)
+                return std::nullopt;
+            opts.specMinHits = val;
         } else {
             return std::nullopt;
         }
@@ -374,6 +414,15 @@ int main(int argc, char* argv[])
         }
         std::shared_ptr<Compute::Backend> backend = backends.front();
 
+        const Speculative::NgramConfig specCfg = Speculative::NgramConfig {
+            .kind = opts->specType,
+            .n = opts->specN.value_or(Speculative::defaultKeyLength(opts->specType)),
+            .m = opts->specM,
+            .minHits = opts->specMinHits,
+            .specK = opts->specK
+        }
+                                                     .validated();
+
         if (arch == "qwen4exp") {
             Herald::Qwen4ExpRunnerOptions q4Opts;
             q4Opts.maxQueued = opts->maxQueued;
@@ -385,6 +434,7 @@ int main(int argc, char* argv[])
             q4Opts.prefixCachePrecision = opts->prefixCachePrecision;
             q4Opts.gpuMoeLayers = opts->gpuMoeLayers;
             q4Opts.tensorParallel = opts->tensorParallel;
+            q4Opts.specConfig = specCfg;
             auto loaded = Herald::Qwen4ExpModelRunner::loadFromFile(*opts->modelPath, std::move(backends), q4Opts);
             if (!loaded) {
                 std::cerr << "Failed to load Qwen4Exp model: " << loaded.error().message << '\n';
@@ -446,6 +496,12 @@ int main(int argc, char* argv[])
                       << ", max_ctx=" << opts->maxContextTokens
                       << ", kv_cache=" << kvName
                       << ", prefix_cache=" << (opts->prefixCacheSlots > 0 ? (std::to_string(opts->prefixCacheSlots) + "x" + std::string(pcName)) : "disabled")
+                      << (specCfg.enabled()
+                                 ? (", spec=" + std::string(Speculative::ngramKindName(specCfg.kind))
+                                       + "(k=" + std::to_string(specCfg.specK)
+                                       + ",n=" + std::to_string(specCfg.n)
+                                       + ",m=" + std::to_string(specCfg.m) + ")")
+                                 : "")
                       << ", queue=" << opts->maxQueued << "@" << opts->queueTimeoutMs << "ms)\n";
         } else {
             Herald::Qwen35RunnerOptions runnerOpts;
@@ -453,8 +509,9 @@ int main(int argc, char* argv[])
             runnerOpts.queueTimeoutMs = opts->queueTimeoutMs;
             runnerOpts.maxContextTokens = opts->maxContextTokens;
             runnerOpts.enableThinking = opts->enableThinking;
-            runnerOpts.enableMtp = opts->enableMtp;
+            runnerOpts.enableMtp = specCfg.enabled() ? false : opts->enableMtp;
             runnerOpts.mtpDraftTokens = opts->mtpDraftTokens;
+            runnerOpts.specConfig = specCfg;
             runnerOpts.prefixCacheSlots = opts->prefixCacheSlots;
             runnerOpts.prefixCachePrecision = opts->prefixCachePrecision;
             runnerOpts.kvCacheType = opts->kvCacheType;
@@ -498,6 +555,12 @@ int main(int argc, char* argv[])
                       << ", queue=" << opts->maxQueued << "@" << opts->queueTimeoutMs << "ms"
                       << ", prefix_cache=" << (opts->prefixCacheSlots > 0 ? (std::to_string(opts->prefixCacheSlots) + "x" + std::string(pcName)) : "disabled")
                       << ", MTP=" << (qwenRunner->mtpActive() ? ("enabled (drafts=" + std::to_string(opts->mtpDraftTokens) + ")") : "disabled")
+                      << (specCfg.enabled()
+                                 ? (", spec=" + std::string(Speculative::ngramKindName(specCfg.kind))
+                                       + "(k=" + std::to_string(specCfg.specK)
+                                       + ",n=" + std::to_string(specCfg.n)
+                                       + ",m=" + std::to_string(specCfg.m) + ")")
+                                 : "")
                       << ")\n";
         }
     }

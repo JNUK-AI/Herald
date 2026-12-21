@@ -4,6 +4,7 @@
 #include "gguf/MappedFile.hpp"
 #include "gguf/Reader.hpp"
 #include "herald/ModelRunner.hpp"
+#include "speculative/NgramProposer.hpp"
 #include "tokenizer/BpeTokenizer.hpp"
 #include "json/Constraint.hpp"
 
@@ -54,6 +55,7 @@ struct Qwen35RunnerOptions {
     bool enableThinking { false }; ///< Leaves `<think>\n` open when `true`; closes empty block when `false`.
     bool enableMtp { true }; ///< Enables Multi-Token Prediction speculative decoding when weights exist (`REQ-009`).
     std::size_t mtpDraftTokens { 2 }; ///< Speculative tokens drafted per verification step (`[1, 3]`).
+    Speculative::NgramConfig specConfig { }; ///< Optional draftless SAM/PLD or n-gram speculative decoding (`REQ-020`).
     std::size_t prefixCacheSlots { 4 }; ///< Maximum cached prefix snapshots (`0` disables prefix caching).
     PrefixCachePrecision prefixCachePrecision { PrefixCachePrecision::F16 }; ///< Quantization format for cached prefix snapshots.
     Compute::KvCacheType kvCacheType { Compute::KvCacheType::F16 }; ///< Active on-device KV cache storage format (`F16`, `Q8_0`, `Q4_0`, `F32`).
@@ -137,6 +139,11 @@ public:
     /// @return `MtpStats` record.
     /// @throws None (noexcept).
     [[nodiscard]] MtpStats lastMtpStats() const noexcept { return m_lastMtpStats; }
+
+    /// @brief Returns draftless speculative counters from the most recent `generate`/`generateStreaming` call (`REQ-020`).
+    /// @return `Speculative::ProposerStats` record.
+    /// @throws None (noexcept).
+    [[nodiscard]] Speculative::ProposerStats lastSpecStats() const noexcept { return m_lastSpecStats; }
 
     /// @brief Returns cumulative prefix state cache statistics (`REQ-009`).
     /// @return `PrefixCacheStats` snapshot.
@@ -580,6 +587,10 @@ private:
     std::atomic<std::size_t> m_prefixCacheBytesAtomic { 0 }; ///< Lock-free cache byte gauge (`REQ-018`).
     std::atomic<std::uint64_t> m_mtpDraftsProposedTotal { 0 }; ///< Lock-free cumulative MTP proposed drafts (`REQ-018`).
     std::atomic<std::uint64_t> m_mtpDraftsAcceptedTotal { 0 }; ///< Lock-free cumulative MTP accepted drafts (`REQ-018`).
+    Speculative::ProposerStats m_lastSpecStats { }; ///< Draftless speculative counters from the last request (`REQ-020`).
+    std::atomic<std::uint64_t> m_specDraftsProposedTotal { 0 }; ///< Lock-free cumulative draftless proposed drafts (`REQ-018`, `REQ-020`).
+    std::atomic<std::uint64_t> m_specDraftsAcceptedTotal { 0 }; ///< Lock-free cumulative draftless accepted drafts (`REQ-018`, `REQ-020`).
+    std::atomic<std::uint64_t> m_specDraftsExaminedTotal { 0 }; ///< Lock-free cumulative draftless examined drafts (`REQ-018`, `REQ-020`).
     std::atomic<std::uint64_t> m_nextToolCallBatchId { 0 }; ///< Monotonic counter ensuring unique multi-turn tool call IDs (`REQ-013`).
 
     std::vector<std::string> m_vocabPieces; ///< Lazily decoded raw byte strings per token ID (`REQ-015`).
