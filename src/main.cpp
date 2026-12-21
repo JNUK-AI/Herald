@@ -59,6 +59,8 @@ struct CliOptions {
     bool enableMtp { true }; ///< Enables MTP speculative decoding when weights exist (`REQ-009`).
     bool enableQsa { true }; ///< Enables QSA sparse FlashAttention when indexer weights exist (`REQ-019`).
     std::size_t mtpDraftTokens { 2 }; ///< Speculative draft count per step (`[1, 3]`).
+    double mtpPMin { 0.15 }; ///< Minimum top-1 draft probability to continue MTP chaining (`REQ-019`).
+    std::size_t pipelineWindows { 1 }; ///< Speculative dual-GPU pipeline windows (`1` or `2`, `REQ-019`).
     Speculative::NgramKind specType { Speculative::NgramKind::Off }; ///< Draftless speculative decoding strategy (`REQ-020`).
     std::size_t specK { Speculative::maxSpecWindow }; ///< Total speculative verification window `[t0, d_1..d_{k-1}]` (`[2, 4]`, `REQ-020`).
     std::optional<std::size_t> specN { std::nullopt }; ///< Exact key length or minimum SAM match (`std::nullopt` = strategy default, `REQ-020`).
@@ -97,7 +99,7 @@ void printUsage()
                  "[--max-context <64..262144>] [--kv-grow|--no-kv-grow] [--kv-streaming] [--enable-thinking] [--kv-cache-type f16|q8_0|q4_0|f32] [--prefix-cache-type f16|q8_0|q4_0|f32] "
                  "[--prefix-cache-slots <0..64>] [--no-prefix-cache] [--max-connections <n>] [--max-queued <0..64>] "
                  "[--queue-timeout-ms <0..600000>] [--read-timeout-ms <ms>] [--cors-origin <origin>] "
-                 "[--keep-alive-timeout-ms <0..600000>] [--max-keep-alive-requests <1..1024>] [--gpus auto|N] [--split-mode layer|tensor] [--tensor-parallel] [--gpu-moe-layers auto|N] [--ubatch <64..2048>] [--moe-profile <path>] [--moe-profile-out <path>] [--pcie-frac <0..1>] [--log-requests|--no-log-requests] [--no-mtp] [--mtp-drafts <1..3>] [--no-qsa] "
+                 "[--keep-alive-timeout-ms <0..600000>] [--max-keep-alive-requests <1..1024>] [--gpus auto|N] [--split-mode layer|tensor] [--tensor-parallel] [--gpu-moe-layers auto|N] [--ubatch <64..2048>] [--moe-profile <path>] [--moe-profile-out <path>] [--pcie-frac <0..1>] [--log-requests|--no-log-requests] [--no-mtp] [--mtp-drafts <1..3>] [--mtp-p-min <0..1>] [--pipeline-windows <1|2>] [--no-qsa] "
                  "[--spec-type off|pld|sam|prompt-lookup|ngram-simple|ngram-map-k] [--spec-k <2..4>] [--spec-n <2..64>] [--spec-m <1..64>] [--spec-min-hits <1..1000>]\n";
 }
 
@@ -314,6 +316,20 @@ void printUsage()
             if (ec != std::errc { } || ptr != draftStr.data() + draftStr.size() || drafts < 1 || drafts > 3)
                 return std::nullopt;
             opts.mtpDraftTokens = drafts;
+        } else if (arg == "--mtp-p-min" && i + 1 < argc) {
+            const std::string_view pStr(argv[++i]);
+            double pMin = 0.15;
+            const auto [ptr, ec] = std::from_chars(pStr.data(), pStr.data() + pStr.size(), pMin);
+            if (ec != std::errc { } || ptr != pStr.data() + pStr.size() || pMin < 0.0 || pMin > 1.0)
+                return std::nullopt;
+            opts.mtpPMin = pMin;
+        } else if (arg == "--pipeline-windows" && i + 1 < argc) {
+            const std::string_view wStr(argv[++i]);
+            std::size_t wins = 1;
+            const auto [ptr, ec] = std::from_chars(wStr.data(), wStr.data() + wStr.size(), wins);
+            if (ec != std::errc { } || ptr != wStr.data() + wStr.size() || (wins != 1 && wins != 2))
+                return std::nullopt;
+            opts.pipelineWindows = wins;
         } else if (arg == "--spec-type" && i + 1 < argc) {
             const auto parsed = Speculative::parseNgramKind(argv[++i]);
             if (!parsed)
@@ -505,6 +521,8 @@ int main(int argc, char* argv[])
             q4Opts.tensorParallel = opts->tensorParallel;
             q4Opts.enableMtp = specCfg.enabled() ? false : opts->enableMtp;
             q4Opts.mtpDraftTokens = opts->mtpDraftTokens;
+            q4Opts.mtpPMin = opts->mtpPMin;
+            q4Opts.pipelineWindows = opts->pipelineWindows;
             q4Opts.enableQsa = opts->enableQsa;
             q4Opts.specConfig = specCfg;
             auto loaded = Herald::Qwen4ExpModelRunner::loadFromFile(*opts->modelPath, std::move(backends), q4Opts);

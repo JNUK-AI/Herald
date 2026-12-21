@@ -87,6 +87,8 @@ struct Qwen4ExpRunnerOptions {
     std::optional<std::uint64_t> seed { std::nullopt }; ///< Optional deterministic PRNG seed for sampling.
     bool enableMtp { true }; ///< Enables native `blk.40` NextN/MTP speculative decoding when weights exist (`REQ-008`, `REQ-019`).
     std::size_t mtpDraftTokens { 2 }; ///< Speculative draft token count per MTP step (`[1, 3]`, `REQ-019`).
+    double mtpPMin { 0.15 }; ///< Minimum top-1 probability to chain additional MTP drafts (`REQ-019`).
+    std::size_t pipelineWindows { 1 }; ///< Speculative pipeline windows (`1` or `2`, `REQ-019`).
     bool enableQsa { true }; ///< Enables QSA sparse FlashAttention when indexer weights exist (`REQ-008`, `REQ-019`).
     Speculative::NgramConfig specConfig { }; ///< Optional draftless SAM/PLD or n-gram speculative decoding (`REQ-020`).
 };
