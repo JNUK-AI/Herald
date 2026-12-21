@@ -2410,22 +2410,28 @@ std::expected<std::unique_ptr<Qwen4ExpModelRunner>, APIError> Qwen4ExpModelRunne
         const auto gRef = runner->m_model->findTensor(mtpPfx + "ffn_gate_exps.weight");
         const auto uRef = runner->m_model->findTensor(mtpPfx + "ffn_up_exps.weight");
         const auto dRef = runner->m_model->findTensor(mtpPfx + "ffn_down_exps.weight");
-        // REQ-008, REQ-019: Place blk.40 MTP routed experts in PinnedHostZeroCopy RAM
-        // (K_40 = 0) on GPU backends, freeing 448 MiB of GDDR6 VRAM for +256 trunk experts.
+        // REQ-008, REQ-019: Place blk.40 MTP routed experts in DeviceLocal VRAM when headroom
+        // permits so prefill runs on RDNA4 WMMA cores; fall back to PinnedHostZeroCopy on tight VRAM.
         if (gRef && uRef && dRef
             && isGpuMoeSupportedType(gRef->info->type)
             && isGpuMoeSupportedType(uRef->info->type)
             && isGpuMoeSupportedType(dRef->info->type)) {
-            const bool usePinnedTiered = (outBackend.info().kind != Compute::BackendKind::CpuReference);
-            auto gId = usePinnedTiered
-                ? outBackend.allocateTiered(gRef->data.size(), Compute::MemoryTier::PinnedHostZeroCopy, true)
-                : outBackend.allocate(gRef->data.size());
-            auto uId = usePinnedTiered
-                ? outBackend.allocateTiered(uRef->data.size(), Compute::MemoryTier::PinnedHostZeroCopy, true)
-                : outBackend.allocate(uRef->data.size());
-            auto dId = usePinnedTiered
-                ? outBackend.allocateTiered(dRef->data.size(), Compute::MemoryTier::PinnedHostZeroCopy, true)
-                : outBackend.allocate(dRef->data.size());
+            bool usePinnedTiered = false;
+            auto gId = outBackend.allocate(gRef->data.size());
+            auto uId = gId ? outBackend.allocate(uRef->data.size()) : std::expected<Compute::BufferId, Compute::ErrorCode>(std::unexpected(Compute::ErrorCode::BackendFailure));
+            auto dId = (gId && uId) ? outBackend.allocate(dRef->data.size()) : std::expected<Compute::BufferId, Compute::ErrorCode>(std::unexpected(Compute::ErrorCode::BackendFailure));
+            if ((!gId || !uId || !dId) && outBackend.info().kind != Compute::BackendKind::CpuReference) {
+                if (gId)
+                    (void)outBackend.free(*gId);
+                if (uId)
+                    (void)outBackend.free(*uId);
+                if (dId)
+                    (void)outBackend.free(*dId);
+                usePinnedTiered = true;
+                gId = outBackend.allocateTiered(gRef->data.size(), Compute::MemoryTier::PinnedHostZeroCopy, true);
+                uId = outBackend.allocateTiered(uRef->data.size(), Compute::MemoryTier::PinnedHostZeroCopy, true);
+                dId = outBackend.allocateTiered(dRef->data.size(), Compute::MemoryTier::PinnedHostZeroCopy, true);
+            }
             std::vector<std::int32_t> remapHost;
             std::expected<Compute::BufferId, Compute::ErrorCode> rmId = Compute::invalidBufferId;
             if (usePinnedTiered) {

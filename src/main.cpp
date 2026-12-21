@@ -81,7 +81,7 @@ struct CliOptions {
     std::size_t maxKeepAliveRequests { 64 }; ///< Maximum sequential requests per persistent connection (`REQ-017`).
     bool logRequests { true }; ///< Emit compact JSON access log lines to `stderr` (`REQ-018`).
     std::optional<std::size_t> gpuMoeLayers { std::nullopt }; ///< Offloaded MoE layers (`std::nullopt` = auto, `REQ-008`, `REQ-019`).
-    std::size_t ubatch { 2048 }; ///< Prefill microbatch size (`[64, 2048]`, `REQ-019`).
+    std::size_t ubatch { 512 }; ///< Prefill microbatch size (`[64, 2048]`, `REQ-019`).
     std::string moeProfilePath { }; ///< Optional MoE expert activation profile input path (`REQ-019`).
     std::string moeProfileOutPath { }; ///< Optional MoE expert activation profile output path (`REQ-019`).
     double pcieFrac { -1.0 }; ///< Optional cold-miss GPU PCIe fraction (`< 0` = auto, `REQ-019`).
