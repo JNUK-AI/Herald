@@ -1935,20 +1935,33 @@ std::expected<std::unique_ptr<Qwen4ExpModelRunner>, APIError> Qwen4ExpModelRunne
         }
 
         if (totalDense + totalTargetMoe <= totalBudget) {
-            // Full model + target MoE layers fit across combined GPU VRAM: pack contiguously.
+            // Full model + target MoE layers fit across combined GPU VRAM:
+            // balance proportionally to each GPU's free VRAM (reserving outputBytes on the last GPU)
+            // so neither card sits near 100% capacity where KV growth triggers amdgpu GTT eviction.
+            const std::size_t totalLayerBytes = (totalDense - outputBytes) + totalTargetMoe;
+            std::vector<std::size_t> effBudget = budget;
+            const std::size_t lastIdx = numDevices - 1;
+            effBudget[lastIdx] = effBudget[lastIdx] > outputBytes ? (effBudget[lastIdx] - outputBytes) : 0;
+            std::size_t effTotal = 0;
+            for (std::size_t d = 0; d < numDevices; ++d)
+                effTotal += effBudget[d];
+            if (effTotal == 0)
+                effTotal = 1;
+
             std::vector<std::size_t> used(numDevices, 0);
             std::size_t curDev = 0;
             for (std::uint32_t i = 0; i < c.numLayers; ++i) {
                 const bool loadMoe = (i < targetGpuMoeLayers && moeSupported[i]);
                 const std::size_t need = denseBytes[i] + (loadMoe ? moeBytes[i] : 0);
-                while (curDev + 1 < numDevices && used[curDev] > 0 && used[curDev] + need > budget[curDev])
+                const std::size_t shareTarget = (effBudget[curDev] * totalLayerBytes) / effTotal;
+                while (curDev + 1 < numDevices && used[curDev] > 0
+                    && (used[curDev] + need > effBudget[curDev] || used[curDev] + (need / 2) > shareTarget)) {
                     ++curDev;
+                }
                 layerDevice[i] = curDev;
                 used[curDev] += need;
                 wantMoeOnDevice[i] = loadMoe;
             }
-            if (used[curDev] + outputBytes > budget[curDev] && curDev + 1 < numDevices)
-                ++curDev;
             runner->m_outputDeviceIdx = c.numLayers > 0 ? layerDevice.back() : 0;
         } else {
             // Exceeds combined VRAM: partition dense layers proportionally, then fill MoE per device.
