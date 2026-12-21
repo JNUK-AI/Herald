@@ -144,7 +144,7 @@ package HeraldVerification {
     }
 
     verification def VerifyREQ007_StdlibOnlyCpp23 {
-        doc /* Discharged by CMakeLists.txt (-std=c++23, zero third-party deps), clang-format (C++23 and OpenCL C 1.2 *.cl), strict Doxygen, and 8/8 CTest suites. */
+        doc /* Discharged by CMakeLists.txt (-std=c++23, zero third-party deps, incl. standalone herald_bench), clang-format (C++23 and OpenCL C 1.2 *.cl), strict Doxygen, and 16/16 CTest suites (9 C++23 suites + 7 Vanguard gates). */
         @VerificationTrace {
             requirementId = "REQ-007";
             subsystem = "core";
@@ -159,7 +159,7 @@ package HeraldVerification {
         subject server : InferenceServer;
         attribute result : VerificationRecord {
             :>> verdict = "pass";
-            :>> evidence = "CMakeLists.txt (C++23, 0 external deps), clang-format --dry-run --Werror (incl. *.cl), doxygen Doxyfile (incl. *.cl via EXTENSION_MAPPING = cl=C), 8/8 CTest";
+            :>> evidence = "CMakeLists.txt (C++23, 0 external deps, incl. standalone herald_bench in src/bench/HeraldBench.cpp), clang-format --dry-run --Werror (incl. *.cl), doxygen Doxyfile (incl. *.cl via EXTENSION_MAPPING = cl=C), 16/16 CTest (9 C++23 suites + 7 Vanguard gates)";
         }
         objective {
             verify req007 : StdlibOnlyCpp23Requirement;
@@ -167,7 +167,7 @@ package HeraldVerification {
     }
 
     verification def VerifyREQ008_PortableComputePlatform {
-        doc /* Partially discharged: POSIX.1-2024 (sockets, mmap, dlopen), lib/compute 3-tier CPU hierarchy (generic/, fused x86_64/generic SSE2, runtime CPUID+XGETBV-dispatched amd/zen3 AVX2+FMA3+F16C incl. HostQuant) with 3-way parity, and lib/opencl modular generic/ + qwen/qwen35/ + amd/gfx1200/ 124-kernel (82 generic + 42 amd/gfx1200) dlopen OpenCL backend with dual-GPU pipeline-parallel and tensor-parallel offload (--gpus, --gpu-moe-layers, --tensor-parallel, --split-mode layer|tensor), fused headRmsNormRope and kNormRopeKvStore, half-warp small-K Q5_K MoE GEMV, 7 Wave32 CSR dedup small-batch MoE kernels, Qwen4 MTP mtpConcatHc, QSA sparse FlashAttention (8 kernels incl. radix top-K and Wave32 sparse Split-K/batch), on-device applyTokenPenalties and 2-stage bitonic topKSelect sampling, Wave32 ds_bpermute zero-LDS/zero-barrier dense/MoE/small-batch GEMV and fused SwiGLU, vectorized Q5_K/Q6_K GEMV, Wave32 ds_bpermute GQA-grouped Split-K decode attention (dynamic splitK up to 64), fused hcResidualInjectAndNorm, native RDNA 4 16x16x16 WMMA dense prefill GEMMs (Q4_K/Q5_K/Q6_K/Q8_0), 7 expert-grouped MoE WMMA GEMM/SwiGLU kernels (Q4_K/Q5_K/Q6_K/IQ4_XS), chunkwise WY BC=16 WMMA gated_deltanet_wy_chunk16, tiled BQ=32 BK=16 WMMA FlashAttention-2 gqa_flash_wmma_256, and register-resident gated_deltanet_batch verified on live AMD gfx1200; Apple Metal (M1) remains pending. */
+        doc /* Partially discharged: POSIX.1-2024 (sockets, mmap, dlopen), lib/compute 3-tier CPU hierarchy (generic/, fused x86_64/generic SSE2, runtime CPUID+XGETBV-dispatched amd/zen3 AVX2+FMA3+F16C incl. HostQuant) with 3-way parity, and lib/opencl modular generic/ + qwen/qwen35/ + amd/gfx1200/ 124-kernel (82 generic + 42 amd/gfx1200) dlopen OpenCL backend with dual-GPU pipeline-parallel and tensor-parallel offload (--gpus, --gpu-moe-layers, --tensor-parallel, --split-mode layer|tensor), fused headRmsNormRope and kNormRopeKvStore, half-warp small-K Q5_K MoE GEMV, 7 Wave32 CSR dedup small-batch MoE kernels, Qwen4 MTP mtpConcatHc, QSA sparse FlashAttention (8 kernels incl. radix top-K and Wave32 sparse Split-K/batch), on-device applyTokenPenalties and 2-stage bitonic topKSelect sampling, Wave32 ds_bpermute zero-LDS/zero-barrier dense/MoE/small-batch GEMV and fused SwiGLU, vectorized Q5_K/Q6_K GEMV, Wave32 ds_bpermute GQA-grouped Split-K decode attention (dynamic splitK up to 64), fused hcResidualInjectAndNorm, native RDNA 4 16x16x16 WMMA dense prefill GEMMs (Q4_K/Q5_K/Q6_K/Q8_0), 7 expert-grouped MoE WMMA GEMM/SwiGLU kernels (Q4_K/Q5_K/Q6_K/IQ4_XS), chunkwise WY BC=16 WMMA gated_deltanet_wy_chunk16, tiled BQ=32 BK=16 WMMA FlashAttention-2 gqa_flash_wmma_256, and register-resident gated_deltanet_batch verified on live AMD gfx1200, plus standalone HAL roofline microbenchmark herald_bench (src/bench/HeraldBench.cpp, zero herald_core dependency) in benchmarks/ROOFLINE_GFX1200.md; Apple Metal (M1) remains pending. */
         @VerificationTrace {
             requirementId = "REQ-008";
             subsystem = "compute";
@@ -182,7 +182,7 @@ package HeraldVerification {
         subject server : InferenceServer;
         attribute result : VerificationRecord {
             :>> verdict = "partial";
-            :>> evidence = "POSIX.1-2024 host (sockets/mmap/dlopen), lib/compute kernels/{generic,x86_64/generic,amd/zen3} (ComputeBackend.tla 116 states, compute_tests 3-way parity + ThreadPool exact-once + HostQuant, benchmarks/OPT10_CPU_ZEN3.md: x86_64/generic 6.33 tok/s fused SSE2 vs amd/zen3 10.08 tok/s AVX2+FMA3+F16C), and lib/opencl kernels/{generic,amd/gfx1200} + qwen/qwen35/ 124-kernel (82 generic + 42 amd/gfx1200) dlopen OpenCL (OpenCLBackend.tla 18 states, live dual-GPU AMD gfx1200 opencl_tests both profiles, dual-GPU pipeline and tensor parallelism with FP16 All-Reduce, fused headRmsNormRope/kNormRopeKvStore, half-warp small-K Q5_K MoE, 7 Wave32 CSR dedup small-batch MoE, Qwen4 MTP mtpConcatHc, QSA sparse FlashAttention + radix top-K + Wave32 sparse Split-K/batch, on-device applyTokenPenalties and topKSelect, Wave32 ds_bpermute reductions, vectorized Q5_K/Q6_K GEMV, Wave32 GQA-grouped Split-K decode attention, fused hcResidualInjectAndNorm, native RDNA 4 16x16x16 WMMA Q4_K/Q5_K/Q6_K/Q8_0 + grouped MoE WMMA Q4_K/Q5_K/Q6_K/IQ4_XS + chunkwise WY BC=16 DeltaNet + tiled FlashAttention-2 headDim=256 prefill, reg-resident DeltaNet, benchmarks/QWEN4_OPT7_MTP_QSA_RDNA4.md) verified; Apple Metal (M1) pending";
+            :>> evidence = "POSIX.1-2024 host (sockets/mmap/dlopen), lib/compute kernels/{generic,x86_64/generic,amd/zen3} (ComputeBackend.tla 116 states, compute_tests 3-way parity + ThreadPool exact-once + HostQuant, benchmarks/OPT10_CPU_ZEN3.md: x86_64/generic 6.33 tok/s fused SSE2 vs amd/zen3 10.08 tok/s AVX2+FMA3+F16C), and lib/opencl kernels/{generic,amd/gfx1200} + qwen/qwen35/ 124-kernel (82 generic + 42 amd/gfx1200) dlopen OpenCL (OpenCLBackend.tla 18 states, live dual-GPU AMD gfx1200 opencl_tests both profiles, dual-GPU pipeline and tensor parallelism with FP16 All-Reduce, fused headRmsNormRope/kNormRopeKvStore, half-warp small-K Q5_K MoE, 7 Wave32 CSR dedup small-batch MoE, Qwen4 MTP mtpConcatHc, QSA sparse FlashAttention + radix top-K + Wave32 sparse Split-K/batch, on-device applyTokenPenalties and topKSelect, Wave32 ds_bpermute reductions, vectorized Q5_K/Q6_K GEMV, Wave32 GQA-grouped Split-K decode attention, fused hcResidualInjectAndNorm, native RDNA 4 16x16x16 WMMA Q4_K/Q5_K/Q6_K/Q8_0 + grouped MoE WMMA Q4_K/Q5_K/Q6_K/IQ4_XS + chunkwise WY BC=16 DeltaNet + tiled FlashAttention-2 headDim=256 prefill, reg-resident DeltaNet, benchmarks/QWEN4_OPT7_MTP_QSA_RDNA4.md), and standalone HAL roofline microbenchmark herald_bench (src/bench/HeraldBench.cpp, zero herald_core dependency, benchmarks/ROOFLINE_GFX1200.md: gfx1200 bw_max = 300.4 GB/s, amd/gfx1200 vs generic) verified; Apple Metal (M1) pending";
         }
         objective {
             verify req008 : PortableComputePlatformRequirement;
@@ -213,7 +213,7 @@ package HeraldVerification {
     }
 
     verification def VerifyREQ010_ReusableLibraryIsolation {
-        doc /* Discharged by check_library_isolation() across 62 files in all 7 reusable sub-libraries (lib/sse, lib/json, lib/http, lib/gguf, lib/compute incl. kernels/, lib/opencl incl. kernels/*.cl, lib/tokenizer). */
+        doc /* Discharged by check_library_isolation() across all 8 reusable sub-libraries (lib/sse, lib/json, lib/http, lib/gguf, lib/compute incl. kernels/, lib/opencl incl. kernels/*.cl, lib/speculative, lib/tokenizer). */
         @VerificationTrace {
             requirementId = "REQ-010";
             subsystem = "architecture";
@@ -228,7 +228,7 @@ package HeraldVerification {
         subject server : InferenceServer;
         attribute result : VerificationRecord {
             :>> verdict = "pass";
-            :>> evidence = "check_library_isolation(): 62 lib files across 7 libraries (sse, json, http, gguf, compute incl. kernels/, opencl incl. kernels/*.cl, tokenizer) isolated with zero back-dependencies on Herald headers";
+            :>> evidence = "check_library_isolation(): all 8 reusable sub-libraries (sse, json, http, gguf, compute incl. kernels/, opencl incl. kernels/*.cl, speculative, tokenizer) isolated with zero back-dependencies on Herald headers";
         }
         objective {
             verify req010 : ReusableLibraryIsolationRequirement;
@@ -236,7 +236,7 @@ package HeraldVerification {
     }
 
     verification def VerifyREQ011_ScopedLibraryFormalVerification {
-        doc /* Discharged by check_library_formal_verification(), check_sysml_hygiene(), syster, sysml-v2-lsp, and TLC across all 7 reusable sub-libraries. */
+        doc /* Discharged by check_library_formal_verification(), check_sysml_hygiene(), syster, sysml-v2-lsp, and TLC across all 8 reusable sub-libraries. */
         @VerificationTrace {
             requirementId = "REQ-011";
             subsystem = "verification";
@@ -251,7 +251,7 @@ package HeraldVerification {
         subject server : InferenceServer;
         attribute result : VerificationRecord {
             :>> verdict = "pass";
-            :>> evidence = "7/7 lib/*/model/ verified: SSEEncoder.tla (12 states), JsonCodec.tla (172), HttpResponseCommit.tla (16), GgufLoader.tla (57), ComputeBackend.tla (116), OpenCLBackend.tla (18), BpeTokenizer.tla (16); syster 0 errors/0 warnings; sysml-v2-lsp 13 files, 0 errors/warnings/info";
+            :>> evidence = "8/8 lib/*/model/ verified: SSEEncoder.tla (12 states), JsonCodec.tla (172), JsonConstraint.tla (34), HttpResponseCommit.tla (17), GgufLoader.tla (57), ComputeBackend.tla (116), OpenCLBackend.tla (18), BpeTokenizer.tla (16), NgramProposer.tla (35); syster 0 errors/0 warnings; sysml-v2-lsp 14 files, 0 errors/warnings/info";
         }
         objective {
             verify req011 : ScopedLibraryFormalVerificationRequirement;

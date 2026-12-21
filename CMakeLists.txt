@@ -64,6 +64,13 @@ add_executable(herald
 target_link_libraries(herald PRIVATE herald_core)
 target_compile_options(herald PRIVATE -Wall -Wextra -Wpedantic -Werror -Werror=switch)
 
+add_executable(herald_bench
+    src/bench/HeraldBench.cpp
+)
+target_link_libraries(herald_bench PRIVATE compute opencl gguf)
+target_compile_features(herald_bench PRIVATE cxx_std_23)
+target_compile_options(herald_bench PRIVATE -Wall -Wextra -Wpedantic -Werror -Werror=switch)
+
 if(BUILD_TESTING)
     add_executable(herald_tests
         src/tests/HeraldServerTest.cpp
