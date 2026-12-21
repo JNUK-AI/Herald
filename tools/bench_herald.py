@@ -235,7 +235,9 @@ def send_chat_request(
         saw_done = False
         sse_chunks = 0
         text_parts: list[str] = []
+        reasoning_parts: list[str] = []
         finish_reason: str | None = None
+        usage_obj: dict[str, Any] | None = None
         for block in body_text.split("\n\n"):
             if not block.startswith("data: "):
                 continue
@@ -248,13 +250,35 @@ def send_chat_request(
             except json.JSONDecodeError:
                 continue
             sse_chunks += 1
+            if isinstance(parsed.get("usage"), dict):
+                usage_obj = parsed["usage"]
             choices = parsed.get("choices") or []
             if choices:
                 delta = choices[0].get("delta") or {}
+                if delta.get("reasoning_content"):
+                    reasoning_parts.append(delta["reasoning_content"])
                 if delta.get("content"):
                     text_parts.append(delta["content"])
                 if choices[0].get("finish_reason") is not None:
                     finish_reason = choices[0]["finish_reason"]
+        if usage_obj is not None:
+            prompt_tokens = int(usage_obj.get("prompt_tokens", 0))
+            completion_tokens = int(usage_obj.get("completion_tokens", 0))
+            total_tokens = int(usage_obj.get("total_tokens", 0))
+            details = usage_obj.get("prompt_tokens_details") or {}
+            cached_tokens = int(details.get("cached_tokens", 0))
+        else:
+            prompt_tokens = 0
+            completion_tokens = max(0, sse_chunks - 1)
+            total_tokens = completion_tokens
+            cached_tokens = 0
+        prefill_tok_per_s = 0.0
+        if first_chunk_ms and first_chunk_ms > 0 and prompt_tokens > 0:
+            prefill_tok_per_s = round(prompt_tokens / (first_chunk_ms / 1000.0), 2)
+        decode_tok_per_s = 0.0
+        if first_chunk_ms is not None and total_ms > first_chunk_ms and completion_tokens > 0:
+            decode_toks = completion_tokens - 1 if completion_tokens > 1 else completion_tokens
+            decode_tok_per_s = round(decode_toks / ((total_ms - first_chunk_ms) / 1000.0), 2)
         result.update(
             {
                 "stream": True,
@@ -262,7 +286,13 @@ def send_chat_request(
                 "sse_chunks": sse_chunks,
                 "finish_reason": finish_reason,
                 "content": "".join(text_parts),
-                "completion_tokens": max(0, sse_chunks - 1),
+                "reasoning_content": "".join(reasoning_parts),
+                "prompt_tokens": prompt_tokens,
+                "cached_tokens": cached_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": total_tokens,
+                "prefill_tok_per_s": prefill_tok_per_s,
+                "decode_tok_per_s": decode_tok_per_s,
             }
         )
         return result
@@ -275,6 +305,7 @@ def send_chat_request(
 
     if status == 200:
         usage = parsed.get("usage") or {}
+        details = usage.get("prompt_tokens_details") or {}
         choices = parsed.get("choices") or []
         content = ""
         finish_reason = None
@@ -284,6 +315,7 @@ def send_chat_request(
         result.update(
             {
                 "prompt_tokens": int(usage.get("prompt_tokens", 0)),
+                "cached_tokens": int(details.get("cached_tokens", 0)),
                 "completion_tokens": int(usage.get("completion_tokens", 0)),
                 "total_tokens": int(usage.get("total_tokens", 0)),
                 "finish_reason": finish_reason,
@@ -474,10 +506,115 @@ def render_markdown(report: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def build_salted_prompt(salt: str, target_prompt_tokens: int) -> str:
+    """Construct a unique deterministic prompt of ~target_prompt_tokens to bypass prefix caching."""
+    base = build_prompt_for_target_tokens(max(36, target_prompt_tokens - 16))
+    return f"[Benchmark case: {salt}]\n{base}"
+
+
+def render_qwen4_markdown(report: dict[str, Any]) -> str:
+    hw = report["environment"]
+    mem = report["memory"]
+    lines: list[str] = [
+        f"# Herald Formal Benchmark — {hw.get('model_id', 'Qwen4-35B-A3B')}",
+        "",
+        f"- **Date (UTC):** {report['timestamp_utc']}",
+        f"- **Git Commit:** `{hw['git_commit']}`",
+        f"- **Model:** `{hw['model_path']}`",
+        f"- **CPU:** {hw['cpu_model']}",
+        f"- **Backend / Kernel Profile:** `{hw.get('backend', 'auto')}` / `{hw.get('kernel_profile', 'auto')}`",
+        f"- **Max Context / KV Cache:** `{hw.get('max_context', 'default')}` / `{hw.get('kv_cache_type', 'default')}`",
+        f"- **Cold Model Load Time:** `{mem['cold_load_ms']:.2f} ms` ({mem['cold_load_ms'] / 1000.0:.2f} s)",
+        f"- **Host Process RSS / Peak HWM:** `{mem['proc_after_load'].get('VmRSS', 0)} MiB` / `{mem['proc_peak'].get('VmHWM', 0)} MiB`",
+    ]
+    if mem.get("vram_after_load"):
+        vram_parts = [f"{g['card']}: {g['used_mib']} / {g['total_mib']} MiB" for g in mem["vram_after_load"]]
+        lines.append(f"- **VRAM After Load:** {', '.join(vram_parts)}")
+    if mem.get("vram_after_bench"):
+        vram_parts = [f"{g['card']}: {g['used_mib']} / {g['total_mib']} MiB" for g in mem["vram_after_bench"]]
+        lines.append(f"- **VRAM After Benchmark:** {', '.join(vram_parts)}")
+    if hw.get("startup_lines"):
+        lines.append(f"- **Server Startup Log:** `{' | '.join(hw['startup_lines'][:3])}`")
+
+    lines.extend([
+        "",
+        "## Suite A: Cold Context Window Scaling (`stream=true, temp=0.0, top_p=1.0, enable_thinking=false, max_tokens=64`)",
+        "",
+        "| Case | Prompt Tok | Cached Tok | Comp Tok | TTFT (ms) | Total (ms) | Prefill (tok/s) | Decode (tok/s) | Finish |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---|",
+    ])
+    for name, r in report["suite_a_context"].items():
+        if r.get("status") != 200:
+            lines.append(f"| `{name}` | - | - | - | - | {r.get('total_ms', 0):.2f} | - | - | HTTP {r.get('status')} |")
+        else:
+            lines.append(
+                f"| `{name}` | {r['prompt_tokens']} | {r.get('cached_tokens', 0)} | {r['completion_tokens']} | "
+                f"{r.get('first_chunk_ms', 0):.2f} | {r['total_ms']:.2f} | {r.get('prefill_tok_per_s', 0):.2f} | "
+                f"{r.get('decode_tok_per_s', 0):.2f} | `{r.get('finish_reason')}` |"
+            )
+
+    lines.extend([
+        "",
+        "## Suite B: Multi-Turn Prefix State Caching (`stream=true, temp=0.0, enable_thinking=false, max_tokens=64`)",
+        "",
+        "| Turn | Prompt Tok | Cached Tok | Cache Hit % | Comp Tok | TTFT (ms) | Total (ms) | Eff. Prefill (tok/s) | Decode (tok/s) |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ])
+    for name, r in report["suite_b_prefix_cache"].items():
+        if r.get("status") != 200:
+            lines.append(f"| `{name}` | - | - | - | - | - | {r.get('total_ms', 0):.2f} | - | HTTP {r.get('status')} |")
+        else:
+            pt = max(1, r.get("prompt_tokens", 0))
+            ct = r.get("cached_tokens", 0)
+            pct = (100.0 * ct) / pt
+            lines.append(
+                f"| `{name}` | {r['prompt_tokens']} | {ct} | {pct:.1f}% | {r['completion_tokens']} | "
+                f"{r.get('first_chunk_ms', 0):.2f} | {r['total_ms']:.2f} | {r.get('prefill_tok_per_s', 0):.2f} | "
+                f"{r.get('decode_tok_per_s', 0):.2f} |"
+            )
+
+    lines.extend([
+        "",
+        "## Suite C: Sampling Profiles & Streaming vs. Non-Streaming (`~512 prompt tok, max_tokens=64`)",
+        "",
+        "| Profile | Stream | Prompt Tok | Cached Tok | Comp Tok | TTFT / First (ms) | Total (ms) | Decode (tok/s) | Finish |",
+        "|---|:---:|---:|---:|---:|---:|---:|---:|---|",
+    ])
+    for name, r in report["suite_c_sampling"].items():
+        if r.get("status") != 200:
+            lines.append(f"| `{name}` | {'yes' if r.get('stream') else 'no'} | - | - | - | - | {r.get('total_ms', 0):.2f} | - | HTTP {r.get('status')} |")
+        else:
+            decode_tps = r.get("decode_tok_per_s", 0.0)
+            if not r.get("stream") and r.get("total_ms", 0) > 0:
+                decode_tps = round(r.get("completion_tokens", 0) / (r["total_ms"] / 1000.0), 2)
+            lines.append(
+                f"| `{name}` | {'yes' if r.get('stream') else 'no'} | {r.get('prompt_tokens', '-')} | "
+                f"{r.get('cached_tokens', 0)} | {r.get('completion_tokens', '-')} | "
+                f"{r.get('first_chunk_ms', 0):.2f} | {r['total_ms']:.2f} | {decode_tps:.2f} | `{r.get('finish_reason')}` |"
+            )
+
+    lines.extend([
+        "",
+        "## Suite D: Concurrency & Admission Queue Sweep (`~512 prompt tok, max_tokens=32, temp=0.7, top_p=0.8`)",
+        "",
+        "| Concurrency | HTTP 200 | HTTP 429 | Other | Wall (ms) | Agg Prompt (tok/s) | Agg Comp (tok/s) | p50 (ms) | p95 (ms) | max (ms) |",
+        "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ])
+    for entry in report["suite_d_concurrency"]:
+        lines.append(
+            f"| {entry['batch_size']} | {entry['status_200']} | {entry['status_429']} | {entry['status_other']} | "
+            f"{entry['wall_ms']:.2f} | {entry['agg_prompt_tok_per_s']:.2f} | {entry['agg_comp_tok_per_s']:.2f} | "
+            f"{entry['latency_p50_ms']:.2f} | {entry['latency_p95_ms']:.2f} | {entry['latency_max_ms']:.2f} |"
+        )
+    lines.append("")
+    return "\n".join(lines)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Benchmark Herald POST /v1/chat/completions.")
     parser.add_argument("--binary", type=Path, default=DEFAULT_BINARY, help="Path to herald binary.")
     parser.add_argument("--model", type=Path, default=DEFAULT_MODEL, help="Path to GGUF v3 model.")
+    parser.add_argument("--model-id", default=None, help="Model ID string passed in requests.")
     parser.add_argument("--host", default=DEFAULT_HOST, help="Bind/connect host.")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="Bind/connect port.")
     parser.add_argument("--opencl-icd", default=os.environ.get("OCL_ICD_FILENAMES", ""), help="OCL_ICD_FILENAMES value.")
@@ -489,16 +626,20 @@ def main() -> int:
         default="auto",
         help="Kernel hierarchy selection.",
     )
+    parser.add_argument("--gpus", type=int, default=None, help="Number of OpenCL GPUs to use.")
+    parser.add_argument("--gpu-moe-layers", type=int, default=None, help="MoE layers offloaded to GPU.")
     parser.add_argument("--no-mtp", action="store_true", help="Disable MTP speculative decoding.")
     parser.add_argument("--mtp-drafts", type=int, choices=(1, 2, 3), default=None, help="MTP draft count (1..3).")
     parser.add_argument("--max-context", type=int, default=None, help="Max context window length passed to herald.")
     parser.add_argument("--kv-cache-type", choices=("f16", "q8_0", "q4_0", "f32"), default=None, help="Active on-device KV cache storage format.")
     parser.add_argument("--prefix-cache-type", choices=("f16", "q8_0", "q4_0", "f32"), default=None, help="Prefix cache storage precision.")
     parser.add_argument("--prefix-cache-slots", type=int, default=None, help="Max cached prefix snapshots (0 disables).")
-    parser.add_argument("--suite", choices=("baseline", "extended"), default="baseline", help="Benchmark suite size.")
+    parser.add_argument("--suite", choices=("baseline", "extended", "qwen4"), default="baseline", help="Benchmark suite size.")
     parser.add_argument("--json-out", type=Path, default=None, help="Output JSON report path.")
     parser.add_argument("--md-out", type=Path, default=None, help="Output Markdown report path.")
     args = parser.parse_args()
+
+    model_id = args.model_id or ("Qwen4-35B-A3B-UD-Q4_K_M" if args.suite == "qwen4" else "qwen3.5-4b")
 
     if not args.binary.is_file():
         print(f"ERROR: binary not found: {args.binary}", file=sys.stderr)
@@ -527,6 +668,10 @@ def main() -> int:
         "--kernel-profile",
         args.kernel_profile,
     ]
+    if args.gpus is not None:
+        cmd.extend(["--gpus", str(args.gpus)])
+    if args.gpu_moe_layers is not None:
+        cmd.extend(["--gpu-moe-layers", str(args.gpu_moe_layers)])
     if args.no_mtp:
         cmd.append("--no-mtp")
     if args.mtp_drafts is not None:
@@ -556,6 +701,203 @@ def main() -> int:
         proc_after_load = get_proc_memory_mib(proc.pid)
         vram_after_load = get_vram_snapshot()
         print(f"Cold load complete: {cold_load_ms:.2f} ms | RSS={proc_after_load}", flush=True)
+
+        if args.suite == "qwen4":
+            suite_a_q4: dict[str, dict[str, Any]] = {}
+            print("\n=== Suite A: Qwen4 Cold Context Window Scaling ===", flush=True)
+            for name, target_tok, max_tok in (
+                ("ctx_512_gen64", 512, 64),
+                ("ctx_2048_gen64", 2048, 64),
+                ("ctx_8192_gen64", 8192, 64),
+                ("ctx_16384_gen64", 16384, 64),
+                ("ctx_32768_gen64", 32768, 64),
+            ):
+                prompt = build_salted_prompt(f"qwen4-cold-{name}", target_tok)
+                payload = {
+                    "model": model_id,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "temperature": 0.0,
+                    "top_p": 1.0,
+                    "enable_thinking": False,
+                    "max_tokens": max_tok,
+                    "stream": True,
+                }
+                res = send_chat_request(args.host, args.port, payload, timeout_s=600.0)
+                suite_a_q4[name] = res
+                print(
+                    f"  {name:16s} HTTP {res.get('status')} | prompt={res.get('prompt_tokens')} "
+                    f"cached={res.get('cached_tokens')} comp={res.get('completion_tokens')} | "
+                    f"ttft={res.get('first_chunk_ms')} ms | total={res.get('total_ms'):.2f} ms | "
+                    f"prefill={res.get('prefill_tok_per_s')} tok/s | decode={res.get('decode_tok_per_s')} tok/s",
+                    flush=True,
+                )
+
+            suite_b_q4: dict[str, dict[str, Any]] = {}
+            print("\n=== Suite B: Qwen4 Multi-Turn Prefix State Caching ===", flush=True)
+            sys_prompt = build_salted_prompt("qwen4-prefix-sys", 2048)
+            turn1_user = "Identify the three most important themes in the passage above."
+            turn2_user = build_salted_prompt("qwen4-prefix-t2", 128)
+            turn3_user = build_salted_prompt("qwen4-prefix-t3", 128)
+
+            messages_mt: list[dict[str, Any]] = [
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": turn1_user},
+            ]
+            for turn_name, next_user in (
+                ("turn1_cold", turn2_user),
+                ("turn2_warm", turn3_user),
+                ("turn3_warm", None),
+            ):
+                payload = {
+                    "model": model_id,
+                    "messages": messages_mt,
+                    "temperature": 0.0,
+                    "top_p": 1.0,
+                    "enable_thinking": False,
+                    "max_tokens": 64,
+                    "stream": True,
+                }
+                res = send_chat_request(args.host, args.port, payload, timeout_s=600.0)
+                suite_b_q4[turn_name] = res
+                print(
+                    f"  {turn_name:12s} HTTP {res.get('status')} | prompt={res.get('prompt_tokens')} "
+                    f"cached={res.get('cached_tokens')} comp={res.get('completion_tokens')} | "
+                    f"ttft={res.get('first_chunk_ms')} ms | total={res.get('total_ms'):.2f} ms | "
+                    f"eff_prefill={res.get('prefill_tok_per_s')} tok/s | decode={res.get('decode_tok_per_s')} tok/s",
+                    flush=True,
+                )
+                if next_user is not None and res.get("status") == 200:
+                    messages_mt = list(messages_mt) + [
+                        {"role": "assistant", "content": res.get("content", "Understood.")},
+                        {"role": "user", "content": next_user},
+                    ]
+
+            suite_c_q4: dict[str, dict[str, Any]] = {}
+            print("\n=== Suite C: Qwen4 Sampling Profiles ===", flush=True)
+            for name, profile_payload in (
+                (
+                    "qwen4_instruct_nonstream",
+                    {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "min_p": 0.0, "enable_thinking": False, "stream": False},
+                ),
+                (
+                    "qwen4_instruct_stream",
+                    {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "min_p": 0.0, "enable_thinking": False, "stream": True},
+                ),
+                (
+                    "qwen4_reasoning_stream",
+                    {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "enable_thinking": True, "reasoning_effort": "medium", "stream": True},
+                ),
+                (
+                    "qwen4_greedy_stream",
+                    {"temperature": 0.0, "top_p": 1.0, "enable_thinking": False, "stream": True},
+                ),
+            ):
+                payload = {
+                    "model": model_id,
+                    "messages": [{"role": "user", "content": build_salted_prompt(f"qwen4-samp-{name}", 512)}],
+                    "max_tokens": 64,
+                    **profile_payload,
+                }
+                res = send_chat_request(args.host, args.port, payload, timeout_s=600.0)
+                suite_c_q4[name] = res
+                print(
+                    f"  {name:24s} HTTP {res.get('status')} | stream={profile_payload['stream']} | "
+                    f"prompt={res.get('prompt_tokens')} cached={res.get('cached_tokens')} comp={res.get('completion_tokens')} | "
+                    f"first={res.get('first_chunk_ms')} ms | total={res.get('total_ms'):.2f} ms | "
+                    f"decode={res.get('decode_tok_per_s', '-')} tok/s",
+                    flush=True,
+                )
+
+            suite_d_q4: list[dict[str, Any]] = []
+            print("\n=== Suite D: Qwen4 Concurrency & Admission Sweep ===", flush=True)
+            for batch_size in (1, 2, 4):
+                def _run_one(idx: int, bs: int = batch_size) -> dict[str, Any]:
+                    return send_chat_request(
+                        args.host,
+                        args.port,
+                        {
+                            "model": model_id,
+                            "messages": [{"role": "user", "content": build_salted_prompt(f"qwen4-conc-{bs}-{idx}", 512)}],
+                            "temperature": 0.7,
+                            "top_p": 0.8,
+                            "enable_thinking": False,
+                            "max_tokens": 32,
+                            "stream": False,
+                        },
+                        timeout_s=600.0,
+                    )
+
+                t0 = time.perf_counter()
+                with concurrent.futures.ThreadPoolExecutor(max_workers=batch_size) as pool:
+                    results = list(pool.map(_run_one, range(batch_size)))
+                wall_ms = (time.perf_counter() - t0) * 1000.0
+                s200 = [r for r in results if r.get("status") == 200]
+                s429 = [r for r in results if r.get("status") == 429]
+                s_other = [r for r in results if r.get("status") not in (200, 429)]
+                lats = [float(r["total_ms"]) for r in results]
+                tot_prompt = sum(int(r.get("prompt_tokens", 0)) for r in s200)
+                tot_comp = sum(int(r.get("completion_tokens", 0)) for r in s200)
+                wall_s = max(wall_ms / 1000.0, 1e-6)
+                entry = {
+                    "batch_size": batch_size,
+                    "status_200": len(s200),
+                    "status_429": len(s429),
+                    "status_other": len(s_other),
+                    "wall_ms": round(wall_ms, 2),
+                    "agg_prompt_tok_per_s": round(tot_prompt / wall_s, 2),
+                    "agg_comp_tok_per_s": round(tot_comp / wall_s, 2),
+                    "latency_min_ms": round(min(lats), 2) if lats else 0.0,
+                    "latency_p50_ms": percentile(lats, 50),
+                    "latency_p95_ms": percentile(lats, 95),
+                    "latency_max_ms": round(max(lats), 2) if lats else 0.0,
+                }
+                suite_d_q4.append(entry)
+                print(
+                    f"  batch={batch_size} | 200={entry['status_200']} 429={entry['status_429']} other={entry['status_other']} | "
+                    f"wall={entry['wall_ms']:.2f} ms | p50={entry['latency_p50_ms']:.2f} ms | "
+                    f"comp={entry['agg_comp_tok_per_s']:.2f} tok/s",
+                    flush=True,
+                )
+
+            proc_peak = get_proc_memory_mib(proc.pid)
+            vram_after_bench = get_vram_snapshot()
+            report = {
+                "timestamp_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "environment": {
+                    "git_commit": get_git_commit(),
+                    "model_path": str(args.model),
+                    "model_id": model_id,
+                    "binary_path": str(args.binary),
+                    "cpu_model": get_cpu_model(),
+                    "backend": args.backend,
+                    "kernel_profile": args.kernel_profile,
+                    "max_context": args.max_context,
+                    "kv_cache_type": args.kv_cache_type,
+                    "suite": args.suite,
+                    "startup_lines": startup_lines,
+                },
+                "memory": {
+                    "cold_load_ms": cold_load_ms,
+                    "proc_after_load": proc_after_load,
+                    "proc_peak": proc_peak,
+                    "vram_before": vram_before,
+                    "vram_after_load": vram_after_load,
+                    "vram_after_bench": vram_after_bench,
+                },
+                "suite_a_context": suite_a_q4,
+                "suite_b_prefix_cache": suite_b_q4,
+                "suite_c_sampling": suite_c_q4,
+                "suite_d_concurrency": suite_d_q4,
+            }
+            if args.json_out:
+                args.json_out.parent.mkdir(parents=True, exist_ok=True)
+                args.json_out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+                print(f"\nWrote JSON report: {args.json_out}", flush=True)
+            if args.md_out:
+                args.md_out.parent.mkdir(parents=True, exist_ok=True)
+                args.md_out.write_text(render_qwen4_markdown(report), encoding="utf-8")
+                print(f"Wrote Markdown report: {args.md_out}", flush=True)
+            return 0
 
         # Suite A: Context window & prefill/decode decomposition.
         ctx_cases = [
