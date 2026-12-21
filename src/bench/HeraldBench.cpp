@@ -817,6 +817,87 @@ void runPcieSuite(Compute::Backend& backend, BenchReport& report)
     }
 }
 
+/// @brief Benchmarks native `F16` GEMV/GEMM and fused `hcUpCombine` on Qwen4-35B-A3B shapes (`REQ-008`, `REQ-019`).
+/// @param[in,out] backend Active compute backend.
+/// @param[in] targetBytes Target memory traffic per burst in bytes.
+/// @param[in,out] report Benchmark report collecting results.
+/// @throws std::bad_alloc if host staging allocation fails.
+void runF16HcSuite(Compute::Backend& backend, std::size_t targetBytes, BenchReport& report)
+{
+    auto benchF16 = [&](std::size_t rows, std::size_t cols, std::size_t batch, std::string_view label) {
+        const std::size_t wBytes = rows * cols * sizeof(std::uint16_t);
+        auto w = allocFilledWeights(backend, Gguf::TensorType::F16, wBytes);
+        auto x = allocFilledFloats(backend, batch * cols);
+        auto y = backend.allocate(batch * rows * sizeof(float));
+        if (w == Compute::invalidBufferId || x == Compute::invalidBufferId || !y) {
+            if (w != Compute::invalidBufferId)
+                (void)backend.free(w);
+            if (x != Compute::invalidBufferId)
+                (void)backend.free(x);
+            if (y)
+                (void)backend.free(*y);
+            return;
+        }
+        const std::size_t traffic = wBytes + (batch * (cols + rows) * sizeof(float));
+        const double flops = 2.0 * static_cast<double>(batch) * static_cast<double>(rows) * static_cast<double>(cols);
+        const std::size_t iters = itersFor(traffic, targetBytes, 5, 200);
+        auto runOnce = [&]() -> bool {
+            if (batch == 1)
+                return backend.matVecF16(*y, w, x, rows, cols).has_value();
+            return backend.matMatF16(*y, w, x, rows, cols, batch).has_value();
+        };
+        const double us = timeKernelBurst(backend, *y, 3, iters, runOnce);
+        if (us > 0.0) {
+            const double sec = us * 1e-6;
+            const double gbps = static_cast<double>(traffic) / sec / 1e9;
+            const double pct = report.bwMaxGbps > 0.0 ? (gbps / report.bwMaxGbps) * 100.0 : 0.0;
+            recordAndPrint(report, BenchRecord { .suite = "f16hc", .name = (batch == 1 ? "matvec_f16" : "matmat_f16"), .shape = std::string(label), .batch = batch, .usPerIter = us, .gbps = gbps, .pctBwMax = pct, .gflops = flops / sec / 1e9 });
+        }
+        (void)backend.free(w);
+        (void)backend.free(x);
+        (void)backend.free(*y);
+    };
+
+    benchF16(2048, 2048, 1, "2048x2048");
+    benchF16(2048, 2048, 512, "2048x2048");
+    benchF16(8192, 2048, 512, "8192x2048");
+
+    // Fused Hyper-Connection up-projection + stream combine (4x2048x32).
+    const std::size_t hcCount = 4;
+    const std::size_t hiddenDim = 2048;
+    const std::size_t loDim = 32;
+    const std::size_t loStride = 36;
+    for (const std::size_t batch : { std::size_t { 1 }, std::size_t { 512 } }) {
+        const std::size_t wBytes = hcCount * hiddenDim * loDim * sizeof(std::uint16_t);
+        auto w = allocFilledWeights(backend, Gguf::TensorType::F16, wBytes);
+        auto rh = allocFilledFloats(backend, batch * hcCount * hiddenDim);
+        auto lo = allocFilledFloats(backend, batch * loStride);
+        auto dst = backend.allocate(batch * hiddenDim * sizeof(float));
+        if (w != Compute::invalidBufferId && rh != Compute::invalidBufferId && lo != Compute::invalidBufferId && dst) {
+            const std::size_t traffic = wBytes + (batch * (hcCount + 1) * hiddenDim + batch * loDim) * sizeof(float);
+            const double flops = 2.0 * static_cast<double>(batch) * static_cast<double>(hcCount) * static_cast<double>(hiddenDim) * static_cast<double>(loDim);
+            const std::size_t iters = itersFor(traffic, targetBytes, 5, 200);
+            const double us = timeKernelBurst(backend, *dst, 3, iters, [&]() {
+                return backend.hcUpCombine(*dst, rh, w, lo, hcCount, hiddenDim, loDim, loStride, batch).has_value();
+            });
+            if (us > 0.0) {
+                const double sec = us * 1e-6;
+                const double gbps = static_cast<double>(traffic) / sec / 1e9;
+                const double pct = report.bwMaxGbps > 0.0 ? (gbps / report.bwMaxGbps) * 100.0 : 0.0;
+                recordAndPrint(report, BenchRecord { .suite = "f16hc", .name = "hc_up_combine", .shape = "4x2048x32", .batch = batch, .usPerIter = us, .gbps = gbps, .pctBwMax = pct, .gflops = flops / sec / 1e9 });
+            }
+        }
+        if (w != Compute::invalidBufferId)
+            (void)backend.free(w);
+        if (rh != Compute::invalidBufferId)
+            (void)backend.free(rh);
+        if (lo != Compute::invalidBufferId)
+            (void)backend.free(lo);
+        if (dst)
+            (void)backend.free(*dst);
+    }
+}
+
 /// @brief Writes `BenchReport` as formatted JSON.
 /// @param[in] report Report to serialize.
 /// @param[in] path Output file path.
@@ -914,6 +995,8 @@ int main(int argc, char* argv[])
         runBandwidthSuite(*backend, targetBytes, report);
     if (suiteEnabled(opts->suite, "dense"))
         runDenseSuite(*backend, targetBytes, report);
+    if (suiteEnabled(opts->suite, "f16hc") || suiteEnabled(opts->suite, "dense"))
+        runF16HcSuite(*backend, targetBytes, report);
     if (suiteEnabled(opts->suite, "moe"))
         runMoeSuite(*backend, targetBytes, report);
     if (suiteEnabled(opts->suite, "attn"))
