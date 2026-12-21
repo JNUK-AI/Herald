@@ -261,9 +261,10 @@ void DFlash2Drafter::releaseBuffers() noexcept
     freeBuf(b, m_bufFfnUp);
     freeBuf(b, m_bufSelGate);
     freeBuf(b, m_bufLogits);
+    freeBuf(b, m_bufSlotLogits);
     freeBuf(b, m_bufTopKVals);
     freeBuf(b, m_bufTopKIds);
-    freeBuf(b, m_bufDraftHiddenRow);
+    freeBuf(b, m_bufDraftHidden);
     freeBuf(b, m_bufInjG);
     freeBuf(b, m_bufInjK);
     freeBuf(b, m_bufInjV);
@@ -429,6 +430,7 @@ std::expected<std::unique_ptr<DFlash2Drafter>, APIError> DFlash2Drafter::initial
     const std::size_t B = c.blockSize;
     const std::size_t nGroups = c.hiddenDim / c.convGroupSize;
     const std::size_t convDynDim = 2ULL * c.convKernelSize * nGroups;
+    const std::size_t draftRows = B - 1;
     if (!allocF32(B * c.hiddenDim, drafter->m_bufX)
         || !allocF32(B * c.hiddenDim, drafter->m_bufNorm)
         || !allocF32(B * convDynDim, drafter->m_bufConvDyn)
@@ -440,10 +442,11 @@ std::expected<std::unique_ptr<DFlash2Drafter>, APIError> DFlash2Drafter::initial
         || !allocF32(B * c.hiddenDim, drafter->m_bufProjOut)
         || !allocF32(B * c.ffnDim, drafter->m_bufFfnGate)
         || !allocF32(B * c.ffnDim, drafter->m_bufFfnUp)
-        || !allocF32(c.selectorRank, drafter->m_bufSelGate)
-        || !allocF32(drafter->m_selectorPred.rows, drafter->m_bufLogits)
+        || !allocF32(draftRows * c.selectorRank, drafter->m_bufSelGate)
+        || !allocF32(draftRows * drafter->m_selectorPred.rows, drafter->m_bufLogits)
+        || !allocF32(drafter->m_selectorPred.rows, drafter->m_bufSlotLogits)
         || !allocF32(256, drafter->m_bufTopKVals)
-        || !allocF32(c.hiddenDim, drafter->m_bufDraftHiddenRow)) {
+        || !allocF32(draftRows * c.hiddenDim, drafter->m_bufDraftHidden)) {
         return std::unexpected(dflashError("Failed to allocate DFlash2 scratch buffers", "alloc_failed"));
     }
     auto topKIds = b.allocate(256 * sizeof(std::uint32_t));
@@ -737,39 +740,46 @@ std::expected<std::vector<std::uint32_t>, APIError> DFlash2Drafter::draftBlock(
     if (auto ok = m_backend->rmsNormBatch(m_bufX, m_bufX, m_outputNorm, c.hiddenDim, B, c.rmsEps); !ok)
         return std::unexpected(dflashError(std::string(Compute::describeError(ok.error()))));
 
-    // Greedy low-rank selector lattice walk across slots 1..nDraft.
+    // Batch lm_head and selector_hidden across all nDraft rows in one GPU dispatch each (REQ-021).
     const std::size_t topK = std::min<std::size_t>(c.selectorTopK, std::min<std::size_t>(vocabSize, 256));
     const std::size_t rank = c.selectorRank;
+    if (auto ok = m_backend->copyFloatSlice(m_bufDraftHidden, m_bufX, c.hiddenDim, nDraft * c.hiddenDim); !ok)
+        return std::unexpected(dflashError(std::string(Compute::describeError(ok.error()))));
+    if (auto ok = matMatRaw(m_bufLogits, lmHeadId, lmHeadType, vocabSize, c.hiddenDim, m_bufDraftHidden, nDraft); !ok)
+        return std::unexpected(ok.error());
+    if (auto ok = matMat(m_bufSelGate, m_selectorHidden, m_bufDraftHidden, nDraft); !ok)
+        return std::unexpected(ok.error());
+
+    std::vector<float> gateHost(nDraft * rank);
+    if (!m_backend->download(m_bufSelGate, std::as_writable_bytes(std::span(gateHost))))
+        return std::unexpected(dflashError("Failed to read DFlash2 selector gates", "download_failed"));
+
+    // Greedy low-rank selector lattice walk across draft slots 0..nDraft-1 (positions 1..nDraft).
     std::vector<std::uint32_t> drafts;
     drafts.reserve(nDraft);
     std::vector<float> topVals(topK);
     std::vector<std::uint32_t> topIds(topK);
-    std::vector<float> gateHost(rank);
     std::vector<float> predVec(rank);
     std::vector<float> succVec(rank);
     std::vector<float> scores(topK);
     std::uint32_t prevTok = anchorToken;
 
-    for (std::size_t slot = 1; slot <= nDraft; ++slot) {
-        if (auto ok = m_backend->copyFloatSlice(m_bufDraftHiddenRow, m_bufX, slot * c.hiddenDim, c.hiddenDim); !ok)
+    for (std::size_t slot = 0; slot < nDraft; ++slot) {
+        if (auto ok = m_backend->copyFloatSlice(m_bufSlotLogits, m_bufLogits, slot * vocabSize, vocabSize); !ok)
             return std::unexpected(dflashError(std::string(Compute::describeError(ok.error()))));
-        if (auto ok = matMatRaw(m_bufLogits, lmHeadId, lmHeadType, vocabSize, c.hiddenDim, m_bufDraftHiddenRow, 1); !ok)
-            return std::unexpected(ok.error());
-        if (auto ok = m_backend->topKSelect(m_bufTopKVals, m_bufTopKIds, m_bufLogits, vocabSize, topK); !ok)
+        if (auto ok = m_backend->topKSelect(m_bufTopKVals, m_bufTopKIds, m_bufSlotLogits, vocabSize, topK); !ok)
             return std::unexpected(dflashError(std::string(Compute::describeError(ok.error()))));
-        if (auto ok = matMat(m_bufSelGate, m_selectorHidden, m_bufDraftHiddenRow, 1); !ok)
-            return std::unexpected(ok.error());
         if (!m_backend->download(m_bufTopKVals, std::as_writable_bytes(std::span(topVals)))
-            || !m_backend->download(m_bufTopKIds, std::as_writable_bytes(std::span(topIds)))
-            || !m_backend->download(m_bufSelGate, std::as_writable_bytes(std::span(gateHost)))) {
-            return std::unexpected(dflashError("Failed to read DFlash2 selector outputs", "download_failed"));
+            || !m_backend->download(m_bufTopKIds, std::as_writable_bytes(std::span(topIds)))) {
+            return std::unexpected(dflashError("Failed to read DFlash2 selector top-K outputs", "download_failed"));
         }
         if (prevTok >= m_selectorPred.rows)
             return std::unexpected(dflashError("DFlash2 predecessor token out of range", "invalid_token"));
         if (!dequantizeRowDflash(m_selectorPred.data + static_cast<std::size_t>(prevTok) * m_selectorPred.rowBytes, m_selectorPred.type, rank, predVec.data()))
             return std::unexpected(dflashError("Failed to dequantize selector_predecessor row", "unsupported_type"));
+        const float* gateRow = gateHost.data() + slot * rank;
         for (std::size_t r = 0; r < rank; ++r)
-            predVec[r] *= gateHost[r];
+            predVec[r] *= gateRow[r];
 
         std::size_t bestIdx = 0;
         float bestScore = -std::numeric_limits<float>::infinity();

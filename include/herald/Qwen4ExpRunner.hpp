@@ -271,6 +271,22 @@ public:
         const TokenCallback& onToken) override;
 
 private:
+    /// @brief Maximum prompt token chunk processed in one batched prefill pass (`REQ-008`, `REQ-019`).
+    static constexpr std::size_t kMaxPrefillBatch = 2048;
+
+    /// @brief Maximum candidate window verified in one speculative forward pass (`REQ-020`, `REQ-021`).
+    static constexpr std::size_t kMaxSpecBatch = 8;
+
+    /// @brief Returns a speculative snapshot buffer array initialized to `invalidBufferId`.
+    /// @return Array of `kMaxSpecBatch - 1` invalid buffer handles.
+    /// @throws None (noexcept).
+    static constexpr std::array<Compute::BufferId, kMaxSpecBatch - 1> makeInvalidSnaps() noexcept
+    {
+        std::array<Compute::BufferId, kMaxSpecBatch - 1> arr { };
+        arr.fill(Compute::invalidBufferId);
+        return arr;
+    }
+
     /// @brief Descriptor for a dense weight matrix uploaded to `Compute::Backend`.
     struct DeviceWeight {
         Compute::BufferId id { Compute::invalidBufferId }; ///< Backend buffer handle.
@@ -309,8 +325,8 @@ private:
         DeviceWeight ssmOut; ///< Column-sharded DeltaNet output `[hiddenDim, localValDim]`.
         Compute::BufferId convState { Compute::invalidBufferId }; ///< Sharded conv1d history.
         Compute::BufferId ssmState { Compute::invalidBufferId }; ///< Sharded DeltaNet state.
-        std::array<Compute::BufferId, 3> convStateSnaps { Compute::invalidBufferId, Compute::invalidBufferId, Compute::invalidBufferId }; ///< Speculative rollback snapshots for `convState` (`REQ-020`).
-        std::array<Compute::BufferId, 3> ssmStateSnaps { Compute::invalidBufferId, Compute::invalidBufferId, Compute::invalidBufferId }; ///< Speculative rollback snapshots for `ssmState` (`REQ-020`).
+        std::array<Compute::BufferId, kMaxSpecBatch - 1> convStateSnaps { makeInvalidSnaps() }; ///< Speculative rollback snapshots for `convState` (`REQ-020`, `REQ-021`).
+        std::array<Compute::BufferId, kMaxSpecBatch - 1> ssmStateSnaps { makeInvalidSnaps() }; ///< Speculative rollback snapshots for `ssmState` (`REQ-020`, `REQ-021`).
         DeviceWeight attnQ; ///< Row-sharded Q+gate `[localQDim * 2, hiddenDim]`.
         DeviceWeight attnK; ///< Row-sharded K `[localKvDim, hiddenDim]`.
         DeviceWeight attnV; ///< Row-sharded V `[localKvDim, hiddenDim]`.
@@ -372,7 +388,7 @@ private:
         std::size_t pleRingHead { 0 }; ///< Ring index pointing to the oldest history frame.
         bool pleRingOnDevice { false }; ///< `true` when `pleConvRingDev` holds the canonical PLE history.
         std::vector<float> pleConvHistory; ///< Circular/shifted conv history `[histLen * hcDim]`.
-        std::array<std::vector<float>, 3> pleConvHistorySnaps; ///< Speculative rollback snapshots for `pleConvHistory` (`REQ-020`).
+        std::array<std::vector<float>, kMaxSpecBatch - 1> pleConvHistorySnaps; ///< Speculative rollback snapshots for `pleConvHistory` (`REQ-020`, `REQ-021`).
 
         // Recurrent Gated DeltaNet weights & state.
         DeviceWeight attnQkvGate; ///< Fused `[qkv + z, hiddenDim]`.
@@ -384,8 +400,8 @@ private:
         DeviceWeight ssmOut; ///< Output projection `[hiddenDim, innerSize]`.
         Compute::BufferId convState { Compute::invalidBufferId }; ///< Device conv1d history buffer.
         Compute::BufferId ssmState { Compute::invalidBufferId }; ///< Device recurrent DeltaNet state buffer.
-        std::array<Compute::BufferId, 3> convStateSnaps { Compute::invalidBufferId, Compute::invalidBufferId, Compute::invalidBufferId }; ///< Speculative rollback snapshots for `convState` (`REQ-020`).
-        std::array<Compute::BufferId, 3> ssmStateSnaps { Compute::invalidBufferId, Compute::invalidBufferId, Compute::invalidBufferId }; ///< Speculative rollback snapshots for `ssmState` (`REQ-020`).
+        std::array<Compute::BufferId, kMaxSpecBatch - 1> convStateSnaps { makeInvalidSnaps() }; ///< Speculative rollback snapshots for `convState` (`REQ-020`, `REQ-021`).
+        std::array<Compute::BufferId, kMaxSpecBatch - 1> ssmStateSnaps { makeInvalidSnaps() }; ///< Speculative rollback snapshots for `ssmState` (`REQ-020`, `REQ-021`).
 
         // Full attention weights & KV cache.
         DeviceWeight attnQ; ///< `[numQHeads * headDim * 2, hiddenDim]`.
@@ -610,12 +626,6 @@ private:
         std::vector<DeviceWeight> hcHeadUpShards; ///< TP replicated `nextn.hc_head_up` per rank.
         LayerWeights layer; ///< Full-attention + Sparse MoE decoder block (`isRecurrent = false`, `hasPle = false`).
     };
-
-    /// @brief Maximum prompt token chunk processed in one batched prefill pass (`REQ-008`, `REQ-019`).
-    static constexpr std::size_t kMaxPrefillBatch = 2048;
-
-    /// @brief Maximum candidate window verified in one speculative forward pass (`REQ-020`).
-    static constexpr std::size_t kMaxSpecBatch = 4;
 
     /// @brief Private constructor; use `loadFromFile()` or `loadFromBuffer()`.
     /// @param[in] model Owning `ShardedModel`.

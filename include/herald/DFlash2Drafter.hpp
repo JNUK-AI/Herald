@@ -262,10 +262,11 @@ private:
     Compute::BufferId m_bufFfnGate { Compute::invalidBufferId }; ///< `[B, ffnDim]`
     Compute::BufferId m_bufFfnUp { Compute::invalidBufferId }; ///< `[B, ffnDim]`
     Compute::BufferId m_bufSelGate { Compute::invalidBufferId }; ///< `[B-1, selectorRank]`
-    Compute::BufferId m_bufLogits { Compute::invalidBufferId }; ///< `[vocabSize]` (single slot buffer)
+    Compute::BufferId m_bufLogits { Compute::invalidBufferId }; ///< `[B-1, vocabSize]` batched draft logits.
+    Compute::BufferId m_bufSlotLogits { Compute::invalidBufferId }; ///< `[vocabSize]` single-slot slice for `topKSelect`.
     Compute::BufferId m_bufTopKVals { Compute::invalidBufferId }; ///< `[256]`
     Compute::BufferId m_bufTopKIds { Compute::invalidBufferId }; ///< `[256]`
-    Compute::BufferId m_bufDraftHiddenRow { Compute::invalidBufferId }; ///< `[hiddenDim]`
+    Compute::BufferId m_bufDraftHidden { Compute::invalidBufferId }; ///< `[B-1, hiddenDim]` batched draft rows.
 
     // Lazily sized encoder scratch (`injectTargetFeatures`).
     std::size_t m_injectCap { 0 }; ///< Current capacity in tokens.

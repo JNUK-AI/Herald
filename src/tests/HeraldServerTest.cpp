@@ -3318,12 +3318,12 @@ void testQwen4ExpDualDevicePipelinedPrefill()
 ///          `kvHeads = 1`, `headDim = 4`, `conv_kernel_size = 2`, `conv_group_size = 4`,
 ///          `selector_rank = 4`, `selector_top_k = 2`, and `target_layers = [0, 1]`.
 /// @param[in] slidingWindow KV sliding-window capacity (`dflash.attention.sliding_window`).
+/// @param[in] blockSize Parallel draft block size (`dflash.block_size`).
 /// @return Complete GGUF v3 binary image.
 /// @throws std::bad_alloc if buffer allocation fails.
-std::vector<std::byte> buildSyntheticDFlash2Gguf(std::uint32_t slidingWindow = 64U)
+std::vector<std::byte> buildSyntheticDFlash2Gguf(std::uint32_t slidingWindow = 64U, std::uint32_t blockSize = 4U)
 {
     constexpr std::uint32_t layers = 1;
-    constexpr std::uint32_t blockSize = 4;
     constexpr std::uint32_t hidden = 8;
     constexpr std::uint32_t ffn = 16;
     constexpr std::uint32_t qHeads = 2;
@@ -3489,7 +3489,7 @@ std::vector<std::byte> buildSyntheticDFlash2Gguf(std::uint32_t slidingWindow = 6
 void testDFlash2SyntheticDraftAndParity()
 {
     const auto targetGguf = buildSyntheticQwen4ExpGguf();
-    const auto dflashGguf = buildSyntheticDFlash2Gguf();
+    const auto dflashGguf = buildSyntheticDFlash2Gguf(64U, 8U);
     const std::filesystem::path dflashPath = "/tmp/herald_test_dflash2.gguf";
     {
         std::ofstream ofs(dflashPath, std::ios::binary | std::ios::trunc);
@@ -3498,7 +3498,7 @@ void testDFlash2SyntheticDraftAndParity()
         expect(ofs.good(), "write synthetic dflash2 temp file");
     }
 
-    const std::string body = R"({"model":"qwen4exp-synth","messages":[{"role":"user","content":"hi ok"}],"max_tokens":8,"temperature":0.0,"seed":42,"stream":false})";
+    const std::string body = R"({"model":"qwen4exp-synth","messages":[{"role":"user","content":"hi ok"}],"max_tokens":12,"temperature":0.0,"seed":42,"stream":false})";
 
     auto cpuBase = std::make_shared<Compute::CpuBackend>();
     Herald::Qwen4ExpRunnerOptions baseOpts;

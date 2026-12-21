@@ -3808,7 +3808,8 @@ std::expected<void, APIError> Qwen4ExpModelRunner::ensureBatchBuffers(
     if (dev.batchAllocated)
         return { };
     const Qwen4ExpConfig& c = m_config;
-    const std::size_t B = std::clamp<std::size_t>(m_options.maxPrefillBatch, 1, kMaxPrefillBatch);
+    // Ensure batch scratch covers both prefill chunks and speculative verify windows (REQ-020, REQ-021).
+    const std::size_t B = std::clamp<std::size_t>(std::max(m_options.maxPrefillBatch, kMaxSpecBatch), 1, kMaxPrefillBatch);
     const std::size_t hcDim = static_cast<std::size_t>(c.hcCount) * c.hiddenDim;
     const std::size_t effSsmG = m_tensorParallel ? m_tpLocalSsmG : static_cast<std::size_t>(c.ssmGroupCount);
     const std::size_t effSsmV = m_tensorParallel ? m_tpLocalSsmV : static_cast<std::size_t>(c.ssmTimeStepRank);
