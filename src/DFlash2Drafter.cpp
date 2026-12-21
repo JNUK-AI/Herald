@@ -576,7 +576,8 @@ std::expected<void, APIError> DFlash2Drafter::ensureKvSpace(std::size_t incoming
 {
     if (m_kvLen + incoming + m_config.blockSize <= m_kvCap)
         return { };
-    const std::size_t keep = std::min(m_kvLen, m_kvCap / 2);
+    const std::size_t maxKeep = (m_kvCap > incoming + m_config.blockSize) ? (m_kvCap - incoming - m_config.blockSize) : 0;
+    const std::size_t keep = std::min({ m_kvLen, m_kvCap / 2, maxKeep });
     const std::size_t drop = m_kvLen - keep;
     const std::size_t kvDim = static_cast<std::size_t>(m_config.numKVHeads) * m_config.headDim;
     const std::size_t rowBytes = Compute::kvCacheRowBytes(Compute::KvCacheType::F16, kvDim);
@@ -620,6 +621,7 @@ std::expected<void, APIError> DFlash2Drafter::injectTargetFeatures(
         return std::unexpected(ok.error());
 
     const DFlash2Config& c = m_config;
+    const std::size_t kvDim = static_cast<std::size_t>(c.numKVHeads) * c.headDim;
     if (auto ok = matMat(m_bufInjG, m_fc, concatFeaturesDev, count); !ok)
         return std::unexpected(ok.error());
     if (auto ok = m_backend->rmsNormBatch(m_bufInjG, m_bufInjG, m_encOutputNorm, c.hiddenDim, count, c.rmsEps); !ok)
@@ -630,15 +632,21 @@ std::expected<void, APIError> DFlash2Drafter::injectTargetFeatures(
             return std::unexpected(ok.error());
         if (auto ok = matMat(m_bufInjV, l.attnV, m_bufInjG, count); !ok)
             return std::unexpected(ok.error());
-        if (auto ok = m_backend->kNormRopeKvStore(
-                l.kCache, l.vCache, m_bufInjK, m_bufInjV, l.attnKNorm,
-                c.numKVHeads, c.headDim, m_kvLen, c.ropeFreqBase, c.ropeDim, count, c.rmsEps, Compute::KvCacheType::F16);
+        // Rotate injected keys using their true absolute sequence positions (REQ-021),
+        // then append into the compacted physical KV cache starting at `m_kvLen`.
+        if (auto ok = m_backend->headRmsNormRope(
+                m_bufInjK, m_bufInjK, l.attnKNorm,
+                c.numKVHeads, c.headDim, startPos, c.ropeFreqBase, c.ropeDim, count, c.rmsEps);
+            !ok) {
+            return std::unexpected(dflashError(std::string(Compute::describeError(ok.error()))));
+        }
+        if (auto ok = m_backend->kvCacheAppendBatch(
+                l.kCache, l.vCache, m_bufInjK, m_bufInjV, m_kvLen, kvDim, count, Compute::KvCacheType::F16);
             !ok) {
             return std::unexpected(dflashError(std::string(Compute::describeError(ok.error()))));
         }
     }
     m_kvLen += count;
-    (void)startPos;
     return { };
 }
 
@@ -652,8 +660,8 @@ std::expected<std::vector<std::uint32_t>, APIError> DFlash2Drafter::draftBlock(
     double pMin,
     std::size_t maxDrafts)
 {
-    (void)absPos;
     const DFlash2Config& c = m_config;
+    const std::size_t kvDim = static_cast<std::size_t>(c.numKVHeads) * c.headDim;
     const std::size_t B = c.blockSize;
     const std::size_t nDraft = std::min<std::size_t>(maxDrafts, B - 1);
     if (nDraft == 0 || m_kvLen + B > m_kvCap)
@@ -689,9 +697,13 @@ std::expected<std::vector<std::uint32_t>, APIError> DFlash2Drafter::draftBlock(
             return std::unexpected(ok.error());
         if (auto ok = matMat(m_bufV, l.attnV, m_bufConvOut, B); !ok)
             return std::unexpected(ok.error());
-        if (auto ok = m_backend->headRmsNormRope(m_bufQ, m_bufQ, l.attnQNorm, c.numQHeads, c.headDim, m_kvLen, c.ropeFreqBase, c.ropeDim, B, c.rmsEps); !ok)
+        // Rotate draft Q/K with true absolute position `absPos` while storing and attending
+        // at physical KV offset `m_kvLen` so phases stay continuous after compaction (REQ-021).
+        if (auto ok = m_backend->headRmsNormRope(m_bufQ, m_bufQ, l.attnQNorm, c.numQHeads, c.headDim, absPos, c.ropeFreqBase, c.ropeDim, B, c.rmsEps); !ok)
             return std::unexpected(dflashError(std::string(Compute::describeError(ok.error()))));
-        if (auto ok = m_backend->kNormRopeKvStore(l.kCache, l.vCache, m_bufK, m_bufV, l.attnKNorm, c.numKVHeads, c.headDim, m_kvLen, c.ropeFreqBase, c.ropeDim, B, c.rmsEps, Compute::KvCacheType::F16); !ok)
+        if (auto ok = m_backend->headRmsNormRope(m_bufK, m_bufK, l.attnKNorm, c.numKVHeads, c.headDim, absPos, c.ropeFreqBase, c.ropeDim, B, c.rmsEps); !ok)
+            return std::unexpected(dflashError(std::string(Compute::describeError(ok.error()))));
+        if (auto ok = m_backend->kvCacheAppendBatch(l.kCache, l.vCache, m_bufK, m_bufV, m_kvLen, kvDim, B, Compute::KvCacheType::F16); !ok)
             return std::unexpected(dflashError(std::string(Compute::describeError(ok.error()))));
         if (auto ok = m_backend->gqaAttentionBatch(m_bufAttnOut, m_bufQ, l.kCache, l.vCache, c.numQHeads, c.numKVHeads, c.headDim, m_kvLen, B, attnScale, Compute::KvCacheType::F16); !ok)
             return std::unexpected(dflashError(std::string(Compute::describeError(ok.error()))));

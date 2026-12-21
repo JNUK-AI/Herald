@@ -3317,9 +3317,10 @@ void testQwen4ExpDualDevicePipelinedPrefill()
 /// @details Uses 1 transformer block, `block_size = 4`, `hidden = 8`, `ffn = 16`, `qHeads = 2`,
 ///          `kvHeads = 1`, `headDim = 4`, `conv_kernel_size = 2`, `conv_group_size = 4`,
 ///          `selector_rank = 4`, `selector_top_k = 2`, and `target_layers = [0, 1]`.
+/// @param[in] slidingWindow KV sliding-window capacity (`dflash.attention.sliding_window`).
 /// @return Complete GGUF v3 binary image.
 /// @throws std::bad_alloc if buffer allocation fails.
-std::vector<std::byte> buildSyntheticDFlash2Gguf()
+std::vector<std::byte> buildSyntheticDFlash2Gguf(std::uint32_t slidingWindow = 64U)
 {
     constexpr std::uint32_t layers = 1;
     constexpr std::uint32_t blockSize = 4;
@@ -3456,7 +3457,7 @@ std::vector<std::byte> buildSyntheticDFlash2Gguf()
     kvU32("dflash.selector_rank", selRank);
     kvU32("dflash.selector_top_k", selTopK);
     kvF32("dflash.logit_scale", 1.0F);
-    kvU32("dflash.attention.sliding_window", 64U);
+    kvU32("dflash.attention.sliding_window", slidingWindow);
     kvU32("tokenizer.ggml.mask_token_id", 0U);
     // Match real dflash2-Qwen4-35B-A3B-Q8_0.gguf metadata encoding (arr<i32>).
     kvI32Arr("dflash.target_layers", { 0, 1 });
@@ -3547,6 +3548,85 @@ void testDFlash2SyntheticDraftAndParity()
         "DFlash2 frees all backend buffers with zero leaks");
 }
 
+/// @brief Verifies DFlash2 preserves absolute RoPE phases across sliding-window KV compaction (`REQ-021`).
+/// @details Feeds 10 distinct feature rows into a compacting drafter (`slidingWindow=8`, `blockSize=4`,
+///          `m_kvCap=12`) in chunks `[0..5]` and `[6..9]`, triggering `ensureKvSpace(4)` (`keep=4`, `drop=2`).
+///          Compares `draftBlock(anchor=1, absPos=10)` against a non-compacting reference drafter fed the
+///          surviving tail rows `[2..9]` at `startPos=2`, requiring bit-exact identical drafts.
+/// @throws None (aborts via `expect` on assertion failure).
+void testDFlash2CompactionRopeParity()
+{
+    constexpr std::size_t hidden = 8;
+    constexpr std::size_t nTarget = 2;
+    constexpr std::size_t featDim = nTarget * hidden;
+    constexpr std::size_t vocab = 8;
+    constexpr std::size_t totalTokens = 10;
+
+    const auto compactGguf = buildSyntheticDFlash2Gguf(8U);
+    const auto refGguf = buildSyntheticDFlash2Gguf(64U);
+    auto cpu = std::make_shared<Compute::CpuBackend>();
+
+    auto compact = Herald::DFlash2Drafter::loadFromBuffer(compactGguf, cpu);
+    auto ref = Herald::DFlash2Drafter::loadFromBuffer(refGguf, cpu);
+    expect(compact.has_value() && ref.has_value(), "load compacting and reference DFlash2 drafters");
+
+    std::vector<float> allFeatures(totalTokens * featDim);
+    for (std::size_t t = 0; t < totalTokens; ++t) {
+        for (std::size_t d = 0; d < featDim; ++d)
+            allFeatures[t * featDim + d] = std::sin(static_cast<float>(t * 17U + d * 3U + 1U)) * 0.5F;
+    }
+    std::vector<float> tokEmbdHost(vocab * hidden);
+    std::vector<float> lmHeadHost(vocab * hidden);
+    for (std::size_t v = 0; v < vocab; ++v) {
+        for (std::size_t d = 0; d < hidden; ++d) {
+            tokEmbdHost[v * hidden + d] = std::cos(static_cast<float>(v * 11U + d * 5U + 2U)) * 0.3F;
+            lmHeadHost[v * hidden + d] = std::sin(static_cast<float>(v * 13U + d * 7U + 3U)) * 0.4F;
+        }
+    }
+
+    auto featBuf0 = cpu->allocate(6 * featDim * sizeof(float));
+    auto featBuf1 = cpu->allocate(4 * featDim * sizeof(float));
+    auto refBuf = cpu->allocate(8 * featDim * sizeof(float));
+    auto lmHeadBuf = cpu->allocate(lmHeadHost.size() * sizeof(float));
+    expect(featBuf0 && featBuf1 && refBuf && lmHeadBuf, "allocate DFlash2 compaction parity buffers");
+    expect(cpu->upload(*featBuf0, std::as_bytes(std::span<const float>(allFeatures.data(), 6 * featDim)))
+            && cpu->upload(*featBuf1, std::as_bytes(std::span<const float>(allFeatures.data() + 6 * featDim, 4 * featDim)))
+            && cpu->upload(*refBuf, std::as_bytes(std::span<const float>(allFeatures.data() + 2 * featDim, 8 * featDim)))
+            && cpu->upload(*lmHeadBuf, std::as_bytes(std::span<const float>(lmHeadHost.data(), lmHeadHost.size()))),
+        "upload DFlash2 compaction parity buffers");
+
+    // Compacting drafter: 6 at startPos=0, then 4 at startPos=6 (drops [0..1], keeps [2..9]).
+    expect((*compact)->injectTargetFeatures(*featBuf0, 6, 0).has_value(), "inject first chunk into compacting DFlash2");
+    expect((*compact)->injectTargetFeatures(*featBuf1, 4, 6).has_value(), "inject second chunk triggering compaction");
+    expect((*compact)->kvLen() == 8, "compacting DFlash2 holds 8 surviving KV rows");
+
+    // Reference drafter: exact surviving tail [2..9] at startPos=2 without compaction.
+    expect((*ref)->injectTargetFeatures(*refBuf, 8, 2).has_value(), "inject tail rows into reference DFlash2");
+    expect((*ref)->kvLen() == 8, "reference DFlash2 holds 8 KV rows");
+
+    const Herald::DFlash2TokEmbdView tokView {
+        .data = reinterpret_cast<const std::byte*>(tokEmbdHost.data()),
+        .type = Gguf::TensorType::F32,
+        .rowBytes = hidden * sizeof(float),
+        .cols = hidden,
+        .vocabSize = vocab
+    };
+
+    const auto compactDraft = (*compact)->draftBlock(1U, 10U, tokView, *lmHeadBuf, Gguf::TensorType::F32, vocab, 0.0, 3U);
+    const auto refDraft = (*ref)->draftBlock(1U, 10U, tokView, *lmHeadBuf, Gguf::TensorType::F32, vocab, 0.0, 3U);
+    expect(compactDraft.has_value() && refDraft.has_value(), "draftBlock succeeds on compacting and reference drafters");
+    expect(!compactDraft->empty() && *compactDraft == *refDraft, "DFlash2 compacted drafts match non-compacted reference verbatim");
+
+    compact->reset();
+    ref->reset();
+    expect(cpu->free(*featBuf0).has_value()
+            && cpu->free(*featBuf1).has_value()
+            && cpu->free(*refBuf).has_value()
+            && cpu->free(*lmHeadBuf).has_value(),
+        "free DFlash2 compaction parity test buffers");
+    expect(cpu->liveBufferCount() == 0, "DFlash2 compaction parity frees all buffers with zero leaks");
+}
+
 /// @brief Entry point for Herald core server end-to-end tests (`REQ-001`..`REQ-021`).
 /// @return `EXIT_SUCCESS` when all assertions pass.
 /// @throws None (aborts via `expect` on assertion failure).
@@ -3575,6 +3655,7 @@ int main()
     testQwen4ExpQsaSparseAttention();
     testQwen4ExpDualDevicePipelinedPrefill();
     testDFlash2SyntheticDraftAndParity();
+    testDFlash2CompactionRopeParity();
     testLiveQwen35PioneerIfAvailable();
     std::cout << "herald_tests PASSED\n";
     return EXIT_SUCCESS;
