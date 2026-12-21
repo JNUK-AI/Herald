@@ -129,7 +129,7 @@ package OpenCLRequirements {
     }
 
     requirement def <'OCL-002'> OpenCL12KernelPortabilityRequirement {
-        doc /* All 73 portable kernels under generic/ (Core.cl: 31, Quant.cl: 28) and generic/qwen/qwen35/ (Qwen35.cl: 14) shall use strictly OpenCL 1.2 C99 core features (portable across gfx1200, Polaris, Kepler, and Maxwell), cover core, FP16 All-Reduce conversion (herald_f32_to_f16, herald_f16_to_f32), on-device sampling (herald_apply_token_penalties, herald_topk_stage1, herald_topk_stage2), quantized matvec/matmat, Hyper-Connections (including fused herald_hc_residual_inject_and_norm and optional fused loOnlyDst extraction in herald_hc_activate_lo), Sparse MoE (router, CSR expert scheduler, expert GEMV, fused SwiGLU, weighted combine), and batched prefill slice ops, and match the Compute::CpuBackend oracle. */
+        doc /* All 82 portable kernels under generic/ (Core.cl: 40, Quant.cl: 28) and generic/qwen/qwen35/ (Qwen35.cl: 14) shall use strictly OpenCL 1.2 C99 core features (portable across gfx1200, Polaris, Kepler, and Maxwell), cover core, fused headRmsNormRope and kNormRopeKvStore, Qwen4 MTP mtpConcatHc, QSA pooling/scoring/radix top-K selection/sparse GQA, FP16 All-Reduce conversion (herald_f32_to_f16, herald_f16_to_f32), on-device sampling (herald_apply_token_penalties, herald_topk_stage1, herald_topk_stage2), quantized matvec/matmat, Hyper-Connections (including fused herald_hc_residual_inject_and_norm and optional fused loOnlyDst extraction in herald_hc_activate_lo), Sparse MoE (router, CSR expert scheduler, expert GEMV, fused SwiGLU, weighted combine), and batched prefill slice ops, and match the Compute::CpuBackend oracle. */
         @NormativeRef {
             spec_name = "OpenCL 1.2 / 3.0";
             clause = "OpenCL C 1.2 kernel language";
@@ -173,7 +173,7 @@ package OpenCLRequirements {
     }
 
     requirement def <'OCL-005'> HardwareModelKernelHierarchyRequirement {
-        doc /* lib/opencl shall organize kernels into portable kernels/generic/ (including qwen/qwen35/) and separate hardware/model-specific optimization files under kernels/<manufacturer>/<model>/ (starting with kernels/amd/gfx1200/, providing 32 overrides including 16 Wave32 dense/MoE/small-batch GEMV and fused SwiGLU kernels using register-only __builtin_amdgcn_ds_bpermute butterfly reductions with zero LDS/reduction barriers, vectorized coalesced Q5_K/Q6_K loads, 4-block Q8_0 Wave32 GEMV, Wave32 ds_bpermute GQA-grouped Split-K decode attention with dynamic splitK up to 64, MTP/Split-K, register-resident gated_deltanet_batch, chunkwise WY BC=16 RDNA 4 WMMA gated_deltanet_wy_chunk16, tiled BQ=32 BK=16 RDNA 4 WMMA FlashAttention-2 gqa_flash_wmma_256, native RDNA 4 v_wmma_f32_16x16x16_f16 dense prefill GEMMs for Q4_K/Q5_K/Q6_K/Q8_0, and 7 expert-grouped MoE WMMA GEMM/SwiGLU kernels for Q4_K/Q5_K/Q6_K/IQ4_XS via cl_khr_fp16), selected dynamically via CL_DEVICE_VENDOR and CL_DEVICE_NAME with fallback to generic. */
+        doc /* lib/opencl shall organize kernels into portable kernels/generic/ (including qwen/qwen35/) and separate hardware/model-specific optimization files under kernels/<manufacturer>/<model>/ (starting with kernels/amd/gfx1200/, providing 42 overrides including 16 Wave32 dense/MoE/small-batch GEMV and fused SwiGLU kernels using register-only __builtin_amdgcn_ds_bpermute butterfly reductions with zero LDS/reduction barriers, half-warp small-K Q5_K MoE GEMV, 7 Wave32 CSR expert-deduplicated small-batch MoE kernels, vectorized coalesced Q5_K/Q6_K loads, 4-block Q8_0 Wave32 GEMV, Wave32 ds_bpermute GQA-grouped Split-K decode attention (dense and QSA sparse), Wave32 batched sparse GQA head_dim=256, MTP/Split-K, register-resident gated_deltanet_batch, chunkwise WY BC=16 RDNA 4 WMMA gated_deltanet_wy_chunk16, tiled BQ=32 BK=16 RDNA 4 WMMA FlashAttention-2 gqa_flash_wmma_256, native RDNA 4 v_wmma_f32_16x16x16_f16 dense prefill GEMMs for Q4_K/Q5_K/Q6_K/Q8_0, and 7 expert-grouped MoE WMMA GEMM/SwiGLU kernels for Q4_K/Q5_K/Q6_K/IQ4_XS via cl_khr_fp16), selected dynamically via CL_DEVICE_VENDOR and CL_DEVICE_NAME with fallback to generic. */
         @NormativeRef {
             spec_name = "OpenCL 1.2 / 3.0";
             clause = "CL_DEVICE_VENDOR and CL_DEVICE_NAME device identification";
@@ -242,7 +242,7 @@ package OpenCLVerification {
     }
 
     verification def VerifyOCL002_OpenCL12KernelPortability {
-        doc /* Discharged by opencl_tests verifying lib/opencl/kernels/ (105 embedded kernels: 73 portable OpenCL C 1.2 generic/ [Core.cl: 31, Quant.cl: 28] + qwen/qwen35/ [Qwen35.cl: 14], and 32 hardware-specialized amd/gfx1200/ overrides, Doxygen and WebKit clang-format gated) and live AMD gfx1200 CPU-oracle parity against Compute::CpuBackend. */
+        doc /* Discharged by opencl_tests verifying lib/opencl/kernels/ (124 embedded kernels: 82 portable OpenCL C 1.2 generic/ [Core.cl: 40, Quant.cl: 28] + qwen/qwen35/ [Qwen35.cl: 14], and 42 hardware-specialized amd/gfx1200/ overrides, Doxygen and WebKit clang-format gated) and live AMD gfx1200 CPU-oracle parity against Compute::CpuBackend. */
         @VerificationTrace {
             requirementId = "OCL-002";
             subsystem = "opencl";
@@ -299,7 +299,7 @@ package OpenCLVerification {
     }
 
     verification def VerifyOCL005_HardwareModelKernelHierarchy {
-        doc /* Discharged by opencl_tests verifying detectHardwareProfile(), kernelSourcesForProfile(), and live CPU-oracle parity under both generic and amd/gfx1200 profiles (including 32 RDNA 4 overrides with 16 Wave32 ds_bpermute zero-LDS/zero-barrier dense/MoE/small-batch GEMV and fused SwiGLU kernels, vectorized Q5_K/Q6_K loads, 4-block Q8_0 Wave32 GEMV, Wave32 ds_bpermute GQA-grouped Split-K decode attention with dynamic splitK up to 64, native 16x16x16 WMMA prefill GEMMs for Q4_K/Q5_K/Q6_K/Q8_0, 7 expert-grouped MoE WMMA GEMM/SwiGLU kernels for Q4_K/Q5_K/Q6_K/IQ4_XS, register-resident gated_deltanet_batch, chunkwise WY BC=16 WMMA gated_deltanet_wy_chunk16, and tiled BQ=32 BK=16 WMMA FlashAttention-2 gqa_flash_wmma_256). */
+        doc /* Discharged by opencl_tests verifying detectHardwareProfile(), kernelSourcesForProfile(), and live CPU-oracle parity under both generic and amd/gfx1200 profiles (including 42 RDNA 4 overrides with Wave32 ds_bpermute zero-LDS/zero-barrier dense/MoE/small-batch GEMV and fused SwiGLU kernels, half-warp small-K Q5_K MoE GEMV, 7 Wave32 CSR dedup small-batch MoE kernels, vectorized Q5_K/Q6_K loads, 4-block Q8_0 Wave32 GEMV, Wave32 ds_bpermute GQA-grouped Split-K decode attention (dense and QSA sparse), Wave32 batched sparse GQA head_dim=256, native 16x16x16 WMMA prefill GEMMs for Q4_K/Q5_K/Q6_K/Q8_0, 7 expert-grouped MoE WMMA GEMM/SwiGLU kernels for Q4_K/Q5_K/Q6_K/IQ4_XS, register-resident gated_deltanet_batch, chunkwise WY BC=16 WMMA gated_deltanet_wy_chunk16, and tiled BQ=32 BK=16 WMMA FlashAttention-2 gqa_flash_wmma_256). */
         @VerificationTrace {
             requirementId = "OCL-005";
             subsystem = "opencl";

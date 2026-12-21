@@ -1471,6 +1471,209 @@ public:
         BufferId dstF32,
         BufferId srcF16,
         std::size_t count) noexcept = 0;
+
+    /// @brief Fuses per-head RMSNorm and partial NeoX RoPE into one dispatch (`REQ-008`, `REQ-009`, `REQ-019`, `COMP-003`).
+    /// @details Equivalent to `headRmsNorm(dst, src, weight, batch * numHeads, headDim, eps)`
+    ///          followed by `ropeBatch(dst, dst, numHeads, headDim, posStart, freqBase, ropeDim, batch)`.
+    /// @param[out] dst Output buffer (`batch * numHeads * headDim` floats).
+    /// @param[in] src Input buffer (`batch * numHeads * headDim` floats).
+    /// @param[in] weight Per-head RMSNorm scale vector (`headDim` floats).
+    /// @param[in] numHeads Number of heads per token (`> 0`).
+    /// @param[in] headDim Elements per head (`> 0`, even).
+    /// @param[in] posStart Starting sequence position for token `0`.
+    /// @param[in] freqBase RoPE frequency base (`> 0`).
+    /// @param[in] ropeDim Leading rotated dimensions per head (`0 <= ropeDim <= headDim`, even).
+    /// @param[in] batch Number of tokens (`> 0`).
+    /// @param[in] eps Small positive RMSNorm stability epsilon (`> 0`).
+    /// @return Empty expected on success, or `ErrorCode`.
+    /// @throws None (noexcept).
+    [[nodiscard]] virtual std::expected<void, ErrorCode> headRmsNormRope(
+        BufferId dst,
+        BufferId src,
+        BufferId weight,
+        std::size_t numHeads,
+        std::size_t headDim,
+        std::size_t posStart,
+        float freqBase,
+        std::size_t ropeDim,
+        std::size_t batch,
+        float eps) noexcept = 0;
+
+    /// @brief Fuses K RMSNorm, partial NeoX RoPE, and quantized K/V cache append (`REQ-008`, `REQ-009`, `REQ-019`, `COMP-003`).
+    /// @details Eliminates intermediate global-memory writeback of normalized/rotated `K` and collapses
+    ///          three full-attention dispatches (`headRmsNorm`, `ropeBatch`, `kvCacheAppendBatch`) into one.
+    /// @param[out] kCache Destination key cache buffer.
+    /// @param[out] vCache Destination value cache buffer.
+    /// @param[in] kIn Unnormalized key tensor (`batch * numKVHeads * headDim` floats).
+    /// @param[in] vIn Value tensor (`batch * numKVHeads * headDim` floats).
+    /// @param[in] kNormWeight Per-head key RMSNorm scale vector (`headDim` floats).
+    /// @param[in] numKVHeads Number of KV heads per token (`> 0`).
+    /// @param[in] headDim Elements per KV head (`> 0`, even; multiple of 32 for `Q8_0`/`Q4_0`).
+    /// @param[in] posStart First destination slot in `kCache`/`vCache`.
+    /// @param[in] freqBase RoPE frequency base (`> 0`).
+    /// @param[in] ropeDim Leading rotated dimensions per head (`0 <= ropeDim <= headDim`, even).
+    /// @param[in] batch Number of tokens (`> 0`).
+    /// @param[in] eps Small positive RMSNorm stability epsilon (`> 0`).
+    /// @param[in] kvType Active KV cache storage format (`F32`, `F16`, `Q8_0`, `Q4_0`).
+    /// @return Empty expected on success, or `ErrorCode`.
+    /// @throws None (noexcept).
+    [[nodiscard]] virtual std::expected<void, ErrorCode> kNormRopeKvStore(
+        BufferId kCache,
+        BufferId vCache,
+        BufferId kIn,
+        BufferId vIn,
+        BufferId kNormWeight,
+        std::size_t numKVHeads,
+        std::size_t headDim,
+        std::size_t posStart,
+        float freqBase,
+        std::size_t ropeDim,
+        std::size_t batch,
+        float eps,
+        KvCacheType kvType) noexcept = 0;
+
+    /// @brief Concatenates repeated token embeddings and per-stream hidden states for Qwen4 MTP (`REQ-008`, `REQ-019`, `COMP-003`).
+    /// @details Writes `dst[((b * hcCount + s) * 2) * hiddenDim + i] = eNorm[b * hiddenDim + i]` and
+    ///          `dst[((b * hcCount + s) * 2 + 1) * hiddenDim + i] = hNorm[(b * hcCount + s) * hiddenDim + i]`
+    ///          matching `llama.cpp` `graph_mtp` (`concat(repeat_hc(e_norm), h_norm, dim=0)`).
+    /// @param[out] dst Output buffer (`batch * hcCount * 2 * hiddenDim` floats).
+    /// @param[in] eNorm RMS-normed token embeddings (`batch * hiddenDim` floats).
+    /// @param[in] hNorm Grouped-RMS-normed Hyper-Connection hidden states (`batch * hcCount * hiddenDim` floats).
+    /// @param[in] hcCount Number of parallel Hyper-Connection residual streams (`> 0`).
+    /// @param[in] hiddenDim Per-stream hidden width (`> 0`).
+    /// @param[in] batch Number of tokens (`> 0`).
+    /// @return Empty expected on success, or `ErrorCode`.
+    /// @throws None (noexcept).
+    [[nodiscard]] virtual std::expected<void, ErrorCode> mtpConcatHc(
+        BufferId dst,
+        BufferId eNorm,
+        BufferId hNorm,
+        std::size_t hcCount,
+        std::size_t hiddenDim,
+        std::size_t batch = 1) noexcept = 0;
+
+    /// @brief Updates the raw QSA indexer key ring and pools newly completed key blocks (`REQ-008`, `REQ-019`, `COMP-003`).
+    /// @details Raw keys are stored un-normed and un-rotated in `idxKRawRing` (`[16, idxDim]`, indexed
+    ///          by `pos & 15`). For every newly completed block of `compressRatio` cells, computes the
+    ///          element-wise mean, applies RMSNorm(`kNorm`, `eps`), applies half-split NeoX partial RoPE
+    ///          at `b * compressRatio + ropePosOffset`, and stores the result as `F16` in `idxKPoolCache[b]`.
+    /// @param[in,out] idxKPoolCache Pooled key cache (`[maxPools, idxDim]` `F16`).
+    /// @param[in,out] idxKRawRing Raw key ring buffer (`[16, idxDim]` `F32`).
+    /// @param[in] kRaw Un-normed raw indexer keys for `[posStart, posStart + batch)` (`[batch, idxDim]` `F32`).
+    /// @param[in] kNorm Per-head indexer key RMSNorm weight (`[idxDim]` `F32`).
+    /// @param[in] posStart Starting sequence position of `kRaw[0]`.
+    /// @param[in] batch Number of tokens in `kRaw` (`> 0`).
+    /// @param[in] idxDim Indexer head dimension (`> 0`, even).
+    /// @param[in] compressRatio Cells per pooled block (`1 <= compressRatio <= 8`, divides `16`).
+    /// @param[in] ropePosOffset Offset added to block start position for RoPE (`0` trunk, `1` MTP).
+    /// @param[in] thetaBase RoPE frequency base (`> 0`).
+    /// @param[in] rotaryDim Leading rotated dimensions (`<= idxDim`, even).
+    /// @param[in] eps Positive RMSNorm stability epsilon (`> 0`).
+    /// @return Empty expected on success, or `ErrorCode`.
+    /// @throws None (noexcept).
+    [[nodiscard]] virtual std::expected<void, ErrorCode> qsaAppendAndPoolKeys(
+        BufferId idxKPoolCache,
+        BufferId idxKRawRing,
+        BufferId kRaw,
+        BufferId kNorm,
+        std::size_t posStart,
+        std::size_t batch,
+        std::size_t idxDim,
+        std::size_t compressRatio,
+        std::size_t ropePosOffset,
+        float thetaBase,
+        std::size_t rotaryDim,
+        float eps) noexcept = 0;
+
+    /// @brief Scores pooled QSA indexer keys and emits ascending selected KV positions (`REQ-008`, `REQ-019`, `COMP-003`).
+    /// @details For each token `t` with `seqLen = posStart + t + 1` and `numPools = seqLen / compressRatio`:
+    ///          if `numPools <= topK / compressRatio`, emits `[0, seqLen)` directly; otherwise selects the
+    ///          top `topK / compressRatio` blocks by `(1 / sqrt(idxDim)) * sum_h max(0, dot(q[t,h], pool[b]))`
+    ///          (tie-break smaller `b`), sorts selected block IDs ascending, expands each to `compressRatio`
+    ///          positions, and appends the incomplete tail `[numPools * compressRatio, seqLen)`.
+    /// @param[out] outSelectedIndices Output KV indices (`[batch, maxSelected]` `uint32_t`).
+    /// @param[out] outSelectedCounts Output valid count per token (`[batch]` `uint32_t`).
+    /// @param[in] idxQ Normed and RoPE-rotated indexer queries (`[batch, idxHeads, idxDim]` `F32`).
+    /// @param[in] idxKPoolCache Pooled key cache (`[maxPools, idxDim]` `F16`).
+    /// @param[in] posStart Starting sequence position of `idxQ[0]`.
+    /// @param[in] batch Number of tokens (`> 0`).
+    /// @param[in] idxHeads Number of indexer query heads (`> 0`).
+    /// @param[in] idxDim Indexer head dimension (`> 0`).
+    /// @param[in] compressRatio Cells per pooled block (`>= 1`).
+    /// @param[in] topK Target sparse token budget (rounded down to whole blocks).
+    /// @return Empty expected on success, or `ErrorCode`.
+    /// @throws None (noexcept).
+    [[nodiscard]] virtual std::expected<void, ErrorCode> qsaScoreAndSelectTopK(
+        BufferId outSelectedIndices,
+        BufferId outSelectedCounts,
+        BufferId idxQ,
+        BufferId idxKPoolCache,
+        std::size_t posStart,
+        std::size_t batch,
+        std::size_t idxHeads,
+        std::size_t idxDim,
+        std::size_t compressRatio,
+        std::size_t topK) noexcept = 0;
+
+    /// @brief Single-query sparse Grouped Query Attention gathering KV positions from `selectedIndices` (`REQ-008`, `REQ-019`, `COMP-003`).
+    /// @param[out] out Output buffer (`numQHeads * headDim` floats).
+    /// @param[in] q Query buffer (`numQHeads * headDim` floats).
+    /// @param[in] kCache Key cache `[maxSeq, numKVHeads, headDim]`.
+    /// @param[in] vCache Value cache `[maxSeq, numKVHeads, headDim]`.
+    /// @param[in] selectedIndices Selected KV positions (`maxSelected` `uint32_t`).
+    /// @param[in] selectedCount Buffer holding active index count (`1` `uint32_t`, `<= maxSelected`).
+    /// @param[in] numQHeads Query head count (`> 0`, divisible by `numKVHeads`).
+    /// @param[in] numKVHeads KV head count (`> 0`).
+    /// @param[in] headDim Per-head dimension (`> 0`).
+    /// @param[in] maxSelected Capacity of `selectedIndices` (`> 0`).
+    /// @param[in] scale Dot-product scale factor (`1 / sqrt(headDim)`).
+    /// @param[in] kvType Active KV cache storage format.
+    /// @return Empty expected on success, or `ErrorCode`.
+    /// @throws std::bad_alloc if temporary score scratch fails.
+    [[nodiscard]] virtual std::expected<void, ErrorCode> gqaAttentionSparse(
+        BufferId out,
+        BufferId q,
+        BufferId kCache,
+        BufferId vCache,
+        BufferId selectedIndices,
+        BufferId selectedCount,
+        std::size_t numQHeads,
+        std::size_t numKVHeads,
+        std::size_t headDim,
+        std::size_t maxSelected,
+        float scale,
+        KvCacheType kvType = KvCacheType::F32) = 0;
+
+    /// @brief Batched sparse Grouped Query Attention gathering KV positions per token (`REQ-008`, `REQ-019`, `COMP-003`).
+    /// @param[out] out Output buffer (`batch * numQHeads * headDim` floats).
+    /// @param[in] q Query buffer (`batch * numQHeads * headDim` floats).
+    /// @param[in] kCache Key cache `[maxSeq, numKVHeads, headDim]`.
+    /// @param[in] vCache Value cache `[maxSeq, numKVHeads, headDim]`.
+    /// @param[in] selectedIndices Selected KV positions (`[batch, maxSelected]` `uint32_t`).
+    /// @param[in] selectedCounts Active index count per token (`[batch]` `uint32_t`).
+    /// @param[in] maxSelected Stride between per-token rows in `selectedIndices` (`> 0`).
+    /// @param[in] numQHeads Query head count (`> 0`, divisible by `numKVHeads`).
+    /// @param[in] numKVHeads KV head count (`> 0`).
+    /// @param[in] headDim Per-head dimension (`> 0`).
+    /// @param[in] batch Number of tokens (`> 0`).
+    /// @param[in] scale Dot-product scale factor (`1 / sqrt(headDim)`).
+    /// @param[in] kvType Active KV cache storage format.
+    /// @return Empty expected on success, or `ErrorCode`.
+    /// @throws std::bad_alloc if temporary score scratch fails.
+    [[nodiscard]] virtual std::expected<void, ErrorCode> gqaAttentionBatchSparse(
+        BufferId out,
+        BufferId q,
+        BufferId kCache,
+        BufferId vCache,
+        BufferId selectedIndices,
+        BufferId selectedCounts,
+        std::size_t maxSelected,
+        std::size_t numQHeads,
+        std::size_t numKVHeads,
+        std::size_t headDim,
+        std::size_t batch,
+        float scale,
+        KvCacheType kvType = KvCacheType::F32) = 0;
 };
 
 } // namespace Compute

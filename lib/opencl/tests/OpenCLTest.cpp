@@ -1679,6 +1679,262 @@ void testLiveOracleParityIfAvailable(Compute::KernelProfile profile)
             (void)gpu.free(id);
     }
 
+    // Stage 1: fused headRmsNormRope, kNormRopeKvStore (all 4 KV types), small-K Q5_K MoE, and CSR dedup MoE (REQ-008, REQ-019).
+    {
+        constexpr std::size_t fBatch = 3;
+        constexpr std::size_t fQH = 4;
+        constexpr std::size_t fKVH = 2;
+        constexpr std::size_t fHD = 256;
+        constexpr std::size_t fRope = 64;
+        constexpr std::size_t fPos = 11;
+        constexpr float fFreq = 10000000.0F;
+        constexpr float fEps = 1e-6F;
+        std::vector<float> qIn(fBatch * fQH * fHD), kIn(fBatch * fKVH * fHD), vIn(fBatch * fKVH * fHD), nw(fHD);
+        for (std::size_t i = 0; i < qIn.size(); ++i)
+            qIn[i] = 0.25F * std::sin(static_cast<float>(i) * 0.037F + 0.1F);
+        for (std::size_t i = 0; i < kIn.size(); ++i) {
+            kIn[i] = 0.25F * std::cos(static_cast<float>(i) * 0.043F - 0.2F);
+            vIn[i] = 0.30F * std::sin(static_cast<float>(i) * 0.029F + 0.5F);
+        }
+        for (std::size_t i = 0; i < fHD; ++i)
+            nw[i] = 0.8F + 0.3F * std::sin(static_cast<float>(i) * 0.11F);
+
+        auto cQ = uploadFloats(cpu, qIn), cK = uploadFloats(cpu, kIn), cV = uploadFloats(cpu, vIn), cNW = uploadFloats(cpu, nw);
+        auto cQOut = *cpu.allocate(qIn.size() * sizeof(float));
+        auto gQ = uploadFloats(gpu, qIn), gK = uploadFloats(gpu, kIn), gV = uploadFloats(gpu, vIn), gNW = uploadFloats(gpu, nw);
+        auto gQOut = *gpu.allocate(qIn.size() * sizeof(float));
+
+        expect(cpu.headRmsNormRope(cQOut, cQ, cNW, fQH, fHD, fPos, fFreq, fRope, fBatch, fEps).has_value()
+                && gpu.headRmsNormRope(gQOut, gQ, gNW, fQH, fHD, fPos, fFreq, fRope, fBatch, fEps).has_value(),
+            "headRmsNormRope ok");
+        checkParity(downloadFloats(gpu, gQOut, qIn.size()), downloadFloats(cpu, cQOut, qIn.size()), "headRmsNormRope parity");
+
+        for (const auto kvType : { Compute::KvCacheType::F32, Compute::KvCacheType::F16, Compute::KvCacheType::Q8_0, Compute::KvCacheType::Q4_0 }) {
+            const std::size_t rowBytes = Compute::kvCacheRowBytes(kvType, fKVH * fHD);
+            const std::size_t cacheBytes = (fPos + fBatch) * rowBytes;
+            std::vector<std::byte> zeros(cacheBytes, std::byte { 0 });
+            auto cKC = *cpu.allocate(cacheBytes), cVC = *cpu.allocate(cacheBytes);
+            auto gKC = *gpu.allocate(cacheBytes), gVC = *gpu.allocate(cacheBytes);
+            expect(cpu.upload(cKC, zeros).has_value() && cpu.upload(cVC, zeros).has_value()
+                    && gpu.upload(gKC, zeros).has_value() && gpu.upload(gVC, zeros).has_value(),
+                "init kNormRopeKvStore caches");
+            expect(cpu.kNormRopeKvStore(cKC, cVC, cK, cV, cNW, fKVH, fHD, fPos, fFreq, fRope, fBatch, fEps, kvType).has_value()
+                    && gpu.kNormRopeKvStore(gKC, gVC, gK, gV, gNW, fKVH, fHD, fPos, fFreq, fRope, fBatch, fEps, kvType).has_value(),
+                "kNormRopeKvStore ok");
+            // Verify via attention readback across the stored rows (handles rounding parity cleanly).
+            auto cAtt = *cpu.allocate(fBatch * fQH * fHD * sizeof(float));
+            auto gAtt = *gpu.allocate(fBatch * fQH * fHD * sizeof(float));
+            expect(cpu.gqaAttentionBatch(cAtt, cQOut, cKC, cVC, fQH, fKVH, fHD, fPos, fBatch, 1.0F / std::sqrt(static_cast<float>(fHD)), kvType).has_value()
+                    && gpu.gqaAttentionBatch(gAtt, gQOut, gKC, gVC, fQH, fKVH, fHD, fPos, fBatch, 1.0F / std::sqrt(static_cast<float>(fHD)), kvType).has_value(),
+                "kNormRopeKvStore attention readback ok");
+            checkParity(downloadFloats(gpu, gAtt, fBatch * fQH * fHD), downloadFloats(cpu, cAtt, fBatch * fQH * fHD), "kNormRopeKvStore attn parity", kvType == Compute::KvCacheType::Q4_0 ? 5e-2F : 5e-3F);
+            for (auto id : { cKC, cVC, cAtt })
+                (void)cpu.free(id);
+            for (auto id : { gKC, gVC, gAtt })
+                (void)gpu.free(id);
+        }
+        for (auto id : { cQ, cK, cV, cNW, cQOut })
+            (void)cpu.free(id);
+        for (auto id : { gQ, gK, gV, gNW, gQOut })
+            (void)gpu.free(id);
+
+        // Small-K Q5_K half-warp (cols = 512, even rows) + CSR dedup small-batch MoE (active = 12 < 64).
+        constexpr std::size_t mRows = 64;
+        constexpr std::size_t mCols = 512;
+        constexpr std::size_t mExp = 4;
+        constexpr std::size_t mBatch = 3;
+        constexpr std::size_t mTopK = 4;
+        constexpr std::size_t mActive = mBatch * mTopK;
+        const std::vector<std::uint32_t> mIds { 0, 2, 1, 0, 2, 0, 1, 3, 2, 1, 0, 2 };
+        std::vector<float> mX(mBatch * mCols);
+        for (std::size_t i = 0; i < mX.size(); ++i)
+            mX[i] = 0.15F * std::sin(static_cast<float>(i) * 0.031F + 0.2F);
+
+        std::vector<Gguf::BlockQ5K> wQ5(mExp * mRows * (mCols / 256));
+        for (std::size_t i = 0; i < wQ5.size(); ++i) {
+            wQ5[i].d = 0x2E00U;
+            wQ5[i].dmin = 0x2400U;
+            for (std::size_t j = 0; j < 12; ++j)
+                wQ5[i].scales[j] = static_cast<std::uint8_t>((i + j) % 15U + 1U);
+            for (std::size_t j = 0; j < 32; ++j)
+                wQ5[i].qh[j] = static_cast<std::uint8_t>((i * 5U + j) & 0xFFU);
+            for (std::size_t j = 0; j < 128; ++j)
+                wQ5[i].qs[j] = static_cast<std::uint8_t>((i * 11U + j * 3U) & 0xFFU);
+        }
+        auto cX = uploadFloats(cpu, mX), gX = uploadFloats(gpu, mX);
+        auto cIds = *cpu.allocate(mActive * sizeof(std::uint32_t)), gIds = *gpu.allocate(mActive * sizeof(std::uint32_t));
+        auto cOff = *cpu.allocate((mExp + 1) * sizeof(std::uint32_t)), gOff = *gpu.allocate((mExp + 1) * sizeof(std::uint32_t));
+        auto cSlot = *cpu.allocate(mActive * sizeof(std::uint32_t)), gSlot = *gpu.allocate(mActive * sizeof(std::uint32_t));
+        auto cW5 = *cpu.allocate(wQ5.size() * sizeof(Gguf::BlockQ5K)), gW5 = *gpu.allocate(wQ5.size() * sizeof(Gguf::BlockQ5K));
+        auto cOut = *cpu.allocate(mActive * mRows * sizeof(float)), gOut = *gpu.allocate(mActive * mRows * sizeof(float));
+        expect(cpu.upload(cIds, std::as_bytes(std::span(mIds))).has_value()
+                && gpu.upload(gIds, std::as_bytes(std::span(mIds))).has_value()
+                && cpu.upload(cW5, std::as_bytes(std::span(wQ5))).has_value()
+                && gpu.upload(gW5, std::as_bytes(std::span(wQ5))).has_value(),
+            "upload small-K Q5_K MoE buffers");
+        expect(cpu.moeMatVec(cOut, cW5, Gguf::TensorType::Q5_K, cX, cIds, mRows, mCols, mActive, false, mTopK).has_value()
+                && gpu.moeMatVec(gOut, gW5, Gguf::TensorType::Q5_K, gX, gIds, mRows, mCols, mActive, false, mTopK).has_value(),
+            "small-K Q5_K moeMatVec ok");
+        checkParity(downloadFloats(gpu, gOut, mActive * mRows), downloadFloats(cpu, cOut, mActive * mRows), "small-K Q5_K moeMatVec parity", 5e-3F);
+
+        expect(cpu.moeBuildExpertSchedule(cOff, cSlot, cIds, mActive, mExp).has_value()
+                && gpu.moeBuildExpertSchedule(gOff, gSlot, gIds, mActive, mExp).has_value(),
+            "CSR dedup schedule ok");
+        expect(cpu.moeGroupedMatMul(cOut, cW5, Gguf::TensorType::Q5_K, cX, cIds, cOff, cSlot, mRows, mCols, mExp, mActive, mTopK).has_value()
+                && gpu.moeGroupedMatMul(gOut, gW5, Gguf::TensorType::Q5_K, gX, gIds, gOff, gSlot, mRows, mCols, mExp, mActive, mTopK).has_value(),
+            "CSR dedup Q5_K matvec ok");
+        checkParity(downloadFloats(gpu, gOut, mActive * mRows), downloadFloats(cpu, cOut, mActive * mRows), "CSR dedup Q5_K matvec parity", 5e-3F);
+        expect(cpu.moeGroupedFusedSwiGlu(cOut, cW5, cW5, Gguf::TensorType::Q5_K, cX, cIds, cOff, cSlot, mRows, mCols, mExp, mActive, mTopK).has_value()
+                && gpu.moeGroupedFusedSwiGlu(gOut, gW5, gW5, Gguf::TensorType::Q5_K, gX, gIds, gOff, gSlot, mRows, mCols, mExp, mActive, mTopK).has_value(),
+            "CSR dedup Q5_K fused SwiGLU ok");
+        checkParity(downloadFloats(gpu, gOut, mActive * mRows), downloadFloats(cpu, cOut, mActive * mRows), "CSR dedup Q5_K fused SwiGLU parity", 6e-2F);
+
+        for (auto id : { cX, cIds, cOff, cSlot, cW5, cOut })
+            (void)cpu.free(id);
+        for (auto id : { gX, gIds, gOff, gSlot, gW5, gOut })
+            (void)gpu.free(id);
+
+        // Stage 2: mtpConcatHc parity (batch = 1 and batch = 4, hcCount = 4, hiddenDim = 64) (REQ-008, REQ-019).
+        for (const std::size_t mB : { std::size_t { 1 }, std::size_t { 4 } }) {
+            constexpr std::size_t mHc = 4;
+            constexpr std::size_t mH = 64;
+            std::vector<float> eIn(mB * mH);
+            std::vector<float> hIn(mB * mHc * mH);
+            for (std::size_t i = 0; i < eIn.size(); ++i)
+                eIn[i] = 0.25F * std::cos(static_cast<float>(i) * 0.13F);
+            for (std::size_t i = 0; i < hIn.size(); ++i)
+                hIn[i] = 0.5F * std::sin(static_cast<float>(i) * 0.07F + 0.3F);
+            auto ce = uploadFloats(cpu, eIn), ch = uploadFloats(cpu, hIn);
+            auto cd = *cpu.allocate(mB * mHc * 2 * mH * sizeof(float));
+            auto ge = uploadFloats(gpu, eIn), gh = uploadFloats(gpu, hIn);
+            auto gd = *gpu.allocate(mB * mHc * 2 * mH * sizeof(float));
+            expect(cpu.mtpConcatHc(cd, ce, ch, mHc, mH, mB).has_value()
+                    && gpu.mtpConcatHc(gd, ge, gh, mHc, mH, mB).has_value(),
+                "mtpConcatHc ok");
+            checkParity(downloadFloats(gpu, gd, mB * mHc * 2 * mH), downloadFloats(cpu, cd, mB * mHc * 2 * mH), "mtpConcatHc parity", 1e-6F);
+            for (auto id : { ce, ch, cd })
+                (void)cpu.free(id);
+            for (auto id : { ge, gh, gd })
+                (void)gpu.free(id);
+        }
+
+        // Stage 3: QSA pooling, exact radix top-K selection, and sparse GQA decode/batch parity (all 4 KV types, REQ-008, REQ-019).
+        {
+            constexpr std::size_t qIdxDim = 128;
+            constexpr std::size_t qIdxHeads = 4;
+            constexpr std::size_t qCr = 4;
+            constexpr std::size_t qTopK = 16; // 4 pools
+            constexpr std::size_t qTopPools = qTopK / qCr;
+            constexpr std::size_t qMaxSel = qTopPools * qCr + (qCr - 1);
+            constexpr std::size_t qSeq1 = 22; // 5 pools + 2 tail (multi-chunk across boundary!)
+            constexpr std::size_t qBatch2 = 10; // total 32 -> 8 pools + 0 tail
+            constexpr std::size_t qMaxPools = (qSeq1 + qBatch2) / qCr;
+            constexpr std::size_t qQHeads = 8;
+            constexpr std::size_t qKVHeads = 2;
+            constexpr std::size_t qHD = 256;
+            constexpr float qEps = 1e-6F;
+            constexpr float qFreq = 10000000.0F;
+            constexpr std::size_t qRope = 64;
+
+            std::vector<float> kRaw1(qSeq1 * qIdxDim), kRaw2(qBatch2 * qIdxDim), kNorm(qIdxDim);
+            for (std::size_t i = 0; i < kRaw1.size(); ++i)
+                kRaw1[i] = 0.25F * std::sin(static_cast<float>(i) * 0.041F + 0.1F);
+            for (std::size_t i = 0; i < kRaw2.size(); ++i)
+                kRaw2[i] = 0.25F * std::cos(static_cast<float>(i) * 0.053F + 0.2F);
+            for (std::size_t i = 0; i < kNorm.size(); ++i)
+                kNorm[i] = 0.8F + 0.01F * static_cast<float>(i % 17);
+
+            auto cPool = *cpu.allocate(qMaxPools * qIdxDim * sizeof(std::uint16_t));
+            auto gPool = *gpu.allocate(qMaxPools * qIdxDim * sizeof(std::uint16_t));
+            auto cRing = *cpu.allocate(16 * qIdxDim * sizeof(float));
+            auto gRing = *gpu.allocate(16 * qIdxDim * sizeof(float));
+            auto cK1 = uploadFloats(cpu, kRaw1), gK1 = uploadFloats(gpu, kRaw1);
+            auto cK2 = uploadFloats(cpu, kRaw2), gK2 = uploadFloats(gpu, kRaw2);
+            auto cKN = uploadFloats(cpu, kNorm), gKN = uploadFloats(gpu, kNorm);
+            expect(cpu.qsaAppendAndPoolKeys(cPool, cRing, cK1, cKN, 0, qSeq1, qIdxDim, qCr, 0, qFreq, qRope, qEps).has_value()
+                    && gpu.qsaAppendAndPoolKeys(gPool, gRing, gK1, gKN, 0, qSeq1, qIdxDim, qCr, 0, qFreq, qRope, qEps).has_value()
+                    && cpu.qsaAppendAndPoolKeys(cPool, cRing, cK2, cKN, qSeq1, qBatch2, qIdxDim, qCr, 0, qFreq, qRope, qEps).has_value()
+                    && gpu.qsaAppendAndPoolKeys(gPool, gRing, gK2, gKN, qSeq1, qBatch2, qIdxDim, qCr, 0, qFreq, qRope, qEps).has_value(),
+                "qsaAppendAndPoolKeys multi-chunk ok");
+
+            std::vector<std::uint16_t> cPoolH(qMaxPools * qIdxDim), gPoolH(qMaxPools * qIdxDim);
+            expect(cpu.download(cPool, std::as_writable_bytes(std::span(cPoolH))).has_value()
+                    && gpu.download(gPool, std::as_writable_bytes(std::span(gPoolH))).has_value(),
+                "download QSA pooled cache");
+            std::vector<float> cPoolF(cPoolH.size()), gPoolF(gPoolH.size());
+            for (std::size_t i = 0; i < cPoolH.size(); ++i) {
+                cPoolF[i] = Gguf::fp16ToFloat32(cPoolH[i]);
+                gPoolF[i] = Gguf::fp16ToFloat32(gPoolH[i]);
+            }
+            checkParity(gPoolF, cPoolF, "qsaAppendAndPoolKeys pool F16 parity", 5e-3F);
+
+            constexpr std::size_t selBatch = 8;
+            const std::size_t selPosStart = 24;
+            std::vector<float> idxQ(selBatch * qIdxHeads * qIdxDim);
+            for (std::size_t i = 0; i < idxQ.size(); ++i)
+                idxQ[i] = 0.2F * std::sin(static_cast<float>(i) * 0.029F - 0.1F);
+            auto cIQ = uploadFloats(cpu, idxQ), gIQ = uploadFloats(gpu, idxQ);
+            auto cSelIdx = *cpu.allocate(selBatch * qMaxSel * sizeof(std::uint32_t));
+            auto gSelIdx = *gpu.allocate(selBatch * qMaxSel * sizeof(std::uint32_t));
+            auto cSelCnt = *cpu.allocate(selBatch * sizeof(std::uint32_t));
+            auto gSelCnt = *gpu.allocate(selBatch * sizeof(std::uint32_t));
+            expect(cpu.qsaScoreAndSelectTopK(cSelIdx, cSelCnt, cIQ, cPool, selPosStart, selBatch, qIdxHeads, qIdxDim, qCr, qTopK).has_value()
+                    && gpu.qsaScoreAndSelectTopK(gSelIdx, gSelCnt, gIQ, gPool, selPosStart, selBatch, qIdxHeads, qIdxDim, qCr, qTopK).has_value(),
+                "qsaScoreAndSelectTopK ok");
+            std::vector<std::uint32_t> cCnt(selBatch), gCnt(selBatch), cIdx(selBatch * qMaxSel), gIdx(selBatch * qMaxSel);
+            expect(cpu.download(cSelCnt, std::as_writable_bytes(std::span(cCnt))).has_value()
+                    && gpu.download(gSelCnt, std::as_writable_bytes(std::span(gCnt))).has_value()
+                    && cpu.download(cSelIdx, std::as_writable_bytes(std::span(cIdx))).has_value()
+                    && gpu.download(gSelIdx, std::as_writable_bytes(std::span(gIdx))).has_value(),
+                "download QSA top-K selection");
+            for (std::size_t t = 0; t < selBatch; ++t) {
+                expect(cCnt[t] == gCnt[t], "QSA selected count parity");
+                for (std::size_t i = 0; i < cCnt[t]; ++i)
+                    expect(cIdx[t * qMaxSel + i] == gIdx[t * qMaxSel + i], "QSA selected index bit-for-bit parity");
+            }
+
+            std::vector<float> qAttIn(selBatch * qQHeads * qHD);
+            std::vector<float> kAttIn((qSeq1 + qBatch2) * qKVHeads * qHD);
+            std::vector<float> vAttIn((qSeq1 + qBatch2) * qKVHeads * qHD);
+            for (std::size_t i = 0; i < qAttIn.size(); ++i)
+                qAttIn[i] = 0.1F * std::sin(static_cast<float>(i) * 0.017F);
+            for (std::size_t i = 0; i < kAttIn.size(); ++i) {
+                kAttIn[i] = 0.15F * std::cos(static_cast<float>(i) * 0.019F);
+                vAttIn[i] = 0.15F * std::sin(static_cast<float>(i) * 0.023F + 0.4F);
+            }
+            auto cQA = uploadFloats(cpu, qAttIn), gQA = uploadFloats(gpu, qAttIn);
+            auto cKA = uploadFloats(cpu, kAttIn), gKA = uploadFloats(gpu, kAttIn);
+            auto cVA = uploadFloats(cpu, vAttIn), gVA = uploadFloats(gpu, vAttIn);
+            const float attScale = 1.0F / std::sqrt(static_cast<float>(qHD));
+            for (const auto kvType : { Compute::KvCacheType::F32, Compute::KvCacheType::F16, Compute::KvCacheType::Q8_0, Compute::KvCacheType::Q4_0 }) {
+                const std::size_t rowBytes = Compute::kvCacheRowBytes(kvType, qKVHeads * qHD);
+                auto cKC = *cpu.allocate((qSeq1 + qBatch2) * rowBytes), cVC = *cpu.allocate((qSeq1 + qBatch2) * rowBytes);
+                auto gKC = *gpu.allocate((qSeq1 + qBatch2) * rowBytes), gVC = *gpu.allocate((qSeq1 + qBatch2) * rowBytes);
+                auto cOB = *cpu.allocate(selBatch * qQHeads * qHD * sizeof(float)), gOB = *gpu.allocate(selBatch * qQHeads * qHD * sizeof(float));
+                auto cOS = *cpu.allocate(qQHeads * qHD * sizeof(float)), gOS = *gpu.allocate(qQHeads * qHD * sizeof(float));
+                expect(cpu.kvCacheAppendBatch(cKC, cVC, cKA, cVA, 0, qKVHeads * qHD, qSeq1 + qBatch2, kvType).has_value()
+                        && gpu.kvCacheAppendBatch(gKC, gVC, gKA, gVA, 0, qKVHeads * qHD, qSeq1 + qBatch2, kvType).has_value(),
+                    "QSA init KV caches");
+                expect(cpu.gqaAttentionBatchSparse(cOB, cQA, cKC, cVC, cSelIdx, cSelCnt, qMaxSel, qQHeads, qKVHeads, qHD, selBatch, attScale, kvType).has_value()
+                        && gpu.gqaAttentionBatchSparse(gOB, gQA, gKC, gVC, gSelIdx, gSelCnt, qMaxSel, qQHeads, qKVHeads, qHD, selBatch, attScale, kvType).has_value(),
+                    "gqaAttentionBatchSparse ok");
+                checkParity(downloadFloats(gpu, gOB, selBatch * qQHeads * qHD), downloadFloats(cpu, cOB, selBatch * qQHeads * qHD), "gqaAttentionBatchSparse parity", kvType == Compute::KvCacheType::Q4_0 ? 5e-2F : 5e-3F);
+                expect(cpu.gqaAttentionSparse(cOS, cQA, cKC, cVC, cSelIdx, cSelCnt, qQHeads, qKVHeads, qHD, qMaxSel, attScale, kvType).has_value()
+                        && gpu.gqaAttentionSparse(gOS, gQA, gKC, gVC, gSelIdx, gSelCnt, qQHeads, qKVHeads, qHD, qMaxSel, attScale, kvType).has_value(),
+                    "gqaAttentionSparse ok");
+                checkParity(downloadFloats(gpu, gOS, qQHeads * qHD), downloadFloats(cpu, cOS, qQHeads * qHD), "gqaAttentionSparse parity", kvType == Compute::KvCacheType::Q4_0 ? 5e-2F : 5e-3F);
+                for (auto id : { cKC, cVC, cOB, cOS })
+                    (void)cpu.free(id);
+                for (auto id : { gKC, gVC, gOB, gOS })
+                    (void)gpu.free(id);
+            }
+            for (auto id : { cPool, cRing, cK1, cK2, cKN, cIQ, cSelIdx, cSelCnt, cQA, cKA, cVA })
+                (void)cpu.free(id);
+            for (auto id : { gPool, gRing, gK1, gK2, gKN, gIQ, gSelIdx, gSelCnt, gQA, gKA, gVA })
+                (void)gpu.free(id);
+        }
+    }
+
     expect(gpu.liveBufferCount() == 0, "no leaked OpenCL buffers");
 }
 

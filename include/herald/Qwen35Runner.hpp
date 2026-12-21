@@ -71,12 +71,6 @@ struct PrefixCacheStats {
     std::size_t cachedBytes { 0 }; ///< Total packed byte footprint of resident snapshots.
 };
 
-/// @brief Diagnostics summarizing MTP speculative draft acceptance for the most recent request (`REQ-009`).
-struct MtpStats {
-    std::uint64_t draftsProposed { 0 }; ///< Total speculative draft tokens proposed.
-    std::uint64_t draftsAccepted { 0 }; ///< Total speculative draft tokens accepted by the trunk verifier.
-};
-
 /// @brief Production Qwen3.5 hybrid Gated DeltaNet + full GQA `ModelRunner` over `Compute::Backend` (`REQ-005`..`REQ-009`).
 /// @details Loads GGUF v3 weights (`F32`, `Q4_K`, `Q5_K`, `Q6_K`), embeds the standalone `lib/tokenizer`
 ///          BPE encoder/decoder, executes every trunk layer on the supplied `Compute::Backend`

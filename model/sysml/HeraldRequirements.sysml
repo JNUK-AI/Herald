@@ -489,7 +489,7 @@ package HeraldRequirements {
     }
 
     requirement def <'REQ-019'> MultiArchitectureGGUFRequirement {
-        doc /* The server shall dispatch across multiple GGUF v3 model architectures (qwen35 and qwen4exp) including multi-shard GGUF files, Hyper-Connections, Per-Layer Embedding (PLE) n-gram tables, hybrid Gated DeltaNet + QSA attention, Sparse MoE routing, batched prefill, prefix state caching, multi-GPU VRAM MoE offload, and BF16/IQ4_NL/IQ4_XS tensors. */
+        doc /* The server shall dispatch across multiple GGUF v3 model architectures (qwen35 and qwen4exp) including multi-shard GGUF files, Hyper-Connections, Per-Layer Embedding (PLE) n-gram tables, hybrid Gated DeltaNet + QSA sparse FlashAttention (--no-qsa, top_k, compress_ratio), native blk.40 NextN/MTP speculative decoding (--no-mtp, --mtp-drafts), Sparse MoE routing, batched prefill, prefix state caching, multi-GPU VRAM MoE offload, and BF16/IQ4_NL/IQ4_XS tensors. */
         @NormativeRef {
             spec_name = "GGUF v3";
             clause = "Sharded split.* metadata, BF16, IQ4_NL (32 elems/18 B), and IQ4_XS (256 elems/136 B)";
@@ -502,7 +502,7 @@ package HeraldRequirements {
         }
         @NormativeRef {
             spec_name = "Qwen4-35B-A3B";
-            clause = "Sharded qwen4exp hybrid Hyper-Connections + PLE + DeltaNet + QSA + 256-expert Sparse MoE";
+            clause = "Sharded qwen4exp hybrid Hyper-Connections + PLE + DeltaNet + QSA sparse FlashAttention (--no-qsa, top_k, compress_ratio) + native blk.40 NextN/MTP speculative decoding (--no-mtp, --mtp-drafts) + 256-expert Sparse MoE";
             uri = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF";
         }
         subject multi_arch : MultiArchModelProfile;

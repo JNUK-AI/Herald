@@ -2168,7 +2168,7 @@ void testOperationalTelemetry()
 ///          `hcCount = 2`, `hcLowRank = 4`, and Sparse MoE (`2` experts, top-`1`, plus shared expert).
 /// @return Complete GGUF v3 binary image.
 /// @throws std::bad_alloc if buffer allocation fails.
-std::vector<std::byte> buildSyntheticQwen4ExpGguf(std::uint32_t qHeads = 2, std::uint32_t kvHeads = 1, std::uint32_t ssmRank = 2)
+std::vector<std::byte> buildSyntheticQwen4ExpGguf(std::uint32_t qHeads = 2, std::uint32_t kvHeads = 1, std::uint32_t ssmRank = 2, bool withMtp = false, bool withQsa = false)
 {
     constexpr std::uint32_t layers = 2;
     constexpr std::uint32_t hidden = 8;
@@ -2253,6 +2253,12 @@ std::vector<std::byte> buildSyntheticQwen4ExpGguf(std::uint32_t qHeads = 2, std:
             addTensor(pfx + "ple_norm_query.weight", { hcDim }, 1.0F);
             addTensor(pfx + "ple_norm_conv.weight", { hcDim }, 1.0F);
             addTensor(pfx + "ple_conv1d.weight", { 2, hcDim }, 0.05F);
+            if (withQsa) {
+                addTensor(pfx + "indexer.k_proj.weight", { hidden, 4 }, 0.03F);
+                addTensor(pfx + "indexer.q_proj.weight", { hidden, 8 }, 0.03F);
+                addTensor(pfx + "indexer.k_norm.weight", { 4 }, 1.0F);
+                addTensor(pfx + "indexer.q_norm.weight", { 4 }, 1.0F);
+            }
         }
 
         addTensor(pfx + "ffn_gate_inp.weight", { hidden, experts }, 0.05F);
@@ -2263,6 +2269,36 @@ std::vector<std::byte> buildSyntheticQwen4ExpGguf(std::uint32_t qHeads = 2, std:
         addTensor(pfx + "ffn_gate_shexp.weight", { hidden, expFf }, 0.02F);
         addTensor(pfx + "ffn_up_shexp.weight", { hidden, expFf }, 0.02F);
         addTensor(pfx + "ffn_down_shexp.weight", { expFf, hidden }, 0.02F);
+    }
+
+    if (withMtp) {
+        const std::string mp = "blk." + std::to_string(layers) + ".";
+        addTensor(mp + "nextn.enorm.weight", { hidden }, 1.0F);
+        addTensor(mp + "nextn.hnorm.weight", { hcDim }, 1.0F);
+        addTensor(mp + "nextn.eh_proj.weight", { hidden * 2, hidden }, 0.02F);
+        addTensor(mp + "nextn.hc_head_norm.weight", { hcDim }, 1.0F);
+        addTensor(mp + "nextn.hc_head_down.weight", { hcDim, hcLo }, 0.02F);
+        addTensor(mp + "nextn.hc_head_up.weight", { hcLo, hcDim }, 0.02F);
+        addTensor(mp + "hc_attn_norm.weight", { hidden }, 1.0F);
+        addTensor(mp + "hc_attn_down_inject.weight", { hcDim, hcLo + hc }, 0.02F);
+        addTensor(mp + "hc_attn_up.weight", { hcLo, hcDim }, 0.02F);
+        addTensor(mp + "hc_ffn_norm.weight", { hidden }, 1.0F);
+        addTensor(mp + "hc_ffn_down_inject.weight", { hcDim, hcLo + hc }, 0.02F);
+        addTensor(mp + "hc_ffn_up.weight", { hcLo, hcDim }, 0.02F);
+        addTensor(mp + "attn_q.weight", { hidden, qHeads * headDim * 2 }, 0.01F);
+        addTensor(mp + "attn_k.weight", { hidden, kvHeads * headDim }, 0.01F);
+        addTensor(mp + "attn_v.weight", { hidden, kvHeads * headDim }, 0.01F);
+        addTensor(mp + "attn_output.weight", { qHeads * headDim, hidden }, 0.01F);
+        addTensor(mp + "attn_q_norm.weight", { headDim }, 1.0F);
+        addTensor(mp + "attn_k_norm.weight", { headDim }, 1.0F);
+        addTensor(mp + "ffn_gate_inp.weight", { hidden, experts }, 0.05F);
+        addTensor(mp + "ffn_gate_inp_shexp.weight", { hidden }, 0.05F);
+        addTensor(mp + "ffn_gate_exps.weight", { hidden, expFf, experts }, 0.02F);
+        addTensor(mp + "ffn_up_exps.weight", { hidden, expFf, experts }, 0.02F);
+        addTensor(mp + "ffn_down_exps.weight", { expFf, hidden, experts }, 0.02F);
+        addTensor(mp + "ffn_gate_shexp.weight", { hidden, expFf }, 0.02F);
+        addTensor(mp + "ffn_up_shexp.weight", { hidden, expFf }, 0.02F);
+        addTensor(mp + "ffn_down_shexp.weight", { expFf, hidden }, 0.02F);
     }
 
     std::vector<std::byte> out;
@@ -2337,14 +2373,15 @@ std::vector<std::byte> buildSyntheticQwen4ExpGguf(std::uint32_t qHeads = 2, std:
         "h", "i", " ", "o", "k", "<|im_start|>", "<|im_end|>", "\n"
     };
 
+    std::uint64_t kvCount = 32U + (withQsa ? 4U : 0U);
     pushU32(0x46554747U); // "GGUF"
     pushU32(3U);
     pushU64(specs.size());
-    pushU64(32U);
+    pushU64(kvCount);
 
     kvStr("general.architecture", "qwen4exp");
-    kvU32("qwen4exp.block_count", layers);
-    kvU32("qwen4exp.nextn_predict_layers", 0U);
+    kvU32("qwen4exp.block_count", withMtp ? (layers + 1U) : layers);
+    kvU32("qwen4exp.nextn_predict_layers", withMtp ? 1U : 0U);
     kvU32("qwen4exp.embedding_length", hidden);
     kvU32("qwen4exp.hyper_connection.count", hc);
     kvU32("qwen4exp.hyper_connection.low_rank", hcLo);
@@ -2370,6 +2407,12 @@ std::vector<std::byte> buildSyntheticQwen4ExpGguf(std::uint32_t qHeads = 2, std:
     kvU32("qwen4exp.ple.conv_kernel", 2U);
     kvU32("qwen4exp.embedding_length_per_layer_input", 4U);
     kvU32("qwen4exp.ple.eos_token_id", 6U);
+    if (withQsa) {
+        kvU32("qwen4exp.attention.indexer.head_count", 2U);
+        kvU32("qwen4exp.attention.indexer.key_length", 4U);
+        kvU32("qwen4exp.attention.indexer.top_k", 8U);
+        kvI32Arr("qwen4exp.attention.compress_ratios", { 0, 4 });
+    }
     kvU64Arr("qwen4exp.ple.layer_multipliers", { 31ULL, 131ULL, 1313ULL });
     kvU64Arr("qwen4exp.ple.head_offsets", { 0ULL, 2ULL, 4ULL, 6ULL });
     kvU64Arr("qwen4exp.ple.head_vocab_sizes", { 2ULL, 2ULL, 2ULL, 2ULL });
@@ -2719,6 +2762,166 @@ void testQwen4ExpSyntheticForward()
         "formatQwen4ChatPrompt closes think block when reasoning_effort=off");
 }
 
+/// @brief Verifies native Qwen4 `blk.2` MTP speculative decoding parity across PP, TP=2, prefix cache, and stochastic mode (`REQ-019`).
+/// @throws None (aborts via `expect` on assertion failure).
+void testQwen4ExpMtpEquivalence()
+{
+    const auto mtpGguf = buildSyntheticQwen4ExpGguf(4U, 2U, 4U, true);
+    const std::string bodyGreedy = R"({"model":"qwen4exp-mtp","messages":[{"role":"user","content":"hi ok"}],"max_tokens":8,"temperature":0.0})";
+    const std::string bodyWarm = R"({"model":"qwen4exp-mtp","messages":[{"role":"user","content":"hi ok hi"}],"max_tokens":6,"temperature":0.0})";
+    const std::string bodyStoch = R"({"model":"qwen4exp-mtp","messages":[{"role":"user","content":"hi ok"}],"max_tokens":6,"temperature":0.7,"seed":42})";
+
+    auto refCpu = std::make_shared<Compute::CpuBackend>();
+    Herald::Qwen4ExpRunnerOptions refOpts;
+    refOpts.maxContextTokens = 64;
+    refOpts.prefixCacheSlots = 0;
+    refOpts.enableMtp = false;
+    auto refRunner = Herald::Qwen4ExpModelRunner::loadFromBuffer(mtpGguf, refCpu, refOpts);
+    expect(refRunner.has_value() && !(*refRunner)->mtpActive(), "load qwen4exp MTP ref runner (disabled)");
+    Herald::InferenceServer refServer(**refRunner);
+    const auto refResp = refServer.handleRawRequest(makePostRequest(bodyGreedy));
+    expect(refResp.status == Http::StatusCode::Ok, "qwen4exp MTP ref HTTP 200");
+    const std::string refText = Json::parse(extractBody(refResp.wireBytes))
+                                    ->find("choices")
+                                    ->asArray()[0]
+                                    .find("message")
+                                    ->find("content")
+                                    ->asString();
+    const auto refWarmResp = refServer.handleRawRequest(makePostRequest(bodyWarm));
+    expect(refWarmResp.status == Http::StatusCode::Ok, "qwen4exp MTP ref warm HTTP 200");
+    const std::string refWarmText = Json::parse(extractBody(refWarmResp.wireBytes))
+                                        ->find("choices")
+                                        ->asArray()[0]
+                                        .find("message")
+                                        ->find("content")
+                                        ->asString();
+
+    // 1. PP greedy + prefix cache + stochastic
+    auto ppCpu = std::make_shared<Compute::CpuBackend>();
+    Herald::Qwen4ExpRunnerOptions ppOpts;
+    ppOpts.maxContextTokens = 64;
+    ppOpts.prefixCacheSlots = 4;
+    ppOpts.enableMtp = true;
+    ppOpts.mtpDraftTokens = 2;
+    auto ppRunner = Herald::Qwen4ExpModelRunner::loadFromBuffer(mtpGguf, ppCpu, ppOpts);
+    expect(ppRunner.has_value() && (*ppRunner)->mtpActive(), "load qwen4exp PP MTP runner");
+    Herald::InferenceServer ppServer(**ppRunner);
+    const auto ppResp = ppServer.handleRawRequest(makePostRequest(bodyGreedy));
+    expect(ppResp.status == Http::StatusCode::Ok, "qwen4exp PP MTP greedy HTTP 200");
+    const std::string ppText = Json::parse(extractBody(ppResp.wireBytes))
+                                   ->find("choices")
+                                   ->asArray()[0]
+                                   .find("message")
+                                   ->find("content")
+                                   ->asString();
+    expect(ppText == refText, "qwen4exp PP MTP greedy matches baseline verbatim");
+    expect((*ppRunner)->lastMtpStats().draftsProposed > 0, "qwen4exp PP MTP proposed drafts > 0");
+    const auto ppWarmResp = ppServer.handleRawRequest(makePostRequest(bodyWarm));
+    expect(ppWarmResp.status == Http::StatusCode::Ok, "qwen4exp PP MTP warm prefix HTTP 200");
+    const std::string ppWarmText = Json::parse(extractBody(ppWarmResp.wireBytes))
+                                       ->find("choices")
+                                       ->asArray()[0]
+                                       .find("message")
+                                       ->find("content")
+                                       ->asString();
+    expect(ppWarmText == refWarmText, "qwen4exp PP MTP warm prefix matches baseline verbatim");
+    const auto ppStochResp = ppServer.handleRawRequest(makePostRequest(bodyStoch));
+    expect(ppStochResp.status == Http::StatusCode::Ok, "qwen4exp PP MTP stochastic HTTP 200");
+    expect((*ppRunner)->telemetrySnapshot().mtpDraftsProposedTotal > 0, "qwen4exp PP MTP telemetry proposed > 0");
+
+    // 2. TP=2 greedy + prefix cache
+    auto tp0 = std::make_shared<Compute::CpuBackend>();
+    auto tp1 = std::make_shared<Compute::CpuBackend>();
+    Herald::Qwen4ExpRunnerOptions tpOpts = ppOpts;
+    tpOpts.gpuMoeLayers = 2;
+    tpOpts.tensorParallel = true;
+    auto tpRunner = Herald::Qwen4ExpModelRunner::loadFromBuffer(
+        mtpGguf, std::vector<std::shared_ptr<Compute::Backend>> { tp0, tp1 }, tpOpts);
+    expect(tpRunner.has_value() && (*tpRunner)->mtpActive(), "load qwen4exp TP=2 MTP runner");
+    Herald::InferenceServer tpServer(**tpRunner);
+    const auto tpResp = tpServer.handleRawRequest(makePostRequest(bodyGreedy));
+    expect(tpResp.status == Http::StatusCode::Ok, "qwen4exp TP=2 MTP greedy HTTP 200");
+    const std::string tpText = Json::parse(extractBody(tpResp.wireBytes))
+                                   ->find("choices")
+                                   ->asArray()[0]
+                                   .find("message")
+                                   ->find("content")
+                                   ->asString();
+    expect(tpText == refText, "qwen4exp TP=2 MTP greedy matches baseline verbatim");
+    expect((*tpRunner)->lastMtpStats().draftsProposed > 0, "qwen4exp TP=2 MTP proposed drafts > 0");
+    const auto tpWarmResp = tpServer.handleRawRequest(makePostRequest(bodyWarm));
+    expect(tpWarmResp.status == Http::StatusCode::Ok, "qwen4exp TP=2 MTP warm prefix HTTP 200");
+    const std::string tpWarmText = Json::parse(extractBody(tpWarmResp.wireBytes))
+                                       ->find("choices")
+                                       ->asArray()[0]
+                                       .find("message")
+                                       ->find("content")
+                                       ->asString();
+    expect(tpWarmText == refWarmText, "qwen4exp TP=2 MTP warm prefix matches baseline verbatim");
+
+    refRunner->reset();
+    ppRunner->reset();
+    tpRunner->reset();
+    expect(refCpu->liveBufferCount() == 0 && ppCpu->liveBufferCount() == 0
+            && tp0->liveBufferCount() == 0 && tp1->liveBufferCount() == 0,
+        "qwen4exp MTP frees all buffers with zero leaks");
+}
+
+/// @brief Verifies Qwen4 QSA sparse FlashAttention across PP, TP=2, warm prefix cache, and zero leaks (`REQ-019`).
+/// @throws None (aborts via `expect` on assertion failure).
+void testQwen4ExpQsaSparseAttention()
+{
+    const auto qsaGguf = buildSyntheticQwen4ExpGguf(4U, 2U, 4U, false, true);
+    const std::string body = R"({"model":"qwen4exp-qsa","messages":[{"role":"user","content":"hi ok hi ok hi ok"}],"max_tokens":6,"temperature":0.0})";
+    const std::string body2 = R"({"model":"qwen4exp-qsa","messages":[{"role":"user","content":"hi ok hi ok hi ok hi"}],"max_tokens":4,"temperature":0.0})";
+
+    auto ppCpu = std::make_shared<Compute::CpuBackend>();
+    Herald::Qwen4ExpRunnerOptions ppOpts;
+    ppOpts.maxContextTokens = 128;
+    ppOpts.prefixCacheSlots = 4;
+    ppOpts.enableQsa = true;
+    ppOpts.enableMtp = false;
+    auto ppRunner = Herald::Qwen4ExpModelRunner::loadFromBuffer(qsaGguf, ppCpu, ppOpts);
+    expect(ppRunner.has_value() && (*ppRunner)->qsaActive(), "load qwen4exp PP QSA runner");
+    Herald::InferenceServer ppServer(**ppRunner);
+    const auto ppResp = ppServer.handleRawRequest(makePostRequest(body));
+    expect(ppResp.status == Http::StatusCode::Ok, "qwen4exp PP QSA HTTP 200");
+    const std::string ppText = Json::parse(extractBody(ppResp.wireBytes))
+                                   ->find("choices")
+                                   ->asArray()[0]
+                                   .find("message")
+                                   ->find("content")
+                                   ->asString();
+    const auto ppResp2 = ppServer.handleRawRequest(makePostRequest(body2));
+    expect(ppResp2.status == Http::StatusCode::Ok, "qwen4exp PP QSA warm prefix HTTP 200");
+
+    auto tp0 = std::make_shared<Compute::CpuBackend>();
+    auto tp1 = std::make_shared<Compute::CpuBackend>();
+    Herald::Qwen4ExpRunnerOptions tpOpts = ppOpts;
+    tpOpts.gpuMoeLayers = 2;
+    tpOpts.tensorParallel = true;
+    auto tpRunner = Herald::Qwen4ExpModelRunner::loadFromBuffer(
+        qsaGguf, std::vector<std::shared_ptr<Compute::Backend>> { tp0, tp1 }, tpOpts);
+    expect(tpRunner.has_value() && (*tpRunner)->qsaActive(), "load qwen4exp TP=2 QSA runner");
+    Herald::InferenceServer tpServer(**tpRunner);
+    const auto tpResp = tpServer.handleRawRequest(makePostRequest(body));
+    expect(tpResp.status == Http::StatusCode::Ok, "qwen4exp TP=2 QSA HTTP 200");
+    const std::string tpText = Json::parse(extractBody(tpResp.wireBytes))
+                                   ->find("choices")
+                                   ->asArray()[0]
+                                   .find("message")
+                                   ->find("content")
+                                   ->asString();
+    expect(tpText == ppText, "qwen4exp TP=2 QSA matches PP greedy output verbatim");
+    const auto tpResp2 = tpServer.handleRawRequest(makePostRequest(body2));
+    expect(tpResp2.status == Http::StatusCode::Ok, "qwen4exp TP=2 QSA warm prefix HTTP 200");
+
+    ppRunner->reset();
+    tpRunner->reset();
+    expect(ppCpu->liveBufferCount() == 0 && tp0->liveBufferCount() == 0 && tp1->liveBufferCount() == 0,
+        "qwen4exp QSA frees all buffers with zero leaks");
+}
+
 /// @brief Entry point for Herald core server end-to-end tests (`REQ-001`..`REQ-020`).
 /// @return `EXIT_SUCCESS` when all assertions pass.
 /// @throws None (aborts via `expect` on assertion failure).
@@ -2742,6 +2945,8 @@ int main()
     testHttpTransportErgonomics();
     testOperationalTelemetry();
     testQwen4ExpSyntheticForward();
+    testQwen4ExpMtpEquivalence();
+    testQwen4ExpQsaSparseAttention();
     testLiveQwen35PioneerIfAvailable();
     std::cout << "herald_tests PASSED\n";
     return EXIT_SUCCESS;

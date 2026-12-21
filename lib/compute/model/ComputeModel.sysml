@@ -157,7 +157,7 @@ package ComputeRequirements {
     }
 
     requirement def <'COMP-003'> HybridAttentionOpsRequirement {
-        doc /* Backends shall provide RMSNorm, RoPE, SiLU*Mul, softmax, add, Gated DeltaNet recurrent step, Grouped Query Attention, Hyper-Connections (groupedRmsNorm, hcActivateLo with optional fused loOnlyDst extraction, hcCombineStreams, hcResidualInject, hcResidualInjectAndNorm), Sparse MoE (moeTopKRouter, moeBuildExpertSchedule, moeWeightedCombine), multi-GPU synchronization and FP16 All-Reduce helpers (flush, f32ToF16, f16ToF32), on-device sampling primitives (applyTokenPenalties, topKSelect), and batched prefill (copyFloatSliceBatch, batched HC/MoE/RoPE) primitives required by Qwen3.5-4B and Qwen4-35B-A3B. */
+        doc /* Backends shall provide RMSNorm, RoPE, fused headRmsNormRope and kNormRopeKvStore, SiLU*Mul, softmax, add, Gated DeltaNet recurrent step, Grouped Query Attention (dense and sparse QSA), Hyper-Connections (groupedRmsNorm, hcActivateLo with optional fused loOnlyDst extraction, hcCombineStreams, hcResidualInject, hcResidualInjectAndNorm), Qwen4 MTP concat (mtpConcatHc), QSA indexer pooling and top-K selection (qsaAppendAndPoolKeys, qsaScoreAndSelectTopK), Sparse MoE (moeTopKRouter, moeBuildExpertSchedule, moeWeightedCombine), multi-GPU synchronization and FP16 All-Reduce helpers (flush, f32ToF16, f16ToF32), on-device sampling primitives (applyTokenPenalties, topKSelect), and batched prefill (copyFloatSliceBatch, batched HC/MoE/RoPE) primitives required by Qwen3.5-4B and Qwen4-35B-A3B. */
         @NormativeRef {
             spec_name = "Qwen3.5-4B";
             clause = "Hybrid 3:1 Gated DeltaNet + full GQA operator set";
@@ -287,7 +287,7 @@ package ComputeVerification {
     }
 
     verification def VerifyCOMP003_HybridAttentionOps {
-        doc /* Discharged by ComputeTest verifying add, rmsNorm, siluMul, softmax, rope, gatedDeltaNetStep, gqaAttention (including F32, F16, Q8_0, and Q4_0 active KV cache formats), Hyper-Connections (groupedRmsNorm, hcActivateLo with optional fused loOnlyDst extraction, hcCombineStreams, hcResidualInject, hcResidualInjectAndNorm), Sparse MoE (moeTopKRouter, moeBuildExpertSchedule, moeWeightedCombine), multi-GPU helpers (flush, f32ToF16, f16ToF32), on-device sampling primitives (applyTokenPenalties, topKSelect), and batched prefill (copyFloatSliceBatch, batched HC/MoE/RoPE) accuracy and parameter checks. */
+        doc /* Discharged by ComputeTest verifying add, rmsNorm, siluMul, softmax, rope, gatedDeltaNetStep, gqaAttention (including F32, F16, Q8_0, and Q4_0 active KV cache formats), fused headRmsNormRope and kNormRopeKvStore, mtpConcatHc, QSA sparse attention (qsaAppendAndPoolKeys, qsaScoreAndSelectTopK, gqaAttentionSparse, gqaAttentionBatchSparse), Hyper-Connections (groupedRmsNorm, hcActivateLo with optional fused loOnlyDst extraction, hcCombineStreams, hcResidualInject, hcResidualInjectAndNorm), Sparse MoE (moeTopKRouter, moeBuildExpertSchedule, moeWeightedCombine), multi-GPU helpers (flush, f32ToF16, f16ToF32), on-device sampling primitives (applyTokenPenalties, topKSelect), and batched prefill (copyFloatSliceBatch, batched HC/MoE/RoPE) accuracy and parameter checks. */
         @VerificationTrace {
             requirementId = "COMP-003";
             subsystem = "compute";

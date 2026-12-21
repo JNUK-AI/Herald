@@ -44,6 +44,12 @@ struct RunnerTelemetry {
     std::uint64_t specDraftsExaminedTotal { 0 }; ///< Cumulative draftless speculative tokens compared (`REQ-020`).
 };
 
+/// @brief Diagnostics summarizing MTP speculative draft acceptance for the most recent request (`REQ-009`, `REQ-019`).
+struct MtpStats {
+    std::uint64_t draftsProposed { 0 }; ///< Total speculative draft tokens proposed.
+    std::uint64_t draftsAccepted { 0 }; ///< Total speculative draft tokens accepted by the trunk verifier.
+};
+
 /// @brief Zero-allocation bounded FIFO slot admission queue (`REQ-004`, `REQ-008`, `REQ-014`).
 /// @details Uses a monotonic ticket sequence and pre-reserved backing storage so `acquire()`
 ///          performs zero heap allocations and wakes waiters promptly on `release()` or `shutdown()`

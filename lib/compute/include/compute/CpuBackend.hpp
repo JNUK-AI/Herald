@@ -720,6 +720,103 @@ public:
         BufferId srcF16,
         std::size_t count) noexcept override;
 
+    /// @copydoc Backend::headRmsNormRope
+    [[nodiscard]] std::expected<void, ErrorCode> headRmsNormRope(
+        BufferId dst,
+        BufferId src,
+        BufferId weight,
+        std::size_t numHeads,
+        std::size_t headDim,
+        std::size_t posStart,
+        float freqBase,
+        std::size_t ropeDim,
+        std::size_t batch,
+        float eps) noexcept override;
+
+    /// @copydoc Backend::kNormRopeKvStore
+    [[nodiscard]] std::expected<void, ErrorCode> kNormRopeKvStore(
+        BufferId kCache,
+        BufferId vCache,
+        BufferId kIn,
+        BufferId vIn,
+        BufferId kNormWeight,
+        std::size_t numKVHeads,
+        std::size_t headDim,
+        std::size_t posStart,
+        float freqBase,
+        std::size_t ropeDim,
+        std::size_t batch,
+        float eps,
+        KvCacheType kvType) noexcept override;
+
+    /// @copydoc Backend::mtpConcatHc
+    [[nodiscard]] std::expected<void, ErrorCode> mtpConcatHc(
+        BufferId dst,
+        BufferId eNorm,
+        BufferId hNorm,
+        std::size_t hcCount,
+        std::size_t hiddenDim,
+        std::size_t batch = 1) noexcept override;
+
+    /// @copydoc Backend::qsaAppendAndPoolKeys
+    [[nodiscard]] std::expected<void, ErrorCode> qsaAppendAndPoolKeys(
+        BufferId idxKPoolCache,
+        BufferId idxKRawRing,
+        BufferId kRaw,
+        BufferId kNorm,
+        std::size_t posStart,
+        std::size_t batch,
+        std::size_t idxDim,
+        std::size_t compressRatio,
+        std::size_t ropePosOffset,
+        float thetaBase,
+        std::size_t rotaryDim,
+        float eps) noexcept override;
+
+    /// @copydoc Backend::qsaScoreAndSelectTopK
+    [[nodiscard]] std::expected<void, ErrorCode> qsaScoreAndSelectTopK(
+        BufferId outSelectedIndices,
+        BufferId outSelectedCounts,
+        BufferId idxQ,
+        BufferId idxKPoolCache,
+        std::size_t posStart,
+        std::size_t batch,
+        std::size_t idxHeads,
+        std::size_t idxDim,
+        std::size_t compressRatio,
+        std::size_t topK) noexcept override;
+
+    /// @copydoc Backend::gqaAttentionSparse
+    [[nodiscard]] std::expected<void, ErrorCode> gqaAttentionSparse(
+        BufferId out,
+        BufferId q,
+        BufferId kCache,
+        BufferId vCache,
+        BufferId selectedIndices,
+        BufferId selectedCount,
+        std::size_t numQHeads,
+        std::size_t numKVHeads,
+        std::size_t headDim,
+        std::size_t maxSelected,
+        float scale,
+        KvCacheType kvType = KvCacheType::F32) override;
+
+    /// @copydoc Backend::gqaAttentionBatchSparse
+    [[nodiscard]] std::expected<void, ErrorCode> gqaAttentionBatchSparse(
+        BufferId out,
+        BufferId q,
+        BufferId kCache,
+        BufferId vCache,
+        BufferId selectedIndices,
+        BufferId selectedCounts,
+        std::size_t maxSelected,
+        std::size_t numQHeads,
+        std::size_t numKVHeads,
+        std::size_t headDim,
+        std::size_t batch,
+        float scale,
+        KvCacheType kvType = KvCacheType::F32) override;
+
 private:
     /// @brief Looks up a mutable buffer and verifies it holds at least `requiredBytes`.
     /// @param[in] id Buffer handle.

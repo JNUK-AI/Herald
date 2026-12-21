@@ -3390,4 +3390,450 @@ std::expected<void, ErrorCode> CpuBackend::f16ToF32(
     return { };
 }
 
+std::expected<void, ErrorCode> CpuBackend::headRmsNormRope(
+    BufferId dst,
+    BufferId src,
+    BufferId weight,
+    std::size_t numHeads,
+    std::size_t headDim,
+    std::size_t posStart,
+    float freqBase,
+    std::size_t ropeDim,
+    std::size_t batch,
+    float eps) noexcept
+{
+    if (auto ok = headRmsNorm(dst, src, weight, batch * numHeads, headDim, eps); !ok)
+        return ok;
+    return ropeBatch(dst, dst, numHeads, headDim, posStart, freqBase, ropeDim, batch);
+}
+
+std::expected<void, ErrorCode> CpuBackend::kNormRopeKvStore(
+    BufferId kCache,
+    BufferId vCache,
+    BufferId kIn,
+    BufferId vIn,
+    BufferId kNormWeight,
+    std::size_t numKVHeads,
+    std::size_t headDim,
+    std::size_t posStart,
+    float freqBase,
+    std::size_t ropeDim,
+    std::size_t batch,
+    float eps,
+    KvCacheType kvType) noexcept
+{
+    const std::size_t kvDim = numKVHeads * headDim;
+    const auto bytes = floatBytes(batch * kvDim);
+    if (!bytes || numKVHeads == 0 || headDim == 0 || batch == 0)
+        return std::unexpected(ErrorCode::InvalidShape);
+    auto tmpId = allocate(*bytes);
+    if (!tmpId)
+        return std::unexpected(tmpId.error());
+    auto res = headRmsNormRope(*tmpId, kIn, kNormWeight, numKVHeads, headDim, posStart, freqBase, ropeDim, batch, eps);
+    if (res)
+        res = kvCacheAppendBatch(kCache, vCache, *tmpId, vIn, posStart, kvDim, batch, kvType);
+    (void)free(*tmpId);
+    return res;
+}
+
+std::expected<void, ErrorCode> CpuBackend::mtpConcatHc(
+    BufferId dst,
+    BufferId eNorm,
+    BufferId hNorm,
+    std::size_t hcCount,
+    std::size_t hiddenDim,
+    std::size_t batch) noexcept
+{
+    if (hcCount == 0 || hiddenDim == 0 || batch == 0)
+        return std::unexpected(ErrorCode::InvalidShape);
+    const auto bHc = checkedMul(batch, hcCount);
+    const auto eElems = checkedMul(batch, hiddenDim);
+    const auto hElems = bHc ? checkedMul(*bHc, hiddenDim) : std::nullopt;
+    const auto dElems = hElems ? checkedMul(*hElems, 2) : std::nullopt;
+    const auto eBytes = eElems ? floatBytes(*eElems) : std::nullopt;
+    const auto hBytes = hElems ? floatBytes(*hElems) : std::nullopt;
+    const auto dBytes = dElems ? floatBytes(*dElems) : std::nullopt;
+    if (!eBytes || !hBytes || !dBytes)
+        return std::unexpected(ErrorCode::InvalidSize);
+    auto dB = requireMutable(dst, *dBytes);
+    auto eB = requireConst(eNorm, *eBytes);
+    auto hB = requireConst(hNorm, *hBytes);
+    if (!dB)
+        return std::unexpected(dB.error());
+    if (!eB)
+        return std::unexpected(eB.error());
+    if (!hB)
+        return std::unexpected(hB.error());
+    auto* dPtr = reinterpret_cast<float*>((*dB)->data());
+    const auto* ePtr = reinterpret_cast<const float*>((*eB)->data());
+    const auto* hPtr = reinterpret_cast<const float*>((*hB)->data());
+    for (std::size_t b = 0; b < batch; ++b) {
+        const float* eRow = ePtr + b * hiddenDim;
+        for (std::size_t s = 0; s < hcCount; ++s) {
+            const std::size_t rowIdx = b * hcCount + s;
+            const float* hRow = hPtr + rowIdx * hiddenDim;
+            float* dRow = dPtr + rowIdx * (2 * hiddenDim);
+            // Qwen4 graph_mtp concatenates e_norm FIRST, h_norm SECOND along dim 0.
+            std::memcpy(dRow, eRow, hiddenDim * sizeof(float));
+            std::memcpy(dRow + hiddenDim, hRow, hiddenDim * sizeof(float));
+        }
+    }
+    return { };
+}
+
+std::expected<void, ErrorCode> CpuBackend::qsaAppendAndPoolKeys(
+    BufferId idxKPoolCache,
+    BufferId idxKRawRing,
+    BufferId kRaw,
+    BufferId kNorm,
+    std::size_t posStart,
+    std::size_t batch,
+    std::size_t idxDim,
+    std::size_t compressRatio,
+    std::size_t ropePosOffset,
+    float thetaBase,
+    std::size_t rotaryDim,
+    float eps) noexcept
+{
+    if (batch == 0 || idxDim == 0 || (idxDim % 2) != 0 || compressRatio == 0 || compressRatio > 8
+        || (16 % compressRatio) != 0 || rotaryDim > idxDim || (rotaryDim % 2) != 0
+        || !(thetaBase > 0.0F) || !(eps > 0.0F)) {
+        return std::unexpected(ErrorCode::InvalidShape);
+    }
+    const std::size_t endPos = posStart + batch;
+    const std::size_t numPoolsAfter = endPos / compressRatio;
+    const auto poolBytes = checkedMul(checkedMul(numPoolsAfter, idxDim).value_or(0), sizeof(std::uint16_t));
+    const auto ringBytes = floatBytes(16 * idxDim);
+    const auto kRawBytes = floatBytes(batch * idxDim);
+    const auto normBytes = floatBytes(idxDim);
+    if (!poolBytes || !ringBytes || !kRawBytes || !normBytes)
+        return std::unexpected(ErrorCode::InvalidSize);
+    auto pB = requireMutable(idxKPoolCache, numPoolsAfter == 0 ? 0 : *poolBytes);
+    auto rB = requireMutable(idxKRawRing, *ringBytes);
+    auto kB = requireConst(kRaw, *kRawBytes);
+    auto nB = requireConst(kNorm, *normBytes);
+    if (!pB)
+        return std::unexpected(pB.error());
+    if (!rB)
+        return std::unexpected(rB.error());
+    if (!kB)
+        return std::unexpected(kB.error());
+    if (!nB)
+        return std::unexpected(nB.error());
+
+    auto* poolPtr = reinterpret_cast<std::uint16_t*>((*pB)->data());
+    auto* ringPtr = reinterpret_cast<float*>((*rB)->data());
+    const auto* kPtr = reinterpret_cast<const float*>((*kB)->data());
+    const auto* normPtr = reinterpret_cast<const float*>((*nB)->data());
+
+    const std::size_t firstBlock = posStart / compressRatio;
+    const std::size_t rot = (rotaryDim == 0) ? idxDim : rotaryDim;
+    const std::size_t halfRot = rot / 2;
+    const float invCr = 1.0F / static_cast<float>(compressRatio);
+    std::vector<float> tmp(idxDim);
+
+    for (std::size_t b = firstBlock; b < numPoolsAfter; ++b) {
+        const std::size_t bStart = b * compressRatio;
+        const std::size_t bEnd = bStart + compressRatio;
+        if (bEnd <= posStart || bEnd > endPos)
+            continue;
+        std::fill(tmp.begin(), tmp.end(), 0.0F);
+        for (std::size_t m = bStart; m < bEnd; ++m) {
+            const float* src = (m < posStart)
+                ? (ringPtr + (m & 15U) * idxDim)
+                : (kPtr + (m - posStart) * idxDim);
+            for (std::size_t d = 0; d < idxDim; ++d)
+                tmp[d] += src[d];
+        }
+        float sumSq = 0.0F;
+        for (std::size_t d = 0; d < idxDim; ++d) {
+            tmp[d] *= invCr;
+            sumSq += tmp[d] * tmp[d];
+        }
+        const float invRms = 1.0F / std::sqrt(sumSq / static_cast<float>(idxDim) + eps);
+        for (std::size_t d = 0; d < idxDim; ++d)
+            tmp[d] = tmp[d] * invRms * normPtr[d];
+
+        const float ropePos = static_cast<float>(bStart + ropePosOffset);
+        for (std::size_t i = 0; i < halfRot; ++i) {
+            const float expVal = static_cast<float>(2 * i) / static_cast<float>(rot);
+            const float angle = ropePos / std::pow(thetaBase, expVal);
+            const float ca = std::cos(angle);
+            const float sa = std::sin(angle);
+            const float x0 = tmp[i];
+            const float x1 = tmp[halfRot + i];
+            tmp[i] = x0 * ca - x1 * sa;
+            tmp[halfRot + i] = x0 * sa + x1 * ca;
+        }
+        std::uint16_t* dst = poolPtr + b * idxDim;
+        for (std::size_t d = 0; d < idxDim; ++d)
+            dst[d] = Gguf::float32ToFp16(tmp[d]);
+    }
+
+    const std::size_t startCopy = (batch > 16) ? (batch - 16) : 0;
+    for (std::size_t t = startCopy; t < batch; ++t) {
+        const std::size_t slot = (posStart + t) & 15U;
+        std::memcpy(ringPtr + slot * idxDim, kPtr + t * idxDim, idxDim * sizeof(float));
+    }
+    return { };
+}
+
+std::expected<void, ErrorCode> CpuBackend::qsaScoreAndSelectTopK(
+    BufferId outSelectedIndices,
+    BufferId outSelectedCounts,
+    BufferId idxQ,
+    BufferId idxKPoolCache,
+    std::size_t posStart,
+    std::size_t batch,
+    std::size_t idxHeads,
+    std::size_t idxDim,
+    std::size_t compressRatio,
+    std::size_t topK) noexcept
+{
+    if (batch == 0 || idxHeads == 0 || idxDim == 0 || compressRatio == 0 || topK < compressRatio)
+        return std::unexpected(ErrorCode::InvalidShape);
+    const std::size_t topPools = topK / compressRatio;
+    const std::size_t maxSelected = topPools * compressRatio + (compressRatio - 1);
+    const std::size_t maxPools = (posStart + batch) / compressRatio;
+    const auto idxBytes = checkedMul(checkedMul(batch, maxSelected).value_or(0), sizeof(std::uint32_t));
+    const auto cntBytes = checkedMul(batch, sizeof(std::uint32_t));
+    const auto qBytes = floatBytes(batch * idxHeads * idxDim);
+    const auto poolBytes = checkedMul(checkedMul(maxPools, idxDim).value_or(0), sizeof(std::uint16_t));
+    if (!idxBytes || !cntBytes || !qBytes || !poolBytes)
+        return std::unexpected(ErrorCode::InvalidSize);
+    auto outIB = requireMutable(outSelectedIndices, *idxBytes);
+    auto outCB = requireMutable(outSelectedCounts, *cntBytes);
+    auto qB = requireConst(idxQ, *qBytes);
+    auto pB = requireConst(idxKPoolCache, maxPools == 0 ? 0 : *poolBytes);
+    if (!outIB)
+        return std::unexpected(outIB.error());
+    if (!outCB)
+        return std::unexpected(outCB.error());
+    if (!qB)
+        return std::unexpected(qB.error());
+    if (!pB)
+        return std::unexpected(pB.error());
+
+    auto* outIdx = reinterpret_cast<std::uint32_t*>((*outIB)->data());
+    auto* outCnt = reinterpret_cast<std::uint32_t*>((*outCB)->data());
+    const auto* qPtr = reinterpret_cast<const float*>((*qB)->data());
+    const auto* poolPtr = reinterpret_cast<const std::uint16_t*>((*pB)->data());
+    const float invSqrt = 1.0F / std::sqrt(static_cast<float>(idxDim));
+
+    std::vector<std::pair<float, std::uint32_t>> scored;
+    std::vector<std::uint32_t> picked;
+    for (std::size_t t = 0; t < batch; ++t) {
+        const std::size_t tokPos = posStart + t;
+        const std::size_t seqLen = tokPos + 1;
+        const std::size_t numPools = seqLen / compressRatio;
+        const std::size_t tailLen = seqLen % compressRatio;
+        std::uint32_t* dst = outIdx + t * maxSelected;
+
+        if (numPools <= topPools) {
+            for (std::size_t p = 0; p < seqLen; ++p)
+                dst[p] = static_cast<std::uint32_t>(p);
+            outCnt[t] = static_cast<std::uint32_t>(seqLen);
+            continue;
+        }
+
+        scored.resize(numPools);
+        const float* qTok = qPtr + t * idxHeads * idxDim;
+        for (std::size_t b = 0; b < numPools; ++b) {
+            const std::uint16_t* kRow = poolPtr + b * idxDim;
+            float sum = 0.0F;
+            for (std::size_t h = 0; h < idxHeads; ++h) {
+                const float* qh = qTok + h * idxDim;
+                float d = 0.0F;
+                for (std::size_t i = 0; i < idxDim; ++i)
+                    d += qh[i] * Gguf::fp16ToFloat32(kRow[i]);
+                if (d > 0.0F)
+                    sum += d;
+            }
+            scored[b] = { sum * invSqrt, static_cast<std::uint32_t>(b) };
+        }
+        std::partial_sort(scored.begin(), scored.begin() + static_cast<std::ptrdiff_t>(topPools), scored.end(),
+            [](const auto& a, const auto& b) {
+                if (a.first != b.first)
+                    return a.first > b.first;
+                return a.second < b.second;
+            });
+        picked.resize(topPools);
+        for (std::size_t i = 0; i < topPools; ++i)
+            picked[i] = scored[i].second;
+        std::sort(picked.begin(), picked.end());
+
+        std::size_t outPos = 0;
+        for (const std::uint32_t b : picked) {
+            const std::uint32_t base = b * static_cast<std::uint32_t>(compressRatio);
+            for (std::size_t m = 0; m < compressRatio; ++m)
+                dst[outPos++] = base + static_cast<std::uint32_t>(m);
+        }
+        const std::uint32_t tailBase = static_cast<std::uint32_t>(numPools * compressRatio);
+        for (std::size_t m = 0; m < tailLen; ++m)
+            dst[outPos++] = tailBase + static_cast<std::uint32_t>(m);
+        outCnt[t] = static_cast<std::uint32_t>(outPos);
+    }
+    return { };
+}
+
+namespace {
+
+    float readKvElemOracle(const std::byte* cache, std::size_t rowBytes, std::size_t headBytes, std::size_t pos, std::size_t kvh, std::size_t d, KvCacheType kvType) noexcept
+    {
+        const std::byte* headPtr = cache + pos * rowBytes + kvh * headBytes;
+        switch (kvType) {
+        case KvCacheType::F32: {
+            float v = 0.0F;
+            std::memcpy(&v, headPtr + d * 4, 4);
+            return v;
+        }
+        case KvCacheType::F16: {
+            std::uint16_t h = 0;
+            std::memcpy(&h, headPtr + d * 2, 2);
+            return Gguf::fp16ToFloat32(h);
+        }
+        case KvCacheType::Q8_0: {
+            const std::size_t blk = d >> 5;
+            const std::size_t lane = d & 31U;
+            const std::byte* bp = headPtr + blk * 34U;
+            std::uint16_t dh = 0;
+            std::memcpy(&dh, bp, 2);
+            std::int8_t qv = 0;
+            std::memcpy(&qv, bp + 2 + lane, 1);
+            return Gguf::fp16ToFloat32(dh) * static_cast<float>(qv);
+        }
+        case KvCacheType::Q4_0: {
+            const std::size_t blk = d >> 5;
+            const std::size_t lane = d & 31U;
+            const std::byte* bp = headPtr + blk * 18U;
+            std::uint16_t dh = 0;
+            std::memcpy(&dh, bp, 2);
+            const auto packed = static_cast<std::uint8_t>(bp[2 + (lane & 15U)]);
+            const int nib = (lane < 16U) ? static_cast<int>(packed & 0x0FU) : static_cast<int>(packed >> 4U);
+            return Gguf::fp16ToFloat32(dh) * static_cast<float>(nib - 8);
+        }
+        }
+        return 0.0F;
+    }
+
+} // namespace
+
+std::expected<void, ErrorCode> CpuBackend::gqaAttentionSparse(
+    BufferId out,
+    BufferId q,
+    BufferId kCache,
+    BufferId vCache,
+    BufferId selectedIndices,
+    BufferId selectedCount,
+    std::size_t numQHeads,
+    std::size_t numKVHeads,
+    std::size_t headDim,
+    std::size_t maxSelected,
+    float scale,
+    KvCacheType kvType)
+{
+    return gqaAttentionBatchSparse(out, q, kCache, vCache, selectedIndices, selectedCount, maxSelected, numQHeads, numKVHeads, headDim, 1, scale, kvType);
+}
+
+std::expected<void, ErrorCode> CpuBackend::gqaAttentionBatchSparse(
+    BufferId out,
+    BufferId q,
+    BufferId kCache,
+    BufferId vCache,
+    BufferId selectedIndices,
+    BufferId selectedCounts,
+    std::size_t maxSelected,
+    std::size_t numQHeads,
+    std::size_t numKVHeads,
+    std::size_t headDim,
+    std::size_t batch,
+    float scale,
+    KvCacheType kvType)
+{
+    if (batch == 0 || numQHeads == 0 || numKVHeads == 0 || headDim == 0 || maxSelected == 0
+        || (numQHeads % numKVHeads) != 0 || !std::isfinite(scale)) {
+        return std::unexpected(ErrorCode::InvalidShape);
+    }
+    const std::size_t kvDim = numKVHeads * headDim;
+    const std::size_t rowBytes = kvCacheRowBytes(kvType, kvDim);
+    const std::size_t headBytes = kvCacheRowBytes(kvType, headDim);
+    const auto qBytes = floatBytes(batch * numQHeads * headDim);
+    const auto iBytes = checkedMul(checkedMul(batch, maxSelected).value_or(0), sizeof(std::uint32_t));
+    const auto cBytes = checkedMul(batch, sizeof(std::uint32_t));
+    if (!qBytes || !iBytes || !cBytes || rowBytes == 0)
+        return std::unexpected(ErrorCode::InvalidSize);
+    auto oB = requireMutable(out, *qBytes);
+    auto qB = requireConst(q, *qBytes);
+    auto kB = requireConst(kCache, rowBytes);
+    auto vB = requireConst(vCache, rowBytes);
+    auto iB = requireConst(selectedIndices, *iBytes);
+    auto cB = requireConst(selectedCounts, *cBytes);
+    if (!oB)
+        return std::unexpected(oB.error());
+    if (!qB)
+        return std::unexpected(qB.error());
+    if (!kB)
+        return std::unexpected(kB.error());
+    if (!vB)
+        return std::unexpected(vB.error());
+    if (!iB)
+        return std::unexpected(iB.error());
+    if (!cB)
+        return std::unexpected(cB.error());
+
+    auto* outPtr = reinterpret_cast<float*>((*oB)->data());
+    const auto* qPtr = reinterpret_cast<const float*>((*qB)->data());
+    const std::byte* kPtr = (*kB)->data();
+    const std::byte* vPtr = (*vB)->data();
+    const auto* idxPtr = reinterpret_cast<const std::uint32_t*>((*iB)->data());
+    const auto* cntPtr = reinterpret_cast<const std::uint32_t*>((*cB)->data());
+    const std::size_t kRows = (*kB)->size() / rowBytes;
+    const std::size_t vRows = (*vB)->size() / rowBytes;
+    const std::size_t maxValidPos = std::min(kRows, vRows);
+    const std::size_t groupSize = numQHeads / numKVHeads;
+
+    std::vector<float> scores;
+    for (std::size_t b = 0; b < batch; ++b) {
+        const std::size_t count = cntPtr[b];
+        if (count == 0 || count > maxSelected)
+            return std::unexpected(ErrorCode::InvalidShape);
+        scores.resize(count);
+        const std::uint32_t* tokIdx = idxPtr + b * maxSelected;
+        for (std::size_t i = 0; i < count; ++i) {
+            if (tokIdx[i] >= maxValidPos)
+                return std::unexpected(ErrorCode::OutOfBounds);
+        }
+        for (std::size_t qh = 0; qh < numQHeads; ++qh) {
+            const std::size_t kvh = qh / groupSize;
+            const float* qhPtr = qPtr + (b * numQHeads + qh) * headDim;
+            float* oPtr = outPtr + (b * numQHeads + qh) * headDim;
+            float maxScore = -std::numeric_limits<float>::infinity();
+            for (std::size_t i = 0; i < count; ++i) {
+                const std::size_t pos = tokIdx[i];
+                float dot = 0.0F;
+                for (std::size_t d = 0; d < headDim; ++d)
+                    dot += qhPtr[d] * readKvElemOracle(kPtr, rowBytes, headBytes, pos, kvh, d, kvType);
+                const float s = dot * scale;
+                scores[i] = s;
+                if (s > maxScore)
+                    maxScore = s;
+            }
+            float sumExp = 0.0F;
+            for (std::size_t i = 0; i < count; ++i) {
+                scores[i] = std::exp(scores[i] - maxScore);
+                sumExp += scores[i];
+            }
+            const float inv = (sumExp > 0.0F) ? (1.0F / sumExp) : 0.0F;
+            std::fill(oPtr, oPtr + headDim, 0.0F);
+            for (std::size_t i = 0; i < count; ++i) {
+                const float w = scores[i] * inv;
+                const std::size_t pos = tokIdx[i];
+                for (std::size_t d = 0; d < headDim; ++d)
+                    oPtr[d] += w * readKvElemOracle(vPtr, rowBytes, headBytes, pos, kvh, d, kvType);
+            }
+        }
+    }
+    return { };
+}
+
 } // namespace Compute

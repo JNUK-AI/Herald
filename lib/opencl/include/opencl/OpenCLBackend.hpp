@@ -735,6 +735,103 @@ public:
         Compute::BufferId srcF16,
         std::size_t count) noexcept override;
 
+    /// @copydoc Compute::Backend::headRmsNormRope
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> headRmsNormRope(
+        Compute::BufferId dst,
+        Compute::BufferId src,
+        Compute::BufferId weight,
+        std::size_t numHeads,
+        std::size_t headDim,
+        std::size_t posStart,
+        float freqBase,
+        std::size_t ropeDim,
+        std::size_t batch,
+        float eps) noexcept override;
+
+    /// @copydoc Compute::Backend::kNormRopeKvStore
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> kNormRopeKvStore(
+        Compute::BufferId kCache,
+        Compute::BufferId vCache,
+        Compute::BufferId kIn,
+        Compute::BufferId vIn,
+        Compute::BufferId kNormWeight,
+        std::size_t numKVHeads,
+        std::size_t headDim,
+        std::size_t posStart,
+        float freqBase,
+        std::size_t ropeDim,
+        std::size_t batch,
+        float eps,
+        Compute::KvCacheType kvType) noexcept override;
+
+    /// @copydoc Compute::Backend::mtpConcatHc
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> mtpConcatHc(
+        Compute::BufferId dst,
+        Compute::BufferId eNorm,
+        Compute::BufferId hNorm,
+        std::size_t hcCount,
+        std::size_t hiddenDim,
+        std::size_t batch = 1) noexcept override;
+
+    /// @copydoc Compute::Backend::qsaAppendAndPoolKeys
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> qsaAppendAndPoolKeys(
+        Compute::BufferId idxKPoolCache,
+        Compute::BufferId idxKRawRing,
+        Compute::BufferId kRaw,
+        Compute::BufferId kNorm,
+        std::size_t posStart,
+        std::size_t batch,
+        std::size_t idxDim,
+        std::size_t compressRatio,
+        std::size_t ropePosOffset,
+        float thetaBase,
+        std::size_t rotaryDim,
+        float eps) noexcept override;
+
+    /// @copydoc Compute::Backend::qsaScoreAndSelectTopK
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> qsaScoreAndSelectTopK(
+        Compute::BufferId outSelectedIndices,
+        Compute::BufferId outSelectedCounts,
+        Compute::BufferId idxQ,
+        Compute::BufferId idxKPoolCache,
+        std::size_t posStart,
+        std::size_t batch,
+        std::size_t idxHeads,
+        std::size_t idxDim,
+        std::size_t compressRatio,
+        std::size_t topK) noexcept override;
+
+    /// @copydoc Compute::Backend::gqaAttentionSparse
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> gqaAttentionSparse(
+        Compute::BufferId out,
+        Compute::BufferId q,
+        Compute::BufferId kCache,
+        Compute::BufferId vCache,
+        Compute::BufferId selectedIndices,
+        Compute::BufferId selectedCount,
+        std::size_t numQHeads,
+        std::size_t numKVHeads,
+        std::size_t headDim,
+        std::size_t maxSelected,
+        float scale,
+        Compute::KvCacheType kvType = Compute::KvCacheType::F32) override;
+
+    /// @copydoc Compute::Backend::gqaAttentionBatchSparse
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> gqaAttentionBatchSparse(
+        Compute::BufferId out,
+        Compute::BufferId q,
+        Compute::BufferId kCache,
+        Compute::BufferId vCache,
+        Compute::BufferId selectedIndices,
+        Compute::BufferId selectedCounts,
+        std::size_t maxSelected,
+        std::size_t numQHeads,
+        std::size_t numKVHeads,
+        std::size_t headDim,
+        std::size_t batch,
+        float scale,
+        Compute::KvCacheType kvType = Compute::KvCacheType::F32) override;
+
 private:
     /// @brief Tracks a live `cl_mem` object together with its allocated byte size.
     struct BufferEntry {
@@ -891,6 +988,27 @@ private:
     ClKernel m_kMoeWmmaQ5K { nullptr }; ///< `herald_amd_gfx1200_moe_wmma_q5_k` kernel (`OCL-005`).
     ClKernel m_kMoeWmmaQ6K { nullptr }; ///< `herald_amd_gfx1200_moe_wmma_q6_k` kernel (`OCL-005`).
     ClKernel m_kMoeWmmaIQ4XS { nullptr }; ///< `herald_amd_gfx1200_moe_wmma_iq4_xs` kernel (`OCL-005`).
+    ClKernel m_kHeadRmsNormRope { nullptr }; ///< `herald_head_rms_norm_rope` fused norm+RoPE kernel (`REQ-008`, `REQ-019`).
+    ClKernel m_kKNormRopeKvStore { nullptr }; ///< `herald_k_norm_rope_kv_store` fused K norm+RoPE+KV store (`REQ-008`, `REQ-019`).
+    ClKernel m_kMtpConcatHc { nullptr }; ///< `herald_mtp_concat_hc` Qwen4 MTP concat kernel (`REQ-008`, `REQ-019`).
+    ClKernel m_kQsaPoolKeys { nullptr }; ///< `herald_qsa_pool_keys` QSA block pooling kernel (`REQ-008`, `REQ-019`).
+    ClKernel m_kQsaUpdateRawRing { nullptr }; ///< `herald_qsa_update_raw_ring` QSA raw ring update (`REQ-008`, `REQ-019`).
+    ClKernel m_kQsaScorePools { nullptr }; ///< `herald_qsa_score_pools` QSA indexer scoring (`REQ-008`, `REQ-019`).
+    ClKernel m_kQsaSelectTopKPools { nullptr }; ///< `herald_qsa_select_topk_pools` radix top-K selector (`REQ-008`, `REQ-019`).
+    ClKernel m_kGqaAttentionSparse { nullptr }; ///< `herald_gqa_attention_sparse` generic sparse decode (`REQ-008`, `REQ-019`).
+    ClKernel m_kGqaAttentionBatchSparse { nullptr }; ///< `herald_gqa_attention_batch_sparse` generic sparse batch (`REQ-008`, `REQ-019`).
+    ClKernel m_kGqaSparseSplitKStage1RDNA4 { nullptr }; ///< `herald_amd_gfx1200_gqa_sparse_splitk_stage1` Wave32 override (`OCL-005`).
+    ClKernel m_kGqaBatchSparseRDNA4 { nullptr }; ///< `herald_amd_gfx1200_gqa_batch_sparse` Wave32 override (`OCL-005`).
+    ClMem m_qsaScoresBuf { nullptr }; ///< Lazily grown internal QSA score scratch `[batch * maxPools]` floats.
+    std::size_t m_qsaScoresCap { 0 }; ///< Capacity of `m_qsaScoresBuf` in bytes.
+    ClKernel m_kMoeMatVecQ5KSmallK { nullptr }; ///< `herald_amd_gfx1200_moe_matvec_q5_k_smallk` half-warp K=512 kernel (`OCL-005`).
+    ClKernel m_kMoeDedupSwiGluQ4K { nullptr }; ///< `herald_amd_gfx1200_moe_dedup_swiglu_q4_k` CSR small-batch kernel (`OCL-005`).
+    ClKernel m_kMoeDedupSwiGluQ5K { nullptr }; ///< `herald_amd_gfx1200_moe_dedup_swiglu_q5_k` CSR small-batch kernel (`OCL-005`).
+    ClKernel m_kMoeDedupSwiGluIQ4XS { nullptr }; ///< `herald_amd_gfx1200_moe_dedup_swiglu_iq4_xs` CSR small-batch kernel (`OCL-005`).
+    ClKernel m_kMoeDedupMatVecQ4K { nullptr }; ///< `herald_amd_gfx1200_moe_dedup_matvec_q4_k` CSR small-batch kernel (`OCL-005`).
+    ClKernel m_kMoeDedupMatVecQ5K { nullptr }; ///< `herald_amd_gfx1200_moe_dedup_matvec_q5_k` CSR small-batch kernel (`OCL-005`).
+    ClKernel m_kMoeDedupMatVecQ6K { nullptr }; ///< `herald_amd_gfx1200_moe_dedup_matvec_q6_k` CSR small-batch kernel (`OCL-005`).
+    ClKernel m_kMoeDedupMatVecIQ4XS { nullptr }; ///< `herald_amd_gfx1200_moe_dedup_matvec_iq4_xs` CSR small-batch kernel (`OCL-005`).
     std::size_t m_globalMemBytes { 0 }; ///< Queried `CL_DEVICE_GLOBAL_MEM_SIZE` in bytes.
     ClMem m_argmaxVals { nullptr }; ///< Internal 64-float argmax stage-1 scratch (not in `m_buffers`).
     ClMem m_argmaxIds { nullptr }; ///< Internal 64-uint32 argmax stage-1 scratch (not in `m_buffers`).

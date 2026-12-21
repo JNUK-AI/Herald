@@ -53,8 +53,11 @@ struct Qwen4ExpConfig {
     std::uint32_t pleEosTokenId { 0 }; ///< EOS token ID used to reset the PLE n-gram window.
     std::uint32_t vocabSize { 0 }; ///< Vocabulary row count derived from `token_embd.weight`.
     std::uint32_t contextLength { 0 }; ///< Native context length from GGUF metadata.
-    std::uint32_t indexerTopK { 0 }; ///< QSA sparse indexer token budget.
-    std::uint32_t indexerCompressRatio { 0 }; ///< QSA key block pooling ratio.
+    std::uint32_t indexerHeadCount { 0 }; ///< QSA sparse indexer query head count (`qwen4exp.attention.indexer.head_count`).
+    std::uint32_t indexerKeyLength { 0 }; ///< QSA sparse indexer head dimension (`qwen4exp.attention.indexer.key_length`).
+    std::uint32_t indexerTopK { 0 }; ///< QSA sparse indexer token budget (`qwen4exp.attention.indexer.top_k`).
+    std::uint32_t indexerCompressRatio { 0 }; ///< First positive QSA key block pooling ratio.
+    std::vector<std::uint32_t> indexerCompressRatios; ///< Per-layer QSA pooling ratio (`0` = dense/recurrent).
     std::vector<bool> recurrentLayers; ///< Per-layer flag: `true` for Gated DeltaNet, `false` for full attention.
     std::vector<bool> pleLayers; ///< Per-layer flag: `true` where PLE n-gram injection executes.
     std::vector<std::uint64_t> pleMultipliers; ///< Hash multipliers `[pleNgramSize]`.
@@ -77,6 +80,9 @@ struct Qwen4ExpRunnerOptions {
     bool tensorParallel { false }; ///< Enables multi-GPU tensor parallelism when `backends.size() >= 2` (`REQ-008`, `REQ-019`).
     std::size_t moeThreads { 0 }; ///< Worker threads for parallel top-K CPU MoE (`0` = auto up to 16).
     std::optional<std::uint64_t> seed { std::nullopt }; ///< Optional deterministic PRNG seed for sampling.
+    bool enableMtp { true }; ///< Enables native `blk.40` NextN/MTP speculative decoding when weights exist (`REQ-008`, `REQ-019`).
+    std::size_t mtpDraftTokens { 2 }; ///< Speculative draft token count per MTP step (`[1, 3]`, `REQ-019`).
+    bool enableQsa { true }; ///< Enables QSA sparse FlashAttention when indexer weights exist (`REQ-008`, `REQ-019`).
     Speculative::NgramConfig specConfig { }; ///< Optional draftless SAM/PLD or n-gram speculative decoding (`REQ-020`).
 };
 
@@ -173,6 +179,21 @@ public:
     /// @throws None (noexcept).
     [[nodiscard]] bool tensorParallelActive() const noexcept { return m_tensorParallel; }
 
+    /// @brief Returns `true` when native `blk.40` MTP speculative decoding weights are loaded and active (`REQ-019`).
+    /// @return `true` if MTP speculative decoding is active.
+    /// @throws None (noexcept).
+    [[nodiscard]] bool mtpActive() const noexcept { return m_mtpActive; }
+
+    /// @brief Returns `true` when QSA sparse FlashAttention indexer weights are loaded and active (`REQ-019`).
+    /// @return `true` if QSA sparse attention is active.
+    /// @throws None (noexcept).
+    [[nodiscard]] bool qsaActive() const noexcept { return m_qsaActive; }
+
+    /// @brief Returns MTP draft acceptance counters from the most recent `generate`/`generateStreaming` call (`REQ-019`).
+    /// @return `MtpStats` record.
+    /// @throws None (noexcept).
+    [[nodiscard]] MtpStats lastMtpStats() const noexcept { return m_lastMtpStats; }
+
     /// @brief Returns draftless speculative counters from the most recent `generate`/`generateStreaming` call (`REQ-020`).
     /// @return `Speculative::ProposerStats` record.
     /// @throws None (noexcept).
@@ -248,6 +269,13 @@ private:
         DeviceWeight attnKNorm; ///< Replicated K norm `[headDim]`.
         Compute::BufferId kCache { Compute::invalidBufferId }; ///< Sharded key cache.
         Compute::BufferId vCache { Compute::invalidBufferId }; ///< Sharded value cache.
+        bool hasQsa { false }; ///< `true` when QSA sparse indexer weights & caches are active on this shard (`REQ-019`).
+        DeviceWeight indexKProj; ///< Replicated QSA `indexer.k_proj` `[idxDim, hiddenDim]` (`F32`).
+        DeviceWeight indexQProj; ///< Replicated QSA `indexer.q_proj` `[idxHeads * idxDim, hiddenDim]` (`F32`).
+        DeviceWeight indexKNorm; ///< Replicated QSA `indexer.k_norm` `[idxDim]` (`F32`).
+        DeviceWeight indexQNorm; ///< Replicated QSA `indexer.q_norm` `[idxDim]` (`F32`).
+        Compute::BufferId idxKRawRing { Compute::invalidBufferId }; ///< Raw QSA key ring `[16, idxDim]` (`F32`).
+        Compute::BufferId idxKPoolCache { Compute::invalidBufferId }; ///< Pooled QSA key cache `[maxPools, idxDim]` (`F16`).
         bool moeOnDevice { false }; ///< `true` when this rank's MoE expert shard is in VRAM.
         DeviceWeight routerWeightDev; ///< Replicated router `[expertCount, hiddenDim]`.
         DeviceWeight sharedGateWeightDev; ///< Replicated shared gate `[1, hiddenDim]`.
@@ -310,6 +338,13 @@ private:
         DeviceWeight attnKNorm; ///< Per-head K RMSNorm gamma.
         Compute::BufferId kCache { Compute::invalidBufferId }; ///< Device key cache.
         Compute::BufferId vCache { Compute::invalidBufferId }; ///< Device value cache.
+        bool hasQsa { false }; ///< `true` when QSA sparse indexer weights & caches are active on this layer (`REQ-019`).
+        DeviceWeight indexKProj; ///< QSA `indexer.k_proj` `[idxDim, hiddenDim]` (`F32`).
+        DeviceWeight indexQProj; ///< QSA `indexer.q_proj` `[idxHeads * idxDim, hiddenDim]` (`F32`).
+        DeviceWeight indexKNorm; ///< QSA `indexer.k_norm` `[idxDim]` (`F32`).
+        DeviceWeight indexQNorm; ///< QSA `indexer.q_norm` `[idxDim]` (`F32`).
+        Compute::BufferId idxKRawRing { Compute::invalidBufferId }; ///< Raw QSA key ring `[16, idxDim]` (`F32`).
+        Compute::BufferId idxKPoolCache { Compute::invalidBufferId }; ///< Pooled QSA key cache `[maxPools, idxDim]` (`F16`).
 
         // Sparse MoE router & zero-copy mmap expert tensors + optional GPU offload + device shared expert.
         bool moeOnDevice { false }; ///< `true` when routed expert tensors live in backend VRAM (`REQ-008`, `REQ-019`).
@@ -452,6 +487,45 @@ private:
         Compute::BufferId bufBatchPleVal { Compute::invalidBufferId }; ///< `[B, hiddenDim]`.
         Compute::BufferId bufBatchAllReduceF16 { Compute::invalidBufferId }; ///< Packed FP16 staging `[B * hiddenDim]` for TP All-Reduce (`REQ-008`, `REQ-019`).
         Compute::BufferId bufVerifyLogits { Compute::invalidBufferId }; ///< Batched verification logits `[kMaxSpecBatch * shardVocab]` (`REQ-020`).
+
+        // Native Qwen4 MTP (`blk.40`) scratch buffers (allocated only when `m_mtpActive`, REQ-019).
+        Compute::BufferId bufMtpLastHidden { Compute::invalidBufferId }; ///< Latest trunk `res_hc` `[hcDim]` carried across chunks & snapshots.
+        Compute::BufferId bufMtpChainHidden { Compute::invalidBufferId }; ///< MTP output `res_hc` `[hcDim]` for chained draft steps.
+        Compute::BufferId bufMtpBatchH { Compute::invalidBufferId }; ///< Pending decode hidden states `[kMaxSpecBatch, hcDim]`.
+        Compute::BufferId bufMtpENorm { Compute::invalidBufferId }; ///< Single-token MTP embedding norm scratch `[hiddenDim]`.
+        Compute::BufferId bufMtpEhIn { Compute::invalidBufferId }; ///< Single-token MTP `[e_norm; h_norm]` concat `[hcCount * 2 * hiddenDim]`.
+        Compute::BufferId bufBatchMtpENorm { Compute::invalidBufferId }; ///< Batched MTP embedding norm scratch `[B, hiddenDim]`.
+        Compute::BufferId bufBatchMtpEhIn { Compute::invalidBufferId }; ///< Batched MTP `[e_norm; h_norm]` concat `[B, hcCount * 2 * hiddenDim]`.
+
+        // QSA sparse indexer scratch buffers (allocated only when `m_qsaActive`, REQ-019).
+        Compute::BufferId bufIdxKRaw { Compute::invalidBufferId }; ///< Single-token raw indexer key `[idxDim]`.
+        Compute::BufferId bufIdxQ { Compute::invalidBufferId }; ///< Single-token indexer query `[idxHeads * idxDim]`.
+        Compute::BufferId bufQsaSelIdx { Compute::invalidBufferId }; ///< Single-token selected KV indices `[maxSelected]`.
+        Compute::BufferId bufQsaSelCnt { Compute::invalidBufferId }; ///< Single-token selected KV count `[1]`.
+        Compute::BufferId bufBatchIdxKRaw { Compute::invalidBufferId }; ///< Batched raw indexer keys `[B, idxDim]`.
+        Compute::BufferId bufBatchIdxQ { Compute::invalidBufferId }; ///< Batched indexer queries `[B, idxHeads * idxDim]`.
+        Compute::BufferId bufBatchQsaSelIdx { Compute::invalidBufferId }; ///< Batched selected KV indices `[B, maxSelected]`.
+        Compute::BufferId bufBatchQsaSelCnt { Compute::invalidBufferId }; ///< Batched selected KV counts `[B]`.
+    };
+
+    /// @brief Native Qwen4 NextN/MTP (`blk.<numLayers>`) head weights and decoder block (`REQ-019`).
+    struct MtpBlock {
+        std::size_t eNormElems { 0 }; ///< Element count of `nextn.enorm`.
+        std::size_t hNormElems { 0 }; ///< Element count of `nextn.hnorm`.
+        std::size_t hcHeadNormElems { 0 }; ///< Element count of `nextn.hc_head_norm`.
+        Compute::BufferId eNormDev { Compute::invalidBufferId }; ///< PP `nextn.enorm` `[hiddenDim]`.
+        Compute::BufferId hNormDev { Compute::invalidBufferId }; ///< PP `nextn.hnorm` `[hcDim]` or `[hiddenDim]`.
+        DeviceWeight ehProj; ///< PP `nextn.eh_proj` `[hiddenDim, 2 * hiddenDim]`.
+        Compute::BufferId hcHeadNormDev { Compute::invalidBufferId }; ///< PP `nextn.hc_head_norm`.
+        DeviceWeight hcHeadDown; ///< PP `nextn.hc_head_down` `[hcLowRank, hcDim]`.
+        DeviceWeight hcHeadUp; ///< PP `nextn.hc_head_up` `[hcDim, hcLowRank]`.
+        std::vector<Compute::BufferId> eNormShards; ///< TP replicated `nextn.enorm` per rank.
+        std::vector<Compute::BufferId> hNormShards; ///< TP replicated `nextn.hnorm` per rank.
+        std::vector<DeviceWeight> ehProjShards; ///< TP replicated `nextn.eh_proj` per rank.
+        std::vector<Compute::BufferId> hcHeadNormShards; ///< TP replicated `nextn.hc_head_norm` per rank.
+        std::vector<DeviceWeight> hcHeadDownShards; ///< TP replicated `nextn.hc_head_down` per rank.
+        std::vector<DeviceWeight> hcHeadUpShards; ///< TP replicated `nextn.hc_head_up` per rank.
+        LayerWeights layer; ///< Full-attention + Sparse MoE decoder block (`isRecurrent = false`, `hasPle = false`).
     };
 
     /// @brief Maximum prompt token chunk processed in one batched prefill pass (`REQ-008`, `REQ-019`).
@@ -768,6 +842,67 @@ private:
         std::span<const std::uint32_t> uniqueSeenIds,
         std::size_t stepIndex);
 
+    /// @brief Builds a normalized `(tokenId, probability)` distribution from active `bufLogits` (`REQ-019`).
+    /// @details Used by stochastic MTP speculative decoding for exact Leviathan et al. residual resampling.
+    /// @param[in] request Active request sampling parameters.
+    /// @param[in] uniqueSeenIds Unique token IDs seen so far (for repetition/presence penalties).
+    /// @param[out] outDist Normalized candidate distribution sorted descending by logit.
+    /// @return Empty expected on success, or `500` `APIError`.
+    /// @throws std::bad_alloc if candidate buffers fail to grow.
+    [[nodiscard]] std::expected<void, APIError> buildSamplingDistribution(
+        const ChatCompletionRequest& request,
+        std::span<const std::uint32_t> uniqueSeenIds,
+        std::vector<std::pair<std::uint32_t, double>>& outDist);
+
+    /// @brief Runs one single-token native Qwen4 MTP (`blk.40`) step (`REQ-019`).
+    /// @param[in] tokenId Input token ID paired with `hBuf`.
+    /// @param[in] hBuf Device residual buffer `[hcDim]` on `outDev` (PP) or `hBufs[r]` (TP).
+    /// @param[in] kvPos KV cache slot index (`ropePos - 1`).
+    /// @param[in] ropePos RoPE sequence position index (`kvPos + 1`).
+    /// @param[in] computeLogits When `true`, computes `nextn.hc_head_*` and `lmHead` into `bufLogits`.
+    /// @return Empty expected on success, or `500` `APIError`.
+    /// @throws std::bad_alloc if host staging buffers fail to resize.
+    [[nodiscard]] std::expected<void, APIError> forwardMtpToken(
+        std::uint32_t tokenId,
+        Compute::BufferId hBuf,
+        std::size_t kvPos,
+        std::size_t ropePos,
+        bool computeLogits);
+
+    /// @brief Runs a batched native Qwen4 MTP (`blk.40`) pass (`REQ-019`).
+    /// @details For `batch == 1`, delegates to `forwardMtpToken()`. In TP mode, `hBuf` is the
+    ///          `BufferId` offset selected on each rank via `useBatchH`.
+    /// @param[in] tokens Input token slice (`1 <= tokens.size() <= kMaxPrefillBatch`).
+    /// @param[in] hBuf Source device hidden buffer (`[batch, hcDim]`).
+    /// @param[in] kvPosStart Starting KV cache slot index (`ropePosStart - 1`).
+    /// @param[in] ropePosStart Starting RoPE sequence position index (`kvPosStart + 1`).
+    /// @param[in] computeLogits When `true`, computes logits for `tokens.back()` into `bufLogits`.
+    /// @return Empty expected on success, or `500` `APIError`.
+    /// @throws std::bad_alloc if host staging buffers fail to resize.
+    [[nodiscard]] std::expected<void, APIError> forwardMtpBatch(
+        std::span<const std::uint32_t> tokens,
+        Compute::BufferId hBuf,
+        std::size_t kvPosStart,
+        std::size_t ropePosStart,
+        bool computeLogits);
+
+    /// @brief Executes one native Qwen4 MTP (`blk.40`) step on PP or TP using explicit per-rank hidden buffers (`REQ-019`).
+    /// @param[in] tokens Input token slice (`1 <= tokens.size() <= kMaxPrefillBatch`).
+    /// @param[in] useBatchH When `true`, reads `dev.bufMtpBatchH`; when `false`, reads `dev.bufBatchResHc` (or `dev.bufMtpLastHidden` for `batch == 1`).
+    /// @param[in] useChainH When `true` and `batch == 1`, reads `dev.bufMtpChainHidden`.
+    /// @param[in] kvPosStart Starting KV cache slot index.
+    /// @param[in] ropePosStart Starting RoPE position index (`kvPosStart + 1`).
+    /// @param[in] computeLogits When `true`, computes logits for the last token into `bufLogits`.
+    /// @return Empty expected on success, or `500` `APIError`.
+    /// @throws std::bad_alloc if host staging buffers fail to resize.
+    [[nodiscard]] std::expected<void, APIError> runMtpForward(
+        std::span<const std::uint32_t> tokens,
+        bool useBatchH,
+        bool useChainH,
+        std::size_t kvPosStart,
+        std::size_t ropePosStart,
+        bool computeLogits);
+
     std::unique_ptr<Gguf::ShardedModel> m_model; ///< Owned multi-shard GGUF v3 mappings.
     Tokenizer::BpeTokenizer m_tokenizer; ///< Loaded GPT-2 BPE tokenizer.
     std::vector<DeviceSlot> m_devices; ///< Ordered pipeline-parallel device slots (`REQ-008`, `REQ-019`).
@@ -854,6 +989,11 @@ private:
         std::vector<std::uint32_t> tokHistory; ///< Token ID history for PLE n-gram hashing.
         std::vector<std::vector<std::byte>> kCaches; ///< Raw `kCache[0..S*kvRowBytes)` per full-attn layer.
         std::vector<std::vector<std::byte>> vCaches; ///< Raw `vCache[0..S*kvRowBytes)` per full-attn layer.
+        std::vector<std::vector<std::byte>> mtpKCaches; ///< Raw MTP `kCache[0..(S-1)*kvRowBytes)` (`1` in PP, `tpSize` in TP, `REQ-019`).
+        std::vector<std::vector<std::byte>> mtpVCaches; ///< Raw MTP `vCache[0..(S-1)*kvRowBytes)` (`1` in PP, `tpSize` in TP, `REQ-019`).
+        std::vector<float> mtpLastHidden; ///< Last trunk `res_hc` `[hcDim]` captured at snapshot end (`REQ-019`).
+        std::vector<std::vector<std::byte>> qsaRawRings; ///< QSA `idxKRawRing` bytes per QSA layer/shard (`REQ-019`).
+        std::vector<std::vector<std::byte>> qsaPoolCaches; ///< QSA `idxKPoolCache` bytes per QSA layer/shard (`REQ-019`).
         std::size_t totalBytes { 0 }; ///< Total resident host bytes for this snapshot.
     };
 
@@ -883,6 +1023,12 @@ private:
     std::atomic<std::uint64_t> m_specDraftsProposedTotal { 0 }; ///< Lock-free cumulative draftless proposed drafts (`REQ-018`, `REQ-020`).
     std::atomic<std::uint64_t> m_specDraftsAcceptedTotal { 0 }; ///< Lock-free cumulative draftless accepted drafts (`REQ-018`, `REQ-020`).
     std::atomic<std::uint64_t> m_specDraftsExaminedTotal { 0 }; ///< Lock-free cumulative draftless examined drafts (`REQ-018`, `REQ-020`).
+    bool m_mtpActive { false }; ///< `true` when native `blk.40` MTP head is loaded and enabled (`REQ-019`).
+    bool m_qsaActive { false }; ///< `true` when QSA sparse FlashAttention indexer is loaded and enabled (`REQ-019`).
+    std::optional<MtpBlock> m_mtp; ///< Owned native Qwen4 MTP (`blk.<numLayers>`) weights and KV cache (`REQ-019`).
+    MtpStats m_lastMtpStats { }; ///< MTP draft acceptance counters from the last request (`REQ-019`).
+    std::atomic<std::uint64_t> m_mtpDraftsProposedTotal { 0 }; ///< Lock-free cumulative MTP proposed drafts (`REQ-018`, `REQ-019`).
+    std::atomic<std::uint64_t> m_mtpDraftsAcceptedTotal { 0 }; ///< Lock-free cumulative MTP accepted drafts (`REQ-018`, `REQ-019`).
 };
 
 } // namespace Herald

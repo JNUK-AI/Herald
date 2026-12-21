@@ -57,6 +57,7 @@ struct CliOptions {
     Compute::KernelProfile kernelProfile { Compute::KernelProfile::Auto }; ///< Kernel hierarchy selection (`COMP-005`, `OCL-005`).
     std::string kernelProfileOverride { }; ///< Optional explicit profile (`"generic"`, `"x86_64/generic"`, `"amd/zen3"`, `"amd/gfx1200"`).
     bool enableMtp { true }; ///< Enables MTP speculative decoding when weights exist (`REQ-009`).
+    bool enableQsa { true }; ///< Enables QSA sparse FlashAttention when indexer weights exist (`REQ-019`).
     std::size_t mtpDraftTokens { 2 }; ///< Speculative draft count per step (`[1, 3]`).
     Speculative::NgramKind specType { Speculative::NgramKind::Off }; ///< Draftless speculative decoding strategy (`REQ-020`).
     std::size_t specK { Speculative::maxSpecWindow }; ///< Total speculative verification window `[t0, d_1..d_{k-1}]` (`[2, 4]`, `REQ-020`).
@@ -90,7 +91,7 @@ void printUsage()
                  "[--max-context <64..262144>] [--enable-thinking] [--kv-cache-type f16|q8_0|q4_0|f32] [--prefix-cache-type f16|q8_0|q4_0|f32] "
                  "[--prefix-cache-slots <0..64>] [--no-prefix-cache] [--max-connections <n>] [--max-queued <0..64>] "
                  "[--queue-timeout-ms <0..600000>] [--read-timeout-ms <ms>] [--cors-origin <origin>] "
-                 "[--keep-alive-timeout-ms <0..600000>] [--max-keep-alive-requests <1..1024>] [--gpus auto|N] [--split-mode layer|tensor] [--tensor-parallel] [--gpu-moe-layers auto|N] [--log-requests|--no-log-requests] [--no-mtp] [--mtp-drafts <1..3>] "
+                 "[--keep-alive-timeout-ms <0..600000>] [--max-keep-alive-requests <1..1024>] [--gpus auto|N] [--split-mode layer|tensor] [--tensor-parallel] [--gpu-moe-layers auto|N] [--log-requests|--no-log-requests] [--no-mtp] [--mtp-drafts <1..3>] [--no-qsa] "
                  "[--spec-type off|pld|sam|prompt-lookup|ngram-simple|ngram-map-k] [--spec-k <2..4>] [--spec-n <2..64>] [--spec-m <1..64>] [--spec-min-hits <1..1000>]\n";
 }
 
@@ -274,6 +275,8 @@ void printUsage()
             opts.logRequests = false;
         } else if (arg == "--no-mtp") {
             opts.enableMtp = false;
+        } else if (arg == "--no-qsa") {
+            opts.enableQsa = false;
         } else if (arg == "--mtp-drafts" && i + 1 < argc) {
             const std::string_view draftStr(argv[++i]);
             std::size_t drafts = 0;
@@ -434,6 +437,9 @@ int main(int argc, char* argv[])
             q4Opts.prefixCachePrecision = opts->prefixCachePrecision;
             q4Opts.gpuMoeLayers = opts->gpuMoeLayers;
             q4Opts.tensorParallel = opts->tensorParallel;
+            q4Opts.enableMtp = specCfg.enabled() ? false : opts->enableMtp;
+            q4Opts.mtpDraftTokens = opts->mtpDraftTokens;
+            q4Opts.enableQsa = opts->enableQsa;
             q4Opts.specConfig = specCfg;
             auto loaded = Herald::Qwen4ExpModelRunner::loadFromFile(*opts->modelPath, std::move(backends), q4Opts);
             if (!loaded) {
@@ -496,6 +502,8 @@ int main(int argc, char* argv[])
                       << ", max_ctx=" << opts->maxContextTokens
                       << ", kv_cache=" << kvName
                       << ", prefix_cache=" << (opts->prefixCacheSlots > 0 ? (std::to_string(opts->prefixCacheSlots) + "x" + std::string(pcName)) : "disabled")
+                      << ", MTP=" << (qwen4Runner->mtpActive() ? ("enabled (drafts=" + std::to_string(opts->mtpDraftTokens) + ")") : "disabled")
+                      << ", QSA=" << (qwen4Runner->qsaActive() ? ("top-" + std::to_string(qwen4Runner->config().indexerTopK) + "/pool-" + std::to_string(qwen4Runner->config().indexerCompressRatio)) : "disabled")
                       << (specCfg.enabled()
                                  ? (", spec=" + std::string(Speculative::ngramKindName(specCfg.kind))
                                        + "(k=" + std::to_string(specCfg.specK)

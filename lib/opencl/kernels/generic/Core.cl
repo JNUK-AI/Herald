@@ -1488,6 +1488,229 @@ __kernel void herald_f16_to_f32(
     dst[idx] = vload_half(idx, (__global const half*)src);
 }
 
+/// @brief Fused per-head RMSNorm and partial NeoX RoPE (`REQ-008`, `REQ-009`, `REQ-019`, `OCL-002`).
+/// @details Dispatched as `global = (num_heads * 64, batch), local = (64, 1)`.
+///          Keeps normalized values in LDS for `head_dim <= 256`, saving one global round-trip.
+/// @param[out] dst Output buffer `[batch, num_heads, head_dim]` floats.
+/// @param[in] src Input buffer `[batch, num_heads, head_dim]` floats.
+/// @param[in] weight Per-head RMSNorm scale vector `[head_dim]` floats.
+/// @param[in] num_heads Number of heads per token.
+/// @param[in] head_dim Elements per head (`<= 256`, even).
+/// @param[in] pos_start Starting sequence position for token `0`.
+/// @param[in] freq_base RoPE frequency base.
+/// @param[in] rope_dim Leading rotated dimensions per head (even, `<= head_dim`).
+/// @param[in] eps Small positive RMSNorm stability epsilon.
+__kernel void herald_head_rms_norm_rope(
+    __global float* dst,
+    __global const float* src,
+    __global const float* weight,
+    uint num_heads,
+    uint head_dim,
+    uint pos_start,
+    float freq_base,
+    uint rope_dim,
+    float eps)
+{
+    uint h = (uint)get_group_id(0);
+    uint t = (uint)get_group_id(1);
+    uint lid = (uint)get_local_id(0);
+    if (h >= num_heads) {
+        return;
+    }
+    size_t base = ((size_t)t * (size_t)num_heads + (size_t)h) * (size_t)head_dim;
+    __local float sum_buf[64];
+    __local float tmp[256];
+
+    float sum_sq = 0.0f;
+    for (uint i = lid; i < head_dim; i += 64u) {
+        float v = src[base + i];
+        sum_sq = fma(v, v, sum_sq);
+    }
+    sum_buf[lid] = sum_sq;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint off = 32u; off > 0u; off >>= 1) {
+        if (lid < off) {
+            sum_buf[lid] += sum_buf[lid + off];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    float inv_rms = rsqrt(sum_buf[0] / (float)head_dim + eps);
+    for (uint i = lid; i < head_dim; i += 64u) {
+        tmp[i] = src[base + i] * inv_rms * weight[i];
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    uint half_rope = rope_dim >> 1;
+    float pos_f = (float)(pos_start + t);
+    for (uint i = lid; i < half_rope; i += 64u) {
+        float exponent = (float)(2u * i) / (float)rope_dim;
+        float theta = pos_f / pow(freq_base, exponent);
+        float c = cos(theta);
+        float s = sin(theta);
+        float x0 = tmp[i];
+        float x1 = tmp[i + half_rope];
+        dst[base + i] = x0 * c - x1 * s;
+        dst[base + i + half_rope] = x0 * s + x1 * c;
+    }
+    for (uint i = rope_dim + lid; i < head_dim; i += 64u) {
+        dst[base + i] = tmp[i];
+    }
+}
+
+/// @brief Fused K RMSNorm, partial NeoX RoPE, and quantized K/V cache append (`REQ-008`, `REQ-009`, `REQ-019`, `OCL-002`).
+/// @details Dispatched as `global = (num_kv_heads * 256, batch), local = (256, 1)` for `head_dim <= 256`.
+///          Supports `kv_type`: `0 = F32, 1 = F16, 2 = Q8_0, 3 = Q4_0` (matching `herald_kv_cache_append_batch_quant`).
+/// @param[out] k_cache Byte-addressed key cache buffer.
+/// @param[out] v_cache Byte-addressed value cache buffer.
+/// @param[in] k_src Unnormalized key tensor `[batch, num_kv_heads, head_dim]` floats.
+/// @param[in] v_src Value tensor `[batch, num_kv_heads, head_dim]` floats.
+/// @param[in] k_norm_weight Per-head key RMSNorm scale vector `[head_dim]` floats.
+/// @param[in] num_kv_heads Number of KV heads per token.
+/// @param[in] head_dim Elements per KV head (`<= 256`, even; multiple of 32 for `Q8_0`/`Q4_0`).
+/// @param[in] pos_start First destination slot in the KV cache.
+/// @param[in] freq_base RoPE frequency base.
+/// @param[in] rope_dim Leading rotated dimensions per head (even, `<= head_dim`).
+/// @param[in] eps Small positive RMSNorm stability epsilon.
+/// @param[in] kv_type Active KV cache storage format (`0 = F32, 1 = F16, 2 = Q8_0, 3 = Q4_0`).
+__kernel void herald_k_norm_rope_kv_store(
+    __global uchar* k_cache,
+    __global uchar* v_cache,
+    __global const float* k_src,
+    __global const float* v_src,
+    __global const float* k_norm_weight,
+    uint num_kv_heads,
+    uint head_dim,
+    uint pos_start,
+    float freq_base,
+    uint rope_dim,
+    float eps,
+    uint kv_type)
+{
+    uint h = (uint)get_group_id(0);
+    uint t = (uint)get_group_id(1);
+    uint lid = (uint)get_local_id(0);
+    if (h >= num_kv_heads) {
+        return;
+    }
+    uint kv_dim = num_kv_heads * head_dim;
+    size_t src_base = ((size_t)t * (size_t)num_kv_heads + (size_t)h) * (size_t)head_dim;
+    size_t row_bytes = herald_kv_bytes(kv_type, (size_t)kv_dim);
+    size_t dst_row_off = ((size_t)pos_start + (size_t)t) * row_bytes;
+
+    __local float red[256];
+    __local float k_tmp[256];
+
+    float val = (lid < head_dim) ? k_src[src_base + lid] : 0.0f;
+    red[lid] = val * val;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint off = 128u; off > 0u; off >>= 1) {
+        if (lid < off) {
+            red[lid] += red[lid + off];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    float inv_rms = rsqrt(red[0] / (float)head_dim + eps);
+    if (lid < head_dim) {
+        k_tmp[lid] = val * inv_rms * k_norm_weight[lid];
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    uint half_rope = rope_dim >> 1;
+    if (lid < half_rope) {
+        float pos_f = (float)(pos_start + t);
+        float exponent = (float)(2u * lid) / (float)rope_dim;
+        float theta = pos_f / pow(freq_base, exponent);
+        float c = cos(theta);
+        float s = sin(theta);
+        float x0 = k_tmp[lid];
+        float x1 = k_tmp[lid + half_rope];
+        k_tmp[lid] = x0 * c - x1 * s;
+        k_tmp[lid + half_rope] = x0 * s + x1 * c;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (kv_type == 0u) {
+        if (lid < head_dim) {
+            size_t out_off = ((size_t)h * (size_t)head_dim + (size_t)lid) * sizeof(float);
+            *((__global float*)(k_cache + dst_row_off + out_off)) = k_tmp[lid];
+            *((__global float*)(v_cache + dst_row_off + out_off)) = v_src[src_base + lid];
+        }
+        return;
+    }
+    if (kv_type == 1u) {
+        if (lid < head_dim) {
+            size_t elem = (size_t)h * (size_t)head_dim + (size_t)lid;
+            vstore_half_rte(k_tmp[lid], elem, (__global half*)(k_cache + dst_row_off));
+            vstore_half_rte(v_src[src_base + lid], elem, (__global half*)(v_cache + dst_row_off));
+        }
+        return;
+    }
+
+    // Q8_0 (kv_type == 2) and Q4_0 (kv_type == 3): one work-item per 32-element block.
+    uint blocks_per_head = head_dim >> 5;
+    if (lid >= blocks_per_head) {
+        return;
+    }
+    uint blk = h * blocks_per_head + lid;
+    uint k_off = lid << 5;
+    size_t v_base = src_base + (size_t)k_off;
+
+    if (kv_type == 2u) {
+        __global uchar* kb = k_cache + dst_row_off + (size_t)blk * 34u;
+        __global uchar* vb = v_cache + dst_row_off + (size_t)blk * 34u;
+        float k_amax = 0.0f;
+        float v_amax = 0.0f;
+        for (uint i = 0u; i < 32u; ++i) {
+            k_amax = fmax(k_amax, fabs(k_tmp[k_off + i]));
+            v_amax = fmax(v_amax, fabs(v_src[v_base + i]));
+        }
+        float kd = k_amax / 127.0f;
+        float vd = v_amax / 127.0f;
+        float kid = (kd != 0.0f) ? (1.0f / kd) : 0.0f;
+        float vid = (vd != 0.0f) ? (1.0f / vd) : 0.0f;
+        vstore_half_rte(kd, 0, (__global half*)kb);
+        vstore_half_rte(vd, 0, (__global half*)vb);
+        for (uint i = 0u; i < 32u; ++i) {
+            kb[2u + i] = (uchar)((char)((int)clamp(round(k_tmp[k_off + i] * kid), -127.0f, 127.0f)));
+            vb[2u + i] = (uchar)((char)((int)clamp(round(v_src[v_base + i] * vid), -127.0f, 127.0f)));
+        }
+        return;
+    }
+
+    __global uchar* kb = k_cache + dst_row_off + (size_t)blk * 18u;
+    __global uchar* vb = v_cache + dst_row_off + (size_t)blk * 18u;
+    float k_amax = 0.0f;
+    float k_maxv = 0.0f;
+    float v_amax = 0.0f;
+    float v_maxv = 0.0f;
+    for (uint i = 0u; i < 32u; ++i) {
+        float kv = k_tmp[k_off + i];
+        float vv = v_src[v_base + i];
+        if (fabs(kv) > k_amax) {
+            k_amax = fabs(kv);
+            k_maxv = kv;
+        }
+        if (fabs(vv) > v_amax) {
+            v_amax = fabs(vv);
+            v_maxv = vv;
+        }
+    }
+    float kd = k_maxv / -8.0f;
+    float vd = v_maxv / -8.0f;
+    float kid = (kd != 0.0f) ? (1.0f / kd) : 0.0f;
+    float vid = (vd != 0.0f) ? (1.0f / vd) : 0.0f;
+    vstore_half_rte(kd, 0, (__global half*)kb);
+    vstore_half_rte(vd, 0, (__global half*)vb);
+    for (uint i = 0u; i < 16u; ++i) {
+        uchar k0 = (uchar)((int)clamp(k_tmp[k_off + i] * kid + 8.5f, 0.0f, 15.0f));
+        uchar k1 = (uchar)((int)clamp(k_tmp[k_off + i + 16u] * kid + 8.5f, 0.0f, 15.0f));
+        uchar v0 = (uchar)((int)clamp(v_src[v_base + i] * vid + 8.5f, 0.0f, 15.0f));
+        uchar v1 = (uchar)((int)clamp(v_src[v_base + i + 16u] * vid + 8.5f, 0.0f, 15.0f));
+        kb[2u + i] = (uchar)(k0 | (k1 << 4));
+        vb[2u + i] = (uchar)(v0 | (v1 << 4));
+    }
+}
+
 /// @brief Softmax + top-K expert selection + renormalization on device (`REQ-019`, `OCL-002`).
 /// @details Must be launched as `global = (256, batch), local = (256, 1)`.
 ///          Uses parallel 256-lane LDS argmax reductions for `num_experts <= 256` (matching
@@ -1745,6 +1968,596 @@ __kernel void herald_moe_build_schedule(
                     sorted_slots[cur++] = k;
                 }
             }
+        }
+    }
+}
+
+/// @brief Concatenates repeated token embeddings and per-stream hidden states for Qwen4 MTP (`REQ-008`, `REQ-019`, `OCL-002`).
+/// @details Dispatched as a 1D NDRange of `batch * hc_count * (2 * hidden_dim)` work-items.
+///          Writes `[e_norm; h_norm]` per `(batch, stream)` row matching `llama.cpp` `graph_mtp`.
+/// @param[out] dst Output buffer `[batch, hc_count, 2 * hidden_dim]` floats.
+/// @param[in] e_norm RMS-normed token embeddings `[batch, hidden_dim]` floats.
+/// @param[in] h_norm Grouped-RMS-normed Hyper-Connection hidden states `[batch, hc_count, hidden_dim]` floats.
+/// @param[in] hc_count Number of parallel Hyper-Connection streams (`> 0`).
+/// @param[in] hidden_dim Per-stream hidden width (`> 0`).
+/// @param[in] batch Number of tokens (`> 0`).
+__kernel void herald_mtp_concat_hc(
+    __global float* dst,
+    __global const float* e_norm,
+    __global const float* h_norm,
+    uint hc_count,
+    uint hidden_dim,
+    uint batch)
+{
+    uint gid = (uint)get_global_id(0);
+    uint out_stride = 2u * hidden_dim;
+    uint total = batch * hc_count * out_stride;
+    if (gid >= total) {
+        return;
+    }
+    uint row = gid / out_stride;
+    uint col = gid - row * out_stride;
+    uint b = row / hc_count;
+    if (col < hidden_dim) {
+        dst[gid] = e_norm[(size_t)b * (size_t)hidden_dim + (size_t)col];
+    } else {
+        dst[gid] = h_norm[(size_t)row * (size_t)hidden_dim + (size_t)(col - hidden_dim)];
+    }
+}
+
+/// @brief Pools newly completed QSA indexer key blocks into the F16 pooled key cache (`REQ-008`, `REQ-019`, `OCL-002`).
+/// @details Must be launched with `global = num_blocks * 64, local = 64`. Each workgroup pools one
+///          completed block `b = first_block + get_group_id(0)` by averaging `compress_ratio` un-normed
+///          raw keys from `idx_k_raw_ring` (when `m < pos_start`) or `k_raw` (when `m >= pos_start`),
+///          applying RMSNorm(`k_norm`, `eps`), half-split NeoX partial RoPE at `b * compress_ratio + rope_pos_offset`,
+///          and storing `F16` via `vstore_half_rte`.
+/// @param[out] idx_k_pool_cache Pooled indexer key cache `[max_pools, idx_dim]` (`half`).
+/// @param[in] idx_k_raw_ring Raw indexer key ring `[16, idx_dim]` (`float`).
+/// @param[in] k_raw Newly computed raw indexer keys `[batch, idx_dim]` (`float`).
+/// @param[in] k_norm Indexer key RMSNorm scale `[idx_dim]` (`float`).
+/// @param[in] first_block First block index to pool in this launch.
+/// @param[in] pos_start Starting sequence position of `k_raw[0]`.
+/// @param[in] idx_dim Indexer head dimension (`> 0`, even).
+/// @param[in] compress_ratio Cells per pooled block (`1 <= compress_ratio <= 8`).
+/// @param[in] rope_pos_offset Offset added to block start position for RoPE (`0` trunk, `1` MTP).
+/// @param[in] theta_base RoPE frequency base (`> 0`).
+/// @param[in] rotary_dim Leading rotated dimensions (`0` means `idx_dim`).
+/// @param[in] eps Positive RMSNorm stability epsilon (`> 0`).
+__kernel void herald_qsa_pool_keys(
+    __global half* idx_k_pool_cache,
+    __global const float* idx_k_raw_ring,
+    __global const float* k_raw,
+    __global const float* k_norm,
+    uint first_block,
+    uint pos_start,
+    uint idx_dim,
+    uint compress_ratio,
+    uint rope_pos_offset,
+    float theta_base,
+    uint rotary_dim,
+    float eps)
+{
+    uint b = first_block + (uint)get_group_id(0);
+    uint lid = (uint)get_local_id(0);
+    uint b_start = b * compress_ratio;
+    float inv_cr = 1.0f / (float)compress_ratio;
+    uint rot = (rotary_dim == 0u) ? idx_dim : rotary_dim;
+    uint half_rot = rot >> 1;
+
+    __local float shared_buf[256];
+    __local float shared_sum[64];
+
+    float local_sq = 0.0f;
+    for (uint d = lid; d < idx_dim; d += 64u) {
+        float acc = 0.0f;
+        for (uint m = 0u; m < compress_ratio; ++m) {
+            uint pos = b_start + m;
+            float val = (pos < pos_start)
+                ? idx_k_raw_ring[(size_t)(pos & 15u) * (size_t)idx_dim + (size_t)d]
+                : k_raw[(size_t)(pos - pos_start) * (size_t)idx_dim + (size_t)d];
+            acc += val;
+        }
+        float mean_v = acc * inv_cr;
+        if (d < 256u) {
+            shared_buf[d] = mean_v;
+        }
+        local_sq += mean_v * mean_v;
+    }
+    shared_sum[lid] = local_sq;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint stride = 32u; stride > 0u; stride >>= 1) {
+        if (lid < stride) {
+            shared_sum[lid] += shared_sum[lid + stride];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    float inv_rms = rsqrt(shared_sum[0] / (float)idx_dim + eps);
+
+    for (uint d = lid; d < idx_dim; d += 64u) {
+        shared_buf[d] = shared_buf[d] * inv_rms * k_norm[d];
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    float rope_pos = (float)(b_start + rope_pos_offset);
+    size_t dst_base = (size_t)b * (size_t)idx_dim;
+    for (uint i = lid; i < half_rot; i += 64u) {
+        float exp_val = (float)(2u * i) / (float)rot;
+        float angle = rope_pos / pow(theta_base, exp_val);
+        float ca = cos(angle);
+        float sa = sin(angle);
+        float x0 = shared_buf[i];
+        float x1 = shared_buf[half_rot + i];
+        vstore_half_rte(x0 * ca - x1 * sa, dst_base + (size_t)i, idx_k_pool_cache);
+        vstore_half_rte(x0 * sa + x1 * ca, dst_base + (size_t)(half_rot + i), idx_k_pool_cache);
+    }
+    for (uint d = rot + lid; d < idx_dim; d += 64u) {
+        vstore_half_rte(shared_buf[d], dst_base + (size_t)d, idx_k_pool_cache);
+    }
+}
+
+/// @brief Updates the 16-slot QSA raw indexer key ring buffer (`REQ-008`, `REQ-019`, `OCL-002`).
+/// @details Copies the trailing `copy_count = min(batch, 16)` rows of `k_raw` into `idx_k_raw_ring[(pos & 15)]`.
+/// @param[out] idx_k_raw_ring Raw indexer key ring `[16, idx_dim]` (`float`).
+/// @param[in] k_raw Newly computed raw indexer keys `[batch, idx_dim]` (`float`).
+/// @param[in] pos_start Starting sequence position of `k_raw[0]`.
+/// @param[in] copy_start Index in `k_raw` where the trailing copy starts (`batch - copy_count`).
+/// @param[in] copy_count Number of rows to copy (`1..16`).
+/// @param[in] idx_dim Indexer head dimension (`> 0`).
+__kernel void herald_qsa_update_raw_ring(
+    __global float* idx_k_raw_ring,
+    __global const float* k_raw,
+    uint pos_start,
+    uint copy_start,
+    uint copy_count,
+    uint idx_dim)
+{
+    uint gid = (uint)get_global_id(0);
+    uint total = copy_count * idx_dim;
+    if (gid >= total) {
+        return;
+    }
+    uint r = gid / idx_dim;
+    uint d = gid - r * idx_dim;
+    uint src_row = copy_start + r;
+    uint slot = (pos_start + src_row) & 15u;
+    idx_k_raw_ring[(size_t)slot * (size_t)idx_dim + (size_t)d] = k_raw[(size_t)src_row * (size_t)idx_dim + (size_t)d];
+}
+
+/// @brief Computes rectified multi-head QSA indexer scores against pooled F16 keys (`REQ-008`, `REQ-019`, `OCL-002`).
+/// @details Dispatched as 2D `(max_pools_padded, batch)`. Stores `(1/sqrt(idx_dim)) * sum_h max(0, dot(q[t,h], pool[b]))`
+///          for visible pools `b < (pos_start + t + 1) / compress_ratio`.
+/// @param[out] scores Output score matrix `[batch, max_pools]` (`float`).
+/// @param[in] idx_q Normed and RoPE-rotated indexer queries `[batch, idx_heads, idx_dim]` (`float`).
+/// @param[in] idx_k_pool_cache Pooled indexer key cache `[max_pools, idx_dim]` (`half`).
+/// @param[in] pos_start Starting sequence position of `idx_q[0]`.
+/// @param[in] max_pools Stride between per-token rows in `scores`.
+/// @param[in] idx_heads Number of indexer query heads.
+/// @param[in] idx_dim Indexer head dimension.
+/// @param[in] compress_ratio Cells per pooled block.
+__kernel void herald_qsa_score_pools(
+    __global float* scores,
+    __global const float* idx_q,
+    __global const half* idx_k_pool_cache,
+    uint pos_start,
+    uint max_pools,
+    uint idx_heads,
+    uint idx_dim,
+    uint compress_ratio)
+{
+    uint b = (uint)get_global_id(0);
+    uint t = (uint)get_global_id(1);
+    if (b >= max_pools) {
+        return;
+    }
+    uint num_pools = (pos_start + t + 1u) / compress_ratio;
+    if (b >= num_pools) {
+        scores[(size_t)t * (size_t)max_pools + (size_t)b] = -1.0f;
+        return;
+    }
+    float inv_sqrt = rsqrt((float)idx_dim);
+    size_t k_base = (size_t)b * (size_t)idx_dim;
+    size_t q_tok_base = (size_t)t * (size_t)idx_heads * (size_t)idx_dim;
+    float total = 0.0f;
+    for (uint h = 0u; h < idx_heads; ++h) {
+        size_t q_base = q_tok_base + (size_t)h * (size_t)idx_dim;
+        float dot_v = 0.0f;
+        for (uint d = 0u; d < idx_dim; ++d) {
+            dot_v = fma(idx_q[q_base + (size_t)d], vload_half(k_base + (size_t)d, idx_k_pool_cache), dot_v);
+        }
+        if (dot_v > 0.0f) {
+            total += dot_v;
+        }
+    }
+    scores[(size_t)t * (size_t)max_pools + (size_t)b] = total * inv_sqrt;
+}
+
+/// @brief Selects top-K pooled QSA blocks via exact 4-pass radix histogram and emits ascending KV indices (`REQ-008`, `REQ-019`, `OCL-002`).
+/// @details Must be launched with `global = batch * 256, local = 256`. Uses zero global atomics and
+///          matches `CpuBackend::qsaScoreAndSelectTopK` tie-breaking (`smaller block id first`) bit-for-bit.
+/// @param[out] out_indices Output selected KV positions `[batch, max_selected]` (`uint`).
+/// @param[out] out_counts Output valid selected position count `[batch]` (`uint`).
+/// @param[in] scores Score matrix `[batch, max_pools]` (`float`).
+/// @param[in] pos_start Starting sequence position of token `0`.
+/// @param[in] max_pools Stride between per-token rows in `scores`.
+/// @param[in] compress_ratio Cells per pooled block.
+/// @param[in] top_pools Maximum number of pooled blocks to keep (`top_k / compress_ratio`).
+/// @param[in] max_selected Stride between per-token rows in `out_indices`.
+__kernel void herald_qsa_select_topk_pools(
+    __global uint* out_indices,
+    __global uint* out_counts,
+    __global const float* scores,
+    uint pos_start,
+    uint max_pools,
+    uint compress_ratio,
+    uint top_pools,
+    uint max_selected)
+{
+    uint t = (uint)get_group_id(0);
+    uint lid = (uint)get_local_id(0);
+    uint seq_len = pos_start + t + 1u;
+    uint num_pools = seq_len / compress_ratio;
+    uint tail_len = seq_len - num_pools * compress_ratio;
+    __global uint* dst = out_indices + (size_t)t * (size_t)max_selected;
+
+    if (num_pools <= top_pools) {
+        for (uint p = lid; p < seq_len; p += 256u) {
+            dst[p] = p;
+        }
+        if (lid == 0u) {
+            out_counts[t] = seq_len;
+        }
+        return;
+    }
+
+    __global const float* row = scores + (size_t)t * (size_t)max_pools;
+    __local uint hist[256];
+    __local uint scan[256];
+    __local uint shared_thresh;
+    __local uint shared_rem;
+
+    if (lid == 0u) {
+        shared_thresh = 0u;
+        shared_rem = top_pools;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    // 4-pass MSB-first 256-bin radix search over order-preserving non-negative IEEE 754 float keys.
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        hist[lid] = 0u;
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        uint prefix = shared_thresh;
+        uint prefix_mask = (shift == 24) ? 0u : (0xFFFFFFFFu << (uint)(shift + 8));
+        for (uint b = lid; b < num_pools; b += 256u) {
+            float s = row[b];
+            uint key = (s > 0.0f) ? as_uint(s) : 0u;
+            if ((key & prefix_mask) == prefix) {
+                uint digit = (key >> (uint)shift) & 0xFFu;
+                atomic_inc(&hist[digit]);
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        if (lid == 0u) {
+            uint rem = shared_rem;
+            for (int d = 255; d >= 0; --d) {
+                uint cnt = hist[d];
+                if (cnt >= rem) {
+                    shared_thresh = prefix | ((uint)d << (uint)shift);
+                    shared_rem = rem;
+                    break;
+                }
+                rem -= cnt;
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    uint thresh = shared_thresh;
+    // Count strictly greater keys across chunks to compute exact quota for tie-key blocks.
+    uint local_gt = 0u;
+    for (uint b = lid; b < num_pools; b += 256u) {
+        float s = row[b];
+        uint key = (s > 0.0f) ? as_uint(s) : 0u;
+        if (key > thresh) {
+            ++local_gt;
+        }
+    }
+    scan[lid] = local_gt;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint stride = 128u; stride > 0u; stride >>= 1) {
+        if (lid < stride) {
+            scan[lid] += scan[lid + stride];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    uint tie_quota = (top_pools > scan[0]) ? (top_pools - scan[0]) : 0u;
+
+    // Emit selected blocks in strictly ascending order with deterministic tie-breaking (smaller b first).
+    uint out_pos = 0u;
+    uint ties_emitted = 0u;
+    for (uint base = 0u; base < num_pools; base += 256u) {
+        uint b = base + lid;
+        uint is_gt = 0u;
+        uint is_eq = 0u;
+        if (b < num_pools) {
+            float s = row[b];
+            uint key = (s > 0.0f) ? as_uint(s) : 0u;
+            is_gt = (key > thresh) ? 1u : 0u;
+            is_eq = (key == thresh) ? 1u : 0u;
+        }
+        // Inclusive scan of equal-key flags in this chunk.
+        hist[lid] = is_eq;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (uint step = 1u; step < 256u; step <<= 1) {
+            uint add_v = (lid >= step) ? hist[lid - step] : 0u;
+            barrier(CLK_LOCAL_MEM_FENCE);
+            if (lid >= step) {
+                hist[lid] += add_v;
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        uint eq_incl = hist[lid];
+        uint eq_rank = eq_incl - is_eq;
+        uint pick = (is_gt || (is_eq && (ties_emitted + eq_rank) < tie_quota)) ? 1u : 0u;
+        uint chunk_ties = hist[255];
+
+        // Inclusive scan of picked flags in this chunk.
+        scan[lid] = pick;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (uint step = 1u; step < 256u; step <<= 1) {
+            uint add_v = (lid >= step) ? scan[lid - step] : 0u;
+            barrier(CLK_LOCAL_MEM_FENCE);
+            if (lid >= step) {
+                scan[lid] += add_v;
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        if (pick) {
+            uint dst_block = out_pos + (scan[lid] - 1u);
+            uint kv_base = b * compress_ratio;
+            uint out_base = dst_block * compress_ratio;
+            for (uint m = 0u; m < compress_ratio; ++m) {
+                dst[out_base + m] = kv_base + m;
+            }
+        }
+        out_pos += scan[255];
+        ties_emitted += chunk_ties;
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    uint tail_base = num_pools * compress_ratio;
+    uint out_tail_base = top_pools * compress_ratio;
+    if (lid < tail_len) {
+        dst[out_tail_base + lid] = tail_base + lid;
+    }
+    if (lid == 0u) {
+        out_counts[t] = out_tail_base + tail_len;
+    }
+}
+
+/// @brief Single-query sparse Grouped Query Attention gathering KV positions from `selected_indices` (`REQ-008`, `REQ-019`, `OCL-002`).
+/// @details Must be launched as `global = num_q_heads * 64, local = 64`.
+/// @param[out] out Output buffer `[num_q_heads, head_dim]` (`float`).
+/// @param[in] q Query buffer `[num_q_heads, head_dim]` (`float`).
+/// @param[in] k_cache Byte-addressed key cache `[max_seq, num_kv_heads, head_dim]`.
+/// @param[in] v_cache Byte-addressed value cache `[max_seq, num_kv_heads, head_dim]`.
+/// @param[in] selected_indices Selected KV positions `[max_selected]` (`uint`).
+/// @param[in] selected_count Valid selected count `[1]` (`uint`).
+/// @param[in] num_q_heads Number of query heads.
+/// @param[in] num_kv_heads Number of key/value heads (divides `num_q_heads`).
+/// @param[in] head_dim Attention head dimension.
+/// @param[in] scale Attention scaling factor.
+/// @param[in] kv_type Active KV cache storage format (`0=F32, 1=F16, 2=Q8_0, 3=Q4_0`).
+__kernel void herald_gqa_attention_sparse(
+    __global float* out,
+    __global const float* q,
+    __global const uchar* k_cache,
+    __global const uchar* v_cache,
+    __global const uint* selected_indices,
+    __global const uint* selected_count,
+    uint num_q_heads,
+    uint num_kv_heads,
+    uint head_dim,
+    float scale,
+    uint kv_type)
+{
+    uint qh = (uint)get_group_id(0);
+    uint lid = (uint)get_local_id(0);
+    uint group_size = num_q_heads / num_kv_heads;
+    uint kvh = qh / group_size;
+    uint count = selected_count[0];
+    size_t q_base = (size_t)qh * (size_t)head_dim;
+    size_t row_bytes = herald_kv_bytes(kv_type, (size_t)num_kv_heads * (size_t)head_dim);
+    size_t head_bytes = herald_kv_bytes(kv_type, (size_t)head_dim);
+    size_t kvh_byte_off = (size_t)kvh * head_bytes;
+
+    __local float shared_dot[64];
+    float running_max = -FLT_MAX;
+    float running_denom = 0.0f;
+
+    if (head_dim == 256u) {
+        __global const float4* q4 = (__global const float4*)q;
+        float4 q_reg = q4[(q_base >> 2) + lid];
+        float4 acc_reg = (float4)(0.0f);
+        for (uint i = 0u; i < count; ++i) {
+            uint pos = selected_indices[i];
+            size_t head_off = (size_t)pos * row_bytes + kvh_byte_off;
+            float4 k_vec = herald_kv_load4_256(k_cache, head_off, lid, kv_type);
+            shared_dot[lid] = dot(q_reg, k_vec);
+            barrier(CLK_LOCAL_MEM_FENCE);
+            for (uint s = 32u; s > 0u; s >>= 1) {
+                if (lid < s) {
+                    shared_dot[lid] += shared_dot[lid + s];
+                }
+                barrier(CLK_LOCAL_MEM_FENCE);
+            }
+            float score = shared_dot[0] * scale;
+            float new_max = (i == 0u) ? score : fmax(running_max, score);
+            float rescale = (i == 0u) ? 0.0f : exp(running_max - new_max);
+            float w = exp(score - new_max);
+            running_denom = fma(running_denom, rescale, w);
+            running_max = new_max;
+            float4 v_vec = herald_kv_load4_256(v_cache, head_off, lid, kv_type);
+            acc_reg = fma(acc_reg, (float4)(rescale), (float4)(w)*v_vec);
+        }
+        float inv_d = (running_denom > 0.0f) ? (1.0f / running_denom) : 0.0f;
+        ((__global float4*)out)[(q_base >> 2) + lid] = acc_reg * inv_d;
+        return;
+    }
+
+    float acc[8];
+    for (uint j = 0u; j < 8u; ++j) {
+        acc[j] = 0.0f;
+    }
+    for (uint i = 0u; i < count; ++i) {
+        uint pos = selected_indices[i];
+        size_t head_off = (size_t)pos * row_bytes + kvh_byte_off;
+        float d_part = 0.0f;
+        for (uint d = lid; d < head_dim; d += 64u) {
+            d_part += q[q_base + d] * herald_kv_load_elem(k_cache, head_off, d, kv_type);
+        }
+        shared_dot[lid] = d_part;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (uint s = 32u; s > 0u; s >>= 1) {
+            if (lid < s) {
+                shared_dot[lid] += shared_dot[lid + s];
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        float score = shared_dot[0] * scale;
+        float new_max = (i == 0u) ? score : fmax(running_max, score);
+        float rescale = (i == 0u) ? 0.0f : exp(running_max - new_max);
+        float w = exp(score - new_max);
+        running_denom = fma(running_denom, rescale, w);
+        running_max = new_max;
+        for (uint j = 0u; j < 8u; ++j) {
+            uint d = lid + j * 64u;
+            if (d < head_dim) {
+                acc[j] = fma(acc[j], rescale, w * herald_kv_load_elem(v_cache, head_off, d, kv_type));
+            }
+        }
+    }
+    float inv_d = (running_denom > 0.0f) ? (1.0f / running_denom) : 0.0f;
+    for (uint j = 0u; j < 8u; ++j) {
+        uint d = lid + j * 64u;
+        if (d < head_dim) {
+            out[q_base + d] = acc[j] * inv_d;
+        }
+    }
+}
+
+/// @brief Batched sparse Grouped Query Attention gathering per-token KV positions (`REQ-008`, `REQ-019`, `OCL-002`).
+/// @details Must be launched as `global = (num_q_heads * 64, batch), local = (64, 1)`.
+/// @param[out] out Output buffer `[batch, num_q_heads, head_dim]` (`float`).
+/// @param[in] q Query buffer `[batch, num_q_heads, head_dim]` (`float`).
+/// @param[in] k_cache Byte-addressed key cache `[max_seq, num_kv_heads, head_dim]`.
+/// @param[in] v_cache Byte-addressed value cache `[max_seq, num_kv_heads, head_dim]`.
+/// @param[in] selected_indices Selected KV positions `[batch, max_selected]` (`uint`).
+/// @param[in] selected_counts Valid selected counts `[batch]` (`uint`).
+/// @param[in] max_selected Stride between per-token rows in `selected_indices`.
+/// @param[in] num_q_heads Number of query heads.
+/// @param[in] num_kv_heads Number of key/value heads (divides `num_q_heads`).
+/// @param[in] head_dim Attention head dimension.
+/// @param[in] scale Attention scaling factor.
+/// @param[in] kv_type Active KV cache storage format (`0=F32, 1=F16, 2=Q8_0, 3=Q4_0`).
+__kernel void herald_gqa_attention_batch_sparse(
+    __global float* out,
+    __global const float* q,
+    __global const uchar* k_cache,
+    __global const uchar* v_cache,
+    __global const uint* selected_indices,
+    __global const uint* selected_counts,
+    uint max_selected,
+    uint num_q_heads,
+    uint num_kv_heads,
+    uint head_dim,
+    float scale,
+    uint kv_type)
+{
+    uint qh = (uint)get_group_id(0);
+    uint b = (uint)get_group_id(1);
+    uint lid = (uint)get_local_id(0);
+    uint group_size = num_q_heads / num_kv_heads;
+    uint kvh = qh / group_size;
+    uint count = selected_counts[b];
+    __global const uint* tok_idx = selected_indices + (size_t)b * (size_t)max_selected;
+    size_t q_base = ((size_t)b * (size_t)num_q_heads + (size_t)qh) * (size_t)head_dim;
+    size_t row_bytes = herald_kv_bytes(kv_type, (size_t)num_kv_heads * (size_t)head_dim);
+    size_t head_bytes = herald_kv_bytes(kv_type, (size_t)head_dim);
+    size_t kvh_byte_off = (size_t)kvh * head_bytes;
+
+    __local float shared_dot[64];
+    float running_max = -FLT_MAX;
+    float running_denom = 0.0f;
+
+    if (head_dim == 256u) {
+        __global const float4* q4 = (__global const float4*)q;
+        float4 q_reg = q4[(q_base >> 2) + lid];
+        float4 acc_reg = (float4)(0.0f);
+        for (uint i = 0u; i < count; ++i) {
+            uint pos = tok_idx[i];
+            size_t head_off = (size_t)pos * row_bytes + kvh_byte_off;
+            float4 k_vec = herald_kv_load4_256(k_cache, head_off, lid, kv_type);
+            shared_dot[lid] = dot(q_reg, k_vec);
+            barrier(CLK_LOCAL_MEM_FENCE);
+            for (uint s = 32u; s > 0u; s >>= 1) {
+                if (lid < s) {
+                    shared_dot[lid] += shared_dot[lid + s];
+                }
+                barrier(CLK_LOCAL_MEM_FENCE);
+            }
+            float score = shared_dot[0] * scale;
+            float new_max = (i == 0u) ? score : fmax(running_max, score);
+            float rescale = (i == 0u) ? 0.0f : exp(running_max - new_max);
+            float w = exp(score - new_max);
+            running_denom = fma(running_denom, rescale, w);
+            running_max = new_max;
+            float4 v_vec = herald_kv_load4_256(v_cache, head_off, lid, kv_type);
+            acc_reg = fma(acc_reg, (float4)(rescale), (float4)(w)*v_vec);
+        }
+        float inv_d = (running_denom > 0.0f) ? (1.0f / running_denom) : 0.0f;
+        ((__global float4*)out)[(q_base >> 2) + lid] = acc_reg * inv_d;
+        return;
+    }
+
+    float acc[8];
+    for (uint j = 0u; j < 8u; ++j) {
+        acc[j] = 0.0f;
+    }
+    for (uint i = 0u; i < count; ++i) {
+        uint pos = tok_idx[i];
+        size_t head_off = (size_t)pos * row_bytes + kvh_byte_off;
+        float d_part = 0.0f;
+        for (uint d = lid; d < head_dim; d += 64u) {
+            d_part += q[q_base + d] * herald_kv_load_elem(k_cache, head_off, d, kv_type);
+        }
+        shared_dot[lid] = d_part;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (uint s = 32u; s > 0u; s >>= 1) {
+            if (lid < s) {
+                shared_dot[lid] += shared_dot[lid + s];
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        float score = shared_dot[0] * scale;
+        float new_max = (i == 0u) ? score : fmax(running_max, score);
+        float rescale = (i == 0u) ? 0.0f : exp(running_max - new_max);
+        float w = exp(score - new_max);
+        running_denom = fma(running_denom, rescale, w);
+        running_max = new_max;
+        for (uint j = 0u; j < 8u; ++j) {
+            uint d = lid + j * 64u;
+            if (d < head_dim) {
+                acc[j] = fma(acc[j], rescale, w * herald_kv_load_elem(v_cache, head_off, d, kv_type));
+            }
+        }
+    }
+    float inv_d = (running_denom > 0.0f) ? (1.0f / running_denom) : 0.0f;
+    for (uint j = 0u; j < 8u; ++j) {
+        uint d = lid + j * 64u;
+        if (d < head_dim) {
+            out[q_base + d] = acc[j] * inv_d;
         }
     }
 }

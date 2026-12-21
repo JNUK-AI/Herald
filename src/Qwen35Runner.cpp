@@ -1086,15 +1086,9 @@ std::expected<void, APIError> Qwen35ModelRunner::forwardToken(
             const std::size_t hd = m_config.headDim;
             if (auto ok = m_backend->splitInterleaved(m_bufQ, m_bufQGate, m_bufQFull, m_config.numQHeads, hd); !ok)
                 return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
-            if (auto ok = m_backend->headRmsNorm(m_bufQ, m_bufQ, layer.attnQNorm.id, m_config.numQHeads, hd, eps); !ok)
+            if (auto ok = m_backend->headRmsNormRope(m_bufQ, m_bufQ, layer.attnQNorm.id, m_config.numQHeads, hd, pos, m_config.ropeFreqBase, m_config.ropeDim, 1, eps); !ok)
                 return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
-            if (auto ok = m_backend->headRmsNorm(m_bufK, m_bufK, layer.attnKNorm.id, m_config.numKVHeads, hd, eps); !ok)
-                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
-            if (auto ok = m_backend->rope(m_bufQ, m_bufQ, m_config.numQHeads, hd, pos, m_config.ropeFreqBase, m_config.ropeDim); !ok)
-                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
-            if (auto ok = m_backend->rope(m_bufK, m_bufK, m_config.numKVHeads, hd, pos, m_config.ropeFreqBase, m_config.ropeDim); !ok)
-                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
-            if (auto ok = m_backend->kvCacheAppend(layer.kCache, layer.vCache, m_bufK, m_bufV, pos, kvDim, m_options.kvCacheType); !ok)
+            if (auto ok = m_backend->kNormRopeKvStore(layer.kCache, layer.vCache, m_bufK, m_bufV, layer.attnKNorm.id, m_config.numKVHeads, hd, pos, m_config.ropeFreqBase, m_config.ropeDim, 1, eps, m_options.kvCacheType); !ok)
                 return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
             if (auto ok = m_backend->gqaAttention(
                     m_bufAttnOut, m_bufQ, layer.kCache, layer.vCache, m_config.numQHeads, m_config.numKVHeads, hd, pos + 1, attnScale, m_options.kvCacheType);
@@ -1221,15 +1215,9 @@ std::expected<void, APIError> Qwen35ModelRunner::forwardBatch(
             const std::size_t hd = m_config.headDim;
             if (auto ok = m_backend->splitInterleaved(m_bufBQ, m_bufBQGate, m_bufBQFull, batch * m_config.numQHeads, hd); !ok)
                 return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
-            if (auto ok = m_backend->headRmsNorm(m_bufBQ, m_bufBQ, layer.attnQNorm.id, batch * m_config.numQHeads, hd, eps); !ok)
+            if (auto ok = m_backend->headRmsNormRope(m_bufBQ, m_bufBQ, layer.attnQNorm.id, m_config.numQHeads, hd, posStart, m_config.ropeFreqBase, m_config.ropeDim, batch, eps); !ok)
                 return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
-            if (auto ok = m_backend->headRmsNorm(m_bufBK, m_bufBK, layer.attnKNorm.id, batch * m_config.numKVHeads, hd, eps); !ok)
-                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
-            if (auto ok = m_backend->ropeBatch(m_bufBQ, m_bufBQ, m_config.numQHeads, hd, posStart, m_config.ropeFreqBase, m_config.ropeDim, batch); !ok)
-                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
-            if (auto ok = m_backend->ropeBatch(m_bufBK, m_bufBK, m_config.numKVHeads, hd, posStart, m_config.ropeFreqBase, m_config.ropeDim, batch); !ok)
-                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
-            if (auto ok = m_backend->kvCacheAppendBatch(layer.kCache, layer.vCache, m_bufBK, m_bufBV, posStart, kvDim, batch, m_options.kvCacheType); !ok)
+            if (auto ok = m_backend->kNormRopeKvStore(layer.kCache, layer.vCache, m_bufBK, m_bufBV, layer.attnKNorm.id, m_config.numKVHeads, hd, posStart, m_config.ropeFreqBase, m_config.ropeDim, batch, eps, m_options.kvCacheType); !ok)
                 return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
             if (auto ok = m_backend->gqaAttentionBatch(
                     m_bufBAttnOut, m_bufBQ, layer.kCache, layer.vCache, m_config.numQHeads, m_config.numKVHeads, hd, posStart, batch, attnScale, m_options.kvCacheType);
@@ -1330,13 +1318,9 @@ std::expected<void, APIError> Qwen35ModelRunner::forwardMtpToken(
 
     if (auto ok = m_backend->splitInterleaved(m_bufQ, m_bufQGate, m_bufQFull, m_config.numQHeads, hd); !ok)
         return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
-    if (auto ok = m_backend->headRmsNorm(m_bufQ, m_bufQ, m_mtp.attnQNorm.id, m_config.numQHeads, hd, eps); !ok)
+    if (auto ok = m_backend->headRmsNormRope(m_bufQ, m_bufQ, m_mtp.attnQNorm.id, m_config.numQHeads, hd, ropePos, m_config.ropeFreqBase, m_config.ropeDim, 1, eps); !ok)
         return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
-    if (auto ok = m_backend->headRmsNorm(m_bufK, m_bufK, m_mtp.attnKNorm.id, m_config.numKVHeads, hd, eps); !ok)
-        return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
-    if (auto ok = m_backend->rope(m_bufQ, m_bufQ, m_config.numQHeads, hd, ropePos, m_config.ropeFreqBase, m_config.ropeDim); !ok)
-        return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
-    if (auto ok = m_backend->rope(m_bufK, m_bufK, m_config.numKVHeads, hd, ropePos, m_config.ropeFreqBase, m_config.ropeDim); !ok)
+    if (auto ok = m_backend->headRmsNormRope(m_bufK, m_bufK, m_mtp.attnKNorm.id, m_config.numKVHeads, hd, ropePos, m_config.ropeFreqBase, m_config.ropeDim, 1, eps); !ok)
         return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
     if (auto ok = m_backend->kvCacheAppend(m_mtp.kCache, m_mtp.vCache, m_bufK, m_bufV, mtpPos, kvDim, m_options.kvCacheType); !ok)
         return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
@@ -1425,13 +1409,9 @@ std::expected<void, APIError> Qwen35ModelRunner::forwardMtpBatch(
 
     if (auto ok = m_backend->splitInterleaved(m_bufBQ, m_bufBQGate, m_bufBQFull, batch * m_config.numQHeads, hd); !ok)
         return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
-    if (auto ok = m_backend->headRmsNorm(m_bufBQ, m_bufBQ, m_mtp.attnQNorm.id, batch * m_config.numQHeads, hd, eps); !ok)
+    if (auto ok = m_backend->headRmsNormRope(m_bufBQ, m_bufBQ, m_mtp.attnQNorm.id, m_config.numQHeads, hd, ropePosStart, m_config.ropeFreqBase, m_config.ropeDim, batch, eps); !ok)
         return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
-    if (auto ok = m_backend->headRmsNorm(m_bufBK, m_bufBK, m_mtp.attnKNorm.id, batch * m_config.numKVHeads, hd, eps); !ok)
-        return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
-    if (auto ok = m_backend->ropeBatch(m_bufBQ, m_bufBQ, m_config.numQHeads, hd, ropePosStart, m_config.ropeFreqBase, m_config.ropeDim, batch); !ok)
-        return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
-    if (auto ok = m_backend->ropeBatch(m_bufBK, m_bufBK, m_config.numKVHeads, hd, ropePosStart, m_config.ropeFreqBase, m_config.ropeDim, batch); !ok)
+    if (auto ok = m_backend->headRmsNormRope(m_bufBK, m_bufBK, m_mtp.attnKNorm.id, m_config.numKVHeads, hd, ropePosStart, m_config.ropeFreqBase, m_config.ropeDim, batch, eps); !ok)
         return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
     if (auto ok = m_backend->kvCacheAppendBatch(m_mtp.kCache, m_mtp.vCache, m_bufBK, m_bufBV, mtpPosStart, kvDim, batch, m_options.kvCacheType); !ok)
         return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
@@ -1548,15 +1528,9 @@ std::expected<void, APIError> Qwen35ModelRunner::forwardBatchVerify(
             const std::size_t hd = m_config.headDim;
             if (auto ok = m_backend->splitInterleaved(m_bufBQ, m_bufBQGate, m_bufBQFull, batch * m_config.numQHeads, hd); !ok)
                 return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
-            if (auto ok = m_backend->headRmsNorm(m_bufBQ, m_bufBQ, layer.attnQNorm.id, batch * m_config.numQHeads, hd, eps); !ok)
+            if (auto ok = m_backend->headRmsNormRope(m_bufBQ, m_bufBQ, layer.attnQNorm.id, m_config.numQHeads, hd, posStart, m_config.ropeFreqBase, m_config.ropeDim, batch, eps); !ok)
                 return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
-            if (auto ok = m_backend->headRmsNorm(m_bufBK, m_bufBK, layer.attnKNorm.id, batch * m_config.numKVHeads, hd, eps); !ok)
-                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
-            if (auto ok = m_backend->ropeBatch(m_bufBQ, m_bufBQ, m_config.numQHeads, hd, posStart, m_config.ropeFreqBase, m_config.ropeDim, batch); !ok)
-                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
-            if (auto ok = m_backend->ropeBatch(m_bufBK, m_bufBK, m_config.numKVHeads, hd, posStart, m_config.ropeFreqBase, m_config.ropeDim, batch); !ok)
-                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
-            if (auto ok = m_backend->kvCacheAppendBatch(layer.kCache, layer.vCache, m_bufBK, m_bufBV, posStart, kvDim, batch, m_options.kvCacheType); !ok)
+            if (auto ok = m_backend->kNormRopeKvStore(layer.kCache, layer.vCache, m_bufBK, m_bufBV, layer.attnKNorm.id, m_config.numKVHeads, hd, posStart, m_config.ropeFreqBase, m_config.ropeDim, batch, eps, m_options.kvCacheType); !ok)
                 return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
             if (auto ok = m_backend->gqaAttentionBatch(
                     m_bufBAttnOut, m_bufBQ, layer.kCache, layer.vCache, m_config.numQHeads, m_config.numKVHeads, hd, posStart, batch, attnScale, m_options.kvCacheType);
