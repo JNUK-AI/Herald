@@ -1351,15 +1351,19 @@ std::expected<std::unique_ptr<Qwen4ExpModelRunner>, APIError> Qwen4ExpModelRunne
             vOff += vCount;
         }
 
-        // Compute per-GPU VRAM budget and load all layers tensor-sharded across every rank.
+        // REQ-008: Compute per-GPU VRAM budget using sysfs freeMemBytes when available.
         std::size_t minGpuBudget = std::numeric_limits<std::size_t>::max();
         bool anyGpu = false;
         for (std::size_t r = 0; r < tp; ++r) {
             const auto& b = *runner->m_devices[r].backend;
+            const auto topo = b.deviceTopology();
             if (b.info().kind != Compute::BackendKind::CpuReference && b.deviceGlobalMemBytes() > 0) {
                 anyGpu = true;
-                const std::size_t headroom = (r == 0) ? (1800ULL * 1024ULL * 1024ULL) : (3200ULL * 1024ULL * 1024ULL);
-                const std::size_t avail = b.deviceGlobalMemBytes() > headroom ? (b.deviceGlobalMemBytes() - headroom) : 0;
+                constexpr std::size_t safetyGuard = 512ULL * 1024ULL * 1024ULL;
+                const std::size_t estScratch = 512ULL * 1024ULL * 1024ULL;
+                const std::size_t baseMem = topo.freeMemBytes > 0 ? topo.freeMemBytes : b.deviceGlobalMemBytes();
+                const std::size_t reserve = safetyGuard + estScratch;
+                const std::size_t avail = baseMem > reserve ? (baseMem - reserve) : 0;
                 minGpuBudget = std::min(minGpuBudget, avail);
             }
         }
@@ -1814,17 +1818,39 @@ std::expected<std::unique_ptr<Qwen4ExpModelRunner>, APIError> Qwen4ExpModelRunne
         return runner;
     }
 
+    // REQ-008: Exact free-VRAM accounting using sysfs mem_info_vram_* when available,
+    // subtracting KV/state, prefill/spec scratch, and a 512 MiB safety guard.
     std::vector<std::size_t> budget(numDevices, 0);
     std::size_t totalBudget = 0;
+    const std::size_t estKvBytesPerLayer = Compute::kvCacheRowBytes(options.kvCacheType, static_cast<std::size_t>(c.numKVHeads) * c.headDim)
+        * std::min<std::size_t>(options.maxContextTokens, 8192) * 2ULL;
+    const std::size_t estQsaLayers = [&]() noexcept {
+        std::size_t q = 0;
+        for (bool rec : c.recurrentLayers) {
+            if (!rec)
+                ++q;
+        }
+        return q;
+    }();
+    const std::size_t estRecLayers = c.numLayers - estQsaLayers;
+    const std::size_t estKvTotal = estQsaLayers * estKvBytesPerLayer;
+    const std::size_t estStateTotal = estRecLayers * (2ULL * 1024ULL * 1024ULL);
+    const std::size_t estScratchPerGpu = 512ULL * 1024ULL * 1024ULL;
+    const std::size_t estSafetyGuard = 512ULL * 1024ULL * 1024ULL;
     for (std::size_t d = 0; d < numDevices; ++d) {
         const auto& b = *runner->m_devices[d].backend;
+        const auto topo = b.deviceTopology();
         const std::size_t totalGlobalMem = b.deviceGlobalMemBytes();
         const bool isGpu = (b.info().kind != Compute::BackendKind::CpuReference);
         if (isGpu && totalGlobalMem > 0) {
-            const std::size_t headroom = (numDevices == 1)
-                ? (2250ULL * 1024ULL * 1024ULL)
-                : (d == 0 ? (1800ULL * 1024ULL * 1024ULL) : (3600ULL * 1024ULL * 1024ULL));
-            budget[d] = totalGlobalMem > headroom ? (totalGlobalMem - headroom) : 0;
+            const std::size_t baseFree = topo.freeMemBytes > 0
+                ? topo.freeMemBytes
+                : (totalGlobalMem > (d == 0 && numDevices > 1 ? 2600ULL * 1024ULL * 1024ULL : 0ULL)
+                          ? totalGlobalMem - (d == 0 && numDevices > 1 ? 2600ULL * 1024ULL * 1024ULL : 0ULL)
+                          : 0ULL);
+            const std::size_t estKvShare = (estKvTotal + estStateTotal) / numDevices;
+            const std::size_t reserve = estKvShare + estScratchPerGpu + estSafetyGuard;
+            budget[d] = baseFree > reserve ? (baseFree - reserve) : 0;
             totalBudget += budget[d];
         }
     }

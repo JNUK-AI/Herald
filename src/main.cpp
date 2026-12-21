@@ -381,15 +381,6 @@ int main(int argc, char* argv[])
                 };
                 if (auto ocl = OpenCL::OpenCLBackend::create(sel); ocl) {
                     auto b = std::shared_ptr<Compute::Backend>(std::move(*ocl));
-                    if (arch == "qwen4exp" && targetGpus > 1) {
-                        std::cout << "Using backend[" << d << "]: " << b->info().name
-                                  << " (" << b->info().deviceName
-                                  << ", profile=" << b->info().kernelProfile << ")\n";
-                    } else {
-                        std::cout << "Using backend: " << b->info().name
-                                  << " (" << b->info().deviceName
-                                  << ", profile=" << b->info().kernelProfile << ")\n";
-                    }
                     backends.push_back(std::move(b));
                 } else if (d == 0 && opts->backendMode == BackendMode::OpenCL) {
                     std::cerr << "OpenCL backend requested (--backend opencl) but unavailable\n";
@@ -397,6 +388,45 @@ int main(int argc, char* argv[])
                 } else {
                     break;
                 }
+            }
+            // REQ-008: When --gpus auto selects multiple GPUs, sort ascending by
+            // (freeMemBytes, estPcieBandwidthGBps) so the heavier / latency-critical
+            // final stage (output.weight + blk.40 MTP + more experts) lands on the
+            // GPU with higher free VRAM and upstream PCIe bandwidth.
+            if (arch == "qwen4exp" && !opts->maxGpus.has_value() && backends.size() > 1) {
+                std::stable_sort(
+                    backends.begin(),
+                    backends.end(),
+                    [](const std::shared_ptr<Compute::Backend>& lhs, const std::shared_ptr<Compute::Backend>& rhs) {
+                        const auto lt = lhs->deviceTopology();
+                        const auto rt = rhs->deviceTopology();
+                        const std::size_t lFree = lt.freeMemBytes > 0 ? lt.freeMemBytes : lt.totalMemBytes;
+                        const std::size_t rFree = rt.freeMemBytes > 0 ? rt.freeMemBytes : rt.totalMemBytes;
+                        if (lFree != rFree)
+                            return lFree < rFree;
+                        return lt.estPcieBandwidthGBps < rt.estPcieBandwidthGBps;
+                    });
+            }
+            for (std::size_t d = 0; d < backends.size(); ++d) {
+                const auto& b = backends[d];
+                const auto topo = b->deviceTopology();
+                if (arch == "qwen4exp" && backends.size() > 1) {
+                    std::cout << "Using backend[" << d << "]: " << b->info().name
+                              << " (" << b->info().deviceName
+                              << ", profile=" << b->info().kernelProfile;
+                } else {
+                    std::cout << "Using backend: " << b->info().name
+                              << " (" << b->info().deviceName
+                              << ", profile=" << b->info().kernelProfile;
+                }
+                if (!topo.pciBdf.empty()) {
+                    const std::size_t totalMiB = topo.totalMemBytes / (1024ULL * 1024ULL);
+                    const std::size_t freeMiB = topo.freeMemBytes / (1024ULL * 1024ULL);
+                    std::cout << ", pci=" << topo.pciBdf
+                              << ", vram_free=" << freeMiB << '/' << totalMiB << " MiB"
+                              << ", pcie_bw=" << topo.estPcieBandwidthGBps << " GB/s";
+                }
+                std::cout << ")\n";
             }
             if (backends.empty()) {
                 if (opts->backendMode == BackendMode::OpenCL) {
