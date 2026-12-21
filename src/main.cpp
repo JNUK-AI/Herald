@@ -77,6 +77,7 @@ struct CliOptions {
     std::size_t maxKeepAliveRequests { 64 }; ///< Maximum sequential requests per persistent connection (`REQ-017`).
     bool logRequests { true }; ///< Emit compact JSON access log lines to `stderr` (`REQ-018`).
     std::optional<std::size_t> gpuMoeLayers { std::nullopt }; ///< Offloaded MoE layers (`std::nullopt` = auto, `REQ-008`, `REQ-019`).
+    std::size_t ubatch { 2048 }; ///< Prefill microbatch size (`[64, 2048]`, `REQ-019`).
     std::string moeProfilePath { }; ///< Optional MoE expert activation profile input path (`REQ-019`).
     std::string moeProfileOutPath { }; ///< Optional MoE expert activation profile output path (`REQ-019`).
     double pcieFrac { -1.0 }; ///< Optional cold-miss GPU PCIe fraction (`< 0` = auto, `REQ-019`).
@@ -94,7 +95,7 @@ void printUsage()
                  "[--max-context <64..262144>] [--enable-thinking] [--kv-cache-type f16|q8_0|q4_0|f32] [--prefix-cache-type f16|q8_0|q4_0|f32] "
                  "[--prefix-cache-slots <0..64>] [--no-prefix-cache] [--max-connections <n>] [--max-queued <0..64>] "
                  "[--queue-timeout-ms <0..600000>] [--read-timeout-ms <ms>] [--cors-origin <origin>] "
-                 "[--keep-alive-timeout-ms <0..600000>] [--max-keep-alive-requests <1..1024>] [--gpus auto|N] [--split-mode layer|tensor] [--tensor-parallel] [--gpu-moe-layers auto|N] [--moe-profile <path>] [--moe-profile-out <path>] [--pcie-frac <0..1>] [--log-requests|--no-log-requests] [--no-mtp] [--mtp-drafts <1..3>] [--no-qsa] "
+                 "[--keep-alive-timeout-ms <0..600000>] [--max-keep-alive-requests <1..1024>] [--gpus auto|N] [--split-mode layer|tensor] [--tensor-parallel] [--gpu-moe-layers auto|N] [--ubatch <64..2048>] [--moe-profile <path>] [--moe-profile-out <path>] [--pcie-frac <0..1>] [--log-requests|--no-log-requests] [--no-mtp] [--mtp-drafts <1..3>] [--no-qsa] "
                  "[--spec-type off|pld|sam|prompt-lookup|ngram-simple|ngram-map-k] [--spec-k <2..4>] [--spec-n <2..64>] [--spec-m <1..64>] [--spec-min-hits <1..1000>]\n";
 }
 
@@ -272,6 +273,13 @@ void printUsage()
                     return std::nullopt;
                 opts.gpuMoeLayers = count;
             }
+        } else if (arg == "--ubatch" && i + 1 < argc) {
+            const std::string_view valStr(argv[++i]);
+            std::size_t val = 0;
+            const auto [ptr, ec] = std::from_chars(valStr.data(), valStr.data() + valStr.size(), val);
+            if (ec != std::errc { } || ptr != valStr.data() + valStr.size() || val < 64 || val > 2048)
+                return std::nullopt;
+            opts.ubatch = val;
         } else if (arg == "--moe-profile" && i + 1 < argc) {
             opts.moeProfilePath = argv[++i];
         } else if (arg == "--moe-profile-out" && i + 1 < argc) {
@@ -480,6 +488,7 @@ int main(int argc, char* argv[])
             q4Opts.prefixCacheSlots = opts->prefixCacheSlots;
             q4Opts.prefixCachePrecision = opts->prefixCachePrecision;
             q4Opts.gpuMoeLayers = opts->gpuMoeLayers;
+            q4Opts.maxPrefillBatch = opts->ubatch;
             q4Opts.moeProfilePath = opts->moeProfilePath;
             q4Opts.moeProfileOutPath = opts->moeProfileOutPath;
             q4Opts.pcieFrac = opts->pcieFrac;

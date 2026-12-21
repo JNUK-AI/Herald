@@ -722,6 +722,11 @@ void Qwen4ExpModelRunner::releaseBuffers() noexcept
         freeBuf(b, d.bufBatchPleKey);
         freeBuf(b, d.bufBatchPleVal);
         freeBuf(b, d.bufBatchAllReduceF16);
+        for (int s = 0; s < 2; ++s) {
+            freeBuf(b, d.stageGate[s]);
+            freeBuf(b, d.stageUp[s]);
+            freeBuf(b, d.stageDown[s]);
+        }
         freeBuf(b, d.bufMtpLastHidden);
         freeBuf(b, d.bufMtpChainHidden);
         freeBuf(b, d.bufMtpBatchH);
@@ -3473,7 +3478,7 @@ std::expected<void, APIError> Qwen4ExpModelRunner::ensureBatchBuffers(
     if (dev.batchAllocated)
         return { };
     const Qwen4ExpConfig& c = m_config;
-    const std::size_t B = kMaxPrefillBatch;
+    const std::size_t B = std::clamp<std::size_t>(m_options.maxPrefillBatch, 1, kMaxPrefillBatch);
     const std::size_t hcDim = static_cast<std::size_t>(c.hcCount) * c.hiddenDim;
     const std::size_t effSsmG = m_tensorParallel ? m_tpLocalSsmG : static_cast<std::size_t>(c.ssmGroupCount);
     const std::size_t effSsmV = m_tensorParallel ? m_tpLocalSsmV : static_cast<std::size_t>(c.ssmTimeStepRank);
@@ -4109,8 +4114,88 @@ std::expected<void, APIError> Qwen4ExpModelRunner::forwardPrefillBatch(
         }
         if (auto ok = runHcMixPostNormBatch(dev, l.hcFfnDownInject, l.hcFfnUp, batch); !ok)
             return std::unexpected(ok.error());
-        if (auto ok = runMoeFfnBatch(dev, l, batch); !ok)
-            return std::unexpected(ok.error());
+        // Phase 2: When batch >= 32 and a layer's experts live in PinnedHostZeroCopy
+        // (K_l == 0), stage into a 2-slot VRAM ring using async SDMA copyBuffer on m_transferQueue
+        // so RDNA4 WMMA grouped MoE kernels execute at full GDDR6 bandwidth (REQ-008, REQ-019).
+        bool stagedMoeDone = false;
+        if (batch >= 32 && l.moeOnDevice && l.coldExpertCount > 0 && l.vramExpertCount == 0
+            && dev.backend->info().kind != Compute::BackendKind::CpuReference) {
+            const auto gBytesOpt = dev.backend->bufferSize(l.gateExpsHost);
+            const auto uBytesOpt = dev.backend->bufferSize(l.upExpsHost);
+            const auto dBytesOpt = dev.backend->bufferSize(l.downExpsHost);
+            if (gBytesOpt && uBytesOpt && dBytesOpt) {
+                const std::size_t gBytes = *gBytesOpt;
+                const std::size_t uBytes = *uBytesOpt;
+                const std::size_t dBytes = *dBytesOpt;
+                const int ringIdx = static_cast<int>(il & 1U);
+                if (dev.stageGate[ringIdx] == Compute::invalidBufferId || dev.stageGateBytes < gBytes) {
+                    if (dev.stageGate[ringIdx] != Compute::invalidBufferId)
+                        (void)dev.backend->free(dev.stageGate[ringIdx]);
+                    auto id = dev.backend->allocate(gBytes);
+                    if (id) {
+                        dev.stageGate[ringIdx] = *id;
+                        dev.stageGateBytes = gBytes;
+                    }
+                }
+                if (dev.stageUp[ringIdx] == Compute::invalidBufferId || dev.stageUpBytes < uBytes) {
+                    if (dev.stageUp[ringIdx] != Compute::invalidBufferId)
+                        (void)dev.backend->free(dev.stageUp[ringIdx]);
+                    auto id = dev.backend->allocate(uBytes);
+                    if (id) {
+                        dev.stageUp[ringIdx] = *id;
+                        dev.stageUpBytes = uBytes;
+                    }
+                }
+                if (dev.stageDown[ringIdx] == Compute::invalidBufferId || dev.stageDownBytes < dBytes) {
+                    if (dev.stageDown[ringIdx] != Compute::invalidBufferId)
+                        (void)dev.backend->free(dev.stageDown[ringIdx]);
+                    auto id = dev.backend->allocate(dBytes);
+                    if (id) {
+                        dev.stageDown[ringIdx] = *id;
+                        dev.stageDownBytes = dBytes;
+                    }
+                }
+                if (dev.stageGate[ringIdx] != Compute::invalidBufferId
+                    && dev.stageUp[ringIdx] != Compute::invalidBufferId
+                    && dev.stageDown[ringIdx] != Compute::invalidBufferId) {
+                    auto f0 = dev.backend->copyBufferAsyncOnTransferQueue(dev.stageGate[ringIdx], l.gateExpsHost, 0, 0, gBytes);
+                    auto f1 = dev.backend->copyBufferAsyncOnTransferQueue(dev.stageUp[ringIdx], l.upExpsHost, 0, 0, uBytes);
+                    auto f2 = dev.backend->copyBufferAsyncOnTransferQueue(dev.stageDown[ringIdx], l.downExpsHost, 0, 0, dBytes);
+                    if (f0)
+                        (void)dev.backend->enqueueComputeWait(*f0);
+                    if (f1)
+                        (void)dev.backend->enqueueComputeWait(*f1);
+                    if (f2)
+                        (void)dev.backend->enqueueComputeWait(*f2);
+                    const Compute::BufferId origG = l.gateExpsDev;
+                    const Compute::BufferId origU = l.upExpsDev;
+                    const Compute::BufferId origD = l.downExpsDev;
+                    const Compute::BufferId origRm = l.expertRemapDev;
+                    l.gateExpsDev = dev.stageGate[ringIdx];
+                    l.upExpsDev = dev.stageUp[ringIdx];
+                    l.downExpsDev = dev.stageDown[ringIdx];
+                    l.expertRemapDev = Compute::invalidBufferId;
+                    auto moeRes = runMoeFfnBatch(dev, l, batch);
+                    l.gateExpsDev = origG;
+                    l.upExpsDev = origU;
+                    l.downExpsDev = origD;
+                    l.expertRemapDev = origRm;
+                    if (f0)
+                        dev.backend->releaseFence(*f0);
+                    if (f1)
+                        dev.backend->releaseFence(*f1);
+                    if (f2)
+                        dev.backend->releaseFence(*f2);
+                    if (!moeRes)
+                        return std::unexpected(moeRes.error());
+                    stagedMoeDone = true;
+                }
+            }
+        }
+        if (!stagedMoeDone) {
+            if (auto ok = runMoeFfnBatch(dev, l, batch); !ok)
+                return std::unexpected(ok.error());
+        }
 
         if (il + 1 < m_layers.size() && m_layers[il + 1].deviceIdx == curDev && !m_layers[il + 1].hasPle) {
             const LayerWeights& next = m_layers[il + 1];

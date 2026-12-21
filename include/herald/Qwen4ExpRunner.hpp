@@ -497,6 +497,14 @@ private:
         Compute::BufferId bufBatchAllReduceF16 { Compute::invalidBufferId }; ///< Packed FP16 staging `[B * hiddenDim]` for TP All-Reduce (`REQ-008`, `REQ-019`).
         Compute::BufferId bufVerifyLogits { Compute::invalidBufferId }; ///< Batched verification logits `[kMaxSpecBatch * shardVocab]` (`REQ-020`).
 
+        // 2-slot VRAM cold-expert staging ring for async H2D overlap during prefill (REQ-008, REQ-019).
+        Compute::BufferId stageGate[2] { Compute::invalidBufferId, Compute::invalidBufferId }; ///< Ping-pong VRAM gate staging slots.
+        Compute::BufferId stageUp[2] { Compute::invalidBufferId, Compute::invalidBufferId }; ///< Ping-pong VRAM up staging slots.
+        Compute::BufferId stageDown[2] { Compute::invalidBufferId, Compute::invalidBufferId }; ///< Ping-pong VRAM down staging slots.
+        std::size_t stageGateBytes { 0 }; ///< Capacity of each `stageGate` slot in bytes.
+        std::size_t stageUpBytes { 0 }; ///< Capacity of each `stageUp` slot in bytes.
+        std::size_t stageDownBytes { 0 }; ///< Capacity of each `stageDown` slot in bytes.
+
         // Native Qwen4 MTP (`blk.40`) scratch buffers (allocated only when `m_mtpActive`, REQ-019).
         Compute::BufferId bufMtpLastHidden { Compute::invalidBufferId }; ///< Latest trunk `res_hc` `[hcDim]` carried across chunks & snapshots.
         Compute::BufferId bufMtpChainHidden { Compute::invalidBufferId }; ///< MTP output `res_hc` `[hcDim]` for chained draft steps.
@@ -538,7 +546,7 @@ private:
     };
 
     /// @brief Maximum prompt token chunk processed in one batched prefill pass (`REQ-008`, `REQ-019`).
-    static constexpr std::size_t kMaxPrefillBatch = 512;
+    static constexpr std::size_t kMaxPrefillBatch = 2048;
 
     /// @brief Maximum candidate window verified in one speculative forward pass (`REQ-020`).
     static constexpr std::size_t kMaxSpecBatch = 4;
