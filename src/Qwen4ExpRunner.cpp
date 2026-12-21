@@ -882,8 +882,32 @@ std::expected<std::unique_ptr<Qwen4ExpModelRunner>, APIError> Qwen4ExpModelRunne
             out = DeviceWeight { .id = *id, .type = ref->info->type, .rows = rows, .cols = cols };
             return { };
         }
-        // Convert BF16 / F16 (or forced F32 vectors) once at load time to device F32.
+        // Phase 4: Store 2D BF16/F16 projection matrices natively in device F16 on GPU backends,
+        // halving VRAM footprint and bandwidth (1D norms/scales/biases stay F32).
         const std::size_t elems = static_cast<std::size_t>(ref->info->elementCount());
+        if (!forceF32
+            && backend.info().kind != Compute::BackendKind::CpuReference
+            && ref->info->dimensionCount >= 2
+            && (ref->info->type == Gguf::TensorType::F16 || ref->info->type == Gguf::TensorType::BF16)) {
+            std::vector<std::uint16_t> f16Data(elems);
+            if (ref->info->type == Gguf::TensorType::F16) {
+                std::memcpy(f16Data.data(), ref->data.data(), elems * sizeof(std::uint16_t));
+            } else {
+                std::vector<float> tmp(elems);
+                if (!dequantizeRow(ref->data.data(), ref->info->type, elems, tmp.data()))
+                    return std::unexpected(runnerError("Unsupported device tensor type: " + std::string(name), "unsupported_type"));
+                for (std::size_t i = 0; i < elems; ++i)
+                    f16Data[i] = Gguf::float32ToFp16(tmp[i]);
+            }
+            auto id = backend.allocate(elems * sizeof(std::uint16_t));
+            if (!id)
+                return std::unexpected(runnerError(std::string(Compute::describeError(id.error())), "alloc_failed"));
+            if (auto ok = backend.upload(*id, std::as_bytes(std::span(f16Data))); !ok)
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error())), "upload_failed"));
+            out = DeviceWeight { .id = *id, .type = Gguf::TensorType::F16, .rows = rows, .cols = cols };
+            return { };
+        }
+        // Convert BF16 / F16 (or forced F32 vectors) once at load time to device F32.
         std::vector<float> tmp(elems);
         if (!dequantizeRow(ref->data.data(), ref->info->type, elems, tmp.data()))
             return std::unexpected(runnerError("Unsupported device tensor type: " + std::string(name), "unsupported_type"));
@@ -2933,6 +2957,8 @@ std::expected<void, APIError> Qwen4ExpModelRunner::matVec(
         res = dev.backend->matVecQ6K(dst, w.id, vec, w.rows, w.cols);
         break;
     case Gguf::TensorType::F16:
+        res = dev.backend->matVecF16(dst, w.id, vec, w.rows, w.cols);
+        break;
     case Gguf::TensorType::Q4_0:
     case Gguf::TensorType::Q4_1:
     case Gguf::TensorType::Q5_0:
@@ -3491,6 +3517,8 @@ std::expected<void, APIError> Qwen4ExpModelRunner::matMat(
         res = dev.backend->matMatQ6K(dst, w.id, mat, w.rows, w.cols, batch);
         break;
     case Gguf::TensorType::F16:
+        res = dev.backend->matMatF16(dst, w.id, mat, w.rows, w.cols, batch);
+        break;
     case Gguf::TensorType::Q4_0:
     case Gguf::TensorType::Q4_1:
     case Gguf::TensorType::Q5_0:
