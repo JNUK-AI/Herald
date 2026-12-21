@@ -3874,9 +3874,10 @@ __kernel void herald_amd_gfx1200_moe_matvec_q5_k_smallk(
     }
 }
 
-/// @brief Wave32 CSR expert-deduplicated small-batch `Q4_K` SwiGLU projection (`REQ-008`, `REQ-019`, `OCL-005`).
-/// @details Loads each quantized expert weight row once per tile of up to 4 active slots sharing that expert.
-///          Must be launched as `global = (rows * 32, num_experts), local = (32, 1)`.
+/// @brief 4-wave CSR expert-deduplicated small-batch `Q4_K` SwiGLU projection (`REQ-008`, `REQ-019`, `OCL-005`).
+/// @details Uses multi-row 4-wave workgroups to amortize empty-expert scheduling and keep `x` L1-resident
+///          across rows, with a minimal-VGPR `cnt == 1` fast path and scalar register accumulators.
+///          Must be launched as `global = (row_groups * 128, num_experts), local = (128, 1)`.
 /// @param[out] dst Output buffer `[active * rows]` floats in canonical slot order.
 /// @param[in] gate_weights Contiguous 3D `Q4_K` expert gate weights.
 /// @param[in] up_weights Contiguous 3D `Q4_K` expert up weights.
@@ -3903,67 +3904,170 @@ __kernel void herald_amd_gfx1200_moe_dedup_swiglu_q4_k(
     if (start == end) {
         return;
     }
-    uint r = (uint)get_group_id(0);
-    uint l = (uint)get_local_id(0);
+    uint lid = (uint)get_local_id(0);
+    uint wid = lid >> 5;
+    uint l = lid & 31u;
+    uint num_r_groups = (uint)get_num_groups(0);
+    uint r_per_wg = ((rows + num_r_groups - 1u) / num_r_groups + 3u) & ~3u;
+    uint r_start = (uint)get_group_id(0) * r_per_wg;
+    uint r_end = min(rows, r_start + r_per_wg);
     uint chunk = l >> 3;
     uint sub = (l & 7u) * 4u;
     uint blocks_per_row = cols / 256u;
-    size_t row_off = ((size_t)e * (size_t)rows + (size_t)r) * (size_t)blocks_per_row * 144u;
-    __global const uchar* g_ptr = gate_weights + row_off;
-    __global const uchar* u_ptr = up_weights + row_off;
+    size_t row_stride = (size_t)blocks_per_row * 144u;
+    size_t exp_off = (size_t)e * (size_t)rows * row_stride;
+    __global const uchar* g_exp = gate_weights + exp_off;
+    __global const uchar* u_exp = up_weights + exp_off;
 
     for (uint p = start; p < end; p += 4u) {
         uint cnt = min(4u, end - p);
-        uint slots[4];
-        uint toks[4];
-        float ag[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-        float au[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-        for (uint j = 0u; j < cnt; ++j) {
-            slots[j] = sorted_slots[p + j];
-            toks[j] = slots[j] / top_k;
-        }
-        for (uint b = 0u; b < blocks_per_row; ++b) {
-            __global const uchar* gblk = g_ptr + (size_t)b * 144u;
-            __global const uchar* ublk = u_ptr + (size_t)b * 144u;
-            float gd = vload_half(0, (__global const half*)gblk);
-            float gm = vload_half(1, (__global const half*)gblk);
-            float ud = vload_half(0, (__global const half*)ublk);
-            float um = vload_half(1, (__global const half*)ublk);
-            uint gsc0 = 0u, gm0 = 0u, gsc1 = 0u, gm1 = 0u;
-            uint usc0 = 0u, um0 = 0u, usc1 = 0u, um1 = 0u;
-            herald_amd_gfx1200_unpack_k4_chunk(gblk + 4u, chunk, &gsc0, &gm0, &gsc1, &gm1);
-            herald_amd_gfx1200_unpack_k4_chunk(ublk + 4u, chunk, &usc0, &um0, &usc1, &um1);
-            uint gq4 = ((__global const uint*)(gblk + 16u))[l];
-            uint uq4 = ((__global const uint*)(ublk + 16u))[l];
-            float4 gwlo = (float4)((float)(gq4 & 0x0Fu), (float)((gq4 >> 8) & 0x0Fu), (float)((gq4 >> 16) & 0x0Fu), (float)((gq4 >> 24) & 0x0Fu));
-            float4 gwhi = (float4)((float)((gq4 >> 4) & 0x0Fu), (float)((gq4 >> 12) & 0x0Fu), (float)((gq4 >> 20) & 0x0Fu), (float)((gq4 >> 28) & 0x0Fu));
-            float4 uwlo = (float4)((float)(uq4 & 0x0Fu), (float)((uq4 >> 8) & 0x0Fu), (float)((uq4 >> 16) & 0x0Fu), (float)((uq4 >> 24) & 0x0Fu));
-            float4 uwhi = (float4)((float)((uq4 >> 4) & 0x0Fu), (float)((uq4 >> 12) & 0x0Fu), (float)((uq4 >> 20) & 0x0Fu), (float)((uq4 >> 28) & 0x0Fu));
-            uint v_off = b * 256u + chunk * 64u + sub;
-            for (uint j = 0u; j < cnt; ++j) {
-                __global const float* x_tok = x + (size_t)toks[j] * (size_t)cols + v_off;
-                float4 vlo = vload4(0, x_tok);
-                float4 vhi = vload4(0, x_tok + 32u);
-                float sum_lo = vlo.x + vlo.y + vlo.z + vlo.w;
-                float sum_hi = vhi.x + vhi.y + vhi.z + vhi.w;
-                ag[j] = fma(gd * (float)gsc0, dot(gwlo, vlo), fma(-(gm * (float)gm0), sum_lo, ag[j]));
-                ag[j] = fma(gd * (float)gsc1, dot(gwhi, vhi), fma(-(gm * (float)gm1), sum_hi, ag[j]));
-                au[j] = fma(ud * (float)usc0, dot(uwlo, vlo), fma(-(um * (float)um0), sum_lo, au[j]));
-                au[j] = fma(ud * (float)usc1, dot(uwhi, vhi), fma(-(um * (float)um1), sum_hi, au[j]));
+        uint s0 = sorted_slots[p];
+        __global const float* x0 = x + (size_t)(s0 / top_k) * (size_t)cols;
+        if (cnt == 1u) {
+            for (uint r = r_start + wid; r < r_end; r += 4u) {
+                __global const uchar* g_ptr = g_exp + (size_t)r * row_stride;
+                __global const uchar* u_ptr = u_exp + (size_t)r * row_stride;
+                float ag0 = 0.0f;
+                float au0 = 0.0f;
+                for (uint b = 0u; b < blocks_per_row; ++b) {
+                    __global const uchar* gblk = g_ptr + (size_t)b * 144u;
+                    __global const uchar* ublk = u_ptr + (size_t)b * 144u;
+                    float gd = vload_half(0, (__global const half*)gblk);
+                    float gm = vload_half(1, (__global const half*)gblk);
+                    float ud = vload_half(0, (__global const half*)ublk);
+                    float um = vload_half(1, (__global const half*)ublk);
+                    uint gsc0 = 0u, gm0 = 0u, gsc1 = 0u, gm1 = 0u;
+                    uint usc0 = 0u, um0 = 0u, usc1 = 0u, um1 = 0u;
+                    herald_amd_gfx1200_unpack_k4_chunk(gblk + 4u, chunk, &gsc0, &gm0, &gsc1, &gm1);
+                    herald_amd_gfx1200_unpack_k4_chunk(ublk + 4u, chunk, &usc0, &um0, &usc1, &um1);
+                    uint gq4 = ((__global const uint*)(gblk + 16u))[l];
+                    uint uq4 = ((__global const uint*)(ublk + 16u))[l];
+                    float4 gwlo = (float4)((float)(gq4 & 0x0Fu), (float)((gq4 >> 8) & 0x0Fu), (float)((gq4 >> 16) & 0x0Fu), (float)((gq4 >> 24) & 0x0Fu));
+                    float4 gwhi = (float4)((float)((gq4 >> 4) & 0x0Fu), (float)((gq4 >> 12) & 0x0Fu), (float)((gq4 >> 20) & 0x0Fu), (float)((gq4 >> 28) & 0x0Fu));
+                    float4 uwlo = (float4)((float)(uq4 & 0x0Fu), (float)((uq4 >> 8) & 0x0Fu), (float)((uq4 >> 16) & 0x0Fu), (float)((uq4 >> 24) & 0x0Fu));
+                    float4 uwhi = (float4)((float)((uq4 >> 4) & 0x0Fu), (float)((uq4 >> 12) & 0x0Fu), (float)((uq4 >> 20) & 0x0Fu), (float)((uq4 >> 28) & 0x0Fu));
+                    uint v_off = b * 256u + chunk * 64u + sub;
+                    float4 vlo = vload4(0, x0 + v_off);
+                    float4 vhi = vload4(0, x0 + v_off + 32u);
+                    float sum_lo = vlo.x + vlo.y + vlo.z + vlo.w;
+                    float sum_hi = vhi.x + vhi.y + vhi.z + vhi.w;
+                    ag0 = fma(gd * (float)gsc0, dot(gwlo, vlo), fma(-(gm * (float)gm0), sum_lo, ag0));
+                    ag0 = fma(gd * (float)gsc1, dot(gwhi, vhi), fma(-(gm * (float)gm1), sum_hi, ag0));
+                    au0 = fma(ud * (float)usc0, dot(uwlo, vlo), fma(-(um * (float)um0), sum_lo, au0));
+                    au0 = fma(ud * (float)usc1, dot(uwhi, vhi), fma(-(um * (float)um1), sum_hi, au0));
+                }
+                float g = herald_amd_gfx1200_wave32_sum(ag0);
+                float u = herald_amd_gfx1200_wave32_sum(au0);
+                if (l == 0u) {
+                    dst[(size_t)s0 * (size_t)rows + (size_t)r] = (g / (1.0f + exp(-g))) * u;
+                }
             }
-        }
-        for (uint j = 0u; j < cnt; ++j) {
-            float g = herald_amd_gfx1200_wave32_sum(ag[j]);
-            float u = herald_amd_gfx1200_wave32_sum(au[j]);
-            if (l == 0u) {
-                dst[(size_t)slots[j] * (size_t)rows + (size_t)r] = (g / (1.0f + exp(-g))) * u;
+        } else {
+            uint s1 = sorted_slots[p + 1u];
+            uint s2 = (cnt >= 3u) ? sorted_slots[p + 2u] : 0u;
+            uint s3 = (cnt == 4u) ? sorted_slots[p + 3u] : 0u;
+            __global const float* x1 = x + (size_t)(s1 / top_k) * (size_t)cols;
+            __global const float* x2 = (cnt >= 3u) ? (x + (size_t)(s2 / top_k) * (size_t)cols) : x0;
+            __global const float* x3 = (cnt == 4u) ? (x + (size_t)(s3 / top_k) * (size_t)cols) : x0;
+            for (uint r = r_start + wid; r < r_end; r += 4u) {
+                __global const uchar* g_ptr = g_exp + (size_t)r * row_stride;
+                __global const uchar* u_ptr = u_exp + (size_t)r * row_stride;
+                float ag0 = 0.0f, ag1 = 0.0f, ag2 = 0.0f, ag3 = 0.0f;
+                float au0 = 0.0f, au1 = 0.0f, au2 = 0.0f, au3 = 0.0f;
+                for (uint b = 0u; b < blocks_per_row; ++b) {
+                    __global const uchar* gblk = g_ptr + (size_t)b * 144u;
+                    __global const uchar* ublk = u_ptr + (size_t)b * 144u;
+                    float gd = vload_half(0, (__global const half*)gblk);
+                    float gm = vload_half(1, (__global const half*)gblk);
+                    float ud = vload_half(0, (__global const half*)ublk);
+                    float um = vload_half(1, (__global const half*)ublk);
+                    uint gsc0 = 0u, gm0 = 0u, gsc1 = 0u, gm1 = 0u;
+                    uint usc0 = 0u, um0 = 0u, usc1 = 0u, um1 = 0u;
+                    herald_amd_gfx1200_unpack_k4_chunk(gblk + 4u, chunk, &gsc0, &gm0, &gsc1, &gm1);
+                    herald_amd_gfx1200_unpack_k4_chunk(ublk + 4u, chunk, &usc0, &um0, &usc1, &um1);
+                    uint gq4 = ((__global const uint*)(gblk + 16u))[l];
+                    uint uq4 = ((__global const uint*)(ublk + 16u))[l];
+                    float4 gwlo = (float4)((float)(gq4 & 0x0Fu), (float)((gq4 >> 8) & 0x0Fu), (float)((gq4 >> 16) & 0x0Fu), (float)((gq4 >> 24) & 0x0Fu));
+                    float4 gwhi = (float4)((float)((gq4 >> 4) & 0x0Fu), (float)((gq4 >> 12) & 0x0Fu), (float)((gq4 >> 20) & 0x0Fu), (float)((gq4 >> 28) & 0x0Fu));
+                    float4 uwlo = (float4)((float)(uq4 & 0x0Fu), (float)((uq4 >> 8) & 0x0Fu), (float)((uq4 >> 16) & 0x0Fu), (float)((uq4 >> 24) & 0x0Fu));
+                    float4 uwhi = (float4)((float)((uq4 >> 4) & 0x0Fu), (float)((uq4 >> 12) & 0x0Fu), (float)((uq4 >> 20) & 0x0Fu), (float)((uq4 >> 28) & 0x0Fu));
+                    float gd0 = gd * (float)gsc0, gm0f = -(gm * (float)gm0);
+                    float gd1 = gd * (float)gsc1, gm1f = -(gm * (float)gm1);
+                    float ud0 = ud * (float)usc0, um0f = -(um * (float)um0);
+                    float ud1 = ud * (float)usc1, um1f = -(um * (float)um1);
+                    uint v_off = b * 256u + chunk * 64u + sub;
+
+                    float4 vlo = vload4(0, x0 + v_off);
+                    float4 vhi = vload4(0, x0 + v_off + 32u);
+                    float sum_lo = vlo.x + vlo.y + vlo.z + vlo.w;
+                    float sum_hi = vhi.x + vhi.y + vhi.z + vhi.w;
+                    ag0 = fma(gd0, dot(gwlo, vlo), fma(gm0f, sum_lo, ag0));
+                    ag0 = fma(gd1, dot(gwhi, vhi), fma(gm1f, sum_hi, ag0));
+                    au0 = fma(ud0, dot(uwlo, vlo), fma(um0f, sum_lo, au0));
+                    au0 = fma(ud1, dot(uwhi, vhi), fma(um1f, sum_hi, au0));
+
+                    vlo = vload4(0, x1 + v_off);
+                    vhi = vload4(0, x1 + v_off + 32u);
+                    sum_lo = vlo.x + vlo.y + vlo.z + vlo.w;
+                    sum_hi = vhi.x + vhi.y + vhi.z + vhi.w;
+                    ag1 = fma(gd0, dot(gwlo, vlo), fma(gm0f, sum_lo, ag1));
+                    ag1 = fma(gd1, dot(gwhi, vhi), fma(gm1f, sum_hi, ag1));
+                    au1 = fma(ud0, dot(uwlo, vlo), fma(um0f, sum_lo, au1));
+                    au1 = fma(ud1, dot(uwhi, vhi), fma(um1f, sum_hi, au1));
+
+                    if (cnt >= 3u) {
+                        vlo = vload4(0, x2 + v_off);
+                        vhi = vload4(0, x2 + v_off + 32u);
+                        sum_lo = vlo.x + vlo.y + vlo.z + vlo.w;
+                        sum_hi = vhi.x + vhi.y + vhi.z + vhi.w;
+                        ag2 = fma(gd0, dot(gwlo, vlo), fma(gm0f, sum_lo, ag2));
+                        ag2 = fma(gd1, dot(gwhi, vhi), fma(gm1f, sum_hi, ag2));
+                        au2 = fma(ud0, dot(uwlo, vlo), fma(um0f, sum_lo, au2));
+                        au2 = fma(ud1, dot(uwhi, vhi), fma(um1f, sum_hi, au2));
+                    }
+                    if (cnt == 4u) {
+                        vlo = vload4(0, x3 + v_off);
+                        vhi = vload4(0, x3 + v_off + 32u);
+                        sum_lo = vlo.x + vlo.y + vlo.z + vlo.w;
+                        sum_hi = vhi.x + vhi.y + vhi.z + vhi.w;
+                        ag3 = fma(gd0, dot(gwlo, vlo), fma(gm0f, sum_lo, ag3));
+                        ag3 = fma(gd1, dot(gwhi, vhi), fma(gm1f, sum_hi, ag3));
+                        au3 = fma(ud0, dot(uwlo, vlo), fma(um0f, sum_lo, au3));
+                        au3 = fma(ud1, dot(uwhi, vhi), fma(um1f, sum_hi, au3));
+                    }
+                }
+                float g = herald_amd_gfx1200_wave32_sum(ag0);
+                float u = herald_amd_gfx1200_wave32_sum(au0);
+                if (l == 0u) {
+                    dst[(size_t)s0 * (size_t)rows + (size_t)r] = (g / (1.0f + exp(-g))) * u;
+                }
+                g = herald_amd_gfx1200_wave32_sum(ag1);
+                u = herald_amd_gfx1200_wave32_sum(au1);
+                if (l == 0u) {
+                    dst[(size_t)s1 * (size_t)rows + (size_t)r] = (g / (1.0f + exp(-g))) * u;
+                }
+                if (cnt >= 3u) {
+                    g = herald_amd_gfx1200_wave32_sum(ag2);
+                    u = herald_amd_gfx1200_wave32_sum(au2);
+                    if (l == 0u) {
+                        dst[(size_t)s2 * (size_t)rows + (size_t)r] = (g / (1.0f + exp(-g))) * u;
+                    }
+                }
+                if (cnt == 4u) {
+                    g = herald_amd_gfx1200_wave32_sum(ag3);
+                    u = herald_amd_gfx1200_wave32_sum(au3);
+                    if (l == 0u) {
+                        dst[(size_t)s3 * (size_t)rows + (size_t)r] = (g / (1.0f + exp(-g))) * u;
+                    }
+                }
             }
         }
     }
 }
 
-/// @brief Wave32 CSR expert-deduplicated small-batch `Q5_K` SwiGLU projection (`REQ-008`, `REQ-019`, `OCL-005`).
-/// @details Must be launched as `global = (rows * 32, num_experts), local = (32, 1)`.
+/// @brief 4-wave CSR expert-deduplicated small-batch `Q5_K` SwiGLU projection (`REQ-008`, `REQ-019`, `OCL-005`).
+/// @details Uses multi-row 4-wave workgroups with a minimal-VGPR `cnt == 1` fast path and scalar accumulators.
+///          Must be launched as `global = (row_groups * 128, num_experts), local = (128, 1)`.
 /// @param[out] dst Output buffer `[active * rows]` floats in canonical slot order.
 /// @param[in] gate_weights Contiguous 3D `Q5_K` expert gate weights.
 /// @param[in] up_weights Contiguous 3D `Q5_K` expert up weights.
@@ -3990,84 +4094,201 @@ __kernel void herald_amd_gfx1200_moe_dedup_swiglu_q5_k(
     if (start == end) {
         return;
     }
-    uint r = (uint)get_group_id(0);
-    uint l = (uint)get_local_id(0);
+    uint lid = (uint)get_local_id(0);
+    uint wid = lid >> 5;
+    uint l = lid & 31u;
+    uint num_r_groups = (uint)get_num_groups(0);
+    uint r_per_wg = ((rows + num_r_groups - 1u) / num_r_groups + 3u) & ~3u;
+    uint r_start = (uint)get_group_id(0) * r_per_wg;
+    uint r_end = min(rows, r_start + r_per_wg);
     uint chunk = l >> 3;
     uint l8 = l & 7u;
     uint sub = l8 * 4u;
     uint sh0 = chunk * 2u;
     uint sh1 = sh0 + 1u;
     uint blocks_per_row = cols / 256u;
-    size_t row_off = ((size_t)e * (size_t)rows + (size_t)r) * (size_t)blocks_per_row * 176u;
-    __global const uchar* g_ptr = gate_weights + row_off;
-    __global const uchar* u_ptr = up_weights + row_off;
+    size_t row_stride = (size_t)blocks_per_row * 176u;
+    size_t exp_off = (size_t)e * (size_t)rows * row_stride;
+    __global const uchar* g_exp = gate_weights + exp_off;
+    __global const uchar* u_exp = up_weights + exp_off;
 
     for (uint p = start; p < end; p += 4u) {
         uint cnt = min(4u, end - p);
-        uint slots[4];
-        uint toks[4];
-        float ag[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-        float au[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-        for (uint j = 0u; j < cnt; ++j) {
-            slots[j] = sorted_slots[p + j];
-            toks[j] = slots[j] / top_k;
-        }
-        for (uint b = 0u; b < blocks_per_row; ++b) {
-            __global const uchar* gblk = g_ptr + (size_t)b * 176u;
-            __global const uchar* ublk = u_ptr + (size_t)b * 176u;
-            float gd = vload_half(0, (__global const half*)gblk);
-            float gm = vload_half(1, (__global const half*)gblk);
-            float ud = vload_half(0, (__global const half*)ublk);
-            float um = vload_half(1, (__global const half*)ublk);
-            uint gsc0 = 0u, gm0 = 0u, gsc1 = 0u, gm1 = 0u;
-            uint usc0 = 0u, um0 = 0u, usc1 = 0u, um1 = 0u;
-            herald_amd_gfx1200_unpack_k4_chunk(gblk + 4u, chunk, &gsc0, &gm0, &gsc1, &gm1);
-            herald_amd_gfx1200_unpack_k4_chunk(ublk + 4u, chunk, &usc0, &um0, &usc1, &um1);
-            uint gqh = ((__global const uint*)(gblk + 16u))[l8];
-            uint gql = ((__global const uint*)(gblk + 48u))[l];
-            uint uqh = ((__global const uint*)(ublk + 16u))[l8];
-            uint uql = ((__global const uint*)(ublk + 48u))[l];
-            float4 gwlo = (float4)((float)((gql & 0x0Fu) | (((gqh >> sh0) & 1u) << 4)),
-                (float)(((gql >> 8) & 0x0Fu) | (((gqh >> (8u + sh0)) & 1u) << 4)),
-                (float)(((gql >> 16) & 0x0Fu) | (((gqh >> (16u + sh0)) & 1u) << 4)),
-                (float)(((gql >> 24) & 0x0Fu) | (((gqh >> (24u + sh0)) & 1u) << 4)));
-            float4 gwhi = (float4)((float)(((gql >> 4) & 0x0Fu) | (((gqh >> sh1) & 1u) << 4)),
-                (float)(((gql >> 12) & 0x0Fu) | (((gqh >> (8u + sh1)) & 1u) << 4)),
-                (float)(((gql >> 20) & 0x0Fu) | (((gqh >> (16u + sh1)) & 1u) << 4)),
-                (float)(((gql >> 28) & 0x0Fu) | (((gqh >> (24u + sh1)) & 1u) << 4)));
-            float4 uwlo = (float4)((float)((uql & 0x0Fu) | (((uqh >> sh0) & 1u) << 4)),
-                (float)(((uql >> 8) & 0x0Fu) | (((uqh >> (8u + sh0)) & 1u) << 4)),
-                (float)(((uql >> 16) & 0x0Fu) | (((uqh >> (16u + sh0)) & 1u) << 4)),
-                (float)(((uql >> 24) & 0x0Fu) | (((uqh >> (24u + sh0)) & 1u) << 4)));
-            float4 uwhi = (float4)((float)(((uql >> 4) & 0x0Fu) | (((uqh >> sh1) & 1u) << 4)),
-                (float)(((uql >> 12) & 0x0Fu) | (((uqh >> (8u + sh1)) & 1u) << 4)),
-                (float)(((uql >> 20) & 0x0Fu) | (((uqh >> (16u + sh1)) & 1u) << 4)),
-                (float)(((uql >> 28) & 0x0Fu) | (((uqh >> (24u + sh1)) & 1u) << 4)));
-            uint v_off = b * 256u + chunk * 64u + sub;
-            for (uint j = 0u; j < cnt; ++j) {
-                __global const float* x_tok = x + (size_t)toks[j] * (size_t)cols + v_off;
-                float4 vlo = vload4(0, x_tok);
-                float4 vhi = vload4(0, x_tok + 32u);
-                float sum_lo = vlo.x + vlo.y + vlo.z + vlo.w;
-                float sum_hi = vhi.x + vhi.y + vhi.z + vhi.w;
-                ag[j] = fma(gd * (float)gsc0, dot(gwlo, vlo), fma(-(gm * (float)gm0), sum_lo, ag[j]));
-                ag[j] = fma(gd * (float)gsc1, dot(gwhi, vhi), fma(-(gm * (float)gm1), sum_hi, ag[j]));
-                au[j] = fma(ud * (float)usc0, dot(uwlo, vlo), fma(-(um * (float)um0), sum_lo, au[j]));
-                au[j] = fma(ud * (float)usc1, dot(uwhi, vhi), fma(-(um * (float)um1), sum_hi, au[j]));
+        uint s0 = sorted_slots[p];
+        __global const float* x0 = x + (size_t)(s0 / top_k) * (size_t)cols;
+        if (cnt == 1u) {
+            for (uint r = r_start + wid; r < r_end; r += 4u) {
+                __global const uchar* g_ptr = g_exp + (size_t)r * row_stride;
+                __global const uchar* u_ptr = u_exp + (size_t)r * row_stride;
+                float ag0 = 0.0f;
+                float au0 = 0.0f;
+                for (uint b = 0u; b < blocks_per_row; ++b) {
+                    __global const uchar* gblk = g_ptr + (size_t)b * 176u;
+                    __global const uchar* ublk = u_ptr + (size_t)b * 176u;
+                    float gd = vload_half(0, (__global const half*)gblk);
+                    float gm = vload_half(1, (__global const half*)gblk);
+                    float ud = vload_half(0, (__global const half*)ublk);
+                    float um = vload_half(1, (__global const half*)ublk);
+                    uint gsc0 = 0u, gm0 = 0u, gsc1 = 0u, gm1 = 0u;
+                    uint usc0 = 0u, um0 = 0u, usc1 = 0u, um1 = 0u;
+                    herald_amd_gfx1200_unpack_k4_chunk(gblk + 4u, chunk, &gsc0, &gm0, &gsc1, &gm1);
+                    herald_amd_gfx1200_unpack_k4_chunk(ublk + 4u, chunk, &usc0, &um0, &usc1, &um1);
+                    uint gqh = ((__global const uint*)(gblk + 16u))[l8];
+                    uint gql = ((__global const uint*)(gblk + 48u))[l];
+                    uint uqh = ((__global const uint*)(ublk + 16u))[l8];
+                    uint uql = ((__global const uint*)(ublk + 48u))[l];
+                    float4 gwlo = (float4)((float)((gql & 0x0Fu) | (((gqh >> sh0) & 1u) << 4)),
+                        (float)(((gql >> 8) & 0x0Fu) | (((gqh >> (8u + sh0)) & 1u) << 4)),
+                        (float)(((gql >> 16) & 0x0Fu) | (((gqh >> (16u + sh0)) & 1u) << 4)),
+                        (float)(((gql >> 24) & 0x0Fu) | (((gqh >> (24u + sh0)) & 1u) << 4)));
+                    float4 gwhi = (float4)((float)(((gql >> 4) & 0x0Fu) | (((gqh >> sh1) & 1u) << 4)),
+                        (float)(((gql >> 12) & 0x0Fu) | (((gqh >> (8u + sh1)) & 1u) << 4)),
+                        (float)(((gql >> 20) & 0x0Fu) | (((gqh >> (16u + sh1)) & 1u) << 4)),
+                        (float)(((gql >> 28) & 0x0Fu) | (((gqh >> (24u + sh1)) & 1u) << 4)));
+                    float4 uwlo = (float4)((float)((uql & 0x0Fu) | (((uqh >> sh0) & 1u) << 4)),
+                        (float)(((uql >> 8) & 0x0Fu) | (((uqh >> (8u + sh0)) & 1u) << 4)),
+                        (float)(((uql >> 16) & 0x0Fu) | (((uqh >> (16u + sh0)) & 1u) << 4)),
+                        (float)(((uql >> 24) & 0x0Fu) | (((uqh >> (24u + sh0)) & 1u) << 4)));
+                    float4 uwhi = (float4)((float)(((uql >> 4) & 0x0Fu) | (((uqh >> sh1) & 1u) << 4)),
+                        (float)(((uql >> 12) & 0x0Fu) | (((uqh >> (8u + sh1)) & 1u) << 4)),
+                        (float)(((uql >> 20) & 0x0Fu) | (((uqh >> (16u + sh1)) & 1u) << 4)),
+                        (float)(((uql >> 28) & 0x0Fu) | (((uqh >> (24u + sh1)) & 1u) << 4)));
+                    uint v_off = b * 256u + chunk * 64u + sub;
+                    float4 vlo = vload4(0, x0 + v_off);
+                    float4 vhi = vload4(0, x0 + v_off + 32u);
+                    float sum_lo = vlo.x + vlo.y + vlo.z + vlo.w;
+                    float sum_hi = vhi.x + vhi.y + vhi.z + vhi.w;
+                    ag0 = fma(gd * (float)gsc0, dot(gwlo, vlo), fma(-(gm * (float)gm0), sum_lo, ag0));
+                    ag0 = fma(gd * (float)gsc1, dot(gwhi, vhi), fma(-(gm * (float)gm1), sum_hi, ag0));
+                    au0 = fma(ud * (float)usc0, dot(uwlo, vlo), fma(-(um * (float)um0), sum_lo, au0));
+                    au0 = fma(ud * (float)usc1, dot(uwhi, vhi), fma(-(um * (float)um1), sum_hi, au0));
+                }
+                float g = herald_amd_gfx1200_wave32_sum(ag0);
+                float u = herald_amd_gfx1200_wave32_sum(au0);
+                if (l == 0u) {
+                    dst[(size_t)s0 * (size_t)rows + (size_t)r] = (g / (1.0f + exp(-g))) * u;
+                }
             }
-        }
-        for (uint j = 0u; j < cnt; ++j) {
-            float g = herald_amd_gfx1200_wave32_sum(ag[j]);
-            float u = herald_amd_gfx1200_wave32_sum(au[j]);
-            if (l == 0u) {
-                dst[(size_t)slots[j] * (size_t)rows + (size_t)r] = (g / (1.0f + exp(-g))) * u;
+        } else {
+            uint s1 = sorted_slots[p + 1u];
+            uint s2 = (cnt >= 3u) ? sorted_slots[p + 2u] : 0u;
+            uint s3 = (cnt == 4u) ? sorted_slots[p + 3u] : 0u;
+            __global const float* x1 = x + (size_t)(s1 / top_k) * (size_t)cols;
+            __global const float* x2 = (cnt >= 3u) ? (x + (size_t)(s2 / top_k) * (size_t)cols) : x0;
+            __global const float* x3 = (cnt == 4u) ? (x + (size_t)(s3 / top_k) * (size_t)cols) : x0;
+            for (uint r = r_start + wid; r < r_end; r += 4u) {
+                __global const uchar* g_ptr = g_exp + (size_t)r * row_stride;
+                __global const uchar* u_ptr = u_exp + (size_t)r * row_stride;
+                float ag0 = 0.0f, ag1 = 0.0f, ag2 = 0.0f, ag3 = 0.0f;
+                float au0 = 0.0f, au1 = 0.0f, au2 = 0.0f, au3 = 0.0f;
+                for (uint b = 0u; b < blocks_per_row; ++b) {
+                    __global const uchar* gblk = g_ptr + (size_t)b * 176u;
+                    __global const uchar* ublk = u_ptr + (size_t)b * 176u;
+                    float gd = vload_half(0, (__global const half*)gblk);
+                    float gm = vload_half(1, (__global const half*)gblk);
+                    float ud = vload_half(0, (__global const half*)ublk);
+                    float um = vload_half(1, (__global const half*)ublk);
+                    uint gsc0 = 0u, gm0 = 0u, gsc1 = 0u, gm1 = 0u;
+                    uint usc0 = 0u, um0 = 0u, usc1 = 0u, um1 = 0u;
+                    herald_amd_gfx1200_unpack_k4_chunk(gblk + 4u, chunk, &gsc0, &gm0, &gsc1, &gm1);
+                    herald_amd_gfx1200_unpack_k4_chunk(ublk + 4u, chunk, &usc0, &um0, &usc1, &um1);
+                    uint gqh = ((__global const uint*)(gblk + 16u))[l8];
+                    uint gql = ((__global const uint*)(gblk + 48u))[l];
+                    uint uqh = ((__global const uint*)(ublk + 16u))[l8];
+                    uint uql = ((__global const uint*)(ublk + 48u))[l];
+                    float4 gwlo = (float4)((float)((gql & 0x0Fu) | (((gqh >> sh0) & 1u) << 4)),
+                        (float)(((gql >> 8) & 0x0Fu) | (((gqh >> (8u + sh0)) & 1u) << 4)),
+                        (float)(((gql >> 16) & 0x0Fu) | (((gqh >> (16u + sh0)) & 1u) << 4)),
+                        (float)(((gql >> 24) & 0x0Fu) | (((gqh >> (24u + sh0)) & 1u) << 4)));
+                    float4 gwhi = (float4)((float)(((gql >> 4) & 0x0Fu) | (((gqh >> sh1) & 1u) << 4)),
+                        (float)(((gql >> 12) & 0x0Fu) | (((gqh >> (8u + sh1)) & 1u) << 4)),
+                        (float)(((gql >> 20) & 0x0Fu) | (((gqh >> (16u + sh1)) & 1u) << 4)),
+                        (float)(((gql >> 28) & 0x0Fu) | (((gqh >> (24u + sh1)) & 1u) << 4)));
+                    float4 uwlo = (float4)((float)((uql & 0x0Fu) | (((uqh >> sh0) & 1u) << 4)),
+                        (float)(((uql >> 8) & 0x0Fu) | (((uqh >> (8u + sh0)) & 1u) << 4)),
+                        (float)(((uql >> 16) & 0x0Fu) | (((uqh >> (16u + sh0)) & 1u) << 4)),
+                        (float)(((uql >> 24) & 0x0Fu) | (((uqh >> (24u + sh0)) & 1u) << 4)));
+                    float4 uwhi = (float4)((float)(((uql >> 4) & 0x0Fu) | (((uqh >> sh1) & 1u) << 4)),
+                        (float)(((uql >> 12) & 0x0Fu) | (((uqh >> (8u + sh1)) & 1u) << 4)),
+                        (float)(((uql >> 20) & 0x0Fu) | (((uqh >> (16u + sh1)) & 1u) << 4)),
+                        (float)(((uql >> 28) & 0x0Fu) | (((uqh >> (24u + sh1)) & 1u) << 4)));
+                    float gd0 = gd * (float)gsc0, gm0f = -(gm * (float)gm0);
+                    float gd1 = gd * (float)gsc1, gm1f = -(gm * (float)gm1);
+                    float ud0 = ud * (float)usc0, um0f = -(um * (float)um0);
+                    float ud1 = ud * (float)usc1, um1f = -(um * (float)um1);
+                    uint v_off = b * 256u + chunk * 64u + sub;
+
+                    float4 vlo = vload4(0, x0 + v_off);
+                    float4 vhi = vload4(0, x0 + v_off + 32u);
+                    float sum_lo = vlo.x + vlo.y + vlo.z + vlo.w;
+                    float sum_hi = vhi.x + vhi.y + vhi.z + vhi.w;
+                    ag0 = fma(gd0, dot(gwlo, vlo), fma(gm0f, sum_lo, ag0));
+                    ag0 = fma(gd1, dot(gwhi, vhi), fma(gm1f, sum_hi, ag0));
+                    au0 = fma(ud0, dot(uwlo, vlo), fma(um0f, sum_lo, au0));
+                    au0 = fma(ud1, dot(uwhi, vhi), fma(um1f, sum_hi, au0));
+
+                    vlo = vload4(0, x1 + v_off);
+                    vhi = vload4(0, x1 + v_off + 32u);
+                    sum_lo = vlo.x + vlo.y + vlo.z + vlo.w;
+                    sum_hi = vhi.x + vhi.y + vhi.z + vhi.w;
+                    ag1 = fma(gd0, dot(gwlo, vlo), fma(gm0f, sum_lo, ag1));
+                    ag1 = fma(gd1, dot(gwhi, vhi), fma(gm1f, sum_hi, ag1));
+                    au1 = fma(ud0, dot(uwlo, vlo), fma(um0f, sum_lo, au1));
+                    au1 = fma(ud1, dot(uwhi, vhi), fma(um1f, sum_hi, au1));
+
+                    if (cnt >= 3u) {
+                        vlo = vload4(0, x2 + v_off);
+                        vhi = vload4(0, x2 + v_off + 32u);
+                        sum_lo = vlo.x + vlo.y + vlo.z + vlo.w;
+                        sum_hi = vhi.x + vhi.y + vhi.z + vhi.w;
+                        ag2 = fma(gd0, dot(gwlo, vlo), fma(gm0f, sum_lo, ag2));
+                        ag2 = fma(gd1, dot(gwhi, vhi), fma(gm1f, sum_hi, ag2));
+                        au2 = fma(ud0, dot(uwlo, vlo), fma(um0f, sum_lo, au2));
+                        au2 = fma(ud1, dot(uwhi, vhi), fma(um1f, sum_hi, au2));
+                    }
+                    if (cnt == 4u) {
+                        vlo = vload4(0, x3 + v_off);
+                        vhi = vload4(0, x3 + v_off + 32u);
+                        sum_lo = vlo.x + vlo.y + vlo.z + vlo.w;
+                        sum_hi = vhi.x + vhi.y + vhi.z + vhi.w;
+                        ag3 = fma(gd0, dot(gwlo, vlo), fma(gm0f, sum_lo, ag3));
+                        ag3 = fma(gd1, dot(gwhi, vhi), fma(gm1f, sum_hi, ag3));
+                        au3 = fma(ud0, dot(uwlo, vlo), fma(um0f, sum_lo, au3));
+                        au3 = fma(ud1, dot(uwhi, vhi), fma(um1f, sum_hi, au3));
+                    }
+                }
+                float g = herald_amd_gfx1200_wave32_sum(ag0);
+                float u = herald_amd_gfx1200_wave32_sum(au0);
+                if (l == 0u) {
+                    dst[(size_t)s0 * (size_t)rows + (size_t)r] = (g / (1.0f + exp(-g))) * u;
+                }
+                g = herald_amd_gfx1200_wave32_sum(ag1);
+                u = herald_amd_gfx1200_wave32_sum(au1);
+                if (l == 0u) {
+                    dst[(size_t)s1 * (size_t)rows + (size_t)r] = (g / (1.0f + exp(-g))) * u;
+                }
+                if (cnt >= 3u) {
+                    g = herald_amd_gfx1200_wave32_sum(ag2);
+                    u = herald_amd_gfx1200_wave32_sum(au2);
+                    if (l == 0u) {
+                        dst[(size_t)s2 * (size_t)rows + (size_t)r] = (g / (1.0f + exp(-g))) * u;
+                    }
+                }
+                if (cnt == 4u) {
+                    g = herald_amd_gfx1200_wave32_sum(ag3);
+                    u = herald_amd_gfx1200_wave32_sum(au3);
+                    if (l == 0u) {
+                        dst[(size_t)s3 * (size_t)rows + (size_t)r] = (g / (1.0f + exp(-g))) * u;
+                    }
+                }
             }
         }
     }
 }
 
-/// @brief Wave32 CSR expert-deduplicated small-batch `IQ4_XS` SwiGLU projection (`REQ-008`, `REQ-019`, `OCL-005`).
-/// @details Must be launched as `global = (rows * 32, num_experts), local = (32, 1)`.
+/// @brief 4-wave CSR expert-deduplicated small-batch `IQ4_XS` SwiGLU projection (`REQ-008`, `REQ-019`, `OCL-005`).
+/// @details Uses multi-row 4-wave workgroups with a minimal-VGPR `cnt == 1` fast path and scalar accumulators.
+///          Must be launched as `global = (row_groups * 128, num_experts), local = (128, 1)`.
 /// @param[out] dst Output buffer `[active * rows]` floats in canonical slot order.
 /// @param[in] gate_weights Contiguous 3D `IQ4_XS` expert gate weights.
 /// @param[in] up_weights Contiguous 3D `IQ4_XS` expert up weights.
@@ -4094,70 +4315,156 @@ __kernel void herald_amd_gfx1200_moe_dedup_swiglu_iq4_xs(
     if (start == end) {
         return;
     }
-    uint r = (uint)get_group_id(0);
-    uint l = (uint)get_local_id(0);
-    uint ib = l >> 2;
-    uint sub = (l & 3u) * 4u;
-    uint blocks_per_row = cols / 256u;
-    size_t row_off = ((size_t)e * (size_t)rows + (size_t)r) * (size_t)blocks_per_row * 136u;
-    __global const uchar* g_ptr = gate_weights + row_off;
-    __global const uchar* u_ptr = up_weights + row_off;
+    uint lid = (uint)get_local_id(0);
     __local float lut[16];
-    if (l < 16u) {
-        lut[l] = (float)k_iq4_nl_lut[l];
+    if (lid < 16u) {
+        lut[lid] = (float)k_iq4_nl_lut[lid];
     }
     barrier(CLK_LOCAL_MEM_FENCE);
 
+    uint wid = lid >> 5;
+    uint l = lid & 31u;
+    uint num_r_groups = (uint)get_num_groups(0);
+    uint r_per_wg = ((rows + num_r_groups - 1u) / num_r_groups + 3u) & ~3u;
+    uint r_start = (uint)get_group_id(0) * r_per_wg;
+    uint r_end = min(rows, r_start + r_per_wg);
+    uint ib = l >> 2;
+    uint sub = (l & 3u) * 4u;
+    uint blocks_per_row = cols / 256u;
+    size_t row_stride = (size_t)blocks_per_row * 136u;
+    size_t exp_off = (size_t)e * (size_t)rows * row_stride;
+    __global const uchar* g_exp = gate_weights + exp_off;
+    __global const uchar* u_exp = up_weights + exp_off;
+
     for (uint p = start; p < end; p += 4u) {
         uint cnt = min(4u, end - p);
-        uint slots[4];
-        uint toks[4];
-        float ag[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-        float au[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-        for (uint j = 0u; j < cnt; ++j) {
-            slots[j] = sorted_slots[p + j];
-            toks[j] = slots[j] / top_k;
-        }
-        for (uint b = 0u; b < blocks_per_row; ++b) {
-            __global const uchar* gblk = g_ptr + (size_t)b * 136u;
-            __global const uchar* ublk = u_ptr + (size_t)b * 136u;
-            float gd = vload_half(0, (__global const half*)gblk);
-            float ud = vload_half(0, (__global const half*)ublk);
-            uint gsh = (uint)gblk[2u] | ((uint)gblk[3u] << 8);
-            uint ush = (uint)ublk[2u] | ((uint)ublk[3u] << 8);
-            uint gsl4 = ((__global const uint*)(gblk + 4u))[0];
-            uint usl4 = ((__global const uint*)(ublk + 4u))[0];
-            uint gsl_b = (gsl4 >> ((ib >> 1) * 8u)) & 0xFFu;
-            uint usl_b = (usl4 >> ((ib >> 1) * 8u)) & 0xFFu;
-            float gdl = gd * (float)((int)(((gsl_b >> (4u * (ib & 1u))) & 0x0Fu) | (((gsh >> (2u * ib)) & 3u) << 4)) - 32);
-            float udl = ud * (float)((int)(((usl_b >> (4u * (ib & 1u))) & 0x0Fu) | (((ush >> (2u * ib)) & 3u) << 4)) - 32);
-            uint gq4 = ((__global const uint*)(gblk + 8u))[l];
-            uint uq4 = ((__global const uint*)(ublk + 8u))[l];
-            float4 gwlo = (float4)(lut[gq4 & 0x0Fu], lut[(gq4 >> 8) & 0x0Fu], lut[(gq4 >> 16) & 0x0Fu], lut[(gq4 >> 24) & 0x0Fu]);
-            float4 gwhi = (float4)(lut[(gq4 >> 4) & 0x0Fu], lut[(gq4 >> 12) & 0x0Fu], lut[(gq4 >> 20) & 0x0Fu], lut[(gq4 >> 28) & 0x0Fu]);
-            float4 uwlo = (float4)(lut[uq4 & 0x0Fu], lut[(uq4 >> 8) & 0x0Fu], lut[(uq4 >> 16) & 0x0Fu], lut[(uq4 >> 24) & 0x0Fu]);
-            float4 uwhi = (float4)(lut[(uq4 >> 4) & 0x0Fu], lut[(uq4 >> 12) & 0x0Fu], lut[(uq4 >> 20) & 0x0Fu], lut[(uq4 >> 28) & 0x0Fu]);
-            uint v_off = b * 256u + ib * 32u + sub;
-            for (uint j = 0u; j < cnt; ++j) {
-                __global const float* x_tok = x + (size_t)toks[j] * (size_t)cols + v_off;
-                float4 vlo = vload4(0, x_tok);
-                float4 vhi = vload4(0, x_tok + 16u);
-                ag[j] = fma(gdl, dot(gwlo, vlo) + dot(gwhi, vhi), ag[j]);
-                au[j] = fma(udl, dot(uwlo, vlo) + dot(uwhi, vhi), au[j]);
+        uint s0 = sorted_slots[p];
+        __global const float* x0 = x + (size_t)(s0 / top_k) * (size_t)cols;
+        if (cnt == 1u) {
+            for (uint r = r_start + wid; r < r_end; r += 4u) {
+                __global const uchar* g_ptr = g_exp + (size_t)r * row_stride;
+                __global const uchar* u_ptr = u_exp + (size_t)r * row_stride;
+                float ag0 = 0.0f;
+                float au0 = 0.0f;
+                for (uint b = 0u; b < blocks_per_row; ++b) {
+                    __global const uchar* gblk = g_ptr + (size_t)b * 136u;
+                    __global const uchar* ublk = u_ptr + (size_t)b * 136u;
+                    float gd = vload_half(0, (__global const half*)gblk);
+                    float ud = vload_half(0, (__global const half*)ublk);
+                    uint gsh = (uint)gblk[2u] | ((uint)gblk[3u] << 8);
+                    uint ush = (uint)ublk[2u] | ((uint)ublk[3u] << 8);
+                    uint gsl4 = ((__global const uint*)(gblk + 4u))[0];
+                    uint usl4 = ((__global const uint*)(ublk + 4u))[0];
+                    uint gsl_b = (gsl4 >> ((ib >> 1) * 8u)) & 0xFFu;
+                    uint usl_b = (usl4 >> ((ib >> 1) * 8u)) & 0xFFu;
+                    float gdl = gd * (float)((int)(((gsl_b >> (4u * (ib & 1u))) & 0x0Fu) | (((gsh >> (2u * ib)) & 3u) << 4)) - 32);
+                    float udl = ud * (float)((int)(((usl_b >> (4u * (ib & 1u))) & 0x0Fu) | (((ush >> (2u * ib)) & 3u) << 4)) - 32);
+                    uint gq4 = ((__global const uint*)(gblk + 8u))[l];
+                    uint uq4 = ((__global const uint*)(ublk + 8u))[l];
+                    float4 gwlo = (float4)(lut[gq4 & 0x0Fu], lut[(gq4 >> 8) & 0x0Fu], lut[(gq4 >> 16) & 0x0Fu], lut[(gq4 >> 24) & 0x0Fu]);
+                    float4 gwhi = (float4)(lut[(gq4 >> 4) & 0x0Fu], lut[(gq4 >> 12) & 0x0Fu], lut[(gq4 >> 20) & 0x0Fu], lut[(gq4 >> 28) & 0x0Fu]);
+                    float4 uwlo = (float4)(lut[uq4 & 0x0Fu], lut[(uq4 >> 8) & 0x0Fu], lut[(uq4 >> 16) & 0x0Fu], lut[(uq4 >> 24) & 0x0Fu]);
+                    float4 uwhi = (float4)(lut[(uq4 >> 4) & 0x0Fu], lut[(uq4 >> 12) & 0x0Fu], lut[(uq4 >> 20) & 0x0Fu], lut[(uq4 >> 28) & 0x0Fu]);
+                    uint v_off = b * 256u + ib * 32u + sub;
+                    float4 vlo = vload4(0, x0 + v_off);
+                    float4 vhi = vload4(0, x0 + v_off + 16u);
+                    ag0 = fma(gdl, dot(gwlo, vlo) + dot(gwhi, vhi), ag0);
+                    au0 = fma(udl, dot(uwlo, vlo) + dot(uwhi, vhi), au0);
+                }
+                float g = herald_amd_gfx1200_wave32_sum(ag0);
+                float u = herald_amd_gfx1200_wave32_sum(au0);
+                if (l == 0u) {
+                    dst[(size_t)s0 * (size_t)rows + (size_t)r] = (g / (1.0f + exp(-g))) * u;
+                }
             }
-        }
-        for (uint j = 0u; j < cnt; ++j) {
-            float g = herald_amd_gfx1200_wave32_sum(ag[j]);
-            float u = herald_amd_gfx1200_wave32_sum(au[j]);
-            if (l == 0u) {
-                dst[(size_t)slots[j] * (size_t)rows + (size_t)r] = (g / (1.0f + exp(-g))) * u;
+        } else {
+            uint s1 = sorted_slots[p + 1u];
+            uint s2 = (cnt >= 3u) ? sorted_slots[p + 2u] : 0u;
+            uint s3 = (cnt == 4u) ? sorted_slots[p + 3u] : 0u;
+            __global const float* x1 = x + (size_t)(s1 / top_k) * (size_t)cols;
+            __global const float* x2 = (cnt >= 3u) ? (x + (size_t)(s2 / top_k) * (size_t)cols) : x0;
+            __global const float* x3 = (cnt == 4u) ? (x + (size_t)(s3 / top_k) * (size_t)cols) : x0;
+            for (uint r = r_start + wid; r < r_end; r += 4u) {
+                __global const uchar* g_ptr = g_exp + (size_t)r * row_stride;
+                __global const uchar* u_ptr = u_exp + (size_t)r * row_stride;
+                float ag0 = 0.0f, ag1 = 0.0f, ag2 = 0.0f, ag3 = 0.0f;
+                float au0 = 0.0f, au1 = 0.0f, au2 = 0.0f, au3 = 0.0f;
+                for (uint b = 0u; b < blocks_per_row; ++b) {
+                    __global const uchar* gblk = g_ptr + (size_t)b * 136u;
+                    __global const uchar* ublk = u_ptr + (size_t)b * 136u;
+                    float gd = vload_half(0, (__global const half*)gblk);
+                    float ud = vload_half(0, (__global const half*)ublk);
+                    uint gsh = (uint)gblk[2u] | ((uint)gblk[3u] << 8);
+                    uint ush = (uint)ublk[2u] | ((uint)ublk[3u] << 8);
+                    uint gsl4 = ((__global const uint*)(gblk + 4u))[0];
+                    uint usl4 = ((__global const uint*)(ublk + 4u))[0];
+                    uint gsl_b = (gsl4 >> ((ib >> 1) * 8u)) & 0xFFu;
+                    uint usl_b = (usl4 >> ((ib >> 1) * 8u)) & 0xFFu;
+                    float gdl = gd * (float)((int)(((gsl_b >> (4u * (ib & 1u))) & 0x0Fu) | (((gsh >> (2u * ib)) & 3u) << 4)) - 32);
+                    float udl = ud * (float)((int)(((usl_b >> (4u * (ib & 1u))) & 0x0Fu) | (((ush >> (2u * ib)) & 3u) << 4)) - 32);
+                    uint gq4 = ((__global const uint*)(gblk + 8u))[l];
+                    uint uq4 = ((__global const uint*)(ublk + 8u))[l];
+                    float4 gwlo = (float4)(lut[gq4 & 0x0Fu], lut[(gq4 >> 8) & 0x0Fu], lut[(gq4 >> 16) & 0x0Fu], lut[(gq4 >> 24) & 0x0Fu]);
+                    float4 gwhi = (float4)(lut[(gq4 >> 4) & 0x0Fu], lut[(gq4 >> 12) & 0x0Fu], lut[(gq4 >> 20) & 0x0Fu], lut[(gq4 >> 28) & 0x0Fu]);
+                    float4 uwlo = (float4)(lut[uq4 & 0x0Fu], lut[(uq4 >> 8) & 0x0Fu], lut[(uq4 >> 16) & 0x0Fu], lut[(uq4 >> 24) & 0x0Fu]);
+                    float4 uwhi = (float4)(lut[(uq4 >> 4) & 0x0Fu], lut[(uq4 >> 12) & 0x0Fu], lut[(uq4 >> 20) & 0x0Fu], lut[(uq4 >> 28) & 0x0Fu]);
+                    uint v_off = b * 256u + ib * 32u + sub;
+
+                    float4 vlo = vload4(0, x0 + v_off);
+                    float4 vhi = vload4(0, x0 + v_off + 16u);
+                    ag0 = fma(gdl, dot(gwlo, vlo) + dot(gwhi, vhi), ag0);
+                    au0 = fma(udl, dot(uwlo, vlo) + dot(uwhi, vhi), au0);
+
+                    vlo = vload4(0, x1 + v_off);
+                    vhi = vload4(0, x1 + v_off + 16u);
+                    ag1 = fma(gdl, dot(gwlo, vlo) + dot(gwhi, vhi), ag1);
+                    au1 = fma(udl, dot(uwlo, vlo) + dot(uwhi, vhi), au1);
+
+                    if (cnt >= 3u) {
+                        vlo = vload4(0, x2 + v_off);
+                        vhi = vload4(0, x2 + v_off + 16u);
+                        ag2 = fma(gdl, dot(gwlo, vlo) + dot(gwhi, vhi), ag2);
+                        au2 = fma(udl, dot(uwlo, vlo) + dot(uwhi, vhi), au2);
+                    }
+                    if (cnt == 4u) {
+                        vlo = vload4(0, x3 + v_off);
+                        vhi = vload4(0, x3 + v_off + 16u);
+                        ag3 = fma(gdl, dot(gwlo, vlo) + dot(gwhi, vhi), ag3);
+                        au3 = fma(udl, dot(uwlo, vlo) + dot(uwhi, vhi), au3);
+                    }
+                }
+                float g = herald_amd_gfx1200_wave32_sum(ag0);
+                float u = herald_amd_gfx1200_wave32_sum(au0);
+                if (l == 0u) {
+                    dst[(size_t)s0 * (size_t)rows + (size_t)r] = (g / (1.0f + exp(-g))) * u;
+                }
+                g = herald_amd_gfx1200_wave32_sum(ag1);
+                u = herald_amd_gfx1200_wave32_sum(au1);
+                if (l == 0u) {
+                    dst[(size_t)s1 * (size_t)rows + (size_t)r] = (g / (1.0f + exp(-g))) * u;
+                }
+                if (cnt >= 3u) {
+                    g = herald_amd_gfx1200_wave32_sum(ag2);
+                    u = herald_amd_gfx1200_wave32_sum(au2);
+                    if (l == 0u) {
+                        dst[(size_t)s2 * (size_t)rows + (size_t)r] = (g / (1.0f + exp(-g))) * u;
+                    }
+                }
+                if (cnt == 4u) {
+                    g = herald_amd_gfx1200_wave32_sum(ag3);
+                    u = herald_amd_gfx1200_wave32_sum(au3);
+                    if (l == 0u) {
+                        dst[(size_t)s3 * (size_t)rows + (size_t)r] = (g / (1.0f + exp(-g))) * u;
+                    }
+                }
             }
         }
     }
 }
 
-/// @brief Wave32 CSR expert-deduplicated small-batch `Q4_K` MoE matvec (`REQ-008`, `REQ-019`, `OCL-005`).
-/// @details Must be launched as `global = (rows * 32, num_experts), local = (32, 1)`.
+/// @brief 4-wave CSR expert-deduplicated small-batch `Q4_K` MoE matvec (`REQ-008`, `REQ-019`, `OCL-005`).
+/// @details Uses multi-row 4-wave workgroups with a minimal-VGPR `cnt == 1` fast path and scalar accumulators.
+///          Must be launched as `global = (row_groups * 128, num_experts), local = (128, 1)`.
 /// @param[out] dst Output buffer `[active * rows]` floats in canonical slot order.
 /// @param[in] weights Contiguous 3D `Q4_K` expert weights.
 /// @param[in] x Input activation buffer.
@@ -4182,51 +4489,123 @@ __kernel void herald_amd_gfx1200_moe_dedup_matvec_q4_k(
     if (start == end) {
         return;
     }
-    uint r = (uint)get_group_id(0);
-    uint l = (uint)get_local_id(0);
+    uint lid = (uint)get_local_id(0);
+    uint wid = lid >> 5;
+    uint l = lid & 31u;
+    uint num_r_groups = (uint)get_num_groups(0);
+    uint r_per_wg = ((rows + num_r_groups - 1u) / num_r_groups + 3u) & ~3u;
+    uint r_start = (uint)get_group_id(0) * r_per_wg;
+    uint r_end = min(rows, r_start + r_per_wg);
     uint chunk = l >> 3;
     uint sub = (l & 7u) * 4u;
     uint blocks_per_row = cols / 256u;
-    __global const uchar* row_ptr = weights + (((size_t)e * (size_t)rows + (size_t)r) * (size_t)blocks_per_row * 144u);
+    size_t row_stride = (size_t)blocks_per_row * 144u;
+    __global const uchar* exp_ptr = weights + (size_t)e * (size_t)rows * row_stride;
 
     for (uint p = start; p < end; p += 4u) {
         uint cnt = min(4u, end - p);
-        uint slots[4];
-        float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-        for (uint j = 0u; j < cnt; ++j) {
-            slots[j] = sorted_slots[p + j];
-        }
-        for (uint b = 0u; b < blocks_per_row; ++b) {
-            __global const uchar* blk = row_ptr + (size_t)b * 144u;
-            float d = vload_half(0, (__global const half*)blk);
-            float dmin = vload_half(1, (__global const half*)blk);
-            uint sc0 = 0u, m0 = 0u, sc1 = 0u, m1 = 0u;
-            herald_amd_gfx1200_unpack_k4_chunk(blk + 4u, chunk, &sc0, &m0, &sc1, &m1);
-            uint q4w = ((__global const uint*)(blk + 16u))[l];
-            float4 wlo = (float4)((float)(q4w & 0x0Fu), (float)((q4w >> 8) & 0x0Fu), (float)((q4w >> 16) & 0x0Fu), (float)((q4w >> 24) & 0x0Fu));
-            float4 whi = (float4)((float)((q4w >> 4) & 0x0Fu), (float)((q4w >> 12) & 0x0Fu), (float)((q4w >> 20) & 0x0Fu), (float)((q4w >> 28) & 0x0Fu));
-            uint v_off = b * 256u + chunk * 64u + sub;
-            for (uint j = 0u; j < cnt; ++j) {
-                __global const float* v = x + (size_t)(slots[j] / x_group_size) * (size_t)cols + v_off;
-                float4 vlo = vload4(0, v);
-                float4 vhi = vload4(0, v + 32u);
-                float sum_lo = vlo.x + vlo.y + vlo.z + vlo.w;
-                float sum_hi = vhi.x + vhi.y + vhi.z + vhi.w;
-                acc[j] = fma(d * (float)sc0, dot(wlo, vlo), fma(-(dmin * (float)m0), sum_lo, acc[j]));
-                acc[j] = fma(d * (float)sc1, dot(whi, vhi), fma(-(dmin * (float)m1), sum_hi, acc[j]));
+        uint s0 = sorted_slots[p];
+        __global const float* x0 = x + (size_t)(s0 / x_group_size) * (size_t)cols;
+        if (cnt == 1u) {
+            for (uint r = r_start + wid; r < r_end; r += 4u) {
+                __global const uchar* row_ptr = exp_ptr + (size_t)r * row_stride;
+                float a0 = 0.0f;
+                for (uint b = 0u; b < blocks_per_row; ++b) {
+                    __global const uchar* blk = row_ptr + (size_t)b * 144u;
+                    float d = vload_half(0, (__global const half*)blk);
+                    float dmin = vload_half(1, (__global const half*)blk);
+                    uint sc0 = 0u, m0 = 0u, sc1 = 0u, m1 = 0u;
+                    herald_amd_gfx1200_unpack_k4_chunk(blk + 4u, chunk, &sc0, &m0, &sc1, &m1);
+                    uint q4w = ((__global const uint*)(blk + 16u))[l];
+                    float4 wlo = (float4)((float)(q4w & 0x0Fu), (float)((q4w >> 8) & 0x0Fu), (float)((q4w >> 16) & 0x0Fu), (float)((q4w >> 24) & 0x0Fu));
+                    float4 whi = (float4)((float)((q4w >> 4) & 0x0Fu), (float)((q4w >> 12) & 0x0Fu), (float)((q4w >> 20) & 0x0Fu), (float)((q4w >> 28) & 0x0Fu));
+                    uint v_off = b * 256u + chunk * 64u + sub;
+                    float4 vlo = vload4(0, x0 + v_off);
+                    float4 vhi = vload4(0, x0 + v_off + 32u);
+                    float sum_lo = vlo.x + vlo.y + vlo.z + vlo.w;
+                    float sum_hi = vhi.x + vhi.y + vhi.z + vhi.w;
+                    a0 = fma(d * (float)sc0, dot(wlo, vlo), fma(-(dmin * (float)m0), sum_lo, a0));
+                    a0 = fma(d * (float)sc1, dot(whi, vhi), fma(-(dmin * (float)m1), sum_hi, a0));
+                }
+                float res = herald_amd_gfx1200_wave32_sum(a0);
+                if (l == 0u) {
+                    dst[(size_t)s0 * (size_t)rows + (size_t)r] = res;
+                }
             }
-        }
-        for (uint j = 0u; j < cnt; ++j) {
-            float res = herald_amd_gfx1200_wave32_sum(acc[j]);
-            if (l == 0u) {
-                dst[(size_t)slots[j] * (size_t)rows + (size_t)r] = res;
+        } else {
+            uint s1 = sorted_slots[p + 1u];
+            uint s2 = (cnt >= 3u) ? sorted_slots[p + 2u] : 0u;
+            uint s3 = (cnt == 4u) ? sorted_slots[p + 3u] : 0u;
+            __global const float* x1 = x + (size_t)(s1 / x_group_size) * (size_t)cols;
+            __global const float* x2 = (cnt >= 3u) ? (x + (size_t)(s2 / x_group_size) * (size_t)cols) : x0;
+            __global const float* x3 = (cnt == 4u) ? (x + (size_t)(s3 / x_group_size) * (size_t)cols) : x0;
+            for (uint r = r_start + wid; r < r_end; r += 4u) {
+                __global const uchar* row_ptr = exp_ptr + (size_t)r * row_stride;
+                float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+                for (uint b = 0u; b < blocks_per_row; ++b) {
+                    __global const uchar* blk = row_ptr + (size_t)b * 144u;
+                    float d = vload_half(0, (__global const half*)blk);
+                    float dmin = vload_half(1, (__global const half*)blk);
+                    uint sc0 = 0u, m0 = 0u, sc1 = 0u, m1 = 0u;
+                    herald_amd_gfx1200_unpack_k4_chunk(blk + 4u, chunk, &sc0, &m0, &sc1, &m1);
+                    uint q4w = ((__global const uint*)(blk + 16u))[l];
+                    float4 wlo = (float4)((float)(q4w & 0x0Fu), (float)((q4w >> 8) & 0x0Fu), (float)((q4w >> 16) & 0x0Fu), (float)((q4w >> 24) & 0x0Fu));
+                    float4 whi = (float4)((float)((q4w >> 4) & 0x0Fu), (float)((q4w >> 12) & 0x0Fu), (float)((q4w >> 20) & 0x0Fu), (float)((q4w >> 28) & 0x0Fu));
+                    float d0 = d * (float)sc0, m0f = -(dmin * (float)m0);
+                    float d1 = d * (float)sc1, m1f = -(dmin * (float)m1);
+                    uint v_off = b * 256u + chunk * 64u + sub;
+
+                    float4 vlo = vload4(0, x0 + v_off);
+                    float4 vhi = vload4(0, x0 + v_off + 32u);
+                    a0 = fma(d0, dot(wlo, vlo), fma(m0f, vlo.x + vlo.y + vlo.z + vlo.w, a0));
+                    a0 = fma(d1, dot(whi, vhi), fma(m1f, vhi.x + vhi.y + vhi.z + vhi.w, a0));
+
+                    vlo = vload4(0, x1 + v_off);
+                    vhi = vload4(0, x1 + v_off + 32u);
+                    a1 = fma(d0, dot(wlo, vlo), fma(m0f, vlo.x + vlo.y + vlo.z + vlo.w, a1));
+                    a1 = fma(d1, dot(whi, vhi), fma(m1f, vhi.x + vhi.y + vhi.z + vhi.w, a1));
+
+                    if (cnt >= 3u) {
+                        vlo = vload4(0, x2 + v_off);
+                        vhi = vload4(0, x2 + v_off + 32u);
+                        a2 = fma(d0, dot(wlo, vlo), fma(m0f, vlo.x + vlo.y + vlo.z + vlo.w, a2));
+                        a2 = fma(d1, dot(whi, vhi), fma(m1f, vhi.x + vhi.y + vhi.z + vhi.w, a2));
+                    }
+                    if (cnt == 4u) {
+                        vlo = vload4(0, x3 + v_off);
+                        vhi = vload4(0, x3 + v_off + 32u);
+                        a3 = fma(d0, dot(wlo, vlo), fma(m0f, vlo.x + vlo.y + vlo.z + vlo.w, a3));
+                        a3 = fma(d1, dot(whi, vhi), fma(m1f, vhi.x + vhi.y + vhi.z + vhi.w, a3));
+                    }
+                }
+                float res = herald_amd_gfx1200_wave32_sum(a0);
+                if (l == 0u) {
+                    dst[(size_t)s0 * (size_t)rows + (size_t)r] = res;
+                }
+                res = herald_amd_gfx1200_wave32_sum(a1);
+                if (l == 0u) {
+                    dst[(size_t)s1 * (size_t)rows + (size_t)r] = res;
+                }
+                if (cnt >= 3u) {
+                    res = herald_amd_gfx1200_wave32_sum(a2);
+                    if (l == 0u) {
+                        dst[(size_t)s2 * (size_t)rows + (size_t)r] = res;
+                    }
+                }
+                if (cnt == 4u) {
+                    res = herald_amd_gfx1200_wave32_sum(a3);
+                    if (l == 0u) {
+                        dst[(size_t)s3 * (size_t)rows + (size_t)r] = res;
+                    }
+                }
             }
         }
     }
 }
 
-/// @brief Wave32 CSR expert-deduplicated small-batch `Q5_K` MoE matvec (`REQ-008`, `REQ-019`, `OCL-005`).
-/// @details Must be launched as `global = (rows * 32, num_experts), local = (32, 1)`.
+/// @brief 4-wave CSR expert-deduplicated small-batch `Q5_K` MoE matvec (`REQ-008`, `REQ-019`, `OCL-005`).
+/// @details Uses multi-row 4-wave workgroups with a minimal-VGPR `cnt == 1` fast path and scalar accumulators.
+///          Must be launched as `global = (row_groups * 128, num_experts), local = (128, 1)`.
 /// @param[out] dst Output buffer `[active * rows]` floats in canonical slot order.
 /// @param[in] weights Contiguous 3D `Q5_K` expert weights.
 /// @param[in] x Input activation buffer.
@@ -4251,62 +4630,141 @@ __kernel void herald_amd_gfx1200_moe_dedup_matvec_q5_k(
     if (start == end) {
         return;
     }
-    uint r = (uint)get_group_id(0);
-    uint l = (uint)get_local_id(0);
+    uint lid = (uint)get_local_id(0);
+    uint wid = lid >> 5;
+    uint l = lid & 31u;
+    uint num_r_groups = (uint)get_num_groups(0);
+    uint r_per_wg = ((rows + num_r_groups - 1u) / num_r_groups + 3u) & ~3u;
+    uint r_start = (uint)get_group_id(0) * r_per_wg;
+    uint r_end = min(rows, r_start + r_per_wg);
     uint chunk = l >> 3;
     uint l8 = l & 7u;
     uint sub = l8 * 4u;
     uint sh0 = chunk * 2u;
     uint sh1 = sh0 + 1u;
     uint blocks_per_row = cols / 256u;
-    __global const uchar* row_ptr = weights + (((size_t)e * (size_t)rows + (size_t)r) * (size_t)blocks_per_row * 176u);
+    size_t row_stride = (size_t)blocks_per_row * 176u;
+    __global const uchar* exp_ptr = weights + (size_t)e * (size_t)rows * row_stride;
 
     for (uint p = start; p < end; p += 4u) {
         uint cnt = min(4u, end - p);
-        uint slots[4];
-        float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-        for (uint j = 0u; j < cnt; ++j) {
-            slots[j] = sorted_slots[p + j];
-        }
-        for (uint b = 0u; b < blocks_per_row; ++b) {
-            __global const uchar* blk = row_ptr + (size_t)b * 176u;
-            float d = vload_half(0, (__global const half*)blk);
-            float dmin = vload_half(1, (__global const half*)blk);
-            uint sc0 = 0u, m0 = 0u, sc1 = 0u, m1 = 0u;
-            herald_amd_gfx1200_unpack_k4_chunk(blk + 4u, chunk, &sc0, &m0, &sc1, &m1);
-            uint qhw = ((__global const uint*)(blk + 16u))[l8];
-            uint qlw = ((__global const uint*)(blk + 48u))[l];
-            float4 wlo = (float4)((float)((qlw & 0x0Fu) | (((qhw >> sh0) & 1u) << 4)),
-                (float)(((qlw >> 8) & 0x0Fu) | (((qhw >> (8u + sh0)) & 1u) << 4)),
-                (float)(((qlw >> 16) & 0x0Fu) | (((qhw >> (16u + sh0)) & 1u) << 4)),
-                (float)(((qlw >> 24) & 0x0Fu) | (((qhw >> (24u + sh0)) & 1u) << 4)));
-            float4 whi = (float4)((float)(((qlw >> 4) & 0x0Fu) | (((qhw >> sh1) & 1u) << 4)),
-                (float)(((qlw >> 12) & 0x0Fu) | (((qhw >> (8u + sh1)) & 1u) << 4)),
-                (float)(((qlw >> 20) & 0x0Fu) | (((qhw >> (16u + sh1)) & 1u) << 4)),
-                (float)(((qlw >> 28) & 0x0Fu) | (((qhw >> (24u + sh1)) & 1u) << 4)));
-            uint v_off = b * 256u + chunk * 64u + sub;
-            for (uint j = 0u; j < cnt; ++j) {
-                __global const float* v = x + (size_t)(slots[j] / x_group_size) * (size_t)cols + v_off;
-                float4 vlo = vload4(0, v);
-                float4 vhi = vload4(0, v + 32u);
-                float sum_lo = vlo.x + vlo.y + vlo.z + vlo.w;
-                float sum_hi = vhi.x + vhi.y + vhi.z + vhi.w;
-                acc[j] = fma(d * (float)sc0, dot(wlo, vlo), fma(-(dmin * (float)m0), sum_lo, acc[j]));
-                acc[j] = fma(d * (float)sc1, dot(whi, vhi), fma(-(dmin * (float)m1), sum_hi, acc[j]));
+        uint s0 = sorted_slots[p];
+        __global const float* x0 = x + (size_t)(s0 / x_group_size) * (size_t)cols;
+        if (cnt == 1u) {
+            for (uint r = r_start + wid; r < r_end; r += 4u) {
+                __global const uchar* row_ptr = exp_ptr + (size_t)r * row_stride;
+                float a0 = 0.0f;
+                for (uint b = 0u; b < blocks_per_row; ++b) {
+                    __global const uchar* blk = row_ptr + (size_t)b * 176u;
+                    float d = vload_half(0, (__global const half*)blk);
+                    float dmin = vload_half(1, (__global const half*)blk);
+                    uint sc0 = 0u, m0 = 0u, sc1 = 0u, m1 = 0u;
+                    herald_amd_gfx1200_unpack_k4_chunk(blk + 4u, chunk, &sc0, &m0, &sc1, &m1);
+                    uint qhw = ((__global const uint*)(blk + 16u))[l8];
+                    uint qlw = ((__global const uint*)(blk + 48u))[l];
+                    float4 wlo = (float4)((float)((qlw & 0x0Fu) | (((qhw >> sh0) & 1u) << 4)),
+                        (float)(((qlw >> 8) & 0x0Fu) | (((qhw >> (8u + sh0)) & 1u) << 4)),
+                        (float)(((qlw >> 16) & 0x0Fu) | (((qhw >> (16u + sh0)) & 1u) << 4)),
+                        (float)(((qlw >> 24) & 0x0Fu) | (((qhw >> (24u + sh0)) & 1u) << 4)));
+                    float4 whi = (float4)((float)(((qlw >> 4) & 0x0Fu) | (((qhw >> sh1) & 1u) << 4)),
+                        (float)(((qlw >> 12) & 0x0Fu) | (((qhw >> (8u + sh1)) & 1u) << 4)),
+                        (float)(((qlw >> 20) & 0x0Fu) | (((qhw >> (16u + sh1)) & 1u) << 4)),
+                        (float)(((qlw >> 28) & 0x0Fu) | (((qhw >> (24u + sh1)) & 1u) << 4)));
+                    uint v_off = b * 256u + chunk * 64u + sub;
+                    float4 vlo = vload4(0, x0 + v_off);
+                    float4 vhi = vload4(0, x0 + v_off + 32u);
+                    float sum_lo = vlo.x + vlo.y + vlo.z + vlo.w;
+                    float sum_hi = vhi.x + vhi.y + vhi.z + vhi.w;
+                    a0 = fma(d * (float)sc0, dot(wlo, vlo), fma(-(dmin * (float)m0), sum_lo, a0));
+                    a0 = fma(d * (float)sc1, dot(whi, vhi), fma(-(dmin * (float)m1), sum_hi, a0));
+                }
+                float res = herald_amd_gfx1200_wave32_sum(a0);
+                if (l == 0u) {
+                    dst[(size_t)s0 * (size_t)rows + (size_t)r] = res;
+                }
             }
-        }
-        for (uint j = 0u; j < cnt; ++j) {
-            float res = herald_amd_gfx1200_wave32_sum(acc[j]);
-            if (l == 0u) {
-                dst[(size_t)slots[j] * (size_t)rows + (size_t)r] = res;
+        } else {
+            uint s1 = sorted_slots[p + 1u];
+            uint s2 = (cnt >= 3u) ? sorted_slots[p + 2u] : 0u;
+            uint s3 = (cnt == 4u) ? sorted_slots[p + 3u] : 0u;
+            __global const float* x1 = x + (size_t)(s1 / x_group_size) * (size_t)cols;
+            __global const float* x2 = (cnt >= 3u) ? (x + (size_t)(s2 / x_group_size) * (size_t)cols) : x0;
+            __global const float* x3 = (cnt == 4u) ? (x + (size_t)(s3 / x_group_size) * (size_t)cols) : x0;
+            for (uint r = r_start + wid; r < r_end; r += 4u) {
+                __global const uchar* row_ptr = exp_ptr + (size_t)r * row_stride;
+                float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+                for (uint b = 0u; b < blocks_per_row; ++b) {
+                    __global const uchar* blk = row_ptr + (size_t)b * 176u;
+                    float d = vload_half(0, (__global const half*)blk);
+                    float dmin = vload_half(1, (__global const half*)blk);
+                    uint sc0 = 0u, m0 = 0u, sc1 = 0u, m1 = 0u;
+                    herald_amd_gfx1200_unpack_k4_chunk(blk + 4u, chunk, &sc0, &m0, &sc1, &m1);
+                    uint qhw = ((__global const uint*)(blk + 16u))[l8];
+                    uint qlw = ((__global const uint*)(blk + 48u))[l];
+                    float4 wlo = (float4)((float)((qlw & 0x0Fu) | (((qhw >> sh0) & 1u) << 4)),
+                        (float)(((qlw >> 8) & 0x0Fu) | (((qhw >> (8u + sh0)) & 1u) << 4)),
+                        (float)(((qlw >> 16) & 0x0Fu) | (((qhw >> (16u + sh0)) & 1u) << 4)),
+                        (float)(((qlw >> 24) & 0x0Fu) | (((qhw >> (24u + sh0)) & 1u) << 4)));
+                    float4 whi = (float4)((float)(((qlw >> 4) & 0x0Fu) | (((qhw >> sh1) & 1u) << 4)),
+                        (float)(((qlw >> 12) & 0x0Fu) | (((qhw >> (8u + sh1)) & 1u) << 4)),
+                        (float)(((qlw >> 20) & 0x0Fu) | (((qhw >> (16u + sh1)) & 1u) << 4)),
+                        (float)(((qlw >> 28) & 0x0Fu) | (((qhw >> (24u + sh1)) & 1u) << 4)));
+                    float d0 = d * (float)sc0, m0f = -(dmin * (float)m0);
+                    float d1 = d * (float)sc1, m1f = -(dmin * (float)m1);
+                    uint v_off = b * 256u + chunk * 64u + sub;
+
+                    float4 vlo = vload4(0, x0 + v_off);
+                    float4 vhi = vload4(0, x0 + v_off + 32u);
+                    a0 = fma(d0, dot(wlo, vlo), fma(m0f, vlo.x + vlo.y + vlo.z + vlo.w, a0));
+                    a0 = fma(d1, dot(whi, vhi), fma(m1f, vhi.x + vhi.y + vhi.z + vhi.w, a0));
+
+                    vlo = vload4(0, x1 + v_off);
+                    vhi = vload4(0, x1 + v_off + 32u);
+                    a1 = fma(d0, dot(wlo, vlo), fma(m0f, vlo.x + vlo.y + vlo.z + vlo.w, a1));
+                    a1 = fma(d1, dot(whi, vhi), fma(m1f, vhi.x + vhi.y + vhi.z + vhi.w, a1));
+
+                    if (cnt >= 3u) {
+                        vlo = vload4(0, x2 + v_off);
+                        vhi = vload4(0, x2 + v_off + 32u);
+                        a2 = fma(d0, dot(wlo, vlo), fma(m0f, vlo.x + vlo.y + vlo.z + vlo.w, a2));
+                        a2 = fma(d1, dot(whi, vhi), fma(m1f, vhi.x + vhi.y + vhi.z + vhi.w, a2));
+                    }
+                    if (cnt == 4u) {
+                        vlo = vload4(0, x3 + v_off);
+                        vhi = vload4(0, x3 + v_off + 32u);
+                        a3 = fma(d0, dot(wlo, vlo), fma(m0f, vlo.x + vlo.y + vlo.z + vlo.w, a3));
+                        a3 = fma(d1, dot(whi, vhi), fma(m1f, vhi.x + vhi.y + vhi.z + vhi.w, a3));
+                    }
+                }
+                float res = herald_amd_gfx1200_wave32_sum(a0);
+                if (l == 0u) {
+                    dst[(size_t)s0 * (size_t)rows + (size_t)r] = res;
+                }
+                res = herald_amd_gfx1200_wave32_sum(a1);
+                if (l == 0u) {
+                    dst[(size_t)s1 * (size_t)rows + (size_t)r] = res;
+                }
+                if (cnt >= 3u) {
+                    res = herald_amd_gfx1200_wave32_sum(a2);
+                    if (l == 0u) {
+                        dst[(size_t)s2 * (size_t)rows + (size_t)r] = res;
+                    }
+                }
+                if (cnt == 4u) {
+                    res = herald_amd_gfx1200_wave32_sum(a3);
+                    if (l == 0u) {
+                        dst[(size_t)s3 * (size_t)rows + (size_t)r] = res;
+                    }
+                }
             }
         }
     }
 }
 
-/// @brief Wave32 CSR expert-deduplicated small-batch `Q6_K` MoE matvec (`REQ-008`, `REQ-019`, `OCL-005`).
-/// @details Uses byte-safe `vload4` on 210-byte `Q6_K` super-blocks.
-///          Must be launched as `global = (rows * 32, num_experts), local = (32, 1)`.
+/// @brief 4-wave CSR expert-deduplicated small-batch `Q6_K` MoE matvec (`REQ-008`, `REQ-019`, `OCL-005`).
+/// @details Uses byte-safe `vload4` on 210-byte `Q6_K` super-blocks, multi-row 4-wave workgroups,
+///          a minimal-VGPR `cnt == 1` fast path, and scalar accumulators.
+///          Must be launched as `global = (row_groups * 128, num_experts), local = (128, 1)`.
 /// @param[out] dst Output buffer `[active * rows]` floats in canonical slot order.
 /// @param[in] weights Contiguous 3D `Q6_K` expert weights (`210` B / `256` elems).
 /// @param[in] x Input activation buffer.
@@ -4331,73 +4789,134 @@ __kernel void herald_amd_gfx1200_moe_dedup_matvec_q6_k(
     if (start == end) {
         return;
     }
-    uint r = (uint)get_group_id(0);
-    uint l = (uint)get_local_id(0);
-    uint half_idx = l >> 4;
-    uint sub = l & 15u;
-    uint qoff = (sub & 7u) * 4u;
-    uint is_hi_half = sub >> 3;
+    uint lid = (uint)get_local_id(0);
+    uint wid = lid >> 5;
+    uint l = lid & 31u;
+    uint num_r_groups = (uint)get_num_groups(0);
+    uint r_per_wg = ((rows + num_r_groups - 1u) / num_r_groups + 3u) & ~3u;
+    uint r_start = (uint)get_group_id(0) * r_per_wg;
+    uint r_end = min(rows, r_start + r_per_wg);
+    uint n = l >> 4;
+    uint pair = (l >> 3) & 1u;
+    uint l8 = l & 7u;
+    uint sub = l8 * 4u;
+    uint is = l8 >> 2;
+    uint sh_lo = pair * 2u;
+    uint sh_hi = sh_lo + 4u;
+    uint sc_base = n * 8u + is + pair * 2u;
     uint blocks_per_row = cols / 256u;
-    __global const uchar* row_ptr = weights + (((size_t)e * (size_t)rows + (size_t)r) * (size_t)blocks_per_row * 210u);
+    size_t row_stride = (size_t)blocks_per_row * 210u;
+    __global const uchar* exp_ptr = weights + (size_t)e * (size_t)rows * row_stride;
 
     for (uint p = start; p < end; p += 4u) {
         uint cnt = min(4u, end - p);
-        uint slots[4];
-        float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-        for (uint j = 0u; j < cnt; ++j) {
-            slots[j] = sorted_slots[p + j];
-        }
-        for (uint b = 0u; b < blocks_per_row; ++b) {
-            __global const uchar* blk = row_ptr + (size_t)b * 210u;
-            float d = vload_half(0, (__global const half*)(blk + 208u));
-            __global const uchar* ql = blk + half_idx * 64u + qoff;
-            __global const uchar* qh = blk + 128u + half_idx * 32u + qoff;
-            __global const char* sc = (__global const char*)(blk + 192u) + half_idx * 8u;
-            uchar4 ql0 = vload4(0, ql);
-            uchar4 ql1 = vload4(0, ql + 32u);
-            uchar4 qhv = vload4(0, qh);
-            uint sc_base = is_hi_half;
-            float4 w0, w1, w2, w3;
-            w0 = (float4)((float)((int)((ql0.s0 & 0x0Fu) | (((qhv.s0 >> 0) & 3u) << 4)) - 32),
-                (float)((int)((ql0.s1 & 0x0Fu) | (((qhv.s1 >> 0) & 3u) << 4)) - 32),
-                (float)((int)((ql0.s2 & 0x0Fu) | (((qhv.s2 >> 0) & 3u) << 4)) - 32),
-                (float)((int)((ql0.s3 & 0x0Fu) | (((qhv.s3 >> 0) & 3u) << 4)) - 32));
-            w1 = (float4)((float)((int)((ql1.s0 & 0x0Fu) | (((qhv.s0 >> 2) & 3u) << 4)) - 32),
-                (float)((int)((ql1.s1 & 0x0Fu) | (((qhv.s1 >> 2) & 3u) << 4)) - 32),
-                (float)((int)((ql1.s2 & 0x0Fu) | (((qhv.s2 >> 2) & 3u) << 4)) - 32),
-                (float)((int)((ql1.s3 & 0x0Fu) | (((qhv.s3 >> 2) & 3u) << 4)) - 32));
-            w2 = (float4)((float)((int)((ql0.s0 >> 4) | (((qhv.s0 >> 4) & 3u) << 4)) - 32),
-                (float)((int)((ql0.s1 >> 4) | (((qhv.s1 >> 4) & 3u) << 4)) - 32),
-                (float)((int)((ql0.s2 >> 4) | (((qhv.s2 >> 4) & 3u) << 4)) - 32),
-                (float)((int)((ql0.s3 >> 4) | (((qhv.s3 >> 4) & 3u) << 4)) - 32));
-            w3 = (float4)((float)((int)((ql1.s0 >> 4) | (((qhv.s0 >> 6) & 3u) << 4)) - 32),
-                (float)((int)((ql1.s1 >> 4) | (((qhv.s1 >> 6) & 3u) << 4)) - 32),
-                (float)((int)((ql1.s2 >> 4) | (((qhv.s2 >> 6) & 3u) << 4)) - 32),
-                (float)((int)((ql1.s3 >> 4) | (((qhv.s3 >> 6) & 3u) << 4)) - 32));
-            float s0 = d * (float)sc[sc_base + 0u];
-            float s1 = d * (float)sc[sc_base + 2u];
-            float s2 = d * (float)sc[sc_base + 4u];
-            float s3 = d * (float)sc[sc_base + 6u];
-            uint v_base = b * 256u + half_idx * 128u + qoff;
-            for (uint j = 0u; j < cnt; ++j) {
-                __global const float* v = x + (size_t)(slots[j] / x_group_size) * (size_t)cols + v_base;
-                acc[j] = fma(s0, dot(w0, vload4(0, v)), acc[j]);
-                acc[j] = fma(s1, dot(w1, vload4(0, v + 32u)), acc[j]);
-                acc[j] = fma(s2, dot(w2, vload4(0, v + 64u)), acc[j]);
-                acc[j] = fma(s3, dot(w3, vload4(0, v + 96u)), acc[j]);
+        uint s0 = sorted_slots[p];
+        __global const float* x0 = x + (size_t)(s0 / x_group_size) * (size_t)cols;
+        if (cnt == 1u) {
+            for (uint r = r_start + wid; r < r_end; r += 4u) {
+                __global const uchar* row_ptr = exp_ptr + (size_t)r * row_stride;
+                float a0 = 0.0f;
+                for (uint b = 0u; b < blocks_per_row; ++b) {
+                    __global const uchar* blk = row_ptr + (size_t)b * 210u;
+                    __global const char* sc = (__global const char*)(blk + 192u);
+                    float d = vload_half(104, (__global const half*)blk);
+                    float d_lo = d * (float)sc[sc_base];
+                    float d_hi = d * (float)sc[sc_base + 4u];
+                    uchar4 ql4 = vload4(0, blk + n * 64u + pair * 32u + sub);
+                    uchar4 qh4 = vload4(0, blk + 128u + n * 32u + sub);
+                    float4 wlo = (float4)((float)((int)((ql4.x & 0x0Fu) | (((qh4.x >> sh_lo) & 3u) << 4)) - 32),
+                        (float)((int)((ql4.y & 0x0Fu) | (((qh4.y >> sh_lo) & 3u) << 4)) - 32),
+                        (float)((int)((ql4.z & 0x0Fu) | (((qh4.z >> sh_lo) & 3u) << 4)) - 32),
+                        (float)((int)((ql4.w & 0x0Fu) | (((qh4.w >> sh_lo) & 3u) << 4)) - 32));
+                    float4 whi = (float4)((float)((int)((ql4.x >> 4) | (((qh4.x >> sh_hi) & 3u) << 4)) - 32),
+                        (float)((int)((ql4.y >> 4) | (((qh4.y >> sh_hi) & 3u) << 4)) - 32),
+                        (float)((int)((ql4.z >> 4) | (((qh4.z >> sh_hi) & 3u) << 4)) - 32),
+                        (float)((int)((ql4.w >> 4) | (((qh4.w >> sh_hi) & 3u) << 4)) - 32));
+                    uint v_off = b * 256u + n * 128u + pair * 32u + sub;
+                    float4 vlo = vload4(0, x0 + v_off);
+                    float4 vhi = vload4(0, x0 + v_off + 64u);
+                    a0 = fma(d_lo, dot(wlo, vlo), fma(d_hi, dot(whi, vhi), a0));
+                }
+                float res = herald_amd_gfx1200_wave32_sum(a0);
+                if (l == 0u) {
+                    dst[(size_t)s0 * (size_t)rows + (size_t)r] = res;
+                }
             }
-        }
-        for (uint j = 0u; j < cnt; ++j) {
-            float res = herald_amd_gfx1200_wave32_sum(acc[j]);
-            if (l == 0u) {
-                dst[(size_t)slots[j] * (size_t)rows + (size_t)r] = res;
+        } else {
+            uint s1 = sorted_slots[p + 1u];
+            uint s2 = (cnt >= 3u) ? sorted_slots[p + 2u] : 0u;
+            uint s3 = (cnt == 4u) ? sorted_slots[p + 3u] : 0u;
+            __global const float* x1 = x + (size_t)(s1 / x_group_size) * (size_t)cols;
+            __global const float* x2 = (cnt >= 3u) ? (x + (size_t)(s2 / x_group_size) * (size_t)cols) : x0;
+            __global const float* x3 = (cnt == 4u) ? (x + (size_t)(s3 / x_group_size) * (size_t)cols) : x0;
+            for (uint r = r_start + wid; r < r_end; r += 4u) {
+                __global const uchar* row_ptr = exp_ptr + (size_t)r * row_stride;
+                float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+                for (uint b = 0u; b < blocks_per_row; ++b) {
+                    __global const uchar* blk = row_ptr + (size_t)b * 210u;
+                    __global const char* sc = (__global const char*)(blk + 192u);
+                    float d = vload_half(104, (__global const half*)blk);
+                    float d_lo = d * (float)sc[sc_base];
+                    float d_hi = d * (float)sc[sc_base + 4u];
+                    uchar4 ql4 = vload4(0, blk + n * 64u + pair * 32u + sub);
+                    uchar4 qh4 = vload4(0, blk + 128u + n * 32u + sub);
+                    float4 wlo = (float4)((float)((int)((ql4.x & 0x0Fu) | (((qh4.x >> sh_lo) & 3u) << 4)) - 32),
+                        (float)((int)((ql4.y & 0x0Fu) | (((qh4.y >> sh_lo) & 3u) << 4)) - 32),
+                        (float)((int)((ql4.z & 0x0Fu) | (((qh4.z >> sh_lo) & 3u) << 4)) - 32),
+                        (float)((int)((ql4.w & 0x0Fu) | (((qh4.w >> sh_lo) & 3u) << 4)) - 32));
+                    float4 whi = (float4)((float)((int)((ql4.x >> 4) | (((qh4.x >> sh_hi) & 3u) << 4)) - 32),
+                        (float)((int)((ql4.y >> 4) | (((qh4.y >> sh_hi) & 3u) << 4)) - 32),
+                        (float)((int)((ql4.z >> 4) | (((qh4.z >> sh_hi) & 3u) << 4)) - 32),
+                        (float)((int)((ql4.w >> 4) | (((qh4.w >> sh_hi) & 3u) << 4)) - 32));
+                    uint v_off = b * 256u + n * 128u + pair * 32u + sub;
+
+                    float4 vlo = vload4(0, x0 + v_off);
+                    float4 vhi = vload4(0, x0 + v_off + 64u);
+                    a0 = fma(d_lo, dot(wlo, vlo), fma(d_hi, dot(whi, vhi), a0));
+
+                    vlo = vload4(0, x1 + v_off);
+                    vhi = vload4(0, x1 + v_off + 64u);
+                    a1 = fma(d_lo, dot(wlo, vlo), fma(d_hi, dot(whi, vhi), a1));
+
+                    if (cnt >= 3u) {
+                        vlo = vload4(0, x2 + v_off);
+                        vhi = vload4(0, x2 + v_off + 64u);
+                        a2 = fma(d_lo, dot(wlo, vlo), fma(d_hi, dot(whi, vhi), a2));
+                    }
+                    if (cnt == 4u) {
+                        vlo = vload4(0, x3 + v_off);
+                        vhi = vload4(0, x3 + v_off + 64u);
+                        a3 = fma(d_lo, dot(wlo, vlo), fma(d_hi, dot(whi, vhi), a3));
+                    }
+                }
+                float res = herald_amd_gfx1200_wave32_sum(a0);
+                if (l == 0u) {
+                    dst[(size_t)s0 * (size_t)rows + (size_t)r] = res;
+                }
+                res = herald_amd_gfx1200_wave32_sum(a1);
+                if (l == 0u) {
+                    dst[(size_t)s1 * (size_t)rows + (size_t)r] = res;
+                }
+                if (cnt >= 3u) {
+                    res = herald_amd_gfx1200_wave32_sum(a2);
+                    if (l == 0u) {
+                        dst[(size_t)s2 * (size_t)rows + (size_t)r] = res;
+                    }
+                }
+                if (cnt == 4u) {
+                    res = herald_amd_gfx1200_wave32_sum(a3);
+                    if (l == 0u) {
+                        dst[(size_t)s3 * (size_t)rows + (size_t)r] = res;
+                    }
+                }
             }
         }
     }
 }
 
-/// @brief Wave32 CSR expert-deduplicated small-batch `IQ4_XS` MoE matvec (`REQ-008`, `REQ-019`, `OCL-005`).
-/// @details Must be launched as `global = (rows * 32, num_experts), local = (32, 1)`.
+/// @brief 4-wave CSR expert-deduplicated small-batch `IQ4_XS` MoE matvec (`REQ-008`, `REQ-019`, `OCL-005`).
+/// @details Uses multi-row 4-wave workgroups with a minimal-VGPR `cnt == 1` fast path and scalar accumulators.
+///          Must be launched as `global = (row_groups * 128, num_experts), local = (128, 1)`.
 /// @param[out] dst Output buffer `[active * rows]` floats in canonical slot order.
 /// @param[in] weights Contiguous 3D `IQ4_XS` expert weights.
 /// @param[in] x Input activation buffer.
@@ -4422,47 +4941,114 @@ __kernel void herald_amd_gfx1200_moe_dedup_matvec_iq4_xs(
     if (start == end) {
         return;
     }
-    uint r = (uint)get_group_id(0);
-    uint l = (uint)get_local_id(0);
-    uint ib = l >> 2;
-    uint sub = (l & 3u) * 4u;
-    uint blocks_per_row = cols / 256u;
-    __global const uchar* row_ptr = weights + (((size_t)e * (size_t)rows + (size_t)r) * (size_t)blocks_per_row * 136u);
+    uint lid = (uint)get_local_id(0);
     __local float lut[16];
-    if (l < 16u) {
-        lut[l] = (float)k_iq4_nl_lut[l];
+    if (lid < 16u) {
+        lut[lid] = (float)k_iq4_nl_lut[lid];
     }
     barrier(CLK_LOCAL_MEM_FENCE);
 
+    uint wid = lid >> 5;
+    uint l = lid & 31u;
+    uint num_r_groups = (uint)get_num_groups(0);
+    uint r_per_wg = ((rows + num_r_groups - 1u) / num_r_groups + 3u) & ~3u;
+    uint r_start = (uint)get_group_id(0) * r_per_wg;
+    uint r_end = min(rows, r_start + r_per_wg);
+    uint ib = l >> 2;
+    uint sub = (l & 3u) * 4u;
+    uint blocks_per_row = cols / 256u;
+    size_t row_stride = (size_t)blocks_per_row * 136u;
+    __global const uchar* exp_ptr = weights + (size_t)e * (size_t)rows * row_stride;
+
     for (uint p = start; p < end; p += 4u) {
         uint cnt = min(4u, end - p);
-        uint slots[4];
-        float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-        for (uint j = 0u; j < cnt; ++j) {
-            slots[j] = sorted_slots[p + j];
-        }
-        for (uint b = 0u; b < blocks_per_row; ++b) {
-            __global const uchar* blk = row_ptr + (size_t)b * 136u;
-            float d = vload_half(0, (__global const half*)blk);
-            uint sh = (uint)blk[2u] | ((uint)blk[3u] << 8);
-            uint sl4 = ((__global const uint*)(blk + 4u))[0];
-            uint sl_byte = (sl4 >> ((ib >> 1) * 8u)) & 0xFFu;
-            float dl = d * (float)((int)(((sl_byte >> (4u * (ib & 1u))) & 0x0Fu) | (((sh >> (2u * ib)) & 3u) << 4)) - 32);
-            uint q4w = ((__global const uint*)(blk + 8u))[l];
-            float4 wlo = (float4)(lut[q4w & 0x0Fu], lut[(q4w >> 8) & 0x0Fu], lut[(q4w >> 16) & 0x0Fu], lut[(q4w >> 24) & 0x0Fu]);
-            float4 whi = (float4)(lut[(q4w >> 4) & 0x0Fu], lut[(q4w >> 12) & 0x0Fu], lut[(q4w >> 20) & 0x0Fu], lut[(q4w >> 28) & 0x0Fu]);
-            uint v_off = b * 256u + ib * 32u + sub;
-            for (uint j = 0u; j < cnt; ++j) {
-                __global const float* v = x + (size_t)(slots[j] / x_group_size) * (size_t)cols + v_off;
-                float4 vlo = vload4(0, v);
-                float4 vhi = vload4(0, v + 16u);
-                acc[j] = fma(dl, dot(wlo, vlo) + dot(whi, vhi), acc[j]);
+        uint s0 = sorted_slots[p];
+        __global const float* x0 = x + (size_t)(s0 / x_group_size) * (size_t)cols;
+        if (cnt == 1u) {
+            for (uint r = r_start + wid; r < r_end; r += 4u) {
+                __global const uchar* row_ptr = exp_ptr + (size_t)r * row_stride;
+                float a0 = 0.0f;
+                for (uint b = 0u; b < blocks_per_row; ++b) {
+                    __global const uchar* blk = row_ptr + (size_t)b * 136u;
+                    float d = vload_half(0, (__global const half*)blk);
+                    uint sh = (uint)blk[2u] | ((uint)blk[3u] << 8);
+                    uint sl4 = ((__global const uint*)(blk + 4u))[0];
+                    uint sl_byte = (sl4 >> ((ib >> 1) * 8u)) & 0xFFu;
+                    float dl = d * (float)((int)(((sl_byte >> (4u * (ib & 1u))) & 0x0Fu) | (((sh >> (2u * ib)) & 3u) << 4)) - 32);
+                    uint q4w = ((__global const uint*)(blk + 8u))[l];
+                    float4 wlo = (float4)(lut[q4w & 0x0Fu], lut[(q4w >> 8) & 0x0Fu], lut[(q4w >> 16) & 0x0Fu], lut[(q4w >> 24) & 0x0Fu]);
+                    float4 whi = (float4)(lut[(q4w >> 4) & 0x0Fu], lut[(q4w >> 12) & 0x0Fu], lut[(q4w >> 20) & 0x0Fu], lut[(q4w >> 28) & 0x0Fu]);
+                    uint v_off = b * 256u + ib * 32u + sub;
+                    float4 vlo = vload4(0, x0 + v_off);
+                    float4 vhi = vload4(0, x0 + v_off + 16u);
+                    a0 = fma(dl, dot(wlo, vlo) + dot(whi, vhi), a0);
+                }
+                float res = herald_amd_gfx1200_wave32_sum(a0);
+                if (l == 0u) {
+                    dst[(size_t)s0 * (size_t)rows + (size_t)r] = res;
+                }
             }
-        }
-        for (uint j = 0u; j < cnt; ++j) {
-            float res = herald_amd_gfx1200_wave32_sum(acc[j]);
-            if (l == 0u) {
-                dst[(size_t)slots[j] * (size_t)rows + (size_t)r] = res;
+        } else {
+            uint s1 = sorted_slots[p + 1u];
+            uint s2 = (cnt >= 3u) ? sorted_slots[p + 2u] : 0u;
+            uint s3 = (cnt == 4u) ? sorted_slots[p + 3u] : 0u;
+            __global const float* x1 = x + (size_t)(s1 / x_group_size) * (size_t)cols;
+            __global const float* x2 = (cnt >= 3u) ? (x + (size_t)(s2 / x_group_size) * (size_t)cols) : x0;
+            __global const float* x3 = (cnt == 4u) ? (x + (size_t)(s3 / x_group_size) * (size_t)cols) : x0;
+            for (uint r = r_start + wid; r < r_end; r += 4u) {
+                __global const uchar* row_ptr = exp_ptr + (size_t)r * row_stride;
+                float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+                for (uint b = 0u; b < blocks_per_row; ++b) {
+                    __global const uchar* blk = row_ptr + (size_t)b * 136u;
+                    float d = vload_half(0, (__global const half*)blk);
+                    uint sh = (uint)blk[2u] | ((uint)blk[3u] << 8);
+                    uint sl4 = ((__global const uint*)(blk + 4u))[0];
+                    uint sl_byte = (sl4 >> ((ib >> 1) * 8u)) & 0xFFu;
+                    float dl = d * (float)((int)(((sl_byte >> (4u * (ib & 1u))) & 0x0Fu) | (((sh >> (2u * ib)) & 3u) << 4)) - 32);
+                    uint q4w = ((__global const uint*)(blk + 8u))[l];
+                    float4 wlo = (float4)(lut[q4w & 0x0Fu], lut[(q4w >> 8) & 0x0Fu], lut[(q4w >> 16) & 0x0Fu], lut[(q4w >> 24) & 0x0Fu]);
+                    float4 whi = (float4)(lut[(q4w >> 4) & 0x0Fu], lut[(q4w >> 12) & 0x0Fu], lut[(q4w >> 20) & 0x0Fu], lut[(q4w >> 28) & 0x0Fu]);
+                    uint v_off = b * 256u + ib * 32u + sub;
+
+                    float4 vlo = vload4(0, x0 + v_off);
+                    float4 vhi = vload4(0, x0 + v_off + 16u);
+                    a0 = fma(dl, dot(wlo, vlo) + dot(whi, vhi), a0);
+
+                    vlo = vload4(0, x1 + v_off);
+                    vhi = vload4(0, x1 + v_off + 16u);
+                    a1 = fma(dl, dot(wlo, vlo) + dot(whi, vhi), a1);
+
+                    if (cnt >= 3u) {
+                        vlo = vload4(0, x2 + v_off);
+                        vhi = vload4(0, x2 + v_off + 16u);
+                        a2 = fma(dl, dot(wlo, vlo) + dot(whi, vhi), a2);
+                    }
+                    if (cnt == 4u) {
+                        vlo = vload4(0, x3 + v_off);
+                        vhi = vload4(0, x3 + v_off + 16u);
+                        a3 = fma(dl, dot(wlo, vlo) + dot(whi, vhi), a3);
+                    }
+                }
+                float res = herald_amd_gfx1200_wave32_sum(a0);
+                if (l == 0u) {
+                    dst[(size_t)s0 * (size_t)rows + (size_t)r] = res;
+                }
+                res = herald_amd_gfx1200_wave32_sum(a1);
+                if (l == 0u) {
+                    dst[(size_t)s1 * (size_t)rows + (size_t)r] = res;
+                }
+                if (cnt >= 3u) {
+                    res = herald_amd_gfx1200_wave32_sum(a2);
+                    if (l == 0u) {
+                        dst[(size_t)s2 * (size_t)rows + (size_t)r] = res;
+                    }
+                }
+                if (cnt == 4u) {
+                    res = herald_amd_gfx1200_wave32_sum(a3);
+                    if (l == 0u) {
+                        dst[(size_t)s3 * (size_t)rows + (size_t)r] = res;
+                    }
+                }
             }
         }
     }

@@ -3652,7 +3652,7 @@ std::expected<void, Compute::ErrorCode> OpenCLBackend::moeGroupedFusedSwiGlu(
     case Gguf::TensorType::IQ4_NL:
         break;
     }
-    const bool useDedup = (dedupKernel != nullptr) && (activeCount < 64);
+    const bool useDedup = (dedupKernel != nullptr) && (activeCount < 64 || activeCount < numExperts * 2);
     ClKernel selKernel = useDedup ? dedupKernel : wmmaKernel;
     if (!selKernel || (cols % 256) != 0)
         return moeFusedSwiGlu(dst, gateWeights, upWeights, weightType, x, expertIds, rows, cols, activeCount, topK);
@@ -3697,8 +3697,14 @@ std::expected<void, Compute::ErrorCode> OpenCLBackend::moeGroupedFusedSwiGlu(
         || !setArg(api, selKernel, 8, tkU)) {
         return std::unexpected(Compute::ErrorCode::BackendFailure);
     }
-    if (useDedup)
-        return launch2DWithLocal(selKernel, rows * 32, numExperts, 32, 1);
+    if (useDedup) {
+        // Coarsen rows per 4-wave workgroup to bound empty-expert launches when numExperts is large (REQ-008, OCL-005).
+        const std::size_t rowsPerWg = (rows >= 1024 && numExperts >= 64)
+            ? std::size_t { 64 }
+            : ((rows >= 256 && numExperts >= 64) ? std::size_t { 16 } : std::size_t { 4 });
+        const std::size_t rowGroups = (rows + rowsPerWg - 1) / rowsPerWg;
+        return launch2DWithLocal(selKernel, rowGroups * 128, numExperts, 128, 1);
+    }
     return launch2DWithLocal(selKernel, ((rows + 63) / 64) * 128, numExperts, 128, 1);
 }
 
@@ -3753,7 +3759,7 @@ std::expected<void, Compute::ErrorCode> OpenCLBackend::moeGroupedMatMul(
         break;
     }
     const std::size_t groupSize = (xGroupSize > 0) ? xGroupSize : 1;
-    const bool useDedup = (dedupKernel != nullptr) && (activeCount < 64);
+    const bool useDedup = (dedupKernel != nullptr) && (activeCount < 64 || activeCount < numExperts);
     ClKernel selKernel = useDedup ? dedupKernel : wmmaKernel;
     if (!selKernel || (cols % 256) != 0)
         return moeMatVec(dst, weights, weightType, x, expertIds, rows, cols, activeCount, groupSize == 1, groupSize);
@@ -3793,8 +3799,14 @@ std::expected<void, Compute::ErrorCode> OpenCLBackend::moeGroupedMatMul(
         || !setArg(api, selKernel, 7, gsU)) {
         return std::unexpected(Compute::ErrorCode::BackendFailure);
     }
-    if (useDedup)
-        return launch2DWithLocal(selKernel, rows * 32, numExperts, 32, 1);
+    if (useDedup) {
+        // Coarsen rows per 4-wave workgroup to bound empty-expert launches when numExperts is large (REQ-008, OCL-005).
+        const std::size_t rowsPerWg = (rows >= 1024 && numExperts >= 64)
+            ? std::size_t { 64 }
+            : ((rows >= 256 && numExperts >= 64) ? std::size_t { 16 } : std::size_t { 4 });
+        const std::size_t rowGroups = (rows + rowsPerWg - 1) / rowsPerWg;
+        return launch2DWithLocal(selKernel, rowGroups * 128, numExperts, 128, 1);
+    }
     return launch2DWithLocal(selKernel, ((rows + 63) / 64) * 128, numExperts, 128, 1);
 }
 

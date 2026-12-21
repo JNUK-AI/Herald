@@ -78,3 +78,51 @@
 | PP `[28+12]` | `--mtp-drafts 3` | `tech` | `167.6` | `298.29` | `20.43` | `62/193` (32.1%) |
 | TP=2 `[40×2]` | `--no-mtp` | `code` | `720.4` | `83.29` | `25.45` | — |
 | TP=2 `[40×2]` | `--mtp-drafts 3` | `code` | `279.2` | `214.91` | `27.60` | `74/156` (47.4%) |
+
+---
+
+## Optimization A — 4-Wave CSR Dedup MoE Fix & Density-Aware Crossover (`lib/opencl/` only)
+
+- **Root causes fixed:**
+  1. Collapsed `524,288` single-wave workgroups (`global = (rows * 32, numExperts)`) into 4-wave multi-row workgroups (`rowsPerWg = 64 / 16 / 4`) with uniform empty-expert early-out.
+  2. Replaced `float acc[4]` / `uint slots[4]` arrays with zero-spill scalar accumulators and a minimal-VGPR `cnt == 1` fast path, with `x` loaded in the inner row loop for L1 reuse.
+  3. Changed `useDedup` crossover to density-aware (`activeCount < 64 || activeCount < numExperts * 2` for SwiGLU, `activeCount < 64 || activeCount < numExperts` for matvec).
+  4. Fixed a pre-existing `Q6_K` scale/offset bug in `herald_amd_gfx1200_moe_dedup_matvec_q6_k` caught by expanding `OpenCLTest.cpp` to all 7 dedup kernels (`cnt = 0..5`, `rows = 67`, `numExperts = 64, rows = 260`).
+
+### MoE Roofline Before vs After (`amd/gfx1200`, `bw_max = 300.7 GB/s`)
+
+| Kernel | Shape | B | Before | After | Speedup | After `% bw_max` |
+|---|---|---:|---:|---:|---:|---:|
+| `Q4_K_down` | `tp_dn_2048x256` | 2 | `222.8 us` | **`31.8 us`** | **7.0×** | 49.4% |
+| `Q4_K_down` | `tp_dn_2048x256` | 4 | `225.7 us` | **`52.3 us`** | **4.3×** | 60.0% |
+| `Q5_K_down` | `tp_dn_2048x256` | 2 | `220.1 us` | **`32.9 us`** | **6.7×** | 58.2% |
+| `Q5_K_down` | `tp_dn_2048x256` | 4 | `218.9 us` | **`57.8 us`** | **3.8×** | 66.4% |
+| `Q6_K_down` | `tp_dn_2048x256` | 2 | `194.5 us` | **`33.0 us`** | **5.9×** | 69.4% |
+| `Q6_K_down` | `tp_dn_2048x256` | 4 | `216.1 us` | **`57.2 us`** | **3.8×** | 80.1% |
+| `IQ4_XS_down` | `tp_dn_2048x256` | 2 | `225.5 us` | **`24.8 us`** | **9.1×** | 59.7% |
+| `IQ4_XS_down` | `tp_dn_2048x256` | 4 | `215.8 us` | **`40.4 us`** | **5.3×** | 73.4% |
+| `Q4_K_down` | `pp_dn_2048x512` | 2 | `237.4 us` | **`48.9 us`** | **4.9×** | 64.2% |
+| `Q4_K_down` | `pp_dn_2048x512` | 4 | `287.8 us` | **`86.8 us`** | **3.3×** | 72.3% |
+| `Q5_K_down` | `pp_dn_2048x512` | 2 | `244.3 us` | **`61.3 us`** | **4.0×** | 62.6% |
+| `Q5_K_down` | `pp_dn_2048x512` | 4 | `285.4 us` | **`115.5 us`** | **2.5×** | 66.4% |
+| `Q6_K_down` | `pp_dn_2048x512` | 2 | `251.6 us` | **`55.8 us`** | **4.5×** | 82.0% |
+| `Q6_K_down` | `pp_dn_2048x512` | 4 | `325.4 us` | **`101.6 us`** | **3.2×** | 90.1% |
+| `IQ4_XS_down` | `pp_dn_2048x512` | 2 | `232.3 us` | **`40.7 us`** | **5.7×** | 72.8% |
+| `IQ4_XS_down` | `pp_dn_2048x512` | 4 | `270.9 us` | **`68.3 us`** | **4.0×** | 86.8% |
+| `Q4_K_swiglu` | `pp_gu_512x2048` | 8 | `705.3 us` | **`374.9 us`** | **1.9×** | 67.0% |
+| `Q5_K_swiglu` | `pp_gu_512x2048` | 8 | `849.0 us` | **`395.1 us`** | **2.1×** | 77.7% |
+| `IQ4_XS_swiglu` | `pp_gu_512x2048` | 8 | `705.2 us` | **`259.7 us`** | **2.7×** | 91.3% |
+| `Q4_K_swiglu` | `tp_gu_256x2048` | 8 | `367.3 us` | **`144.7 us`** | **2.5×** | 86.8% |
+| `Q5_K_swiglu` | `tp_gu_256x2048` | 8 | `460.0 us` | **`235.6 us`** | **2.0×** | 65.1% |
+| `IQ4_XS_swiglu` | `tp_gu_256x2048` | 8 | `355.5 us` | **`91.1 us`** | **3.9×** | **130.1%** |
+
+### Dual-`gfx1200` PP `[28+12]` MTP After Fix (`--max-context 8192`)
+
+| Config | Prompt | TTFT (ms) | Prefill (tok/s) | Decode Before (tok/s) | Decode After (tok/s) | MTP Accepted / Proposed |
+|---|---|---:|---:|---:|---:|---:|
+| `--no-mtp` | `code` | `649.3` | `93.95` | `35.98` | `35.18` | — |
+| `--mtp-drafts 2` | `code` | `561.6` | `108.62` | `29.25` | **`36.38`** (+24.4%) | `74/106` (69.8%) |
+| `--mtp-drafts 3` | `code` | `557.4` | `109.44` | `25.52` | `30.80` (+20.7%) | `78/146` (53.4%) |
+| `--no-mtp` | `tech` | `682.4` | `63.01` | `28.26` | `27.10` | — |
+| `--mtp-drafts 2` | `tech` | `541.9` | `79.36` | `19.40` | **`27.11`** (+39.7%) | `64/124` (51.6%) |
+| `--mtp-drafts 3` | `tech` | `537.3` | `80.03` | `20.43` | `23.43` (+14.7%) | `64/186` (34.4%) |

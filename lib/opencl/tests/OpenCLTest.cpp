@@ -1738,7 +1738,9 @@ void testLiveOracleParityIfAvailable(Compute::KernelProfile profile)
         for (auto id : { gQ, gK, gV, gNW, gQOut })
             (void)gpu.free(id);
 
-        // Small-K Q5_K half-warp (cols = 512, even rows) + CSR dedup small-batch MoE (active = 12 < 64).
+        // Small-K Q5_K half-warp (cols = 512, even rows) + CSR dedup small-batch MoE covering all 7 kernels
+        // across cnt = 0, 1, 2, 3, 4, and 5 (multi-tile p += 4 wraparound) plus non-multiple-of-4 rows (67)
+        // and multi-row-per-wave tiling (numExperts = 64, rows = 260, active = 16).
         constexpr std::size_t mRows = 64;
         constexpr std::size_t mCols = 512;
         constexpr std::size_t mExp = 4;
@@ -1793,6 +1795,108 @@ void testLiveOracleParityIfAvailable(Compute::KernelProfile profile)
             (void)cpu.free(id);
         for (auto id : { gX, gIds, gOff, gSlot, gW5, gOut })
             (void)gpu.free(id);
+
+        // Full 7-kernel CSR dedup parity: cnt = {0, 1, 2, 3, 4, 5}, odd rows = 67, and 64-expert rowsPerWg = 16 path.
+        auto runDedupParityCase = [&](std::size_t dRows, std::size_t dCols, std::size_t dExp, const std::vector<std::uint32_t>& dIds, std::size_t dTopK, std::string_view tag) {
+            const std::size_t dActive = dIds.size();
+            const std::size_t dBatch = (dActive + dTopK - 1) / dTopK;
+            const std::size_t dBlocks = dExp * dRows * (dCols / 256);
+            std::vector<float> dX(dBatch * dCols);
+            for (std::size_t i = 0; i < dX.size(); ++i)
+                dX[i] = 0.08F * std::sin(static_cast<float>(i) * 0.037F + 0.1F);
+            std::vector<float> dXs(dActive * dCols);
+            for (std::size_t i = 0; i < dXs.size(); ++i)
+                dXs[i] = 0.08F * std::cos(static_cast<float>(i) * 0.029F - 0.2F);
+
+            std::vector<Gguf::BlockQ4K> dq4(dBlocks);
+            std::vector<Gguf::BlockQ5K> dq5(dBlocks);
+            std::vector<Gguf::BlockQ6K> dq6(dBlocks);
+            std::vector<Gguf::BlockIQ4XS> diq4(dBlocks);
+            for (std::size_t b = 0; b < dBlocks; ++b) {
+                dq4[b].d = 0x2E00U;
+                dq4[b].dmin = 0x2400U;
+                dq5[b].d = 0x2E00U;
+                dq5[b].dmin = 0x2400U;
+                dq6[b].d = 0x2C00U;
+                diq4[b].d = 0x2C00U;
+                diq4[b].scalesH = static_cast<std::uint16_t>((b * 3U) & 0xFFFFU);
+                for (std::size_t s = 0; s < 4; ++s)
+                    diq4[b].scalesL[s] = static_cast<std::uint8_t>((b + s * 5U) & 0xFFU);
+                for (std::size_t s = 0; s < 12; ++s) {
+                    dq4[b].scales[s] = static_cast<std::uint8_t>((b + s) % 15U + 1U);
+                    dq5[b].scales[s] = static_cast<std::uint8_t>((b + s * 2U) % 15U + 1U);
+                }
+                for (std::size_t s = 0; s < 16; ++s)
+                    dq6[b].scales[s] = static_cast<std::int8_t>(static_cast<int>((b + s) % 9U) - 4);
+                for (std::size_t q = 0; q < 32; ++q)
+                    dq5[b].qh[q] = static_cast<std::uint8_t>((b * 7U + q * 3U) & 0xFFU);
+                for (std::size_t q = 0; q < 64; ++q)
+                    dq6[b].qh[q] = static_cast<std::uint8_t>((b * 11U + q * 5U) & 0xFFU);
+                for (std::size_t q = 0; q < 128; ++q) {
+                    dq4[b].qs[q] = static_cast<std::uint8_t>((b * 5U + q * 7U) & 0xFFU);
+                    dq5[b].qs[q] = static_cast<std::uint8_t>((b * 9U + q * 3U) & 0xFFU);
+                    dq6[b].ql[q] = static_cast<std::uint8_t>((b * 3U + q * 11U) & 0xFFU);
+                    diq4[b].qs[q] = static_cast<std::uint8_t>((b * 13U + q * 5U) & 0xFFU);
+                }
+            }
+
+            auto cdX = uploadFloats(cpu, dX), gdX = uploadFloats(gpu, dX);
+            auto cdXs = uploadFloats(cpu, dXs), gdXs = uploadFloats(gpu, dXs);
+            auto cdIds = *cpu.allocate(dActive * sizeof(std::uint32_t)), gdIds = *gpu.allocate(dActive * sizeof(std::uint32_t));
+            auto cdOff = *cpu.allocate((dExp + 1) * sizeof(std::uint32_t)), gdOff = *gpu.allocate((dExp + 1) * sizeof(std::uint32_t));
+            auto cdSlot = *cpu.allocate(dActive * sizeof(std::uint32_t)), gdSlot = *gpu.allocate(dActive * sizeof(std::uint32_t));
+            auto cdOut = *cpu.allocate(dActive * dRows * sizeof(float)), gdOut = *gpu.allocate(dActive * dRows * sizeof(float));
+            expect(cpu.upload(cdIds, std::as_bytes(std::span(dIds))).has_value()
+                    && gpu.upload(gdIds, std::as_bytes(std::span(dIds))).has_value()
+                    && cpu.moeBuildExpertSchedule(cdOff, cdSlot, cdIds, dActive, dExp).has_value()
+                    && gpu.moeBuildExpertSchedule(gdOff, gdSlot, gdIds, dActive, dExp).has_value(),
+                tag);
+
+            auto checkMatVec = [&](Gguf::TensorType ty, std::span<const std::byte> bytes, std::size_t gs, std::string_view label) {
+                auto cw = *cpu.allocate(bytes.size()), gw = *gpu.allocate(bytes.size());
+                expect(cpu.upload(cw, bytes).has_value() && gpu.upload(gw, bytes).has_value(), label);
+                expect(cpu.moeGroupedMatMul(cdOut, cw, ty, (gs == 1) ? cdXs : cdX, cdIds, cdOff, cdSlot, dRows, dCols, dExp, dActive, gs).has_value()
+                        && gpu.moeGroupedMatMul(gdOut, gw, ty, (gs == 1) ? gdXs : gdX, gdIds, gdOff, gdSlot, dRows, dCols, dExp, dActive, gs).has_value(),
+                    label);
+                checkParity(downloadFloats(gpu, gdOut, dActive * dRows), downloadFloats(cpu, cdOut, dActive * dRows), label, 5e-3F);
+                (void)cpu.free(cw);
+                (void)gpu.free(gw);
+            };
+            auto checkSwiGlu = [&](Gguf::TensorType ty, std::span<const std::byte> bytes, std::string_view label) {
+                auto cw = *cpu.allocate(bytes.size()), gw = *gpu.allocate(bytes.size());
+                expect(cpu.upload(cw, bytes).has_value() && gpu.upload(gw, bytes).has_value(), label);
+                expect(cpu.moeGroupedFusedSwiGlu(cdOut, cw, cw, ty, cdX, cdIds, cdOff, cdSlot, dRows, dCols, dExp, dActive, dTopK).has_value()
+                        && gpu.moeGroupedFusedSwiGlu(gdOut, gw, gw, ty, gdX, gdIds, gdOff, gdSlot, dRows, dCols, dExp, dActive, dTopK).has_value(),
+                    label);
+                const auto got = downloadFloats(gpu, gdOut, dActive * dRows);
+                const auto ref = downloadFloats(cpu, cdOut, dActive * dRows);
+                float maxRef = 1.0F;
+                for (float v : ref)
+                    maxRef = std::max(maxRef, std::abs(v));
+                checkParity(got, ref, label, std::max(6e-2F, 1e-4F * maxRef));
+                (void)cpu.free(cw);
+                (void)gpu.free(gw);
+            };
+
+            const std::string pfx(tag);
+            checkMatVec(Gguf::TensorType::Q4_K, std::as_bytes(std::span(dq4)), 1, pfx + " dedup Q4_K matvec");
+            checkMatVec(Gguf::TensorType::Q5_K, std::as_bytes(std::span(dq5)), dTopK, pfx + " dedup Q5_K matvec");
+            checkMatVec(Gguf::TensorType::Q6_K, std::as_bytes(std::span(dq6)), 1, pfx + " dedup Q6_K matvec");
+            checkMatVec(Gguf::TensorType::IQ4_XS, std::as_bytes(std::span(diq4)), 1, pfx + " dedup IQ4_XS matvec");
+            checkSwiGlu(Gguf::TensorType::Q4_K, std::as_bytes(std::span(dq4)), pfx + " dedup Q4_K swiglu");
+            checkSwiGlu(Gguf::TensorType::Q5_K, std::as_bytes(std::span(dq5)), pfx + " dedup Q5_K swiglu");
+            checkSwiGlu(Gguf::TensorType::IQ4_XS, std::as_bytes(std::span(diq4)), pfx + " dedup IQ4_XS swiglu");
+
+            for (auto id : { cdX, cdXs, cdIds, cdOff, cdSlot, cdOut })
+                (void)cpu.free(id);
+            for (auto id : { gdX, gdXs, gdIds, gdOff, gdSlot, gdOut })
+                (void)gpu.free(id);
+        };
+
+        // Counts per expert: e0=0, e1=1, e2=2, e3=3, e4=4, e5=5 (15 active slots, odd rows=67).
+        runDedupParityCase(67, 256, 6, { 1, 2, 3, 4, 5, 2, 3, 4, 5, 3, 4, 5, 4, 5, 5 }, 3, "odd67");
+        // Multi-row-per-wave tiling path (numExperts=64, rows=260, active=16 -> rowsPerWg=16).
+        runDedupParityCase(260, 256, 64, { 0, 1, 5, 5, 9, 9, 9, 17, 17, 17, 17, 42, 42, 42, 42, 42 }, 4, "exp64r260");
 
         // Stage 2: mtpConcatHc parity (batch = 1 and batch = 4, hcCount = 4, hiddenDim = 64) (REQ-008, REQ-019).
         for (const std::size_t mB : { std::size_t { 1 }, std::size_t { 4 } }) {
