@@ -68,6 +68,8 @@ struct CliOptions {
     Herald::PrefixCachePrecision prefixCachePrecision { Herald::PrefixCachePrecision::F16 }; ///< Prefix cache storage precision.
     Compute::KvCacheType kvCacheType { Compute::KvCacheType::F16 }; ///< Active on-device KV cache storage format (`f16`, `q8_0`, `q4_0`, `f32`).
     std::size_t maxContextTokens { 2048 }; ///< Maximum KV cache context length (`[64, 262144]`, `REQ-009`).
+    bool kvGrow { true }; ///< Grow-on-demand KV cache allocation (`--kv-grow` / `--no-kv-grow`, `REQ-019`).
+    bool kvStreaming { true }; ///< Stream sparse Q4_0 KV from pinned host above VRAM cap (`--kv-streaming`, `REQ-019`).
     bool enableThinking { false }; ///< Default Qwen3.5 thinking mode when request omits `enable_thinking` (`REQ-009`).
     std::size_t maxConnections { 16 }; ///< Worker thread count serving concurrent TCP connections (`REQ-004`).
     std::size_t maxQueued { 8 }; ///< Maximum queued inference requests before immediate `429` (`REQ-014`).
@@ -92,7 +94,7 @@ void printUsage()
 {
     std::cout << "Usage: herald [--host <ipv4>] [--port <port>] [--api-key <token>] [--model <gguf-path>] [--model-id <name>] "
                  "[--backend auto|opencl|cpu] [--kernel-profile auto|generic|x86_64/generic|amd/zen3|amd/gfx1200] "
-                 "[--max-context <64..262144>] [--enable-thinking] [--kv-cache-type f16|q8_0|q4_0|f32] [--prefix-cache-type f16|q8_0|q4_0|f32] "
+                 "[--max-context <64..262144>] [--kv-grow|--no-kv-grow] [--kv-streaming] [--enable-thinking] [--kv-cache-type f16|q8_0|q4_0|f32] [--prefix-cache-type f16|q8_0|q4_0|f32] "
                  "[--prefix-cache-slots <0..64>] [--no-prefix-cache] [--max-connections <n>] [--max-queued <0..64>] "
                  "[--queue-timeout-ms <0..600000>] [--read-timeout-ms <ms>] [--cors-origin <origin>] "
                  "[--keep-alive-timeout-ms <0..600000>] [--max-keep-alive-requests <1..1024>] [--gpus auto|N] [--split-mode layer|tensor] [--tensor-parallel] [--gpu-moe-layers auto|N] [--ubatch <64..2048>] [--moe-profile <path>] [--moe-profile-out <path>] [--pcie-frac <0..1>] [--log-requests|--no-log-requests] [--no-mtp] [--mtp-drafts <1..3>] [--no-qsa] "
@@ -159,6 +161,12 @@ void printUsage()
             if (ec != std::errc { } || ptr != valStr.data() + valStr.size() || maxCtx < 64 || maxCtx > 262144)
                 return std::nullopt;
             opts.maxContextTokens = maxCtx;
+        } else if (arg == "--kv-grow") {
+            opts.kvGrow = true;
+        } else if (arg == "--no-kv-grow") {
+            opts.kvGrow = false;
+        } else if (arg == "--kv-streaming") {
+            opts.kvStreaming = true;
         } else if (arg == "--enable-thinking") {
             opts.enableThinking = true;
         } else if (arg == "--kv-cache-type" && i + 1 < argc) {
@@ -483,6 +491,8 @@ int main(int argc, char* argv[])
             q4Opts.maxQueued = opts->maxQueued;
             q4Opts.queueTimeoutMs = opts->queueTimeoutMs;
             q4Opts.maxContextTokens = opts->maxContextTokens;
+            q4Opts.kvGrow = opts->kvGrow;
+            q4Opts.kvStreaming = opts->kvStreaming;
             q4Opts.enableThinking = opts->enableThinking;
             q4Opts.kvCacheType = opts->kvCacheType;
             q4Opts.prefixCacheSlots = opts->prefixCacheSlots;

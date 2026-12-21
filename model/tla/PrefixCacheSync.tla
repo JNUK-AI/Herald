@@ -20,9 +20,10 @@ VARIABLES
     live_state_len,
     live_tokens_len,
     cached_len,
+    pending_snapshot,
     corrupted
 
-vars == <<phase, turn, prompt_len, live_state_len, live_tokens_len, cached_len, corrupted>>
+vars == <<phase, turn, prompt_len, live_state_len, live_tokens_len, cached_len, pending_snapshot, corrupted>>
 
 Init ==
     /\ phase = "Idle"
@@ -31,10 +32,12 @@ Init ==
     /\ live_state_len = 0
     /\ live_tokens_len = 0
     /\ cached_len = 0
+    /\ pending_snapshot = FALSE
     /\ corrupted = FALSE
 
 StartTurn_CacheHitSkipRestore ==
     /\ phase = "Idle"
+    /\ ~pending_snapshot
     /\ turn < MaxTurns
     /\ \E p \in 1..MaxTokens :
         /\ cached_len > 0
@@ -44,10 +47,11 @@ StartTurn_CacheHitSkipRestore ==
         /\ turn' = turn + 1
         /\ prompt_len' = p
         /\ corrupted' = (live_state_len /= cached_len)
-        /\ UNCHANGED <<live_state_len, live_tokens_len, cached_len>>
+        /\ UNCHANGED <<live_state_len, live_tokens_len, cached_len, pending_snapshot>>
 
 StartTurn_CacheHitRestore ==
     /\ phase = "Idle"
+    /\ ~pending_snapshot
     /\ turn < MaxTurns
     /\ \E p \in 1..MaxTokens :
         /\ cached_len > 0
@@ -58,10 +62,11 @@ StartTurn_CacheHitRestore ==
         /\ prompt_len' = p
         /\ live_state_len' = cached_len
         /\ live_tokens_len' = cached_len
-        /\ UNCHANGED <<cached_len, corrupted>>
+        /\ UNCHANGED <<cached_len, pending_snapshot, corrupted>>
 
 StartTurn_CacheMissReset ==
     /\ phase = "Idle"
+    /\ ~pending_snapshot
     /\ turn < MaxTurns
     /\ \E p \in 1..MaxTokens :
         /\ phase' = "Prefill"
@@ -69,42 +74,51 @@ StartTurn_CacheMissReset ==
         /\ prompt_len' = p
         /\ live_state_len' = 0
         /\ live_tokens_len' = 0
-        /\ UNCHANGED <<cached_len, corrupted>>
+        /\ UNCHANGED <<cached_len, pending_snapshot, corrupted>>
 
 PrefillStep ==
     /\ phase = "Prefill"
     /\ live_state_len < prompt_len
     /\ live_state_len' = live_state_len + 1
     /\ live_tokens_len' = live_tokens_len + 1
-    /\ UNCHANGED <<phase, turn, prompt_len, cached_len, corrupted>>
+    /\ UNCHANGED <<phase, turn, prompt_len, cached_len, pending_snapshot, corrupted>>
 
 PrefillFinishAndSnapshot ==
     /\ phase = "Prefill"
     /\ live_state_len = prompt_len
     /\ cached_len' = prompt_len
+    /\ pending_snapshot' = TRUE
     /\ phase' = "Decode"
     /\ UNCHANGED <<turn, prompt_len, live_state_len, live_tokens_len, corrupted>>
+
+FlushPendingSnapshot ==
+    /\ pending_snapshot
+    /\ pending_snapshot' = FALSE
+    /\ UNCHANGED <<phase, turn, prompt_len, live_state_len, live_tokens_len, cached_len, corrupted>>
 
 DecodeStep ==
     /\ phase = "Decode"
     /\ live_state_len < MaxTokens
     /\ live_state_len' = live_state_len + 1
     /\ live_tokens_len' = live_tokens_len + 1
-    /\ UNCHANGED <<phase, turn, prompt_len, cached_len, corrupted>>
+    /\ UNCHANGED <<phase, turn, prompt_len, cached_len, pending_snapshot, corrupted>>
 
 DecodeFinish ==
     /\ phase = "Decode"
+    /\ ~pending_snapshot
     /\ phase' = IF turn = MaxTurns THEN "Done" ELSE "Idle"
-    /\ UNCHANGED <<turn, prompt_len, live_state_len, live_tokens_len, cached_len, corrupted>>
+    /\ UNCHANGED <<turn, prompt_len, live_state_len, live_tokens_len, cached_len, pending_snapshot, corrupted>>
 
 ForwardErrorInvalidate ==
     /\ phase \in {"Prefill", "Decode"}
     /\ live_tokens_len' = 0
+    /\ pending_snapshot' = FALSE
     /\ phase' = IF turn = MaxTurns THEN "Done" ELSE "Idle"
     /\ UNCHANGED <<turn, prompt_len, live_state_len, cached_len, corrupted>>
 
 StutterDone ==
     /\ phase = "Done"
+    /\ ~pending_snapshot
     /\ UNCHANGED vars
 
 Next ==
@@ -113,6 +127,7 @@ Next ==
     \/ StartTurn_CacheMissReset
     \/ PrefillStep
     \/ PrefillFinishAndSnapshot
+    \/ FlushPendingSnapshot
     \/ DecodeStep
     \/ DecodeFinish
     \/ ForwardErrorInvalidate
@@ -129,6 +144,7 @@ TypeOK ==
     /\ live_state_len \in 0..MaxTokens
     /\ live_tokens_len \in 0..MaxTokens
     /\ cached_len \in 0..MaxTokens
+    /\ pending_snapshot \in BOOLEAN
     /\ corrupted \in BOOLEAN
 
 LiveTokensSoundnessInv ==

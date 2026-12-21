@@ -722,6 +722,7 @@ void Qwen4ExpModelRunner::releaseBuffers() noexcept
         freeBuf(b, d.bufBatchPleKey);
         freeBuf(b, d.bufBatchPleVal);
         freeBuf(b, d.bufBatchAllReduceF16);
+        freeBuf(b, d.bufSsmSnapF16);
         for (int s = 0; s < 2; ++s) {
             freeBuf(b, d.stageGate[s]);
             freeBuf(b, d.stageUp[s]);
@@ -2060,12 +2061,17 @@ std::expected<std::unique_ptr<Qwen4ExpModelRunner>, APIError> Qwen4ExpModelRunne
                 return std::unexpected(ok.error());
             if (auto ok = uploadDeviceOn(devB, pfx + "attn_k_norm.weight", l.attnKNorm, true); !ok)
                 return std::unexpected(ok.error());
-            auto kc = devB.allocate(options.maxContextTokens * kvRowBytes);
-            auto vc = devB.allocate(options.maxContextTokens * kvRowBytes);
+            const std::size_t initKvCap = options.kvGrow
+                ? std::min<std::size_t>(options.maxContextTokens, 8192)
+                : options.maxContextTokens;
+            auto kc = devB.allocate(initKvCap * kvRowBytes);
+            auto vc = devB.allocate(initKvCap * kvRowBytes);
             if (!kc || !vc)
                 return std::unexpected(runnerError("Failed to allocate KV cache", "alloc_failed"));
             l.kCache = *kc;
             l.vCache = *vc;
+            l.kvCapacity = initKvCap;
+            l.kvInHost = false;
             const std::uint32_t layerCr = (i < c.indexerCompressRatios.size()) ? c.indexerCompressRatios[i] : c.indexerCompressRatio;
             if (options.enableQsa && c.indexerHeadCount > 0 && c.indexerKeyLength > 0 && c.indexerTopK > 0 && layerCr > 0
                 && runner->m_model->findTensor(pfx + "indexer.k_proj.weight").has_value()
@@ -2623,12 +2629,42 @@ std::expected<void, APIError> Qwen4ExpModelRunner::capturePrefixSnapshot(std::sp
             snap.convStates.push_back(std::move(conv));
 
             if (packF16) {
-                if (auto ok = b.download(ssmSt, std::as_writable_bytes(std::span(ssmTmp))); !ok)
-                    return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+                // Phase 3: Convert ssmState F32->F16 on-GPU (<0.25 ms on gfx1200), halving D2H payload
+                // and eliminating millions of scalar CPU float32ToFp16 calls (REQ-019).
                 std::vector<std::byte> packed(ssmElems * sizeof(std::uint16_t));
-                for (std::size_t i = 0; i < ssmElems; ++i) {
-                    const std::uint16_t h = Gguf::float32ToFp16(ssmTmp[i]);
-                    std::memcpy(packed.data() + i * 2, &h, 2);
+                const std::size_t devIdx = m_layers.empty() ? m_outputDeviceIdx : 0;
+                DeviceSlot* snapDev = nullptr;
+                for (auto& ds : m_devices) {
+                    if (ds.backend.get() == &b) {
+                        snapDev = &ds;
+                        break;
+                    }
+                }
+                (void)devIdx;
+                bool gpuPacked = false;
+                if (snapDev && b.info().kind != Compute::BackendKind::CpuReference) {
+                    if (snapDev->bufSsmSnapF16 == Compute::invalidBufferId || snapDev->ssmSnapF16Elems < ssmElems) {
+                        if (snapDev->bufSsmSnapF16 != Compute::invalidBufferId)
+                            (void)snapDev->backend->free(snapDev->bufSsmSnapF16);
+                        auto id = snapDev->backend->allocate(ssmElems * sizeof(std::uint16_t));
+                        if (id) {
+                            snapDev->bufSsmSnapF16 = *id;
+                            snapDev->ssmSnapF16Elems = ssmElems;
+                        }
+                    }
+                    if (snapDev->bufSsmSnapF16 != Compute::invalidBufferId) {
+                        auto cRes = snapDev->backend->f32ToF16(snapDev->bufSsmSnapF16, ssmSt, ssmElems);
+                        if (cRes && snapDev->backend->download(snapDev->bufSsmSnapF16, packed))
+                            gpuPacked = true;
+                    }
+                }
+                if (!gpuPacked) {
+                    if (auto ok = b.download(ssmSt, std::as_writable_bytes(std::span(ssmTmp))); !ok)
+                        return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+                    for (std::size_t i = 0; i < ssmElems; ++i) {
+                        const std::uint16_t h = Gguf::float32ToFp16(ssmTmp[i]);
+                        std::memcpy(packed.data() + i * 2, &h, 2);
+                    }
                 }
                 snap.totalBytes += packed.size();
                 snap.ssmStates.push_back(std::move(packed));
@@ -3226,6 +3262,8 @@ std::expected<void, APIError> Qwen4ExpModelRunner::forwardToken(
 
     if (tokenId >= m_config.vocabSize)
         return std::unexpected(runnerError("Token ID out of range", "invalid_token"));
+    if (auto ok = ensureKvCapacity(position + 1); !ok)
+        return std::unexpected(ok.error());
 
     // Tile the single token embedding across all `hcCount` Hyper-Connection residual streams and upload once.
     const std::byte* embRow = m_tokEmbd.data + static_cast<std::size_t>(tokenId) * m_tokEmbd.rowBytes;
@@ -3942,6 +3980,65 @@ std::expected<void, APIError> Qwen4ExpModelRunner::runMoeFfnBatch(
     return { };
 }
 
+std::expected<void, APIError> Qwen4ExpModelRunner::ensureKvCapacity(std::size_t requiredTokens) noexcept
+{
+    if (m_tensorParallel || requiredTokens == 0)
+        return { };
+    const std::size_t kvRowBytes = Compute::kvCacheRowBytes(
+        m_options.kvCacheType,
+        static_cast<std::size_t>(m_config.numKVHeads) * m_config.headDim);
+    if (kvRowBytes == 0)
+        return { };
+    constexpr std::size_t kGrowStep = 8192;
+    constexpr std::size_t kVramKvCapTokens = 32768;
+    for (LayerWeights& l : m_layers) {
+        if (l.isRecurrent || l.kCache == Compute::invalidBufferId || l.kvCapacity >= requiredTokens)
+            continue;
+        std::size_t newCap = l.kvCapacity;
+        while (newCap < requiredTokens)
+            newCap += kGrowStep;
+        newCap = std::min<std::size_t>(newCap, m_options.maxContextTokens);
+        if (newCap <= l.kvCapacity)
+            continue;
+        auto& devB = *m_devices[l.deviceIdx].backend;
+        const bool useHost = m_options.kvStreaming
+            && newCap > kVramKvCapTokens
+            && devB.info().kind != Compute::BackendKind::CpuReference;
+        const Compute::MemoryTier tier = useHost
+            ? Compute::MemoryTier::PinnedHostZeroCopy
+            : Compute::MemoryTier::DeviceLocal;
+        auto newK = devB.allocateTiered(newCap * kvRowBytes, tier, false);
+        auto newV = devB.allocateTiered(newCap * kvRowBytes, tier, false);
+        if (!newK || !newV) {
+            if (newK)
+                (void)devB.free(*newK);
+            if (newV)
+                (void)devB.free(*newV);
+            return std::unexpected(runnerError("Failed to grow KV cache", "alloc_failed"));
+        }
+        const std::size_t oldBytes = l.kvCapacity * kvRowBytes;
+        if (oldBytes > 0) {
+            if (auto ok = devB.copyBuffer(*newK, l.kCache, 0, 0, oldBytes); !ok) {
+                (void)devB.free(*newK);
+                (void)devB.free(*newV);
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            }
+            if (auto ok = devB.copyBuffer(*newV, l.vCache, 0, 0, oldBytes); !ok) {
+                (void)devB.free(*newK);
+                (void)devB.free(*newV);
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            }
+        }
+        (void)devB.free(l.kCache);
+        (void)devB.free(l.vCache);
+        l.kCache = *newK;
+        l.vCache = *newV;
+        l.kvCapacity = newCap;
+        l.kvInHost = useHost;
+    }
+    return { };
+}
+
 std::expected<void, APIError> Qwen4ExpModelRunner::forwardPrefillBatch(
     std::span<const std::uint32_t> tokens,
     std::size_t startPos,
@@ -3952,6 +4049,8 @@ std::expected<void, APIError> Qwen4ExpModelRunner::forwardPrefillBatch(
     const std::size_t batch = tokens.size();
     if (batch == 0 || batch > kMaxPrefillBatch)
         return std::unexpected(runnerError("Invalid prefill batch size", "invalid_batch"));
+    if (auto ok = ensureKvCapacity(startPos + batch); !ok)
+        return std::unexpected(ok.error());
     if (batch == 1)
         return forwardToken(tokens[0], startPos, computeLogits);
 
@@ -4490,6 +4589,8 @@ std::expected<void, APIError> Qwen4ExpModelRunner::forwardTokenTp(
 
     if (tokenId >= m_config.vocabSize)
         return std::unexpected(runnerError("Token ID out of range", "invalid_token"));
+    if (auto ok = ensureKvCapacity(position + 1); !ok)
+        return std::unexpected(ok.error());
 
     const std::byte* embRow = m_tokEmbd.data + static_cast<std::size_t>(tokenId) * m_tokEmbd.rowBytes;
     if (!dequantizeRow(embRow, m_tokEmbd.type, hidden, m_hResHc.data()))

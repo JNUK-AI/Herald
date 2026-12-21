@@ -71,6 +71,8 @@ struct Qwen4ExpRunnerOptions {
     std::size_t maxQueued { 8 }; ///< Maximum queued waiters before immediate `429` (`REQ-014`).
     std::uint64_t queueTimeoutMs { 30000 }; ///< Maximum FIFO queue wait time in milliseconds (`REQ-014`).
     std::size_t maxContextTokens { 2048 }; ///< Maximum KV cache sequence length allocated per full-attn layer.
+    bool kvGrow { true }; ///< Grow-on-demand KV allocation starting at `min(maxContextTokens, 8192)` (`REQ-019`).
+    bool kvStreaming { true }; ///< Stream overflow sparse Q4_0 KV from `PinnedHostZeroCopy` above VRAM cap (`REQ-019`).
     bool enableThinking { false }; ///< Leaves `<think>` open when `true`; closes `<think></think>` when `false`.
     Compute::KvCacheType kvCacheType { Compute::KvCacheType::F16 }; ///< Active KV cache format (`F16`, `Q8_0`, `Q4_0`, `F32`).
     std::size_t prefixCacheSlots { 4 }; ///< Maximum cached prefix snapshots (`0` disables prefix caching, `REQ-019`).
@@ -341,6 +343,8 @@ private:
         DeviceWeight attnKNorm; ///< Per-head K RMSNorm gamma.
         Compute::BufferId kCache { Compute::invalidBufferId }; ///< Device key cache.
         Compute::BufferId vCache { Compute::invalidBufferId }; ///< Device value cache.
+        std::size_t kvCapacity { 0 }; ///< Currently allocated token capacity of `kCache`/`vCache` (`--kv-grow`).
+        bool kvInHost { false }; ///< `true` when `kCache`/`vCache` live in `PinnedHostZeroCopy` (`--kv-streaming`).
         bool hasQsa { false }; ///< `true` when QSA sparse indexer weights & caches are active on this layer (`REQ-019`).
         DeviceWeight indexKProj; ///< QSA `indexer.k_proj` `[idxDim, hiddenDim]` (`F32`).
         DeviceWeight indexQProj; ///< QSA `indexer.q_proj` `[idxHeads * idxDim, hiddenDim]` (`F32`).
@@ -495,6 +499,8 @@ private:
         Compute::BufferId bufBatchPleKey { Compute::invalidBufferId }; ///< `[B, hcDim]`.
         Compute::BufferId bufBatchPleVal { Compute::invalidBufferId }; ///< `[B, hiddenDim]`.
         Compute::BufferId bufBatchAllReduceF16 { Compute::invalidBufferId }; ///< Packed FP16 staging `[B * hiddenDim]` for TP All-Reduce (`REQ-008`, `REQ-019`).
+        Compute::BufferId bufSsmSnapF16 { Compute::invalidBufferId }; ///< Reusable on-GPU FP16 snapshot scratch for `ssmState` (`REQ-019`).
+        std::size_t ssmSnapF16Elems { 0 }; ///< Capacity of `bufSsmSnapF16` in `uint16_t` elements.
         Compute::BufferId bufVerifyLogits { Compute::invalidBufferId }; ///< Batched verification logits `[kMaxSpecBatch * shardVocab]` (`REQ-020`).
 
         // 2-slot VRAM cold-expert staging ring for async H2D overlap during prefill (REQ-008, REQ-019).
@@ -610,6 +616,12 @@ private:
         const DeviceWeight& w,
         Compute::BufferId mat,
         std::size_t batch) noexcept;
+
+    /// @brief Ensures all full-attention KV caches hold at least `requiredTokens` (`--kv-grow`, `--kv-streaming`, `REQ-019`).
+    /// @param[in] requiredTokens Minimum required KV sequence capacity.
+    /// @return Empty expected on success, or `500` `APIError` on allocation/copy failure.
+    /// @throws None (noexcept).
+    [[nodiscard]] std::expected<void, APIError> ensureKvCapacity(std::size_t requiredTokens) noexcept;
 
     /// @brief Lazily allocates batched prefill scratch buffers on `dev` (`REQ-008`, `REQ-019`).
     /// @param[in,out] dev Device slot requiring batched scratch buffers.

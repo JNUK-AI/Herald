@@ -491,7 +491,7 @@ package HeraldRequirements {
     }
 
     requirement def <'REQ-019'> MultiArchitectureGGUFRequirement {
-        doc /* The server shall dispatch across multiple GGUF v3 model architectures (qwen35 and qwen4exp) including multi-shard GGUF files, Hyper-Connections, Per-Layer Embedding (PLE) n-gram tables, hybrid Gated DeltaNet + QSA sparse FlashAttention (--no-qsa, top_k, compress_ratio), native blk.40 NextN/MTP speculative decoding (--no-mtp, --mtp-drafts), Sparse MoE routing with per-expert frequency-tiered VRAM+PinnedHostZeroCopy offload (--moe-profile, --moe-profile-out), batched prefill (--ubatch up to 2048) with dual-queue async H2D staging overlap, prefix state caching, multi-GPU VRAM MoE offload, and BF16/IQ4_NL/IQ4_XS tensors. */
+        doc /* The server shall dispatch across multiple GGUF v3 model architectures (qwen35 and qwen4exp) including multi-shard GGUF files, Hyper-Connections, Per-Layer Embedding (PLE) n-gram tables, hybrid Gated DeltaNet + QSA sparse FlashAttention (--no-qsa, top_k, compress_ratio), native blk.40 NextN/MTP speculative decoding (--no-mtp, --mtp-drafts), Sparse MoE routing with per-expert frequency-tiered VRAM+PinnedHostZeroCopy offload (--moe-profile, --moe-profile-out), batched prefill (--ubatch up to 2048) with dual-queue async H2D staging overlap, grow-on-demand KV cache (--kv-grow) with pinned-host sparse Q4_0 KV streaming (--kv-streaming), async GPU-FP16 prefix state caching, multi-GPU VRAM MoE offload, and BF16/IQ4_NL/IQ4_XS tensors. */
         @NormativeRef {
             spec_name = "GGUF v3";
             clause = "Sharded split.* metadata, BF16, IQ4_NL (32 elems/18 B), and IQ4_XS (256 elems/136 B)";
