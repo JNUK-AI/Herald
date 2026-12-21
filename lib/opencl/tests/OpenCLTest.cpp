@@ -218,10 +218,10 @@ void testLiveOracleParityIfAvailable(Compute::KernelProfile profile)
     std::cout << "Testing live OpenCL device: " << gpu.info().deviceName
               << " (profile=" << gpu.info().kernelProfile << ")\n";
 
-    const auto checkParity = [&](const std::vector<float>& got, const std::vector<float>& ref, std::string_view label) {
+    const auto checkParity = [&](const std::vector<float>& got, const std::vector<float>& ref, std::string_view label, float tol = 1e-3F) {
         expect(got.size() == ref.size(), label);
         for (std::size_t i = 0; i < got.size(); ++i)
-            expect(approx(got[i], ref[i]), label);
+            expect(approx(got[i], ref[i], tol), label);
     };
 
     const std::vector<float> aData { 1.0F, 2.0F, 3.0F, 4.0F };
@@ -1007,6 +1007,110 @@ void testLiveOracleParityIfAvailable(Compute::KernelProfile profile)
             (void)cpu.free(id);
         for (auto id : { gdS, gdQ, gdK, gdV, gdD, gdB, gdO })
             (void)gpu.free(id);
+
+        // Multi-chunk WY Gated DeltaNet parity (batch=53, non-multiple of 16, including decay == 0 edge case).
+        constexpr std::size_t wyHeads = 4;
+        constexpr std::size_t wyDim = 128;
+        constexpr std::size_t wyBatch = 53;
+        std::vector<float> wyS(wyHeads * wyDim * wyDim);
+        std::vector<float> wyQ(wyBatch * wyHeads * wyDim);
+        std::vector<float> wyK(wyBatch * wyHeads * wyDim);
+        std::vector<float> wyV(wyBatch * wyHeads * wyDim);
+        std::vector<float> wyDec(wyBatch * wyHeads);
+        std::vector<float> wyBet(wyBatch * wyHeads);
+        for (std::size_t i = 0; i < wyS.size(); ++i)
+            wyS[i] = 0.02F * std::sin(static_cast<float>(i) * 0.013F);
+        for (std::size_t i = 0; i < wyQ.size(); ++i) {
+            wyQ[i] = 0.05F * std::sin(static_cast<float>(i) * 0.041F);
+            wyK[i] = 0.05F * std::cos(static_cast<float>(i) * 0.037F);
+            wyV[i] = 0.08F * std::sin(static_cast<float>(i) * 0.023F + 0.3F);
+        }
+        for (std::size_t i = 0; i < wyDec.size(); ++i) {
+            wyDec[i] = (i == 17U * wyHeads + 1U) ? 0.0F : (0.85F + 0.1F * std::sin(static_cast<float>(i) * 0.27F));
+            wyBet[i] = 0.25F + 0.2F * std::cos(static_cast<float>(i) * 0.43F);
+        }
+        auto cwS = uploadFloats(cpu, wyS), cwQ = uploadFloats(cpu, wyQ), cwK = uploadFloats(cpu, wyK), cwV = uploadFloats(cpu, wyV);
+        auto cwD = uploadFloats(cpu, wyDec), cwB = uploadFloats(cpu, wyBet), cwO = *cpu.allocate(wyQ.size() * sizeof(float));
+        auto gwS = uploadFloats(gpu, wyS), gwQ = uploadFloats(gpu, wyQ), gwK = uploadFloats(gpu, wyK), gwV = uploadFloats(gpu, wyV);
+        auto gwD = uploadFloats(gpu, wyDec), gwB = uploadFloats(gpu, wyBet), gwO = *gpu.allocate(wyQ.size() * sizeof(float));
+        expect(cpu.gatedDeltaNetBatch(cwO, cwS, cwQ, cwK, cwV, cwD, cwB, wyHeads, wyDim, wyBatch).has_value()
+                && gpu.gatedDeltaNetBatch(gwO, gwS, gwQ, gwK, gwV, gwD, gwB, wyHeads, wyDim, wyBatch).has_value(),
+            "WY chunk16 gatedDeltaNetBatch batch=53 ok");
+        checkParity(downloadFloats(gpu, gwO, wyQ.size()), downloadFloats(cpu, cwO, wyQ.size()), "WY chunk16 batch=53 out parity", 2e-3F);
+        checkParity(downloadFloats(gpu, gwS, wyS.size()), downloadFloats(cpu, cwS, wyS.size()), "WY chunk16 batch=53 state parity", 2e-3F);
+        for (auto id : { cwS, cwQ, cwK, cwV, cwD, cwB, cwO })
+            (void)cpu.free(id);
+        for (auto id : { gwS, gwQ, gwK, gwV, gwD, gwB, gwO })
+            (void)gpu.free(id);
+
+        // Tiled FlashAttention-2 WMMA prefill (headDim=256, batch=37, posStart=29) across F32/F16/Q8_0/Q4_0 KV.
+        constexpr std::size_t faQHeads = 16;
+        constexpr std::size_t faKVHeads = 2;
+        constexpr std::size_t faHeadDim = 256;
+        constexpr std::size_t faPosStart = 29;
+        constexpr std::size_t faBatch = 37;
+        constexpr std::size_t faSeq = faPosStart + faBatch;
+        constexpr std::size_t faKvDim = faKVHeads * faHeadDim;
+        const float faScale = 1.0F / std::sqrt(static_cast<float>(faHeadDim));
+        std::vector<float> faK(faSeq * faKvDim), faV(faSeq * faKvDim), faQ(faBatch * faQHeads * faHeadDim);
+        for (std::size_t i = 0; i < faK.size(); ++i) {
+            faK[i] = 0.4F * std::sin(static_cast<float>(i) * 0.019F);
+            faV[i] = 0.4F * std::cos(static_cast<float>(i) * 0.023F + 0.2F);
+        }
+        for (std::size_t i = 0; i < faQ.size(); ++i)
+            faQ[i] = 0.4F * std::sin(static_cast<float>(i) * 0.017F + 0.5F);
+        auto cfaK = uploadFloats(cpu, faK), cfaV = uploadFloats(cpu, faV), cfaQ = uploadFloats(cpu, faQ);
+        auto gfaK = uploadFloats(gpu, faK), gfaV = uploadFloats(gpu, faV), gfaQ = uploadFloats(gpu, faQ);
+        for (const auto kt : { Compute::KvCacheType::F32, Compute::KvCacheType::F16, Compute::KvCacheType::Q8_0, Compute::KvCacheType::Q4_0 }) {
+            const std::size_t rb = Compute::kvCacheRowBytes(kt, faKvDim);
+            auto ckcF = *cpu.allocate(faSeq * rb), cvcF = *cpu.allocate(faSeq * rb);
+            auto gkcF = *gpu.allocate(faSeq * rb), gvcF = *gpu.allocate(faSeq * rb);
+            auto cfo = *cpu.allocate(faQ.size() * sizeof(float)), gfo = *gpu.allocate(faQ.size() * sizeof(float));
+            expect(cpu.kvCacheAppendBatch(ckcF, cvcF, cfaK, cfaV, 0, faKvDim, faSeq, kt).has_value()
+                    && gpu.kvCacheAppendBatch(gkcF, gvcF, gfaK, gfaV, 0, faKvDim, faSeq, kt).has_value(),
+                "flash_wmma_256 kv append ok");
+            expect(cpu.gqaAttentionBatch(cfo, cfaQ, ckcF, cvcF, faQHeads, faKVHeads, faHeadDim, faPosStart, faBatch, faScale, kt).has_value()
+                    && gpu.gqaAttentionBatch(gfo, gfaQ, gkcF, gvcF, faQHeads, faKVHeads, faHeadDim, faPosStart, faBatch, faScale, kt).has_value(),
+                "flash_wmma_256 batch=37 ok");
+            const float tol = (kt == Compute::KvCacheType::Q4_0) ? 1.5e-2F : 2.5e-3F;
+            checkParity(downloadFloats(gpu, gfo, faQ.size()), downloadFloats(cpu, cfo, faQ.size()), "flash_wmma_256 batch=37 parity", tol);
+            for (auto id : { ckcF, cvcF, cfo })
+                (void)cpu.free(id);
+            for (auto id : { gkcF, gvcF, gfo })
+                (void)gpu.free(id);
+        }
+        for (auto id : { cfaK, cfaV, cfaQ })
+            (void)cpu.free(id);
+        for (auto id : { gfaK, gfaV, gfaQ })
+            (void)gpu.free(id);
+
+        // Wave32 ds_bpermute GQA-grouped Split-K decode attention parity (groupSize=8, seqLen=2048 & 8192).
+        for (const std::size_t decSeq : { std::size_t { 2048 }, std::size_t { 8192 } }) {
+            std::vector<float> dk(decSeq * faKvDim), dv(decSeq * faKvDim), dq(faQHeads * faHeadDim);
+            for (std::size_t i = 0; i < dk.size(); ++i) {
+                dk[i] = 0.35F * std::cos(static_cast<float>(i) * 0.011F);
+                dv[i] = 0.35F * std::sin(static_cast<float>(i) * 0.013F + 0.1F);
+            }
+            for (std::size_t i = 0; i < dq.size(); ++i)
+                dq[i] = 0.35F * std::sin(static_cast<float>(i) * 0.029F);
+            auto cdk = uploadFloats(cpu, dk), cdv = uploadFloats(cpu, dv), cdq = uploadFloats(cpu, dq);
+            auto gdk = uploadFloats(gpu, dk), gdv = uploadFloats(gpu, dv), gdq = uploadFloats(gpu, dq);
+            const std::size_t rb = Compute::kvCacheRowBytes(Compute::KvCacheType::F16, faKvDim);
+            auto ckcD = *cpu.allocate(decSeq * rb), cvcD = *cpu.allocate(decSeq * rb);
+            auto gkcD = *gpu.allocate(decSeq * rb), gvcD = *gpu.allocate(decSeq * rb);
+            auto cdo = *cpu.allocate(dq.size() * sizeof(float)), gdo = *gpu.allocate(dq.size() * sizeof(float));
+            expect(cpu.kvCacheAppendBatch(ckcD, cvcD, cdk, cdv, 0, faKvDim, decSeq, Compute::KvCacheType::F16).has_value()
+                    && gpu.kvCacheAppendBatch(gkcD, gvcD, gdk, gdv, 0, faKvDim, decSeq, Compute::KvCacheType::F16).has_value(),
+                "wave32 split-k kv append ok");
+            expect(cpu.gqaAttention(cdo, cdq, ckcD, cvcD, faQHeads, faKVHeads, faHeadDim, decSeq, faScale, Compute::KvCacheType::F16).has_value()
+                    && gpu.gqaAttention(gdo, gdq, gkcD, gvcD, faQHeads, faKVHeads, faHeadDim, decSeq, faScale, Compute::KvCacheType::F16).has_value(),
+                "wave32 split-k gqaAttention ok");
+            checkParity(downloadFloats(gpu, gdo, dq.size()), downloadFloats(cpu, cdo, dq.size()), "wave32 split-k gqaAttention parity", 1.5e-3F);
+            for (auto id : { cdk, cdv, cdq, ckcD, cvcD, cdo })
+                (void)cpu.free(id);
+            for (auto id : { gdk, gdv, gdq, gkcD, gvcD, gdo })
+                (void)gpu.free(id);
+        }
     }
 
     // Qwen4Exp Hyper-Connection & Sparse MoE kernel parity (REQ-019, OCL-002).

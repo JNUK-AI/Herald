@@ -859,6 +859,8 @@ private:
     ClKernel m_kMatMatWmmaQ5K { nullptr }; ///< `herald_amd_gfx1200_matmat_wmma_q5_k` kernel (`OCL-005`).
     ClKernel m_kMatMatWmmaQ6K { nullptr }; ///< `herald_amd_gfx1200_matmat_wmma_q6_k` kernel (`OCL-005`).
     ClKernel m_kGatedDeltaNetBatchRDNA4 { nullptr }; ///< `herald_amd_gfx1200_gated_deltanet_batch` kernel (`OCL-005`).
+    ClKernel m_kGatedDeltaNetWyChunk16RDNA4 { nullptr }; ///< `herald_amd_gfx1200_gated_deltanet_wy_chunk16` kernel (`OCL-005`).
+    ClKernel m_kGqaFlashWmma256RDNA4 { nullptr }; ///< `herald_amd_gfx1200_gqa_flash_wmma_256` kernel (`OCL-005`).
     ClKernel m_kCausalConv1dSiluBatchSnap { nullptr }; ///< `herald_causal_conv1d_silu_batch_snap` kernel.
     ClKernel m_kGatedDeltaNetBatchSnap { nullptr }; ///< `herald_gated_deltanet_batch_snap` kernel.
     ClKernel m_kGroupedRmsNorm { nullptr }; ///< `herald_grouped_rms_norm` kernel (`REQ-019`).

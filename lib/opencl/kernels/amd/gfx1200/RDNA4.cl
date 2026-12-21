@@ -762,11 +762,12 @@ __kernel void herald_amd_gfx1200_matmat_small_q6_k(
 }
 
 /// @brief Stage 1 of Split-K FlashDecoding GQA attention for `head_dim == 256` (`REQ-009`, `OCL-002`).
-/// @details Partitions `[0, seq_len)` across `split_k` workgroups per query head so long-context decode
-///          saturates more GPU compute units. Must be launched as a 2D NDRange
-///          `global = (num_q_heads * 64, split_k), local = (64, 1)`. Emits unnormalized online-softmax
-///          numerators plus `(running_max, running_denom)` for `herald_gqa_splitk_combine`. Empty splits
-///          write `partial_max = -FLT_MAX, partial_denom = 0.0f`.
+/// @brief Stage 1 of Wave32 `ds_bpermute` GQA-grouped Split-K FlashDecoding (`REQ-009`, `REQ-019`, `OCL-005`).
+/// @details Partitions `[0, seq_len)` across `split_k` workgroups per query head using zero LDS and
+///          zero barriers per KV token via `__builtin_amdgcn_ds_bpermute`. Each Wave32 holds all 256
+///          elements of one query head (`8` floats/lane). Grouping `waves_per_wg` query heads that
+///          share the same KV head inside one workgroup lets them share L1 KV cache reads automatically.
+///          Must be launched as `global = (num_q_heads * 32, split_k), local = (waves_per_wg * 32, 1)`.
 /// @param[out] partial_out Unnormalized numerator buffer `[num_q_heads, split_k, 256]`.
 /// @param[out] partial_max Per-split running max buffer `[num_q_heads, split_k]`.
 /// @param[out] partial_denom Per-split running denominator buffer `[num_q_heads, split_k]`.
@@ -793,9 +794,15 @@ __kernel void herald_amd_gfx1200_gqa_splitk_stage1(
     float scale,
     uint kv_type)
 {
-    uint qh = (uint)get_group_id(0);
-    uint s = (uint)get_group_id(1);
     uint lid = (uint)get_local_id(0);
+    uint lane = lid & 31u;
+    uint wave = lid >> 5;
+    uint waves_per_wg = (uint)get_local_size(0) >> 5;
+    uint qh = (uint)get_group_id(0) * waves_per_wg + wave;
+    if (qh >= num_q_heads) {
+        return;
+    }
+    uint s = (uint)get_group_id(1);
     uint group_size = num_q_heads / num_kv_heads;
     uint kvh = qh / group_size;
     uint chunk = (seq_len + split_k - 1u) / split_k;
@@ -803,12 +810,12 @@ __kernel void herald_amd_gfx1200_gqa_splitk_stage1(
     uint t_end = min(seq_len, t_start + chunk);
     size_t meta_idx = (size_t)qh * (size_t)split_k + (size_t)s;
 
-    __local float shared_dot[64];
-
     if (t_start >= t_end) {
         // Mark empty tail splits with denom = 0 so stage 2 skips them without producing NaN.
-        ((__global float4*)partial_out)[meta_idx * 64u + lid] = (float4)(0.0f);
-        if (lid == 0u) {
+        __global float4* p4 = (__global float4*)partial_out;
+        p4[meta_idx * 64u + lane] = (float4)(0.0f);
+        p4[meta_idx * 64u + 32u + lane] = (float4)(0.0f);
+        if (lane == 0u) {
             partial_max[meta_idx] = -FLT_MAX;
             partial_denom[meta_idx] = 0.0f;
         }
@@ -821,57 +828,40 @@ __kernel void herald_amd_gfx1200_gqa_splitk_stage1(
     size_t head_bytes = herald_kv_bytes(kv_type, 256u);
     size_t kvh_byte_off = (size_t)kvh * head_bytes;
 
-    float4 q_reg = q4[q4_base + lid];
-    float4 acc_reg = (float4)(0.0f);
+    float4 q_lo = q4[q4_base + lane];
+    float4 q_hi = q4[q4_base + 32u + lane];
+    float4 acc_lo = (float4)(0.0f);
+    float4 acc_hi = (float4)(0.0f);
     float running_max = -FLT_MAX;
     float running_denom = 0.0f;
 
     for (uint t = t_start; t < t_end; ++t) {
         size_t head_off = (size_t)t * row_bytes + kvh_byte_off;
-        float4 k_vec = herald_kv_load4_256(k_cache, head_off, lid, kv_type);
-        shared_dot[lid] = dot(q_reg, k_vec);
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (lid < 32u) {
-            shared_dot[lid] += shared_dot[lid + 32u];
-        }
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (lid < 16u) {
-            shared_dot[lid] += shared_dot[lid + 16u];
-        }
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (lid < 8u) {
-            shared_dot[lid] += shared_dot[lid + 8u];
-        }
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (lid < 4u) {
-            shared_dot[lid] += shared_dot[lid + 4u];
-        }
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (lid < 2u) {
-            shared_dot[lid] += shared_dot[lid + 2u];
-        }
-        barrier(CLK_LOCAL_MEM_FENCE);
-
-        float score = (shared_dot[0] + shared_dot[1]) * scale;
+        float4 k_lo = herald_kv_load4_256(k_cache, head_off, lane, kv_type);
+        float4 k_hi = herald_kv_load4_256(k_cache, head_off, lane + 32u, kv_type);
+        float score = herald_amd_gfx1200_wave32_sum(dot(q_lo, k_lo) + dot(q_hi, k_hi)) * scale;
         float new_max = (t == t_start) ? score : fmax(running_max, score);
         float rescale = (t == t_start) ? 0.0f : exp(running_max - new_max);
         float w = exp(score - new_max);
         running_denom = fma(running_denom, rescale, w);
         running_max = new_max;
-        float4 v_vec = herald_kv_load4_256(v_cache, head_off, lid, kv_type);
-        acc_reg = fma(acc_reg, (float4)(rescale), (float4)(w)*v_vec);
-        barrier(CLK_LOCAL_MEM_FENCE);
+        float4 v_lo = herald_kv_load4_256(v_cache, head_off, lane, kv_type);
+        float4 v_hi = herald_kv_load4_256(v_cache, head_off, lane + 32u, kv_type);
+        acc_lo = fma(acc_lo, (float4)(rescale), (float4)(w)*v_lo);
+        acc_hi = fma(acc_hi, (float4)(rescale), (float4)(w)*v_hi);
     }
 
-    ((__global float4*)partial_out)[meta_idx * 64u + lid] = acc_reg;
-    if (lid == 0u) {
+    __global float4* p4 = (__global float4*)partial_out;
+    p4[meta_idx * 64u + lane] = acc_lo;
+    p4[meta_idx * 64u + 32u + lane] = acc_hi;
+    if (lane == 0u) {
         partial_max[meta_idx] = running_max;
         partial_denom[meta_idx] = running_denom;
     }
 }
 
-/// @brief Stage 2 of Split-K FlashDecoding combining per-split log-sum-exp accumulators (`REQ-009`, `OCL-002`).
-/// @details Must be launched as `global = num_q_heads * 64, local = 64` for `head_dim == 256`.
+/// @brief Stage 2 of Wave32 Split-K FlashDecoding combining per-split log-sum-exp accumulators (`REQ-009`, `OCL-005`).
+/// @details Must be launched as `global = num_q_heads * 32, local = 32` for `head_dim == 256`.
 ///          Finds the global max across non-empty splits (`partial_denom > 0.0f`), rescales each split's
 ///          numerator and denominator by `exp(split_max - global_max)`, and normalizes the final output.
 /// @param[out] out Final attention output tensor `[num_q_heads, 256]`.
@@ -892,7 +882,7 @@ __kernel void herald_amd_gfx1200_gqa_splitk_combine(
     if (qh >= num_q_heads) {
         return;
     }
-    uint lid = (uint)get_local_id(0);
+    uint lane = (uint)get_local_id(0) & 31u;
     size_t meta_base = (size_t)qh * (size_t)split_k;
 
     float global_max = -FLT_MAX;
@@ -903,18 +893,23 @@ __kernel void herald_amd_gfx1200_gqa_splitk_combine(
     }
 
     __global const float4* p4 = (__global const float4*)partial_out;
-    float4 num = (float4)(0.0f);
+    float4 num_lo = (float4)(0.0f);
+    float4 num_hi = (float4)(0.0f);
     float den = 0.0f;
     for (uint s = 0u; s < split_k; ++s) {
         float ds = partial_denom[meta_base + s];
         // Skip empty splits so exp(-FLT_MAX - global_max) cannot underflow or propagate NaN.
         if (ds > 0.0f) {
-            float scale = exp(partial_max[meta_base + s] - global_max);
-            num = fma(p4[(meta_base + s) * 64u + lid], (float4)(scale), num);
-            den = fma(ds, scale, den);
+            float sc = exp(partial_max[meta_base + s] - global_max);
+            num_lo = fma(p4[(meta_base + s) * 64u + lane], (float4)(sc), num_lo);
+            num_hi = fma(p4[(meta_base + s) * 64u + 32u + lane], (float4)(sc), num_hi);
+            den = fma(ds, sc, den);
         }
     }
-    ((__global float4*)out)[(size_t)qh * 64u + lid] = num * (1.0f / den);
+    float inv_den = 1.0f / den;
+    __global float4* out4 = (__global float4*)out;
+    out4[(size_t)qh * 64u + lane] = num_lo * inv_den;
+    out4[(size_t)qh * 64u + 32u + lane] = num_hi * inv_den;
 }
 
 // ============================================================================
@@ -3169,5 +3164,619 @@ __kernel void herald_amd_gfx1200_moe_wmma_iq4_xs(
             herald_amd_gfx1200_scatter_wmma_tile(dst, acc1, slot_ids, m_base, m_count, r0 + 16u, rows);
         }
         barrier(CLK_LOCAL_MEM_FENCE);
+    }
+}
+
+// ============================================================================
+// Section 9: Chunkwise WY Gated DeltaNet (BC=16) & Tiled FlashAttention-2 (headDim=256) WMMA Kernels
+
+/// @brief Chunkwise parallel WY Gated DeltaNet prefill (`BC = 16`) using RDNA 4 WMMA (`REQ-008`, `REQ-009`, `REQ-019`, `OCL-005`).
+/// @details Ported from `mqServe`'s `lin_delta_chunk16` using multiplicative decay prefix products
+///          (zero `log`/`exp`, exact for `decay == 0`) and AMD RDNA 4 `v_wmma_f32_16x16x16_f16`.
+///          Two workgroups cooperate independently per value head, each owning 64 columns of the
+///          `128x128` recurrent state matrix resident in per-wave FP32 registers (`float8 S_reg[8]`).
+///          Must be launched as `global = num_heads * 2 * 128, local = 128` with `head_dim == 128`.
+/// @param[out] out Output tensor `[batch, num_heads, 128]` floats.
+/// @param[in,out] state Recurrent state tensor `[num_heads, 128, 128]` floats.
+/// @param[in] q Query tensor `[batch, num_heads, 128]` floats.
+/// @param[in] k Key tensor `[batch, num_heads, 128]` floats.
+/// @param[in] v Value tensor `[batch, num_heads, 128]` floats.
+/// @param[in] decay Multiplicative decay scalars `[batch, num_heads]` floats.
+/// @param[in] beta Delta-rule step scalars `[batch, num_heads]` floats.
+/// @param[in] num_heads Number of value/state heads.
+/// @param[in] head_dim Square state dimension per head (must be `128`).
+/// @param[in] batch Number of prompt tokens (`>= 1`).
+__kernel void herald_amd_gfx1200_gated_deltanet_wy_chunk16(
+    __global float* out,
+    __global float* state,
+    __global const float* q,
+    __global const float* k,
+    __global const float* v,
+    __global const float* decay,
+    __global const float* beta,
+    uint num_heads,
+    uint head_dim,
+    uint batch)
+{
+    uint gid = (uint)get_group_id(0);
+    uint h = gid >> 1;
+    if (h >= num_heads || head_dim != 128u) {
+        return;
+    }
+    uint vt = gid & 1u;
+    uint v0 = vt * 64u;
+    uint lid = (uint)get_local_id(0);
+    uint w = lid >> 5;
+    uint lane = lid & 31u;
+    uint lane16 = lane & 15u;
+    uint hgrp = lane >> 4;
+    uint vec_total = num_heads * 128u;
+    size_t s_base = (size_t)h * (size_t)(128u * 128u);
+
+    __local half K_s[16][128];
+    __local half Kt_s[128][16];
+    __local half WQ_s[16][128];
+    __local half Vt_s[64][16];
+    __local float T_f[16][16];
+    __local float ratio[16][16];
+    __local half T_h[16][16];
+    __local half TW_h[16][16];
+    __local float g_s[16];
+    __local float beta_s[16];
+    __local float p_pref[16];
+    __local float p_suff[16];
+
+    // Load this workgroup's [128 k][64 v] state slice once into wave-local FP32 registers.
+    uint v_col = v0 + w * 16u + lane16;
+    float8 S_reg[8];
+#pragma unroll
+    for (uint kb = 0u; kb < 8u; ++kb) {
+        uint r_base = kb * 16u + hgrp * 8u;
+        S_reg[kb] = (float8)(state[s_base + (size_t)(r_base + 0u) * 128u + v_col],
+            state[s_base + (size_t)(r_base + 1u) * 128u + v_col],
+            state[s_base + (size_t)(r_base + 2u) * 128u + v_col],
+            state[s_base + (size_t)(r_base + 3u) * 128u + v_col],
+            state[s_base + (size_t)(r_base + 4u) * 128u + v_col],
+            state[s_base + (size_t)(r_base + 5u) * 128u + v_col],
+            state[s_base + (size_t)(r_base + 6u) * 128u + v_col],
+            state[s_base + (size_t)(r_base + 7u) * 128u + v_col]);
+    }
+
+    for (uint c0 = 0u; c0 < batch; c0 += 16u) {
+        uint rem = min(16u, batch - c0);
+
+        // 0. Load decay/beta, K into K_s and Kt_s, and V transposed into Vt_s.
+        if (lid < 16u) {
+            if (lid < rem) {
+                size_t h_idx = (size_t)(c0 + lid) * (size_t)num_heads + (size_t)h;
+                g_s[lid] = decay[h_idx];
+                beta_s[lid] = beta[h_idx];
+            } else {
+                g_s[lid] = 1.0f;
+                beta_s[lid] = 0.0f;
+            }
+        }
+#pragma unroll
+        for (uint idx = lid; idx < 16u * 128u; idx += 128u) {
+            uint t = idx >> 7;
+            uint d = idx & 127u;
+            half kh = 0.0h;
+            if (t < rem) {
+                size_t vb = (size_t)(c0 + t) * (size_t)vec_total + (size_t)(h * 128u);
+                kh = (half)k[vb + d];
+            }
+            K_s[t][d] = kh;
+            Kt_s[d][t] = kh;
+        }
+#pragma unroll
+        for (uint idx = lid; idx < 16u * 64u; idx += 128u) {
+            uint t = idx >> 6;
+            uint col = idx & 63u;
+            half vh = 0.0h;
+            if (t < rem) {
+                size_t vb = (size_t)(c0 + t) * (size_t)vec_total + (size_t)(h * 128u) + v0;
+                vh = (half)v[vb + col];
+            }
+            Vt_s[col][t] = vh;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        // Multiplicative decay prefix/suffix products and strictly causal ratio table (safe for g == 0).
+        if (lid < 16u) {
+            uint r = lid;
+            float pf = 1.0f;
+            for (uint j = 0u; j <= r; ++j) {
+                pf *= g_s[j];
+            }
+            p_pref[r] = pf;
+            float ps = 1.0f;
+            for (uint j = r + 1u; j < 16u; ++j) {
+                ps *= g_s[j];
+            }
+            p_suff[r] = ps;
+            for (uint c = 0u; c < 16u; ++c) {
+                float rt = 0.0f;
+                if (c == r) {
+                    rt = 1.0f;
+                } else if (c < r) {
+                    rt = 1.0f;
+                    for (uint j = c + 1u; j <= r; ++j) {
+                        rt *= g_s[j];
+                    }
+                }
+                ratio[r][c] = rt;
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        // 1. Wave 0 computes A_raw = K * K^T (16x16) via 8 RDNA 4 WMMA steps.
+        if (w == 0u) {
+            float8 a_acc = (float8)(0.0f);
+#pragma unroll
+            for (uint kb = 0u; kb < 8u; ++kb) {
+                uint k_off = kb * 16u + hgrp * 8u;
+                half8 ka = vload8(0, &K_s[lane16][k_off]);
+                half8 kb_v = vload8(0, &K_s[lane16][k_off]);
+                a_acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(ka, kb_v, a_acc);
+            }
+            uint r_base = hgrp * 8u;
+            T_f[r_base + 0u][lane16] = a_acc.s0;
+            T_f[r_base + 1u][lane16] = a_acc.s1;
+            T_f[r_base + 2u][lane16] = a_acc.s2;
+            T_f[r_base + 3u][lane16] = a_acc.s3;
+            T_f[r_base + 4u][lane16] = a_acc.s4;
+            T_f[r_base + 5u][lane16] = a_acc.s5;
+            T_f[r_base + 6u][lane16] = a_acc.s6;
+            T_f[r_base + 7u][lane16] = a_acc.s7;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+#pragma unroll
+        for (uint pass = 0u; pass < 2u; ++pass) {
+            uint idx = lid + pass * 128u;
+            uint r = idx >> 4;
+            uint c = idx & 15u;
+            T_f[r][c] = (c < r) ? (beta_s[r] * ratio[r][c] * T_f[r][c]) : 0.0f;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        // 2. Forward-substitute T = (I + A)^{-1}, emitting T_U = T diag(beta) and -T_W = -T diag(beta * p_pref).
+        if (lid < 16u) {
+            uint c = lid;
+            float tcol[16];
+#pragma unroll
+            for (uint r = 0u; r < 16u; ++r) {
+                tcol[r] = 0.0f;
+            }
+            tcol[c] = 1.0f;
+            for (uint r = c + 1u; r < 16u; ++r) {
+                float sum = 0.0f;
+                for (uint u = c; u < r; ++u) {
+                    sum = fma(T_f[r][u], tcol[u], sum);
+                }
+                tcol[r] = -sum;
+            }
+            float bc = beta_s[c];
+            float wc = -bc * p_pref[c];
+#pragma unroll
+            for (uint r = 0u; r < 16u; ++r) {
+                T_h[r][c] = (half)(tcol[r] * bc);
+                TW_h[r][c] = (half)(tcol[r] * wc);
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        // 3. U = T_U * V directly into per-wave FP32 accumulator d_acc.
+        float8 d_acc = (float8)(0.0f);
+        {
+            uint c_off = hgrp * 8u;
+            half8 ta = vload8(0, &T_h[lane16][c_off]);
+            half8 vb = vload8(0, &Vt_s[w * 16u + lane16][c_off]);
+            d_acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(ta, vb, d_acc);
+        }
+
+        // 4. W_neg = (-T_W) * K (16x128) into WQ_s: 4 waves split 128 cols (2 tiles each).
+        {
+            uint c_off = hgrp * 8u;
+            half8 twa = vload8(0, &TW_h[lane16][c_off]);
+#pragma unroll
+            for (uint jb = 0u; jb < 2u; ++jb) {
+                uint kb = w * 2u + jb;
+                half8 kb_v = vload8(0, &Kt_s[kb * 16u + lane16][c_off]);
+                float8 w_acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(twa, kb_v, (float8)(0.0f));
+                uint d_col = kb * 16u + lane16;
+                uint r_base = hgrp * 8u;
+                WQ_s[r_base + 0u][d_col] = (half)w_acc.s0;
+                WQ_s[r_base + 1u][d_col] = (half)w_acc.s1;
+                WQ_s[r_base + 2u][d_col] = (half)w_acc.s2;
+                WQ_s[r_base + 3u][d_col] = (half)w_acc.s3;
+                WQ_s[r_base + 4u][d_col] = (half)w_acc.s4;
+                WQ_s[r_base + 5u][d_col] = (half)w_acc.s5;
+                WQ_s[r_base + 6u][d_col] = (half)w_acc.s6;
+                WQ_s[r_base + 7u][d_col] = (half)w_acc.s7;
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        // 5. D = U + W_neg * S (in-register across kb = 0..7).
+#pragma unroll
+        for (uint kb = 0u; kb < 8u; ++kb) {
+            uint k_off = kb * 16u + hgrp * 8u;
+            half8 wa = vload8(0, &WQ_s[lane16][k_off]);
+            d_acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(wa, convert_half8(S_reg[kb]), d_acc);
+        }
+        // Reuse Vt_s to stage D^T [64 v][16 t] for Steps 8 and 9.
+        {
+            uint col = w * 16u + lane16;
+            uint r_base = hgrp * 8u;
+            Vt_s[col][r_base + 0u] = (half)d_acc.s0;
+            Vt_s[col][r_base + 1u] = (half)d_acc.s1;
+            Vt_s[col][r_base + 2u] = (half)d_acc.s2;
+            Vt_s[col][r_base + 3u] = (half)d_acc.s3;
+            Vt_s[col][r_base + 4u] = (half)d_acc.s4;
+            Vt_s[col][r_base + 5u] = (half)d_acc.s5;
+            Vt_s[col][r_base + 6u] = (half)d_acc.s6;
+            Vt_s[col][r_base + 7u] = (half)d_acc.s7;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        // 6. Load Q[16][128] into WQ_s.
+#pragma unroll
+        for (uint idx = lid; idx < 16u * 128u; idx += 128u) {
+            uint t = idx >> 7;
+            uint d = idx & 127u;
+            half qh = 0.0h;
+            if (t < rem) {
+                size_t vb = (size_t)(c0 + t) * (size_t)vec_total + (size_t)(h * 128u);
+                qh = (half)q[vb + d];
+            }
+            WQ_s[t][d] = qh;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        // 7. Wave 0 computes M_raw = Q * K^T (16x16).
+        if (w == 0u) {
+            float8 m_acc = (float8)(0.0f);
+#pragma unroll
+            for (uint kb = 0u; kb < 8u; ++kb) {
+                uint k_off = kb * 16u + hgrp * 8u;
+                half8 qa = vload8(0, &WQ_s[lane16][k_off]);
+                half8 kb_v = vload8(0, &K_s[lane16][k_off]);
+                m_acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(qa, kb_v, m_acc);
+            }
+            uint r_base = hgrp * 8u;
+            T_f[r_base + 0u][lane16] = m_acc.s0;
+            T_f[r_base + 1u][lane16] = m_acc.s1;
+            T_f[r_base + 2u][lane16] = m_acc.s2;
+            T_f[r_base + 3u][lane16] = m_acc.s3;
+            T_f[r_base + 4u][lane16] = m_acc.s4;
+            T_f[r_base + 5u][lane16] = m_acc.s5;
+            T_f[r_base + 6u][lane16] = m_acc.s6;
+            T_f[r_base + 7u][lane16] = m_acc.s7;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+#pragma unroll
+        for (uint pass = 0u; pass < 2u; ++pass) {
+            uint idx = lid + pass * 128u;
+            uint r = idx >> 4;
+            uint c = idx & 15u;
+            T_h[r][c] = (c <= r) ? (half)(ratio[r][c] * T_f[r][c]) : 0.0h;
+        }
+#pragma unroll
+        for (uint idx = lid; idx < 16u * 128u; idx += 128u) {
+            uint t = idx >> 7;
+            uint d = idx & 127u;
+            WQ_s[t][d] = (half)((float)WQ_s[t][d] * p_pref[t]);
+            Kt_s[d][t] = (half)((float)Kt_s[d][t] * p_suff[t]);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        // 8. O = M * D + (diag(p_pref) Q) * S -> direct global store.
+        float8 o_acc = (float8)(0.0f);
+        {
+            uint c_off = hgrp * 8u;
+            half8 ma = vload8(0, &T_h[lane16][c_off]);
+            half8 db = vload8(0, &Vt_s[w * 16u + lane16][c_off]);
+            o_acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(ma, db, o_acc);
+        }
+#pragma unroll
+        for (uint kb = 0u; kb < 8u; ++kb) {
+            uint k_off = kb * 16u + hgrp * 8u;
+            half8 qa = vload8(0, &WQ_s[lane16][k_off]);
+            o_acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(qa, convert_half8(S_reg[kb]), o_acc);
+        }
+        {
+            uint t_base = c0 + hgrp * 8u;
+            if (t_base + 0u < batch) {
+                out[(size_t)(t_base + 0u) * (size_t)vec_total + (size_t)(h * 128u) + v_col] = o_acc.s0;
+            }
+            if (t_base + 1u < batch) {
+                out[(size_t)(t_base + 1u) * (size_t)vec_total + (size_t)(h * 128u) + v_col] = o_acc.s1;
+            }
+            if (t_base + 2u < batch) {
+                out[(size_t)(t_base + 2u) * (size_t)vec_total + (size_t)(h * 128u) + v_col] = o_acc.s2;
+            }
+            if (t_base + 3u < batch) {
+                out[(size_t)(t_base + 3u) * (size_t)vec_total + (size_t)(h * 128u) + v_col] = o_acc.s3;
+            }
+            if (t_base + 4u < batch) {
+                out[(size_t)(t_base + 4u) * (size_t)vec_total + (size_t)(h * 128u) + v_col] = o_acc.s4;
+            }
+            if (t_base + 5u < batch) {
+                out[(size_t)(t_base + 5u) * (size_t)vec_total + (size_t)(h * 128u) + v_col] = o_acc.s5;
+            }
+            if (t_base + 6u < batch) {
+                out[(size_t)(t_base + 6u) * (size_t)vec_total + (size_t)(h * 128u) + v_col] = o_acc.s6;
+            }
+            if (t_base + 7u < batch) {
+                out[(size_t)(t_base + 7u) * (size_t)vec_total + (size_t)(h * 128u) + v_col] = o_acc.s7;
+            }
+        }
+
+        // 9. Update state in registers: S <- p_pref[15] * S + K_tilde^T * D.
+        float8 p_end = (float8)(p_pref[15]);
+        half8 db_u = vload8(0, &Vt_s[w * 16u + lane16][hgrp * 8u]);
+#pragma unroll
+        for (uint kb = 0u; kb < 8u; ++kb) {
+            half8 kt = vload8(0, &Kt_s[kb * 16u + lane16][hgrp * 8u]);
+            S_reg[kb] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(kt, db_u, S_reg[kb] * p_end);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    // Store final state slice back once.
+#pragma unroll
+    for (uint kb = 0u; kb < 8u; ++kb) {
+        uint r_base = kb * 16u + hgrp * 8u;
+        state[s_base + (size_t)(r_base + 0u) * 128u + v_col] = S_reg[kb].s0;
+        state[s_base + (size_t)(r_base + 1u) * 128u + v_col] = S_reg[kb].s1;
+        state[s_base + (size_t)(r_base + 2u) * 128u + v_col] = S_reg[kb].s2;
+        state[s_base + (size_t)(r_base + 3u) * 128u + v_col] = S_reg[kb].s3;
+        state[s_base + (size_t)(r_base + 4u) * 128u + v_col] = S_reg[kb].s4;
+        state[s_base + (size_t)(r_base + 5u) * 128u + v_col] = S_reg[kb].s5;
+        state[s_base + (size_t)(r_base + 6u) * 128u + v_col] = S_reg[kb].s6;
+        state[s_base + (size_t)(r_base + 7u) * 128u + v_col] = S_reg[kb].s7;
+    }
+}
+
+/// @brief Tiled FlashAttention-2 prefill (`BQ = 32, BK = 16`, `head_dim = 256`) using RDNA 4 WMMA (`REQ-008`, `REQ-009`, `REQ-019`, `OCL-005`).
+/// @details Must be launched as 2D NDRange `global = (num_q_heads * 128, (batch + 31) / 32), local = (128, 1)`
+///          with `head_dim == 256`. Four Wave32s share one `BQ = 32` query tile and split the `256` head
+///          dimensions (`64` each). Supports `F32`, `F16`, `Q8_0`, and `Q4_0` KV caches.
+/// @param[out] out Output tensor `[batch, num_q_heads, 256]` floats.
+/// @param[in] q Query tensor `[batch, num_q_heads, 256]` floats.
+/// @param[in] k_cache Byte-addressed key cache `[max_seq, num_kv_heads, 256]`.
+/// @param[in] v_cache Byte-addressed value cache `[max_seq, num_kv_heads, 256]`.
+/// @param[in] num_q_heads Number of query heads.
+/// @param[in] num_kv_heads Number of key/value heads (divides `num_q_heads`).
+/// @param[in] head_dim Head width (must be `256`).
+/// @param[in] pos_start Starting sequence position for batch token `0`.
+/// @param[in] scale Attention scaling factor (`1 / sqrt(256)`).
+/// @param[in] kv_type Active KV cache storage format (`0 = F32, 1 = F16, 2 = Q8_0, 3 = Q4_0`).
+/// @param[in] batch Total query token count in the prefill chunk.
+__kernel void herald_amd_gfx1200_gqa_flash_wmma_256(
+    __global float* out,
+    __global const float* q,
+    __global const uchar* k_cache,
+    __global const uchar* v_cache,
+    uint num_q_heads,
+    uint num_kv_heads,
+    uint head_dim,
+    uint pos_start,
+    float scale,
+    uint kv_type,
+    uint batch)
+{
+    uint qh = (uint)get_group_id(0);
+    uint q_tile = (uint)get_group_id(1);
+    uint q_base_tok = q_tile * 32u;
+    if (qh >= num_q_heads || q_base_tok >= batch || head_dim != 256u) {
+        return;
+    }
+    uint lid = (uint)get_local_id(0);
+    uint w = lid >> 5;
+    uint lane = lid & 31u;
+    uint lane16 = lane & 15u;
+    uint hgrp = lane >> 4;
+    uint group_size = num_q_heads / num_kv_heads;
+    uint kvh = qh / group_size;
+    size_t row_bytes = herald_kv_bytes(kv_type, (size_t)num_kv_heads * 256u);
+    size_t head_bytes = herald_kv_bytes(kv_type, 256u);
+    size_t kvh_byte_off = (size_t)kvh * head_bytes;
+    uint q_rows = min(32u, batch - q_base_tok);
+    uint kv_limit = pos_start + q_base_tok + q_rows;
+
+    __local half Q_s[32][256];
+    __local half KV_s[4096];
+    __local float S_part[4][32][16];
+    __local half P_s[32][16];
+    __local float row_m[32];
+    __local float row_l[32];
+    __local float row_rescale[32];
+
+    if (lid < 32u) {
+        row_m[lid] = -FLT_MAX;
+        row_l[lid] = 0.0f;
+        row_rescale[lid] = 1.0f;
+    }
+
+    // Load BQ=32 query tile [32][256] once as FP16.
+    __global const float4* q4 = (__global const float4*)q;
+#pragma unroll
+    for (uint idx = lid; idx < 32u * 64u; idx += 128u) {
+        uint r = idx >> 6;
+        uint d4 = idx & 63u;
+        half4 qh4 = (half4)(0.0h);
+        if (r < q_rows) {
+            size_t q4_off = ((size_t)(q_base_tok + r) * (size_t)num_q_heads + (size_t)qh) * 64u + d4;
+            qh4 = convert_half4(q4[q4_off]);
+        }
+        vstore4(qh4, 0, &Q_s[r][d4 * 4u]);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    float8 o_acc[2][4];
+#pragma unroll
+    for (uint qb = 0u; qb < 2u; ++qb) {
+#pragma unroll
+        for (uint dt = 0u; dt < 4u; ++dt) {
+            o_acc[qb][dt] = (float8)(0.0f);
+        }
+    }
+
+    for (uint t_base = 0u; t_base < kv_limit; t_base += 16u) {
+        uint k_count = min(16u, kv_limit - t_base);
+
+        // 1. Cooperative dequant load of K[t_base..+16] into KV_s[16][256].
+#pragma unroll
+        for (uint idx = lid; idx < 16u * 64u; idx += 128u) {
+            uint t_loc = idx >> 6;
+            uint d4 = idx & 63u;
+            half4 kh4 = (half4)(0.0h);
+            if (t_loc < k_count) {
+                size_t head_off = (size_t)(t_base + t_loc) * row_bytes + kvh_byte_off;
+                kh4 = convert_half4(herald_kv_load4_256(k_cache, head_off, d4, kv_type));
+            }
+            vstore4(kh4, 0, &KV_s[t_loc * 256u + d4 * 4u]);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        // 2. Each wave computes its 64-dim partial contribution to S = Q * K^T [32][16].
+#pragma unroll
+        for (uint qb = 0u; qb < 2u; ++qb) {
+            float8 s_acc = (float8)(0.0f);
+#pragma unroll
+            for (uint dt = 0u; dt < 4u; ++dt) {
+                uint d_off = w * 64u + dt * 16u + hgrp * 8u;
+                half8 qa = vload8(0, &Q_s[qb * 16u + lane16][d_off]);
+                half8 kb_v = vload8(0, &KV_s[lane16 * 256u + d_off]);
+                s_acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(qa, kb_v, s_acc);
+            }
+            uint r_base = qb * 16u + hgrp * 8u;
+            S_part[w][r_base + 0u][lane16] = s_acc.s0;
+            S_part[w][r_base + 1u][lane16] = s_acc.s1;
+            S_part[w][r_base + 2u][lane16] = s_acc.s2;
+            S_part[w][r_base + 3u][lane16] = s_acc.s3;
+            S_part[w][r_base + 4u][lane16] = s_acc.s4;
+            S_part[w][r_base + 5u][lane16] = s_acc.s5;
+            S_part[w][r_base + 6u][lane16] = s_acc.s6;
+            S_part[w][r_base + 7u][lane16] = s_acc.s7;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        // 3. Reduce S_part[0..3], apply causal mask & online softmax, and load V transposed into KV_s[256][16].
+        if (lid < 32u) {
+            uint r = lid;
+            uint q_abs = pos_start + q_base_tok + r;
+            float sc[16];
+            float tile_max = -FLT_MAX;
+#pragma unroll
+            for (uint c = 0u; c < 16u; ++c) {
+                uint k_abs = t_base + c;
+                if (r < q_rows && c < k_count && k_abs <= q_abs) {
+                    float s_sum = (S_part[0][r][c] + S_part[1][r][c]) + (S_part[2][r][c] + S_part[3][r][c]);
+                    float v = s_sum * scale;
+                    sc[c] = v;
+                    tile_max = fmax(tile_max, v);
+                } else {
+                    sc[c] = -FLT_MAX;
+                }
+            }
+            float m_old = row_m[r];
+            float m_new = fmax(m_old, tile_max);
+            float alpha = (m_old > -FLT_MAX * 0.5f && m_new > -FLT_MAX * 0.5f) ? exp(m_old - m_new) : 0.0f;
+            float l_sum = 0.0f;
+#pragma unroll
+            for (uint c = 0u; c < 16u; ++c) {
+                float p = (sc[c] > -FLT_MAX * 0.5f) ? exp(sc[c] - m_new) : 0.0f;
+                P_s[r][c] = (half)p;
+                l_sum += p;
+            }
+            row_rescale[r] = alpha;
+            row_m[r] = m_new;
+            row_l[r] = fma(row_l[r], alpha, l_sum);
+        }
+#pragma unroll
+        for (uint idx = lid; idx < 16u * 64u; idx += 128u) {
+            uint t_loc = idx >> 6;
+            uint d4 = idx & 63u;
+            half4 vh4 = (half4)(0.0h);
+            if (t_loc < k_count) {
+                size_t head_off = (size_t)(t_base + t_loc) * row_bytes + kvh_byte_off;
+                vh4 = convert_half4(herald_kv_load4_256(v_cache, head_off, d4, kv_type));
+            }
+            uint d_base = d4 * 4u;
+            KV_s[(d_base + 0u) * 16u + t_loc] = vh4.x;
+            KV_s[(d_base + 1u) * 16u + t_loc] = vh4.y;
+            KV_s[(d_base + 2u) * 16u + t_loc] = vh4.z;
+            KV_s[(d_base + 3u) * 16u + t_loc] = vh4.w;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        // 4. Rescale running O accumulators and accumulate P_s * V [32][64] per wave.
+#pragma unroll
+        for (uint qb = 0u; qb < 2u; ++qb) {
+            uint r_base = qb * 16u + hgrp * 8u;
+            float8 alpha_v = (float8)(row_rescale[r_base + 0u],
+                row_rescale[r_base + 1u],
+                row_rescale[r_base + 2u],
+                row_rescale[r_base + 3u],
+                row_rescale[r_base + 4u],
+                row_rescale[r_base + 5u],
+                row_rescale[r_base + 6u],
+                row_rescale[r_base + 7u]);
+            half8 pa = vload8(0, &P_s[qb * 16u + lane16][hgrp * 8u]);
+#pragma unroll
+            for (uint dt = 0u; dt < 4u; ++dt) {
+                uint d_col = w * 64u + dt * 16u + lane16;
+                half8 vb = vload8(0, &KV_s[d_col * 16u + hgrp * 8u]);
+                o_acc[qb][dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(pa, vb, o_acc[qb][dt] * alpha_v);
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    // Epilogue: normalize by row_l and write directly to global out.
+#pragma unroll
+    for (uint qb = 0u; qb < 2u; ++qb) {
+        uint r_base = qb * 16u + hgrp * 8u;
+        float8 inv_l = (float8)((row_l[r_base + 0u] > 0.0f) ? (1.0f / row_l[r_base + 0u]) : 0.0f,
+            (row_l[r_base + 1u] > 0.0f) ? (1.0f / row_l[r_base + 1u]) : 0.0f,
+            (row_l[r_base + 2u] > 0.0f) ? (1.0f / row_l[r_base + 2u]) : 0.0f,
+            (row_l[r_base + 3u] > 0.0f) ? (1.0f / row_l[r_base + 3u]) : 0.0f,
+            (row_l[r_base + 4u] > 0.0f) ? (1.0f / row_l[r_base + 4u]) : 0.0f,
+            (row_l[r_base + 5u] > 0.0f) ? (1.0f / row_l[r_base + 5u]) : 0.0f,
+            (row_l[r_base + 6u] > 0.0f) ? (1.0f / row_l[r_base + 6u]) : 0.0f,
+            (row_l[r_base + 7u] > 0.0f) ? (1.0f / row_l[r_base + 7u]) : 0.0f);
+#pragma unroll
+        for (uint dt = 0u; dt < 4u; ++dt) {
+            float8 ov = o_acc[qb][dt] * inv_l;
+            uint d_col = w * 64u + dt * 16u + lane16;
+            if (r_base + 0u < q_rows) {
+                out[((size_t)(q_base_tok + r_base + 0u) * (size_t)num_q_heads + (size_t)qh) * 256u + d_col] = ov.s0;
+            }
+            if (r_base + 1u < q_rows) {
+                out[((size_t)(q_base_tok + r_base + 1u) * (size_t)num_q_heads + (size_t)qh) * 256u + d_col] = ov.s1;
+            }
+            if (r_base + 2u < q_rows) {
+                out[((size_t)(q_base_tok + r_base + 2u) * (size_t)num_q_heads + (size_t)qh) * 256u + d_col] = ov.s2;
+            }
+            if (r_base + 3u < q_rows) {
+                out[((size_t)(q_base_tok + r_base + 3u) * (size_t)num_q_heads + (size_t)qh) * 256u + d_col] = ov.s3;
+            }
+            if (r_base + 4u < q_rows) {
+                out[((size_t)(q_base_tok + r_base + 4u) * (size_t)num_q_heads + (size_t)qh) * 256u + d_col] = ov.s4;
+            }
+            if (r_base + 5u < q_rows) {
+                out[((size_t)(q_base_tok + r_base + 5u) * (size_t)num_q_heads + (size_t)qh) * 256u + d_col] = ov.s5;
+            }
+            if (r_base + 6u < q_rows) {
+                out[((size_t)(q_base_tok + r_base + 6u) * (size_t)num_q_heads + (size_t)qh) * 256u + d_col] = ov.s6;
+            }
+            if (r_base + 7u < q_rows) {
+                out[((size_t)(q_base_tok + r_base + 7u) * (size_t)num_q_heads + (size_t)qh) * 256u + d_col] = ov.s7;
+            }
+        }
     }
 }

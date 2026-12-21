@@ -529,6 +529,17 @@ def main() -> int:
         rc = run_tlc(args.tlc_jar)
         if rc != 0:
             return rc
+        for tla_file in sorted((ROOT / "model" / "tla").glob("*.tla")):
+            if tla_file == TLA_FILE:
+                continue
+            cfg_file = tla_file.with_suffix(".cfg")
+            if not cfg_file.exists():
+                print(f"TLC model checking FAILED: missing sibling config {cfg_file}")
+                return 1
+            metadir = Path(f"/tmp/tlc_herald_{tla_file.stem}")
+            rc = run_tlc(args.tlc_jar, tla_file, cfg_file, metadir)
+            if rc != 0:
+                return rc
         return run_library_tlc(args.tlc_jar)
     return 0
 

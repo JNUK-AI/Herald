@@ -303,6 +303,8 @@ std::expected<std::unique_ptr<OpenCLBackend>, Compute::ErrorCode> OpenCLBackend:
             || !makeKernel("herald_amd_gfx1200_matmat_wmma_q5_k", backend->m_kMatMatWmmaQ5K)
             || !makeKernel("herald_amd_gfx1200_matmat_wmma_q6_k", backend->m_kMatMatWmmaQ6K)
             || !makeKernel("herald_amd_gfx1200_gated_deltanet_batch", backend->m_kGatedDeltaNetBatchRDNA4)
+            || !makeKernel("herald_amd_gfx1200_gated_deltanet_wy_chunk16", backend->m_kGatedDeltaNetWyChunk16RDNA4)
+            || !makeKernel("herald_amd_gfx1200_gqa_flash_wmma_256", backend->m_kGqaFlashWmma256RDNA4)
             || !makeKernel("herald_amd_gfx1200_gqa_splitk_stage1", backend->m_kGqaSplitKStage1)
             || !makeKernel("herald_amd_gfx1200_gqa_splitk_combine", backend->m_kGqaSplitKCombine)
             || !overrideKernel("herald_amd_gfx1200_moe_matvec_q4_k", backend->m_kMoeMatVecQ4K)
@@ -435,6 +437,8 @@ OpenCLBackend::~OpenCLBackend() noexcept
     relKernel(m_kMatMatWmmaQ5K);
     relKernel(m_kMatMatWmmaQ6K);
     relKernel(m_kGatedDeltaNetBatchRDNA4);
+    relKernel(m_kGatedDeltaNetWyChunk16RDNA4);
+    relKernel(m_kGqaFlashWmma256RDNA4);
     relKernel(m_kCausalConv1dSiluBatchSnap);
     relKernel(m_kGatedDeltaNetBatchSnap);
     relKernel(m_kGroupedRmsNorm);
@@ -1002,9 +1006,12 @@ std::expected<void, Compute::ErrorCode> OpenCLBackend::gqaAttention(
     const auto sl = static_cast<ClUInt>(seqLen);
     const auto kvt = static_cast<ClUInt>(kvType);
 
-    // Split-K FlashDecoding distributes long KV sequences across 16× more workgroups per head.
+    // Wave32 ds_bpermute GQA-grouped Split-K FlashDecoding distributes long KV sequences across up to 64 splits/head.
     if (m_kGqaSplitKStage1 && m_kGqaSplitKCombine && headDim == 256 && numQHeads <= 64 && seqLen >= 128) {
-        constexpr ClUInt splitK = 16;
+        const ClUInt maxSplitK = std::min<ClUInt>(64U, static_cast<ClUInt>(1024U / numQHeads));
+        const ClUInt splitK = std::clamp<ClUInt>(static_cast<ClUInt>(seqLen / 128U), 1U, maxSplitK);
+        const std::size_t groupSize = numQHeads / numKVHeads;
+        const std::size_t localWaves = (groupSize <= 8) ? groupSize : 1;
         if (!setArg(api, m_kGqaSplitKStage1, 0, m_gqaPartialOut)
             || !setArg(api, m_kGqaSplitKStage1, 1, m_gqaPartialMax)
             || !setArg(api, m_kGqaSplitKStage1, 2, m_gqaPartialDenom)
@@ -1019,7 +1026,7 @@ std::expected<void, Compute::ErrorCode> OpenCLBackend::gqaAttention(
             || !setArg(api, m_kGqaSplitKStage1, 11, kvt)) {
             return std::unexpected(Compute::ErrorCode::BackendFailure);
         }
-        if (auto ok = launch2DWithLocal(m_kGqaSplitKStage1, numQHeads * 64, splitK, 64, 1); !ok)
+        if (auto ok = launch2DWithLocal(m_kGqaSplitKStage1, numQHeads * 32, splitK, localWaves * 32, 1); !ok)
             return ok;
 
         if (!setArg(api, m_kGqaSplitKCombine, 0, *outBuf)
@@ -1030,7 +1037,7 @@ std::expected<void, Compute::ErrorCode> OpenCLBackend::gqaAttention(
             || !setArg(api, m_kGqaSplitKCombine, 5, splitK)) {
             return std::unexpected(Compute::ErrorCode::BackendFailure);
         }
-        return launch1DWithLocal(m_kGqaSplitKCombine, numQHeads * 64, 64);
+        return launch1DWithLocal(m_kGqaSplitKCombine, numQHeads * 32, 32);
     }
 
     if (!setArg(api, m_kGqaAttention, 0, *outBuf)
@@ -2657,6 +2664,21 @@ std::expected<void, Compute::ErrorCode> OpenCLBackend::gatedDeltaNetBatch(
     const auto nh = static_cast<ClUInt>(numHeads);
     const auto hd = static_cast<ClUInt>(headDim);
     const auto ba = static_cast<ClUInt>(batch);
+    if (m_kGatedDeltaNetWyChunk16RDNA4 && headDim == 128 && batch >= 16) {
+        if (!setArg(api, m_kGatedDeltaNetWyChunk16RDNA4, 0, *outBuf)
+            || !setArg(api, m_kGatedDeltaNetWyChunk16RDNA4, 1, *sBuf)
+            || !setArg(api, m_kGatedDeltaNetWyChunk16RDNA4, 2, *qBuf)
+            || !setArg(api, m_kGatedDeltaNetWyChunk16RDNA4, 3, *kBuf)
+            || !setArg(api, m_kGatedDeltaNetWyChunk16RDNA4, 4, *vBuf)
+            || !setArg(api, m_kGatedDeltaNetWyChunk16RDNA4, 5, *dBuf)
+            || !setArg(api, m_kGatedDeltaNetWyChunk16RDNA4, 6, *bBuf)
+            || !setArg(api, m_kGatedDeltaNetWyChunk16RDNA4, 7, nh)
+            || !setArg(api, m_kGatedDeltaNetWyChunk16RDNA4, 8, hd)
+            || !setArg(api, m_kGatedDeltaNetWyChunk16RDNA4, 9, ba)) {
+            return std::unexpected(Compute::ErrorCode::BackendFailure);
+        }
+        return launch1DWithLocal(m_kGatedDeltaNetWyChunk16RDNA4, numHeads * 2 * 128, 128);
+    }
     if (m_kGatedDeltaNetBatchRDNA4 && headDim == 128) {
         if (!setArg(api, m_kGatedDeltaNetBatchRDNA4, 0, *outBuf)
             || !setArg(api, m_kGatedDeltaNetBatchRDNA4, 1, *sBuf)
@@ -2736,6 +2758,23 @@ std::expected<void, Compute::ErrorCode> OpenCLBackend::gqaAttentionBatch(
     const auto hd = static_cast<ClUInt>(headDim);
     const auto ps = static_cast<ClUInt>(posStart);
     const auto kvt = static_cast<ClUInt>(kvType);
+    if (m_kGqaFlashWmma256RDNA4 && headDim == 256 && batch >= 16) {
+        const auto ba = static_cast<ClUInt>(batch);
+        if (!setArg(api, m_kGqaFlashWmma256RDNA4, 0, *outBuf)
+            || !setArg(api, m_kGqaFlashWmma256RDNA4, 1, *qBuf)
+            || !setArg(api, m_kGqaFlashWmma256RDNA4, 2, *kBuf)
+            || !setArg(api, m_kGqaFlashWmma256RDNA4, 3, *vBuf)
+            || !setArg(api, m_kGqaFlashWmma256RDNA4, 4, nqh)
+            || !setArg(api, m_kGqaFlashWmma256RDNA4, 5, nkvh)
+            || !setArg(api, m_kGqaFlashWmma256RDNA4, 6, hd)
+            || !setArg(api, m_kGqaFlashWmma256RDNA4, 7, ps)
+            || !setArg(api, m_kGqaFlashWmma256RDNA4, 8, scale)
+            || !setArg(api, m_kGqaFlashWmma256RDNA4, 9, kvt)
+            || !setArg(api, m_kGqaFlashWmma256RDNA4, 10, ba)) {
+            return std::unexpected(Compute::ErrorCode::BackendFailure);
+        }
+        return launch2DWithLocal(m_kGqaFlashWmma256RDNA4, numQHeads * 128, (batch + 31U) / 32U, 128, 1);
+    }
     if (!setArg(api, m_kGqaAttentionBatch, 0, *outBuf)
         || !setArg(api, m_kGqaAttentionBatch, 1, *qBuf)
         || !setArg(api, m_kGqaAttentionBatch, 2, *kBuf)

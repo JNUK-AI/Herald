@@ -17,32 +17,38 @@ Herald/
 │   ├── http/                          # HTTP/1.1 subset + Bearer + commit writer + HttpModel.sysml / .tla
 │   ├── gguf/                          # GGUF v3 reader + mmap + Q4_K/Q5_K/Q6_K/Q8_0 + GgufModel.sysml / GgufLoader.tla
 │   ├── compute/                       # Compute::Backend HAL + kernels/{generic,x86_64/generic,amd/zen3} + qwen/qwen35 + ComputeModel.sysml / .tla
-│   ├── opencl/                        # dlopen OpenCL 1.2/3.0 + kernels/{generic,amd/gfx1200} + qwen/qwen35 (53 kernels) + OpenCLModel.sysml / .tla
+│   ├── opencl/                        # dlopen OpenCL 1.2/3.0 + kernels/{generic,amd/gfx1200} + qwen/qwen35 (105 kernels: 73 generic + 32 amd/gfx1200) + OpenCLModel.sysml / .tla
 │   └── tokenizer/                     # BPE tokenizer & chat template + TokenizerModel.sysml / BpeTokenizer.tla
-├── include/herald/                    # Herald core headers (Types, Schemas, Handler, Serializer, Runner, Qwen35Runner, Server)
+├── include/herald/                    # Herald core headers (Types, Schemas, Handler, Serializer, ToolCalling, Runner, Qwen35Runner, Qwen4ExpRunner, Server)
 ├── src/                               # Herald core implementation, POSIX TCP main.cpp, and herald_tests
 ├── benchmarks/                        # Baseline and optimization HTTP benchmark reports (gfx1200)
 ├── model/
 │   ├── sysml/
 │   │   ├── HeraldTypes.sysml          # Enums, value attributes, message/SSE items, VerificationRecord
 │   │   ├── HeraldStandards.sysml      # Normative specifications catalog & citation metadata
-│   │   ├── HeraldRequirements.sysml   # REQ-001..REQ-011 with constraints & standard links
+│   │   ├── HeraldRequirements.sysml   # REQ-001..REQ-019 with constraints & standard links
 │   │   ├── HeraldBlocks.sysml         # Ports, parts, flows, realized bindings, assert satisfy
 │   │   ├── HeraldBehavior.sysml       # HandleChatCompletion state machine (13 states)
-│   │   └── HeraldVerification.sysml   # verification def objectives & verdicts for REQ-001..REQ-011
+│   │   └── HeraldVerification.sysml   # verification def objectives & verdicts for REQ-001..REQ-019
 │   ├── schemas/
 │   │   ├── chat_completion_request.schema.json
 │   │   ├── chat_completion_response.schema.json
 │   │   ├── chat_completion_chunk.schema.json
-│   │   └── api_error.schema.json
+│   │   ├── api_error.schema.json
+│   │   ├── models_list_response.schema.json
+│   │   └── health_response.schema.json
 │   └── tla/
 │       ├── HeraldServer.tla           # TLA+ formal model, invariants, and liveness
-│       └── HeraldServer.cfg           # TLC model-checking configuration
+│       ├── HeraldServer.cfg           # TLC model-checking configuration
+│       ├── ToolCallParser.tla         # Streaming <tool_call> parser safety model
+│       ├── ToolCallParser.cfg         # TLC configuration for ToolCallParser
+│       ├── PrefixCacheSync.tla        # Decode/prefix-cache live token sync model
+│       └── PrefixCacheSync.cfg        # TLC configuration for PrefixCacheSync
 └── tools/
     ├── check_sysml.py                 # Static SysML v2 structure & traceability checker
     ├── check_tla.py                   # Exhaustive Python BFS/SCC checker + TLC runner
     ├── verify_all.py                  # Runs the full verification pipeline
-    ├── bench_herald.py                # HTTP benchmark harness for Qwen3.5-4B on live OpenCL
+    ├── bench_herald.py                # HTTP benchmark harness for Qwen3.5-4B and Qwen4-35B-A3B on live OpenCL
     ├── install_hooks.py               # Installs tracked Git pre-commit hook
     ├── hooks/
     │   └── pre-commit                 # Runs verify_all.py, clang-format, and Doxygen
@@ -73,19 +79,19 @@ Herald/
 | REQ-004 | OpenAI error envelope + HTTP status | **PASS** | OpenAI API, RFC 9110 §15, RFC 6750 §2.1/§3.1, RFC 6585 §4, JSON Schema Draft-07 | `ErrorSchemaRequirement` | `REQ004_ErrorSchemaInv` (statuses `400/401/404/405/429/500`) | `api_error.schema.json`, `http_tests`, `json_tests`, `herald_tests` |
 | REQ-005 | `total_tokens = prompt + completion` | **PASS** | OpenAI API, JSON Schema Draft-07 | `UsageAccountingRequirement` | `REQ005_UsageAccountingInv` | `test_response_schema_and_req005_req006`, `herald_tests` |
 | REQ-006 | `finish_reason` enum constraint | **PASS** | OpenAI API, JSON Schema Draft-07 | `FinishReasonsRequirement` | `REQ006_FinishReasonInv` | `test_finish_reasons_aligned_across_all_artifacts`, `herald_tests` |
-| REQ-007 | C++23 + stdlib exclusively (0 third-party C/C++ deps) | **PASS** | ISO/IEC 14882:2024, POSIX.1-2024, System V AMD64 ABI | `StdlibOnlyCpp23Requirement` | Build/link audit | `CMakeLists.txt`, `clang-format` (incl. `*.cl`), `doxygen` (incl. `*.cl`), 8/8 CTest |
-| REQ-008 | Portable POSIX.1-2024 compute HAL (`generic/` + `<manufacturer>/<model>/`: `x86_64/generic`, `amd/zen3`, `amd/gfx1200` WMMA, `qwen/qwen35`, Metal M1) | **PARTIAL** | POSIX.1-2024, OpenCL 1.2/3.0, AMD RDNA 4 ISA, AMD Zen 3 ISA, System V AMD64 ABI, Apple Metal | `PortableComputePlatformRequirement` | `ComputeBackend.tla` (116 states), `OpenCLBackend.tla` (18 states) | `lib/compute` (`x86_64/generic` fused SSE2 `6.33 tok/s`, `amd/zen3` AVX2+FMA3+F16C `10.08 tok/s`, `benchmarks/OPT10_CPU_ZEN3.md`) + `lib/opencl` (`generic` + `amd/gfx1200` 64 kernels incl. native 16×16×16 WMMA prefill `1,730.3 tok/s`, 2.86×, `benchmarks/OPT11_GFX1200_WMMA_PREFILL.md`) verified live; `--backend` / `--kernel-profile` CLI; Apple Metal M1 pending |
+| REQ-007 | C++23 + stdlib exclusively (0 third-party C/C++ deps) | **PASS** | ISO/IEC 14882:2024, POSIX.1-2024, System V AMD64 ABI | `StdlibOnlyCpp23Requirement` | Build/link audit | `CMakeLists.txt`, `clang-format` (incl. `*.cl`), `doxygen` (incl. `*.cl`), 15/15 CTest (8 C++23 suites + 7 Vanguard gates) |
+| REQ-008 | Portable POSIX.1-2024 compute HAL (`generic/` + `<manufacturer>/<model>/`: `x86_64/generic`, `amd/zen3`, `amd/gfx1200` WMMA, `qwen/qwen35`, Metal M1) | **PARTIAL** | POSIX.1-2024, OpenCL 1.2/3.0, AMD RDNA 4 ISA, AMD Zen 3 ISA, System V AMD64 ABI, Apple Metal | `PortableComputePlatformRequirement` | `ComputeBackend.tla` (116 states), `OpenCLBackend.tla` (18 states) | `lib/compute` (`x86_64/generic` fused SSE2 `6.33 tok/s`, `amd/zen3` AVX2+FMA3+F16C `10.08 tok/s`, `benchmarks/OPT10_CPU_ZEN3.md`) + `lib/opencl` (`generic` + `amd/gfx1200` 105 kernels: 73 generic + 32 `amd/gfx1200`, dual-GPU PP/TP `--tensor-parallel`/`--split-mode`, Wave32 `ds_bpermute` GEMV/SwiGLU, Wave32 GQA-grouped Split-K decode, dense & grouped MoE 16×16×16 WMMA, chunkwise WY `BC=16` WMMA DeltaNet, tiled `BQ=32, BK=16` WMMA FlashAttention-2, on-device `applyTokenPenalties`/`topKSelect`) verified live; Apple Metal M1 pending |
 | REQ-009 | Pioneer model `Qwen3.5-4B-Q4_K_M.gguf` (GGUF v3, hybrid + MTP + KV/prefix cache + model-card controls) | **PASS** | GGUF v3, Qwen3.5-4B | `PioneerModelQwen35GGUFRequirement` | `GgufLoader.tla` (57 states), `BpeTokenizer.tla` (16 states) | `gguf_tests` (`Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`/`Q4_0`, `fp32↔fp16`), `tokenizer_tests`, hybrid DeltaNet + GQA + Split-K + `blk.32` MTP + quantized active KV cache (`--kv-cache-type f16\|q8_0\|q4_0\|f32`) + zero-copy/parallel prefix state cache (`--prefix-cache-type f16\|q8_0\|q4_0\|f32`) + `top_k`/`presence_penalty`/`enable_thinking` + `--max-context` verified on live `gfx1200` |
-| REQ-010 | Reusable components isolated under `lib/` (zero Herald back-deps) | **PASS** | ISO/IEC 25010:2023, ISO/IEC 14882:2024 | `ReusableLibraryIsolationRequirement` | Include boundary audit | `check_library_isolation` (62 lib files across 7 libraries) |
-| REQ-011 | Each `lib/<name>/` individually formally verified (Herald scope only) | **PASS** | IEEE Std 1012-2016, OMG SysML v2.0, TLA+ / TLC | `ScopedLibraryFormalVerificationRequirement` | 7/7 per-library `model/*.tla` + `.cfg` | `check_library_formal_verification`, `syster` & `sysml-v2-lsp` (0 problems) |
-| REQ-012 | OpenAI drop-in client compatibility (`GET /v1/models`, `GET /health`, `stream_options.include_usage`, `max_completion_tokens`, `seed`, `n=1`, `user`) | **PASS** | OpenAI API, RFC 9110 §9.3.1/§15, RFC 6750 §2.1, RFC 8259 §4, JSON Schema Draft-07 | `ClientCompatibilityEndpointsRequirement` | `HeraldServer.tla` (4176 states, `ParseHTTP_Health`, `ValidateAuth_AcceptModels`, `usage_chunk`) | `models_list_response.schema.json`, `health_response.schema.json`, `--model-id` CLI, `testClientCompatibilityEndpoints`, `test_schemas.py` |
-| REQ-013 | Native OpenAI tool calling (`tools`, `tool_choice`, `tool_calls`, `role: "tool"`, Qwen3.5 XML) | **PASS** | OpenAI API, Qwen3.5-4B, JSON Schema Draft-07, RFC 8259 §4 | `ToolCallingRequirement` | `HeraldServer.tla` (`FinishReasons` includes `"tool_calls"`) | `include/herald/ToolCalling.hpp`, `src/ToolCalling.cpp`, `test_tool_calling_schemas_req013`, `testToolCallingEndToEnd`, live `gfx1200` multi-turn tool call |
+| REQ-010 | Reusable components isolated under `lib/` (zero Herald back-deps) | **PASS** | ISO/IEC 25010:2023, ISO/IEC 14882:2024 | `ReusableLibraryIsolationRequirement` | Include boundary audit | `check_library_isolation` (across 7 isolated sub-libraries) |
+| REQ-011 | Each `lib/<name>/` individually formally verified (Herald scope only) | **PASS** | IEEE Std 1012-2016, OMG SysML v2.0, TLA+ / TLC | `ScopedLibraryFormalVerificationRequirement` | 8 per-library `model/*.tla` + `.cfg` across 7 libraries | `check_library_formal_verification`, `syster` & `sysml-v2-lsp` (0 problems) |
+| REQ-012 | OpenAI drop-in client compatibility (`GET /v1/models`, `GET /health`, `stream_options.include_usage`, `max_completion_tokens`, `seed`, `n=1`, `user`) | **PASS** | OpenAI API, RFC 9110 §9.3.1/§15, RFC 6750 §2.1, RFC 8259 §4, JSON Schema Draft-07 | `ClientCompatibilityEndpointsRequirement` | `HeraldServer.tla` (10,080 states, `ParseHTTP_Health`, `ValidateAuth_AcceptModels`, `usage_chunk`) | `models_list_response.schema.json`, `health_response.schema.json`, `--model-id` CLI, `testClientCompatibilityEndpoints`, `test_schemas.py` |
+| REQ-013 | Native OpenAI tool calling (`tools`, `tool_choice`, `tool_calls`, `role: "tool"`, Qwen3.5/Qwen4 XML) | **PASS** | OpenAI API, Qwen3.5-4B, Qwen4-35B-A3B, JSON Schema Draft-07, RFC 8259 §4 | `ToolCallingRequirement` | `ToolCallParser.tla` (120 states), `HeraldServer.tla` (`FinishReasons` includes `"tool_calls"`) | `include/herald/ToolCalling.hpp`, `src/ToolCalling.cpp`, unique per-turn IDs, truncated/restarted markup suppression, `test_tool_calling_schemas_req013`, `testToolCallingEndToEnd`, live `gfx1200` multi-turn tool call |
 | REQ-014 | Bounded FIFO request admission queue (`--max-queued`, `--queue-timeout-ms`, `429`, shutdown wakeup) | **PASS** | RFC 6585 §4, POSIX.1-2024, ISO/IEC 14882:2024 | `BoundedAdmissionQueueRequirement` | `HeraldServer.tla` (`Dispatch_RateLimit`) | `AdmissionQueue` (`src/ModelRunner.cpp`), `testBoundedAdmissionQueue`, live `gfx1200` concurrent multi-client test |
-| REQ-015 | Structured outputs (`response_format`: `text`, `json_object`, `json_schema`) with token-level constrained decoding | **PASS** | OpenAI API, RFC 8259 §2, JSON Schema Draft-07 | `StructuredOutputsRequirement` | `JsonConstraint.tla` | `lib/json/include/json/Constraint.hpp`, `lib/json/src/Constraint.cpp`, `test_response_format_schemas_req015`, `testStructuredOutputs`, live `gfx1200` test |
-| REQ-016 | Structured reasoning extraction (`reasoning_content` from Qwen3.5 `<think>...</think>`) | **PASS** | OpenAI API, Qwen3.5-4B, JSON Schema Draft-07 | `ReasoningContentExtractionRequirement` | `HeraldServer.tla` | `StreamingThinkingParser` (`src/ToolCalling.cpp`), `test_reasoning_content_schemas_req016`, `testReasoningContentExtraction`, live `gfx1200` thinking + `json_schema` test |
-| REQ-017 | Browser & proxy HTTP/1.1 ergonomics (CORS `OPTIONS` 204 preflight, `Transfer-Encoding: chunked` decoding, keep-alive) | **PASS** | RFC 9112 §6.3/§7.1/§9.3, RFC 9110 §9.3.7/§15.3.5 | `HttpTransportErgonomicsRequirement` | `HttpResponseCommit.tla` | `lib/http` (`Parser`, `ResponseWriter`, `wantsKeepAlive`), `fuzz_http`, `--cors-origin` / `--keep-alive-*`, `testHttpTransportErgonomics`, live `gfx1200` test |
+| REQ-015 | Structured outputs (`response_format`: `text`, `json_object`, `json_schema`) with token-level constrained decoding | **PASS** | OpenAI API, RFC 8259 §2, JSON Schema Draft-07 | `StructuredOutputsRequirement` | `JsonConstraint.tla` (34 states) | `lib/json/include/json/Constraint.hpp`, `lib/json/src/Constraint.cpp`, `test_response_format_schemas_req015`, `testStructuredOutputs`, live `gfx1200` test |
+| REQ-016 | Structured reasoning extraction (`reasoning_content` from Qwen3.5/Qwen4 `<think>...</think>`) | **PASS** | OpenAI API, Qwen3.5-4B, Qwen4-35B-A3B, JSON Schema Draft-07 | `ReasoningContentExtractionRequirement` | `HeraldServer.tla` | `StreamingThinkingParser` (`src/ToolCalling.cpp`), `reasoning_effort` / `startsInThinking` parser phase sync, `test_reasoning_content_schemas_req016`, `testReasoningContentExtraction`, live `gfx1200` thinking + `json_schema` test |
+| REQ-017 | Browser & proxy HTTP/1.1 ergonomics (CORS `OPTIONS` 204 preflight, `Transfer-Encoding: chunked` decoding, keep-alive) | **PASS** | RFC 9112 §6.3/§7.1/§9.3, RFC 9110 §9.3.7/§15.3.5 | `HttpTransportErgonomicsRequirement` | `HttpResponseCommit.tla` (17 states) | `lib/http` (`Parser`, `ResponseWriter`, `wantsKeepAlive`), `fuzz_http`, `--cors-origin` / `--keep-alive-*`, `testHttpTransportErgonomics`, live `gfx1200` test |
 | REQ-018 | Operational telemetry (`GET /metrics` Prometheus exposition + `--log-requests` JSON access logging) | **PASS** | RFC 9110 §9.3.1/§15.3.1/§15.5.6, RFC 8259 §4 | `OperationalTelemetryRequirement` | `HeraldServer.tla` | `renderPrometheusMetrics()`, `RunnerTelemetry`, `--log-requests`, `testOperationalTelemetry`, live `gfx1200` test |
-| REQ-019 | Multi-architecture sharded GGUF v3 support (`qwen35` + `qwen4exp`, Hyper-Connections, PLE, Sparse MoE, `IQ4_NL`/`IQ4_XS`) | **PASS** | GGUF v3, Qwen3.5-4B, Qwen4-35B-A3B | `MultiArchitectureGGUFRequirement` | `GgufLoader.tla` | `lib/gguf` (`ShardedModel`, `IQ4_NL`/`IQ4_XS`, typed arrays), `Qwen4ExpModelRunner`, `testQwen4ExpSyntheticForward`, live `Qwen4-35B-A3B` |
+| REQ-019 | Multi-architecture sharded GGUF v3 support (`qwen35` + `qwen4exp`, Hyper-Connections, PLE, Sparse MoE, `IQ4_NL`/`IQ4_XS`) | **PASS** | GGUF v3, Qwen3.5-4B, Qwen4-35B-A3B | `MultiArchitectureGGUFRequirement` | `PrefixCacheSync.tla` (124 states), `GgufLoader.tla` (57 states) | `lib/gguf` (`ShardedModel`, `IQ4_NL`/`IQ4_XS`, typed arrays), `Qwen4ExpModelRunner`, dual-GPU PP/TP, WY chunk16 DeltaNet, FlashAttention-2 WMMA, on-device penalties/top-k, `benchmarks/QWEN4_OPT5_WY_FLASH.md`, `testQwen4ExpSyntheticForward`, live `Qwen4-35B-A3B` |
 
 ## Key Refinements Over the Initial Sketch
 

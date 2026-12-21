@@ -8,7 +8,7 @@ This document defines the mandatory engineering, modeling, documentation, style,
 
 The formal artifacts under `model/` are the **normative source of truth**:
 
-1. `model/sysml/` — OMG SysML v2.0 types, requirements (`REQ-001`..`REQ-011`, plus any future `REQ-XXX`), standards catalog (`HeraldStandards.sysml`), ports, composition, state machine, and verification objectives.
+1. `model/sysml/` — OMG SysML v2.0 types, requirements (`REQ-001`..`REQ-019`, plus any future `REQ-XXX`), standards catalog (`HeraldStandards.sysml`), ports, composition, state machine, and verification objectives.
 2. `model/schemas/` — OpenAI Chat Completions JSON Schemas (Draft-07, `draft-handrews-json-schema-01`).
 3. `model/tla/` — TLA+ formal specification (`HeraldServer.tla`, `HeraldServer.cfg`) verified by both Python BFS/SCC and official TLC.
 
@@ -47,8 +47,8 @@ The formal artifacts under `model/` are the **normative source of truth**:
 
 ```text
 model/sysml/      # OMG SysML v2.0 model (6 files, 6 packages, incl. HeraldStandards.sysml)
-model/schemas/    # JSON Schema Draft-07 contracts (4 files)
-model/tla/        # TLA+ specification & TLC config (2 files)
+model/schemas/    # JSON Schema Draft-07 contracts (6 files)
+model/tla/        # TLA+ specifications & TLC configs (6 files: HeraldServer, ToolCallParser, PrefixCacheSync)
 verification/     # Vanguard toolchain.lock, TCB.md, and bounded libFuzzer harnesses
 vanguard.toml     # Vanguard formal verification & quality-gate manifest
 tools/vanguard/   # Vanguard Git submodule (../Vanguard)
@@ -266,7 +266,7 @@ Cite exact specifications, clauses, and model identifiers inline wherever a rule
 
 | Domain | Required Citation Format |
 |---|---|
-| Requirements | `REQ-001`..`REQ-011` (and any declared `REQ-XXX`) |
+| Requirements | `REQ-001`..`REQ-019` (and any declared `REQ-XXX`) |
 | HTTP semantics & status codes | `RFC 9110 §9.3.3`, `§15.3.1`, `§15.5.1`, `§15.5.2`, `§15.5.5`, `§15.5.6`, `§15.6.1`; `RFC 6585 §4` |
 | HTTP/1.1 framing & header commit | `RFC 9112 §6` |
 | Bearer authentication | `RFC 6750 §2.1`, `§3.1` |
