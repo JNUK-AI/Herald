@@ -1326,3 +1326,91 @@ __kernel void herald_moe_weighted_combine(
     }
     dst[gid] = acc;
 }
+
+/// @brief Builds a CSR expert-to-slot schedule grouping active MoE slots by expert ID (`REQ-008`, `REQ-019`, `OCL-002`).
+/// @details Must be launched as `global = 256, local = 256`. Uses a parallel LDS histogram,
+///          exclusive prefix sum, and atomic scatter for `num_experts <= 256` (covering
+///          `Qwen4-35B-A3B`), with a single-lane sequential fallback for larger expert counts.
+/// @param[out] expert_offsets Output CSR offsets `[num_experts + 1]` uint.
+/// @param[out] sorted_slots Output active slot permutation `[active_count]` uint.
+/// @param[in] expert_ids Input expert IDs `[active_count]` uint in `[0, num_experts)`.
+/// @param[in] active_count Total active slots (`batch * top_k`).
+/// @param[in] num_experts Total number of experts in the layer.
+__kernel void herald_moe_build_schedule(
+    __global uint* expert_offsets,
+    __global uint* sorted_slots,
+    __global const uint* expert_ids,
+    uint active_count,
+    uint num_experts)
+{
+    uint lid = (uint)get_local_id(0);
+    __local uint counts[256];
+    __local uint offs[256];
+    if (num_experts <= 256u) {
+        counts[lid] = 0u;
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        for (uint k = lid; k < active_count; k += 256u) {
+            uint e = expert_ids[k];
+            if (e < num_experts) {
+                atomic_inc(&counts[e]);
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        // Inclusive Hillis-Steele scan in LDS (double-barrier avoids RAW/WAR hazards).
+        offs[lid] = (lid < num_experts) ? counts[lid] : 0u;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (uint step = 1u; step < 256u; step <<= 1) {
+            uint add_val = (lid >= step) ? offs[lid - step] : 0u;
+            barrier(CLK_LOCAL_MEM_FENCE);
+            if (lid >= step) {
+                offs[lid] += add_val;
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+
+        if (lid == 0u) {
+            expert_offsets[0] = 0u;
+        }
+        if (lid < num_experts) {
+            uint incl = offs[lid];
+            expert_offsets[lid + 1u] = incl;
+            counts[lid] = incl - counts[lid];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        for (uint k = lid; k < active_count; k += 256u) {
+            uint e = expert_ids[k];
+            if (e < num_experts) {
+                uint pos = atomic_inc(&counts[e]);
+                sorted_slots[pos] = k;
+            }
+        }
+        return;
+    }
+
+    if (lid == 0u) {
+        for (uint e = 0u; e <= num_experts; ++e) {
+            expert_offsets[e] = 0u;
+        }
+        for (uint k = 0u; k < active_count; ++k) {
+            uint e = expert_ids[k];
+            if (e < num_experts) {
+                expert_offsets[e + 1u] += 1u;
+            }
+        }
+        for (uint e = 0u; e < num_experts; ++e) {
+            expert_offsets[e + 1u] += expert_offsets[e];
+        }
+        for (uint e = 0u; e < num_experts; ++e) {
+            uint start = expert_offsets[e];
+            uint cur = start;
+            for (uint k = 0u; k < active_count; ++k) {
+                if (expert_ids[k] == e) {
+                    sorted_slots[cur++] = k;
+                }
+            }
+        }
+    }
+}

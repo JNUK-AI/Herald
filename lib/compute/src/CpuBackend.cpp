@@ -3040,4 +3040,98 @@ std::expected<void, ErrorCode> CpuBackend::moeFusedSwiGlu(
     return { };
 }
 
+std::expected<void, ErrorCode> CpuBackend::moeBuildExpertSchedule(
+    BufferId expertOffsets,
+    BufferId sortedSlots,
+    BufferId expertIds,
+    std::size_t activeCount,
+    std::size_t numExperts) noexcept
+{
+    if (activeCount == 0 || numExperts == 0)
+        return std::unexpected(ErrorCode::InvalidShape);
+    const auto offBytes = checkedMul(numExperts + 1, sizeof(std::uint32_t));
+    const auto slotBytes = checkedMul(activeCount, sizeof(std::uint32_t));
+    if (!offBytes || !slotBytes)
+        return std::unexpected(ErrorCode::InvalidSize);
+    auto offB = requireMutable(expertOffsets, *offBytes);
+    auto slotB = requireMutable(sortedSlots, *slotBytes);
+    auto idB = requireConst(expertIds, *slotBytes);
+    if (!offB)
+        return std::unexpected(offB.error());
+    if (!slotB)
+        return std::unexpected(slotB.error());
+    if (!idB)
+        return std::unexpected(idB.error());
+
+    auto* offs = reinterpret_cast<std::uint32_t*>((*offB)->data());
+    auto* slots = reinterpret_cast<std::uint32_t*>((*slotB)->data());
+    const auto* ids = reinterpret_cast<const std::uint32_t*>((*idB)->data());
+
+    // Build CSR offsets: count -> exclusive prefix sum -> scatter active slot indices.
+    std::fill(offs, offs + numExperts + 1, 0U);
+    for (std::size_t k = 0; k < activeCount; ++k) {
+        if (ids[k] >= numExperts)
+            return std::unexpected(ErrorCode::OutOfBounds);
+        ++offs[ids[k] + 1];
+    }
+    for (std::size_t e = 0; e < numExperts; ++e)
+        offs[e + 1] += offs[e];
+
+    std::vector<std::uint32_t> cursor(offs, offs + numExperts);
+    for (std::size_t k = 0; k < activeCount; ++k)
+        slots[cursor[ids[k]]++] = static_cast<std::uint32_t>(k);
+    return { };
+}
+
+std::expected<void, ErrorCode> CpuBackend::moeGroupedFusedSwiGlu(
+    BufferId dst,
+    BufferId gateWeights,
+    BufferId upWeights,
+    Gguf::TensorType weightType,
+    BufferId x,
+    BufferId expertIds,
+    BufferId expertOffsets,
+    BufferId sortedSlots,
+    std::size_t rows,
+    std::size_t cols,
+    std::size_t numExperts,
+    std::size_t activeCount,
+    std::size_t topK) noexcept
+{
+    if (rows == 0 || cols == 0 || numExperts == 0 || activeCount == 0)
+        return std::unexpected(ErrorCode::InvalidShape);
+    const auto offBytes = checkedMul(numExperts + 1, sizeof(std::uint32_t));
+    const auto slotBytes = checkedMul(activeCount, sizeof(std::uint32_t));
+    if (!offBytes || !slotBytes)
+        return std::unexpected(ErrorCode::InvalidSize);
+    if (!requireConst(expertOffsets, *offBytes) || !requireConst(sortedSlots, *slotBytes))
+        return std::unexpected(ErrorCode::InvalidBuffer);
+    return moeFusedSwiGlu(dst, gateWeights, upWeights, weightType, x, expertIds, rows, cols, activeCount, topK);
+}
+
+std::expected<void, ErrorCode> CpuBackend::moeGroupedMatMul(
+    BufferId dst,
+    BufferId weights,
+    Gguf::TensorType weightType,
+    BufferId x,
+    BufferId expertIds,
+    BufferId expertOffsets,
+    BufferId sortedSlots,
+    std::size_t rows,
+    std::size_t cols,
+    std::size_t numExperts,
+    std::size_t activeCount,
+    std::size_t xGroupSize) noexcept
+{
+    if (rows == 0 || cols == 0 || numExperts == 0 || activeCount == 0)
+        return std::unexpected(ErrorCode::InvalidShape);
+    const auto offBytes = checkedMul(numExperts + 1, sizeof(std::uint32_t));
+    const auto slotBytes = checkedMul(activeCount, sizeof(std::uint32_t));
+    if (!offBytes || !slotBytes)
+        return std::unexpected(ErrorCode::InvalidSize);
+    if (!requireConst(expertOffsets, *offBytes) || !requireConst(sortedSlots, *slotBytes))
+        return std::unexpected(ErrorCode::InvalidBuffer);
+    return moeMatVec(dst, weights, weightType, x, expertIds, rows, cols, activeCount, xGroupSize == 1, xGroupSize);
+}
+
 } // namespace Compute

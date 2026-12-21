@@ -2528,3 +2528,1041 @@ __kernel void herald_amd_gfx1200_moe_fused_swiglu_iq4_xs(
         dst[(size_t)k * (size_t)rows + (size_t)r] = (g / (1.0f + exp(-g))) * u;
     }
 }
+
+// ============================================================================
+// Section 8: RDNA 4 Expert-Grouped MoE 16x16x16 WMMA Prefill GEMM Kernels
+// (REQ-008, REQ-019, OCL-002, OCL-005, AMD RDNA4 ISA)
+
+/// @brief Scatters a `16x16` Wave32 WMMA output fragment into canonical MoE slot order (`REQ-008`, `REQ-019`).
+/// @param[out] dst Output buffer `[active_count, rows]` floats.
+/// @param[in] acc Eight FP32 accumulator lanes for the calling thread.
+/// @param[in] slot_ids LDS array mapping tile row `[0, m_count)` to canonical active slot index.
+/// @param[in] m_base First tile row index (`0` or `16`).
+/// @param[in] m_count Valid token count in the current `M_TILE=32` tile.
+/// @param[in] r Weight row index (`n` column) for this lane.
+/// @param[in] rows Output row count per expert.
+static inline void herald_amd_gfx1200_scatter_wmma_tile(
+    __global float* dst,
+    float8 acc,
+    __local const uint* slot_ids,
+    uint m_base,
+    uint m_count,
+    uint r,
+    uint rows)
+{
+    if (r >= rows) {
+        return;
+    }
+    if (m_base + 0u < m_count) {
+        dst[(size_t)slot_ids[m_base + 0u] * (size_t)rows + (size_t)r] = acc.s0;
+    }
+    if (m_base + 1u < m_count) {
+        dst[(size_t)slot_ids[m_base + 1u] * (size_t)rows + (size_t)r] = acc.s1;
+    }
+    if (m_base + 2u < m_count) {
+        dst[(size_t)slot_ids[m_base + 2u] * (size_t)rows + (size_t)r] = acc.s2;
+    }
+    if (m_base + 3u < m_count) {
+        dst[(size_t)slot_ids[m_base + 3u] * (size_t)rows + (size_t)r] = acc.s3;
+    }
+    if (m_base + 4u < m_count) {
+        dst[(size_t)slot_ids[m_base + 4u] * (size_t)rows + (size_t)r] = acc.s4;
+    }
+    if (m_base + 5u < m_count) {
+        dst[(size_t)slot_ids[m_base + 5u] * (size_t)rows + (size_t)r] = acc.s5;
+    }
+    if (m_base + 6u < m_count) {
+        dst[(size_t)slot_ids[m_base + 6u] * (size_t)rows + (size_t)r] = acc.s6;
+    }
+    if (m_base + 7u < m_count) {
+        dst[(size_t)slot_ids[m_base + 7u] * (size_t)rows + (size_t)r] = acc.s7;
+    }
+}
+
+/// @brief Applies `silu(g) * u` in registers and scatters a `16x16` Wave32 WMMA tile (`REQ-008`, `REQ-019`).
+/// @param[out] dst Output buffer `[active_count, rows]` floats.
+/// @param[in] g Gate accumulator lanes.
+/// @param[in] u Up accumulator lanes.
+/// @param[in] slot_ids LDS array mapping tile row `[0, m_count)` to canonical active slot index.
+/// @param[in] m_base First tile row index (`0` or `16`).
+/// @param[in] m_count Valid token count in the current `M_TILE=32` tile.
+/// @param[in] r Weight row index (`n` column) for this lane.
+/// @param[in] rows Output row count per expert.
+static inline void herald_amd_gfx1200_scatter_wmma_swiglu_tile(
+    __global float* dst,
+    float8 g,
+    float8 u,
+    __local const uint* slot_ids,
+    uint m_base,
+    uint m_count,
+    uint r,
+    uint rows)
+{
+    if (r >= rows) {
+        return;
+    }
+    if (m_base + 0u < m_count) {
+        dst[(size_t)slot_ids[m_base + 0u] * (size_t)rows + (size_t)r] = (g.s0 / (1.0f + exp(-g.s0))) * u.s0;
+    }
+    if (m_base + 1u < m_count) {
+        dst[(size_t)slot_ids[m_base + 1u] * (size_t)rows + (size_t)r] = (g.s1 / (1.0f + exp(-g.s1))) * u.s1;
+    }
+    if (m_base + 2u < m_count) {
+        dst[(size_t)slot_ids[m_base + 2u] * (size_t)rows + (size_t)r] = (g.s2 / (1.0f + exp(-g.s2))) * u.s2;
+    }
+    if (m_base + 3u < m_count) {
+        dst[(size_t)slot_ids[m_base + 3u] * (size_t)rows + (size_t)r] = (g.s3 / (1.0f + exp(-g.s3))) * u.s3;
+    }
+    if (m_base + 4u < m_count) {
+        dst[(size_t)slot_ids[m_base + 4u] * (size_t)rows + (size_t)r] = (g.s4 / (1.0f + exp(-g.s4))) * u.s4;
+    }
+    if (m_base + 5u < m_count) {
+        dst[(size_t)slot_ids[m_base + 5u] * (size_t)rows + (size_t)r] = (g.s5 / (1.0f + exp(-g.s5))) * u.s5;
+    }
+    if (m_base + 6u < m_count) {
+        dst[(size_t)slot_ids[m_base + 6u] * (size_t)rows + (size_t)r] = (g.s6 / (1.0f + exp(-g.s6))) * u.s6;
+    }
+    if (m_base + 7u < m_count) {
+        dst[(size_t)slot_ids[m_base + 7u] * (size_t)rows + (size_t)r] = (g.s7 / (1.0f + exp(-g.s7))) * u.s7;
+    }
+}
+
+/// @brief Gathers a `32x64` FP32 activation tile into `half` LDS `As[32][72]` (`REQ-008`, `REQ-019`).
+/// @details Uses 128 threads (`32` tokens x `4` threads/token x `4 x vload4` = 16 floats/thread).
+/// @param[out] As LDS activation tile (`stride = 72` halfs for conflict-free `vload8`).
+/// @param[in] x Input activation matrix floats.
+/// @param[in] x_tok_ids LDS array mapping tile row to input slice index (`slot / group_size`).
+/// @param[in] lid Workgroup local ID in `[0, 128)`.
+/// @param[in] m_count Valid tokens in this `M_TILE=32` tile.
+/// @param[in] cols Inner dimension.
+/// @param[in] k_base Starting `K` column for this `BK=64` stage.
+static inline void herald_amd_gfx1200_load_grouped_x_tile(
+    __local half As[32][72],
+    __global const float* x,
+    __local const uint* x_tok_ids,
+    uint lid,
+    uint m_count,
+    uint cols,
+    uint k_base)
+{
+    uint at = lid >> 2;
+    uint ak = (lid & 3u) * 16u;
+    if (at < m_count) {
+        __global const float* mp = x + (size_t)x_tok_ids[at] * (size_t)cols + k_base + ak;
+#pragma unroll
+        for (uint i = 0u; i < 4u; ++i) {
+            vstore4(convert_half4(vload4(i, mp)), 0, &As[at][ak + i * 4u]);
+        }
+    } else {
+        half4 z = (half4)(0.0h);
+#pragma unroll
+        for (uint i = 0u; i < 4u; ++i) {
+            vstore4(z, 0, &As[at][ak + i * 4u]);
+        }
+    }
+}
+
+/// @brief Dequantizes one `64x64` `Q4_K` weight stage into `half` LDS `Bs[64][72]` (`REQ-008`, `REQ-019`).
+/// @param[out] Bs LDS weight tile (`stride = 72`).
+/// @param[in] e_base Base pointer for the active expert's weight matrix.
+/// @param[in] wg_r First output row of this workgroup tile.
+/// @param[in] rows Output rows per expert.
+/// @param[in] bpr Super-blocks per row (`cols / 256`).
+/// @param[in] b Super-block index.
+/// @param[in] ch Sub-stage index in `[0, 4)` (`BK=64` each).
+/// @param[in] lid Workgroup local ID in `[0, 128)`.
+static inline void herald_amd_gfx1200_dequant_tile_q4_k(
+    __local half Bs[64][72],
+    __global const uchar* e_base,
+    uint wg_r,
+    uint rows,
+    uint bpr,
+    uint b,
+    uint ch,
+    uint lid)
+{
+    uint lr = lid >> 1;
+    uint bk_half = (lid & 1u) * 16u;
+    uint gr = wg_r + lr;
+    if (gr >= rows) {
+        half4 z = (half4)(0.0h);
+#pragma unroll
+        for (uint w = 0u; w < 4u; ++w) {
+            vstore4(z, 0, &Bs[lr][bk_half + w * 4u]);
+            vstore4(z, 0, &Bs[lr][32u + bk_half + w * 4u]);
+        }
+        return;
+    }
+    __global const uchar* blk = e_base + ((size_t)gr * (size_t)bpr + (size_t)b) * 144u;
+    float d = vload_half(0, (__global const half*)blk);
+    float dmin = vload_half(1, (__global const half*)blk);
+    uint sc0 = 0u, m0_u = 0u, sc1 = 0u, m1_u = 0u;
+    herald_amd_gfx1200_unpack_k4_chunk(blk + 4u, ch, &sc0, &m0_u, &sc1, &m1_u);
+    float d0 = d * (float)sc0;
+    float m0 = -(dmin * (float)m0_u);
+    float d1 = d * (float)sc1;
+    float m1 = -(dmin * (float)m1_u);
+    uint4 qv = vload4(0, (__global const uint*)(blk + 16u + ch * 32u + bk_half));
+    uint words[4] = { qv.x, qv.y, qv.z, qv.w };
+#pragma unroll
+    for (uint w = 0u; w < 4u; ++w) {
+        uint wd = words[w];
+        vstore4((half4)((half)fma(d0, (float)(wd & 0x0Fu), m0),
+                    (half)fma(d0, (float)((wd >> 8) & 0x0Fu), m0),
+                    (half)fma(d0, (float)((wd >> 16) & 0x0Fu), m0),
+                    (half)fma(d0, (float)((wd >> 24) & 0x0Fu), m0)),
+            0, &Bs[lr][bk_half + w * 4u]);
+        vstore4((half4)((half)fma(d1, (float)((wd >> 4) & 0x0Fu), m1),
+                    (half)fma(d1, (float)((wd >> 12) & 0x0Fu), m1),
+                    (half)fma(d1, (float)((wd >> 20) & 0x0Fu), m1),
+                    (half)fma(d1, (float)((wd >> 28) & 0x0Fu), m1)),
+            0, &Bs[lr][32u + bk_half + w * 4u]);
+    }
+}
+
+/// @brief Dequantizes one `64x64` `Q5_K` weight stage into `half` LDS `Bs[64][72]` (`REQ-008`, `REQ-019`).
+/// @param[out] Bs LDS weight tile (`stride = 72`).
+/// @param[in] e_base Base pointer for the active expert's weight matrix.
+/// @param[in] wg_r First output row of this workgroup tile.
+/// @param[in] rows Output rows per expert.
+/// @param[in] bpr Super-blocks per row (`cols / 256`).
+/// @param[in] b Super-block index.
+/// @param[in] ch Sub-stage index in `[0, 4)` (`BK=64` each).
+/// @param[in] lid Workgroup local ID in `[0, 128)`.
+static inline void herald_amd_gfx1200_dequant_tile_q5_k(
+    __local half Bs[64][72],
+    __global const uchar* e_base,
+    uint wg_r,
+    uint rows,
+    uint bpr,
+    uint b,
+    uint ch,
+    uint lid)
+{
+    uint lr = lid >> 1;
+    uint bk_half = (lid & 1u) * 16u;
+    uint gr = wg_r + lr;
+    if (gr >= rows) {
+        half4 z = (half4)(0.0h);
+#pragma unroll
+        for (uint w = 0u; w < 4u; ++w) {
+            vstore4(z, 0, &Bs[lr][bk_half + w * 4u]);
+            vstore4(z, 0, &Bs[lr][32u + bk_half + w * 4u]);
+        }
+        return;
+    }
+    __global const uchar* blk = e_base + ((size_t)gr * (size_t)bpr + (size_t)b) * 176u;
+    float d = vload_half(0, (__global const half*)blk);
+    float dmin = vload_half(1, (__global const half*)blk);
+    uint sc0 = 0u, m0_u = 0u, sc1 = 0u, m1_u = 0u;
+    herald_amd_gfx1200_unpack_k4_chunk(blk + 4u, ch, &sc0, &m0_u, &sc1, &m1_u);
+    float d0 = d * (float)sc0;
+    float m0 = -(dmin * (float)m0_u);
+    float d1 = d * (float)sc1;
+    float m1 = -(dmin * (float)m1_u);
+    uint4 qh4 = vload4(0, (__global const uint*)(blk + 16u + bk_half));
+    uint4 ql4 = vload4(0, (__global const uint*)(blk + 48u + ch * 32u + bk_half));
+    uint qh_words[4] = { qh4.x, qh4.y, qh4.z, qh4.w };
+    uint ql_words[4] = { ql4.x, ql4.y, ql4.z, ql4.w };
+    uint bit0 = ch * 2u;
+    uint bit1 = bit0 + 1u;
+#pragma unroll
+    for (uint w = 0u; w < 4u; ++w) {
+        uint wd = ql_words[w];
+        uint hd = qh_words[w];
+        vstore4((half4)((half)fma(d0, (float)((wd & 0x0Fu) | ((((hd >> 0) >> bit0) & 1u) << 4)), m0),
+                    (half)fma(d0, (float)(((wd >> 8) & 0x0Fu) | ((((hd >> 8) >> bit0) & 1u) << 4)), m0),
+                    (half)fma(d0, (float)(((wd >> 16) & 0x0Fu) | ((((hd >> 16) >> bit0) & 1u) << 4)), m0),
+                    (half)fma(d0, (float)(((wd >> 24) & 0x0Fu) | ((((hd >> 24) >> bit0) & 1u) << 4)), m0)),
+            0, &Bs[lr][bk_half + w * 4u]);
+        vstore4((half4)((half)fma(d1, (float)(((wd >> 4) & 0x0Fu) | ((((hd >> 0) >> bit1) & 1u) << 4)), m1),
+                    (half)fma(d1, (float)(((wd >> 12) & 0x0Fu) | ((((hd >> 8) >> bit1) & 1u) << 4)), m1),
+                    (half)fma(d1, (float)(((wd >> 20) & 0x0Fu) | ((((hd >> 16) >> bit1) & 1u) << 4)), m1),
+                    (half)fma(d1, (float)(((wd >> 28) & 0x0Fu) | ((((hd >> 24) >> bit1) & 1u) << 4)), m1)),
+            0, &Bs[lr][32u + bk_half + w * 4u]);
+    }
+}
+
+/// @brief Dequantizes one `64x64` `Q6_K` weight stage into `half` LDS `Bs[64][72]` (`REQ-008`, `REQ-019`).
+/// @details Uses byte loads for `ql`/`qh` because `Q6_K` super-blocks are 210 bytes (2-byte aligned).
+/// @param[out] Bs LDS weight tile (`stride = 72`).
+/// @param[in] e_base Base pointer for the active expert's weight matrix.
+/// @param[in] wg_r First output row of this workgroup tile.
+/// @param[in] rows Output rows per expert.
+/// @param[in] bpr Super-blocks per row (`cols / 256`).
+/// @param[in] b Super-block index.
+/// @param[in] ch Sub-stage index in `[0, 4)` (`BK=64` each).
+/// @param[in] lid Workgroup local ID in `[0, 128)`.
+static inline void herald_amd_gfx1200_dequant_tile_q6_k(
+    __local half Bs[64][72],
+    __global const uchar* e_base,
+    uint wg_r,
+    uint rows,
+    uint bpr,
+    uint b,
+    uint ch,
+    uint lid)
+{
+    uint lr = lid >> 1;
+    uint sc_sub = lid & 1u;
+    uint bk_half = sc_sub * 16u;
+    uint gr = wg_r + lr;
+    if (gr >= rows) {
+        half4 z = (half4)(0.0h);
+#pragma unroll
+        for (uint w = 0u; w < 4u; ++w) {
+            vstore4(z, 0, &Bs[lr][bk_half + w * 4u]);
+            vstore4(z, 0, &Bs[lr][32u + bk_half + w * 4u]);
+        }
+        return;
+    }
+    __global const uchar* blk = e_base + ((size_t)gr * (size_t)bpr + (size_t)b) * 210u;
+    float d = vload_half(104, (__global const half*)blk);
+    __global const uchar* ql = blk;
+    __global const uchar* qh = blk + 128u;
+    __global const char* sc = (__global const char*)(blk + 192u);
+    uint n = ch >> 1;
+    uint use_hi = ch & 1u;
+    uint q_part0 = use_hi * 2u;
+    uint q_part1 = q_part0 + 1u;
+    uint qh_sh0 = q_part0 * 2u;
+    uint qh_sh1 = q_part1 * 2u;
+    float d0 = d * (float)sc[n * 8u + q_part0 * 2u + sc_sub];
+    float d1 = d * (float)sc[n * 8u + q_part1 * 2u + sc_sub];
+#pragma unroll
+    for (uint i = 0u; i < 16u; ++i) {
+        uchar ql0 = ql[n * 64u + bk_half + i];
+        uchar ql1 = ql[n * 64u + 32u + bk_half + i];
+        uchar qhv = qh[n * 32u + bk_half + i];
+        uint lo0 = use_hi ? (ql0 >> 4) : (ql0 & 0x0Fu);
+        uint lo1 = use_hi ? (ql1 >> 4) : (ql1 & 0x0Fu);
+        int q6_0 = (int)(lo0 | (((qhv >> qh_sh0) & 3u) << 4)) - 32;
+        int q6_1 = (int)(lo1 | (((qhv >> qh_sh1) & 3u) << 4)) - 32;
+        Bs[lr][bk_half + i] = (half)(d0 * (float)q6_0);
+        Bs[lr][32u + bk_half + i] = (half)(d1 * (float)q6_1);
+    }
+}
+
+/// @brief Dequantizes one `64x64` `IQ4_XS` weight stage into `half` LDS `Bs[64][72]` (`REQ-008`, `REQ-019`).
+/// @param[out] Bs LDS weight tile (`stride = 72`).
+/// @param[in] lut LDS 16-entry `IQ4_NL` lookup table.
+/// @param[in] e_base Base pointer for the active expert's weight matrix.
+/// @param[in] wg_r First output row of this workgroup tile.
+/// @param[in] rows Output rows per expert.
+/// @param[in] bpr Super-blocks per row (`cols / 256`).
+/// @param[in] b Super-block index.
+/// @param[in] ch Sub-stage index in `[0, 4)` (`BK=64` = 2 `IQ4_XS` sub-blocks).
+/// @param[in] lid Workgroup local ID in `[0, 128)`.
+static inline void herald_amd_gfx1200_dequant_tile_iq4_xs(
+    __local half Bs[64][72],
+    __local const float* lut,
+    __global const uchar* e_base,
+    uint wg_r,
+    uint rows,
+    uint bpr,
+    uint b,
+    uint ch,
+    uint lid)
+{
+    uint lr = lid >> 1;
+    uint half_id = lid & 1u;
+    uint gr = wg_r + lr;
+    uint out_base = half_id * 32u;
+    if (gr >= rows) {
+        half4 z = (half4)(0.0h);
+#pragma unroll
+        for (uint w = 0u; w < 4u; ++w) {
+            vstore4(z, 0, &Bs[lr][out_base + w * 4u]);
+            vstore4(z, 0, &Bs[lr][out_base + 16u + w * 4u]);
+        }
+        return;
+    }
+    // IQ4_XS block size (136 B) is 4-byte aligned.
+    __global const uchar* blk = e_base + ((size_t)gr * (size_t)bpr + (size_t)b) * 136u;
+    float d = vload_half(0, (__global const half*)blk);
+    uint sh = (uint)blk[2u] | ((uint)blk[3u] << 8);
+    uint sl4 = ((__global const uint*)(blk + 4u))[0];
+    uint ib = ch * 2u + half_id;
+    uint sl_byte = (sl4 >> ((ib >> 1) * 8u)) & 0xFFu;
+    int ls = (int)(((sl_byte >> (4u * (ib & 1u))) & 0x0Fu) | (((sh >> (2u * ib)) & 3u) << 4));
+    float dl = d * (float)(ls - 32);
+    uint4 qv = vload4(0, (__global const uint*)(blk + 8u + ib * 16u));
+    uint words[4] = { qv.x, qv.y, qv.z, qv.w };
+#pragma unroll
+    for (uint w = 0u; w < 4u; ++w) {
+        uint wd = words[w];
+        vstore4((half4)((half)(dl * lut[wd & 0x0Fu]),
+                    (half)(dl * lut[(wd >> 8) & 0x0Fu]),
+                    (half)(dl * lut[(wd >> 16) & 0x0Fu]),
+                    (half)(dl * lut[(wd >> 24) & 0x0Fu])),
+            0, &Bs[lr][out_base + w * 4u]);
+        vstore4((half4)((half)(dl * lut[(wd >> 4) & 0x0Fu]),
+                    (half)(dl * lut[(wd >> 12) & 0x0Fu]),
+                    (half)(dl * lut[(wd >> 20) & 0x0Fu]),
+                    (half)(dl * lut[(wd >> 28) & 0x0Fu])),
+            0, &Bs[lr][out_base + 16u + w * 4u]);
+    }
+}
+
+/// @brief Expert-grouped RDNA 4 WMMA fused `Q4_K` SwiGLU GEMM (`REQ-008`, `REQ-019`, `OCL-005`).
+/// @details Launch `global = (ceil(rows/64)*128, num_experts), local = (128, 1)`.
+/// @param[out] dst Output buffer `[active_count, rows]` floats.
+/// @param[in] gate_weights Contiguous 3D `Q4_K` expert gate weights.
+/// @param[in] up_weights Contiguous 3D `Q4_K` expert up weights.
+/// @param[in] x Input activation matrix `[batch, cols]` floats.
+/// @param[in] expert_offsets CSR offsets `[num_experts + 1]` uint.
+/// @param[in] sorted_slots CSR active slot indices `[active_count]` uint.
+/// @param[in] rows Output rows per expert.
+/// @param[in] cols Inner dimension (multiple of `256`).
+/// @param[in] top_k Experts per token.
+__kernel void herald_amd_gfx1200_moe_wmma_swiglu_q4_k(
+    __global float* dst,
+    __global const uchar* gate_weights,
+    __global const uchar* up_weights,
+    __global const float* x,
+    __global const uint* expert_offsets,
+    __global const uint* sorted_slots,
+    uint rows,
+    uint cols,
+    uint top_k)
+{
+    uint e = (uint)get_group_id(1);
+    uint start = expert_offsets[e];
+    uint end = expert_offsets[e + 1u];
+    uint cnt = end - start;
+    if (cnt == 0u) {
+        return;
+    }
+    uint wg_r = (uint)get_group_id(0) * 64u;
+    uint lid = (uint)get_local_id(0);
+    uint wid = lid >> 5;
+    uint lane = lid & 31u;
+    uint lane16 = lane & 15u;
+    uint hgrp = lane >> 4;
+    uint wt = wid >> 1;
+    uint wr = wid & 1u;
+    uint bpr = cols / 256u;
+    size_t e_off = (size_t)e * (size_t)rows * (size_t)bpr * 144u;
+    __global const uchar* g_base = gate_weights + e_off;
+    __global const uchar* u_base = up_weights + e_off;
+
+    __local half As[32][72];
+    __local half Bs[64][72];
+    __local uint slot_ids[32];
+    __local uint x_tok_ids[32];
+
+    for (uint t_tile = 0u; t_tile < cnt; t_tile += 32u) {
+        uint m_count = min(32u, cnt - t_tile);
+        if (lid < m_count) {
+            uint slot = sorted_slots[start + t_tile + lid];
+            slot_ids[lid] = slot;
+            x_tok_ids[lid] = slot / top_k;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        float8 g0 = (float8)(0.0f);
+        float8 g1 = (float8)(0.0f);
+        float8 u0 = (float8)(0.0f);
+        float8 u1 = (float8)(0.0f);
+        bool active_wt = (wt == 0u) || (m_count > 16u);
+
+        for (uint b = 0u; b < bpr; ++b) {
+            for (uint ch = 0u; ch < 4u; ++ch) {
+                herald_amd_gfx1200_load_grouped_x_tile(As, x, x_tok_ids, lid, m_count, cols, b * 256u + ch * 64u);
+                herald_amd_gfx1200_dequant_tile_q4_k(Bs, g_base, wg_r, rows, bpr, b, ch, lid);
+                barrier(CLK_LOCAL_MEM_FENCE);
+                if (active_wt) {
+#pragma unroll
+                    for (uint kk = 0u; kk < 64u; kk += 16u) {
+                        uint k_off = kk + hgrp * 8u;
+                        half8 a = vload8(0, &As[wt * 16u + lane16][k_off]);
+                        half8 b0 = vload8(0, &Bs[wr * 32u + lane16][k_off]);
+                        half8 b1 = vload8(0, &Bs[wr * 32u + 16u + lane16][k_off]);
+                        g0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b0, g0);
+                        g1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b1, g1);
+                    }
+                }
+                barrier(CLK_LOCAL_MEM_FENCE);
+                herald_amd_gfx1200_dequant_tile_q4_k(Bs, u_base, wg_r, rows, bpr, b, ch, lid);
+                barrier(CLK_LOCAL_MEM_FENCE);
+                if (active_wt) {
+#pragma unroll
+                    for (uint kk = 0u; kk < 64u; kk += 16u) {
+                        uint k_off = kk + hgrp * 8u;
+                        half8 a = vload8(0, &As[wt * 16u + lane16][k_off]);
+                        half8 b0 = vload8(0, &Bs[wr * 32u + lane16][k_off]);
+                        half8 b1 = vload8(0, &Bs[wr * 32u + 16u + lane16][k_off]);
+                        u0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b0, u0);
+                        u1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b1, u1);
+                    }
+                }
+                barrier(CLK_LOCAL_MEM_FENCE);
+            }
+        }
+        if (active_wt) {
+            uint m_base = wt * 16u + hgrp * 8u;
+            uint r0 = wg_r + wr * 32u + lane16;
+            herald_amd_gfx1200_scatter_wmma_swiglu_tile(dst, g0, u0, slot_ids, m_base, m_count, r0, rows);
+            herald_amd_gfx1200_scatter_wmma_swiglu_tile(dst, g1, u1, slot_ids, m_base, m_count, r0 + 16u, rows);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+}
+
+/// @brief Expert-grouped RDNA 4 WMMA fused `Q5_K` SwiGLU GEMM (`REQ-008`, `REQ-019`, `OCL-005`).
+/// @details Launch `global = (ceil(rows/64)*128, num_experts), local = (128, 1)`.
+/// @param[out] dst Output buffer `[active_count, rows]` floats.
+/// @param[in] gate_weights Contiguous 3D `Q5_K` expert gate weights.
+/// @param[in] up_weights Contiguous 3D `Q5_K` expert up weights.
+/// @param[in] x Input activation matrix `[batch, cols]` floats.
+/// @param[in] expert_offsets CSR offsets `[num_experts + 1]` uint.
+/// @param[in] sorted_slots CSR active slot indices `[active_count]` uint.
+/// @param[in] rows Output rows per expert.
+/// @param[in] cols Inner dimension (multiple of `256`).
+/// @param[in] top_k Experts per token.
+__kernel void herald_amd_gfx1200_moe_wmma_swiglu_q5_k(
+    __global float* dst,
+    __global const uchar* gate_weights,
+    __global const uchar* up_weights,
+    __global const float* x,
+    __global const uint* expert_offsets,
+    __global const uint* sorted_slots,
+    uint rows,
+    uint cols,
+    uint top_k)
+{
+    uint e = (uint)get_group_id(1);
+    uint start = expert_offsets[e];
+    uint end = expert_offsets[e + 1u];
+    uint cnt = end - start;
+    if (cnt == 0u) {
+        return;
+    }
+    uint wg_r = (uint)get_group_id(0) * 64u;
+    uint lid = (uint)get_local_id(0);
+    uint wid = lid >> 5;
+    uint lane = lid & 31u;
+    uint lane16 = lane & 15u;
+    uint hgrp = lane >> 4;
+    uint wt = wid >> 1;
+    uint wr = wid & 1u;
+    uint bpr = cols / 256u;
+    size_t e_off = (size_t)e * (size_t)rows * (size_t)bpr * 176u;
+    __global const uchar* g_base = gate_weights + e_off;
+    __global const uchar* u_base = up_weights + e_off;
+
+    __local half As[32][72];
+    __local half Bs[64][72];
+    __local uint slot_ids[32];
+    __local uint x_tok_ids[32];
+
+    for (uint t_tile = 0u; t_tile < cnt; t_tile += 32u) {
+        uint m_count = min(32u, cnt - t_tile);
+        if (lid < m_count) {
+            uint slot = sorted_slots[start + t_tile + lid];
+            slot_ids[lid] = slot;
+            x_tok_ids[lid] = slot / top_k;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        float8 g0 = (float8)(0.0f);
+        float8 g1 = (float8)(0.0f);
+        float8 u0 = (float8)(0.0f);
+        float8 u1 = (float8)(0.0f);
+        bool active_wt = (wt == 0u) || (m_count > 16u);
+
+        for (uint b = 0u; b < bpr; ++b) {
+            for (uint ch = 0u; ch < 4u; ++ch) {
+                herald_amd_gfx1200_load_grouped_x_tile(As, x, x_tok_ids, lid, m_count, cols, b * 256u + ch * 64u);
+                herald_amd_gfx1200_dequant_tile_q5_k(Bs, g_base, wg_r, rows, bpr, b, ch, lid);
+                barrier(CLK_LOCAL_MEM_FENCE);
+                if (active_wt) {
+#pragma unroll
+                    for (uint kk = 0u; kk < 64u; kk += 16u) {
+                        uint k_off = kk + hgrp * 8u;
+                        half8 a = vload8(0, &As[wt * 16u + lane16][k_off]);
+                        half8 b0 = vload8(0, &Bs[wr * 32u + lane16][k_off]);
+                        half8 b1 = vload8(0, &Bs[wr * 32u + 16u + lane16][k_off]);
+                        g0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b0, g0);
+                        g1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b1, g1);
+                    }
+                }
+                barrier(CLK_LOCAL_MEM_FENCE);
+                herald_amd_gfx1200_dequant_tile_q5_k(Bs, u_base, wg_r, rows, bpr, b, ch, lid);
+                barrier(CLK_LOCAL_MEM_FENCE);
+                if (active_wt) {
+#pragma unroll
+                    for (uint kk = 0u; kk < 64u; kk += 16u) {
+                        uint k_off = kk + hgrp * 8u;
+                        half8 a = vload8(0, &As[wt * 16u + lane16][k_off]);
+                        half8 b0 = vload8(0, &Bs[wr * 32u + lane16][k_off]);
+                        half8 b1 = vload8(0, &Bs[wr * 32u + 16u + lane16][k_off]);
+                        u0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b0, u0);
+                        u1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b1, u1);
+                    }
+                }
+                barrier(CLK_LOCAL_MEM_FENCE);
+            }
+        }
+        if (active_wt) {
+            uint m_base = wt * 16u + hgrp * 8u;
+            uint r0 = wg_r + wr * 32u + lane16;
+            herald_amd_gfx1200_scatter_wmma_swiglu_tile(dst, g0, u0, slot_ids, m_base, m_count, r0, rows);
+            herald_amd_gfx1200_scatter_wmma_swiglu_tile(dst, g1, u1, slot_ids, m_base, m_count, r0 + 16u, rows);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+}
+
+/// @brief Expert-grouped RDNA 4 WMMA fused `IQ4_XS` SwiGLU GEMM (`REQ-008`, `REQ-019`, `OCL-005`).
+/// @details Launch `global = (ceil(rows/64)*128, num_experts), local = (128, 1)`.
+/// @param[out] dst Output buffer `[active_count, rows]` floats.
+/// @param[in] gate_weights Contiguous 3D `IQ4_XS` expert gate weights.
+/// @param[in] up_weights Contiguous 3D `IQ4_XS` expert up weights.
+/// @param[in] x Input activation matrix `[batch, cols]` floats.
+/// @param[in] expert_offsets CSR offsets `[num_experts + 1]` uint.
+/// @param[in] sorted_slots CSR active slot indices `[active_count]` uint.
+/// @param[in] rows Output rows per expert.
+/// @param[in] cols Inner dimension (multiple of `256`).
+/// @param[in] top_k Experts per token.
+__kernel void herald_amd_gfx1200_moe_wmma_swiglu_iq4_xs(
+    __global float* dst,
+    __global const uchar* gate_weights,
+    __global const uchar* up_weights,
+    __global const float* x,
+    __global const uint* expert_offsets,
+    __global const uint* sorted_slots,
+    uint rows,
+    uint cols,
+    uint top_k)
+{
+    uint e = (uint)get_group_id(1);
+    uint start = expert_offsets[e];
+    uint end = expert_offsets[e + 1u];
+    uint cnt = end - start;
+    if (cnt == 0u) {
+        return;
+    }
+    uint wg_r = (uint)get_group_id(0) * 64u;
+    uint lid = (uint)get_local_id(0);
+    uint wid = lid >> 5;
+    uint lane = lid & 31u;
+    uint lane16 = lane & 15u;
+    uint hgrp = lane >> 4;
+    uint wt = wid >> 1;
+    uint wr = wid & 1u;
+    uint bpr = cols / 256u;
+    size_t e_off = (size_t)e * (size_t)rows * (size_t)bpr * 136u;
+    __global const uchar* g_base = gate_weights + e_off;
+    __global const uchar* u_base = up_weights + e_off;
+
+    __local half As[32][72];
+    __local half Bs[64][72];
+    __local float lut[16];
+    __local uint slot_ids[32];
+    __local uint x_tok_ids[32];
+    if (lid < 16u) {
+        lut[lid] = (float)k_iq4_nl_lut[lid];
+    }
+
+    for (uint t_tile = 0u; t_tile < cnt; t_tile += 32u) {
+        uint m_count = min(32u, cnt - t_tile);
+        if (lid < m_count) {
+            uint slot = sorted_slots[start + t_tile + lid];
+            slot_ids[lid] = slot;
+            x_tok_ids[lid] = slot / top_k;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        float8 g0 = (float8)(0.0f);
+        float8 g1 = (float8)(0.0f);
+        float8 u0 = (float8)(0.0f);
+        float8 u1 = (float8)(0.0f);
+        bool active_wt = (wt == 0u) || (m_count > 16u);
+
+        for (uint b = 0u; b < bpr; ++b) {
+            for (uint ch = 0u; ch < 4u; ++ch) {
+                herald_amd_gfx1200_load_grouped_x_tile(As, x, x_tok_ids, lid, m_count, cols, b * 256u + ch * 64u);
+                herald_amd_gfx1200_dequant_tile_iq4_xs(Bs, lut, g_base, wg_r, rows, bpr, b, ch, lid);
+                barrier(CLK_LOCAL_MEM_FENCE);
+                if (active_wt) {
+#pragma unroll
+                    for (uint kk = 0u; kk < 64u; kk += 16u) {
+                        uint k_off = kk + hgrp * 8u;
+                        half8 a = vload8(0, &As[wt * 16u + lane16][k_off]);
+                        half8 b0 = vload8(0, &Bs[wr * 32u + lane16][k_off]);
+                        half8 b1 = vload8(0, &Bs[wr * 32u + 16u + lane16][k_off]);
+                        g0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b0, g0);
+                        g1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b1, g1);
+                    }
+                }
+                barrier(CLK_LOCAL_MEM_FENCE);
+                herald_amd_gfx1200_dequant_tile_iq4_xs(Bs, lut, u_base, wg_r, rows, bpr, b, ch, lid);
+                barrier(CLK_LOCAL_MEM_FENCE);
+                if (active_wt) {
+#pragma unroll
+                    for (uint kk = 0u; kk < 64u; kk += 16u) {
+                        uint k_off = kk + hgrp * 8u;
+                        half8 a = vload8(0, &As[wt * 16u + lane16][k_off]);
+                        half8 b0 = vload8(0, &Bs[wr * 32u + lane16][k_off]);
+                        half8 b1 = vload8(0, &Bs[wr * 32u + 16u + lane16][k_off]);
+                        u0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b0, u0);
+                        u1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b1, u1);
+                    }
+                }
+                barrier(CLK_LOCAL_MEM_FENCE);
+            }
+        }
+        if (active_wt) {
+            uint m_base = wt * 16u + hgrp * 8u;
+            uint r0 = wg_r + wr * 32u + lane16;
+            herald_amd_gfx1200_scatter_wmma_swiglu_tile(dst, g0, u0, slot_ids, m_base, m_count, r0, rows);
+            herald_amd_gfx1200_scatter_wmma_swiglu_tile(dst, g1, u1, slot_ids, m_base, m_count, r0 + 16u, rows);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+}
+
+/// @brief Expert-grouped RDNA 4 WMMA `Q4_K` matrix multiply (`REQ-008`, `REQ-019`, `OCL-005`).
+/// @details Launch `global = (ceil(rows/64)*128, num_experts), local = (128, 1)`.
+/// @param[out] dst Output buffer `[active_count, rows]` floats.
+/// @param[in] weights Contiguous 3D `Q4_K` expert weights.
+/// @param[in] x Input activation matrix floats.
+/// @param[in] expert_offsets CSR offsets `[num_experts + 1]` uint.
+/// @param[in] sorted_slots CSR active slot indices `[active_count]` uint.
+/// @param[in] rows Output rows per expert.
+/// @param[in] cols Inner dimension (multiple of `256`).
+/// @param[in] x_group_size Slots sharing one input row (`1` for `ffn_down`).
+__kernel void herald_amd_gfx1200_moe_wmma_q4_k(
+    __global float* dst,
+    __global const uchar* weights,
+    __global const float* x,
+    __global const uint* expert_offsets,
+    __global const uint* sorted_slots,
+    uint rows,
+    uint cols,
+    uint x_group_size)
+{
+    uint e = (uint)get_group_id(1);
+    uint start = expert_offsets[e];
+    uint end = expert_offsets[e + 1u];
+    uint cnt = end - start;
+    if (cnt == 0u) {
+        return;
+    }
+    uint wg_r = (uint)get_group_id(0) * 64u;
+    uint lid = (uint)get_local_id(0);
+    uint wid = lid >> 5;
+    uint lane = lid & 31u;
+    uint lane16 = lane & 15u;
+    uint hgrp = lane >> 4;
+    uint wt = wid >> 1;
+    uint wr = wid & 1u;
+    uint bpr = cols / 256u;
+    __global const uchar* e_base = weights + (size_t)e * (size_t)rows * (size_t)bpr * 144u;
+
+    __local half As[32][72];
+    __local half Bs[64][72];
+    __local uint slot_ids[32];
+    __local uint x_tok_ids[32];
+
+    for (uint t_tile = 0u; t_tile < cnt; t_tile += 32u) {
+        uint m_count = min(32u, cnt - t_tile);
+        if (lid < m_count) {
+            uint slot = sorted_slots[start + t_tile + lid];
+            slot_ids[lid] = slot;
+            x_tok_ids[lid] = slot / x_group_size;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        float8 acc0 = (float8)(0.0f);
+        float8 acc1 = (float8)(0.0f);
+        bool active_wt = (wt == 0u) || (m_count > 16u);
+
+        for (uint b = 0u; b < bpr; ++b) {
+            for (uint ch = 0u; ch < 4u; ++ch) {
+                herald_amd_gfx1200_load_grouped_x_tile(As, x, x_tok_ids, lid, m_count, cols, b * 256u + ch * 64u);
+                herald_amd_gfx1200_dequant_tile_q4_k(Bs, e_base, wg_r, rows, bpr, b, ch, lid);
+                barrier(CLK_LOCAL_MEM_FENCE);
+                if (active_wt) {
+#pragma unroll
+                    for (uint kk = 0u; kk < 64u; kk += 16u) {
+                        uint k_off = kk + hgrp * 8u;
+                        half8 a = vload8(0, &As[wt * 16u + lane16][k_off]);
+                        half8 b0 = vload8(0, &Bs[wr * 32u + lane16][k_off]);
+                        half8 b1 = vload8(0, &Bs[wr * 32u + 16u + lane16][k_off]);
+                        acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b0, acc0);
+                        acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b1, acc1);
+                    }
+                }
+                barrier(CLK_LOCAL_MEM_FENCE);
+            }
+        }
+        if (active_wt) {
+            uint m_base = wt * 16u + hgrp * 8u;
+            uint r0 = wg_r + wr * 32u + lane16;
+            herald_amd_gfx1200_scatter_wmma_tile(dst, acc0, slot_ids, m_base, m_count, r0, rows);
+            herald_amd_gfx1200_scatter_wmma_tile(dst, acc1, slot_ids, m_base, m_count, r0 + 16u, rows);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+}
+
+/// @brief Expert-grouped RDNA 4 WMMA `Q5_K` matrix multiply (`REQ-008`, `REQ-019`, `OCL-005`).
+/// @details Launch `global = (ceil(rows/64)*128, num_experts), local = (128, 1)`.
+/// @param[out] dst Output buffer `[active_count, rows]` floats.
+/// @param[in] weights Contiguous 3D `Q5_K` expert weights.
+/// @param[in] x Input activation matrix floats.
+/// @param[in] expert_offsets CSR offsets `[num_experts + 1]` uint.
+/// @param[in] sorted_slots CSR active slot indices `[active_count]` uint.
+/// @param[in] rows Output rows per expert.
+/// @param[in] cols Inner dimension (multiple of `256`).
+/// @param[in] x_group_size Slots sharing one input row (`1` for `ffn_down`).
+__kernel void herald_amd_gfx1200_moe_wmma_q5_k(
+    __global float* dst,
+    __global const uchar* weights,
+    __global const float* x,
+    __global const uint* expert_offsets,
+    __global const uint* sorted_slots,
+    uint rows,
+    uint cols,
+    uint x_group_size)
+{
+    uint e = (uint)get_group_id(1);
+    uint start = expert_offsets[e];
+    uint end = expert_offsets[e + 1u];
+    uint cnt = end - start;
+    if (cnt == 0u) {
+        return;
+    }
+    uint wg_r = (uint)get_group_id(0) * 64u;
+    uint lid = (uint)get_local_id(0);
+    uint wid = lid >> 5;
+    uint lane = lid & 31u;
+    uint lane16 = lane & 15u;
+    uint hgrp = lane >> 4;
+    uint wt = wid >> 1;
+    uint wr = wid & 1u;
+    uint bpr = cols / 256u;
+    __global const uchar* e_base = weights + (size_t)e * (size_t)rows * (size_t)bpr * 176u;
+
+    __local half As[32][72];
+    __local half Bs[64][72];
+    __local uint slot_ids[32];
+    __local uint x_tok_ids[32];
+
+    for (uint t_tile = 0u; t_tile < cnt; t_tile += 32u) {
+        uint m_count = min(32u, cnt - t_tile);
+        if (lid < m_count) {
+            uint slot = sorted_slots[start + t_tile + lid];
+            slot_ids[lid] = slot;
+            x_tok_ids[lid] = slot / x_group_size;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        float8 acc0 = (float8)(0.0f);
+        float8 acc1 = (float8)(0.0f);
+        bool active_wt = (wt == 0u) || (m_count > 16u);
+
+        for (uint b = 0u; b < bpr; ++b) {
+            for (uint ch = 0u; ch < 4u; ++ch) {
+                herald_amd_gfx1200_load_grouped_x_tile(As, x, x_tok_ids, lid, m_count, cols, b * 256u + ch * 64u);
+                herald_amd_gfx1200_dequant_tile_q5_k(Bs, e_base, wg_r, rows, bpr, b, ch, lid);
+                barrier(CLK_LOCAL_MEM_FENCE);
+                if (active_wt) {
+#pragma unroll
+                    for (uint kk = 0u; kk < 64u; kk += 16u) {
+                        uint k_off = kk + hgrp * 8u;
+                        half8 a = vload8(0, &As[wt * 16u + lane16][k_off]);
+                        half8 b0 = vload8(0, &Bs[wr * 32u + lane16][k_off]);
+                        half8 b1 = vload8(0, &Bs[wr * 32u + 16u + lane16][k_off]);
+                        acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b0, acc0);
+                        acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b1, acc1);
+                    }
+                }
+                barrier(CLK_LOCAL_MEM_FENCE);
+            }
+        }
+        if (active_wt) {
+            uint m_base = wt * 16u + hgrp * 8u;
+            uint r0 = wg_r + wr * 32u + lane16;
+            herald_amd_gfx1200_scatter_wmma_tile(dst, acc0, slot_ids, m_base, m_count, r0, rows);
+            herald_amd_gfx1200_scatter_wmma_tile(dst, acc1, slot_ids, m_base, m_count, r0 + 16u, rows);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+}
+
+/// @brief Expert-grouped RDNA 4 WMMA `Q6_K` matrix multiply (`REQ-008`, `REQ-019`, `OCL-005`).
+/// @details Launch `global = (ceil(rows/64)*128, num_experts), local = (128, 1)`.
+/// @param[out] dst Output buffer `[active_count, rows]` floats.
+/// @param[in] weights Contiguous 3D `Q6_K` expert weights.
+/// @param[in] x Input activation matrix floats.
+/// @param[in] expert_offsets CSR offsets `[num_experts + 1]` uint.
+/// @param[in] sorted_slots CSR active slot indices `[active_count]` uint.
+/// @param[in] rows Output rows per expert.
+/// @param[in] cols Inner dimension (multiple of `256`).
+/// @param[in] x_group_size Slots sharing one input row (`1` for `ffn_down`).
+__kernel void herald_amd_gfx1200_moe_wmma_q6_k(
+    __global float* dst,
+    __global const uchar* weights,
+    __global const float* x,
+    __global const uint* expert_offsets,
+    __global const uint* sorted_slots,
+    uint rows,
+    uint cols,
+    uint x_group_size)
+{
+    uint e = (uint)get_group_id(1);
+    uint start = expert_offsets[e];
+    uint end = expert_offsets[e + 1u];
+    uint cnt = end - start;
+    if (cnt == 0u) {
+        return;
+    }
+    uint wg_r = (uint)get_group_id(0) * 64u;
+    uint lid = (uint)get_local_id(0);
+    uint wid = lid >> 5;
+    uint lane = lid & 31u;
+    uint lane16 = lane & 15u;
+    uint hgrp = lane >> 4;
+    uint wt = wid >> 1;
+    uint wr = wid & 1u;
+    uint bpr = cols / 256u;
+    __global const uchar* e_base = weights + (size_t)e * (size_t)rows * (size_t)bpr * 210u;
+
+    __local half As[32][72];
+    __local half Bs[64][72];
+    __local uint slot_ids[32];
+    __local uint x_tok_ids[32];
+
+    for (uint t_tile = 0u; t_tile < cnt; t_tile += 32u) {
+        uint m_count = min(32u, cnt - t_tile);
+        if (lid < m_count) {
+            uint slot = sorted_slots[start + t_tile + lid];
+            slot_ids[lid] = slot;
+            x_tok_ids[lid] = slot / x_group_size;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        float8 acc0 = (float8)(0.0f);
+        float8 acc1 = (float8)(0.0f);
+        bool active_wt = (wt == 0u) || (m_count > 16u);
+
+        for (uint b = 0u; b < bpr; ++b) {
+            for (uint ch = 0u; ch < 4u; ++ch) {
+                herald_amd_gfx1200_load_grouped_x_tile(As, x, x_tok_ids, lid, m_count, cols, b * 256u + ch * 64u);
+                herald_amd_gfx1200_dequant_tile_q6_k(Bs, e_base, wg_r, rows, bpr, b, ch, lid);
+                barrier(CLK_LOCAL_MEM_FENCE);
+                if (active_wt) {
+#pragma unroll
+                    for (uint kk = 0u; kk < 64u; kk += 16u) {
+                        uint k_off = kk + hgrp * 8u;
+                        half8 a = vload8(0, &As[wt * 16u + lane16][k_off]);
+                        half8 b0 = vload8(0, &Bs[wr * 32u + lane16][k_off]);
+                        half8 b1 = vload8(0, &Bs[wr * 32u + 16u + lane16][k_off]);
+                        acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b0, acc0);
+                        acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b1, acc1);
+                    }
+                }
+                barrier(CLK_LOCAL_MEM_FENCE);
+            }
+        }
+        if (active_wt) {
+            uint m_base = wt * 16u + hgrp * 8u;
+            uint r0 = wg_r + wr * 32u + lane16;
+            herald_amd_gfx1200_scatter_wmma_tile(dst, acc0, slot_ids, m_base, m_count, r0, rows);
+            herald_amd_gfx1200_scatter_wmma_tile(dst, acc1, slot_ids, m_base, m_count, r0 + 16u, rows);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+}
+
+/// @brief Expert-grouped RDNA 4 WMMA `IQ4_XS` matrix multiply (`REQ-008`, `REQ-019`, `OCL-005`).
+/// @details Launch `global = (ceil(rows/64)*128, num_experts), local = (128, 1)`.
+/// @param[out] dst Output buffer `[active_count, rows]` floats.
+/// @param[in] weights Contiguous 3D `IQ4_XS` expert weights.
+/// @param[in] x Input activation matrix floats.
+/// @param[in] expert_offsets CSR offsets `[num_experts + 1]` uint.
+/// @param[in] sorted_slots CSR active slot indices `[active_count]` uint.
+/// @param[in] rows Output rows per expert.
+/// @param[in] cols Inner dimension (multiple of `256`).
+/// @param[in] x_group_size Slots sharing one input row (`1` for `ffn_down`).
+__kernel void herald_amd_gfx1200_moe_wmma_iq4_xs(
+    __global float* dst,
+    __global const uchar* weights,
+    __global const float* x,
+    __global const uint* expert_offsets,
+    __global const uint* sorted_slots,
+    uint rows,
+    uint cols,
+    uint x_group_size)
+{
+    uint e = (uint)get_group_id(1);
+    uint start = expert_offsets[e];
+    uint end = expert_offsets[e + 1u];
+    uint cnt = end - start;
+    if (cnt == 0u) {
+        return;
+    }
+    uint wg_r = (uint)get_group_id(0) * 64u;
+    uint lid = (uint)get_local_id(0);
+    uint wid = lid >> 5;
+    uint lane = lid & 31u;
+    uint lane16 = lane & 15u;
+    uint hgrp = lane >> 4;
+    uint wt = wid >> 1;
+    uint wr = wid & 1u;
+    uint bpr = cols / 256u;
+    __global const uchar* e_base = weights + (size_t)e * (size_t)rows * (size_t)bpr * 136u;
+
+    __local half As[32][72];
+    __local half Bs[64][72];
+    __local float lut[16];
+    __local uint slot_ids[32];
+    __local uint x_tok_ids[32];
+    if (lid < 16u) {
+        lut[lid] = (float)k_iq4_nl_lut[lid];
+    }
+
+    for (uint t_tile = 0u; t_tile < cnt; t_tile += 32u) {
+        uint m_count = min(32u, cnt - t_tile);
+        if (lid < m_count) {
+            uint slot = sorted_slots[start + t_tile + lid];
+            slot_ids[lid] = slot;
+            x_tok_ids[lid] = slot / x_group_size;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        float8 acc0 = (float8)(0.0f);
+        float8 acc1 = (float8)(0.0f);
+        bool active_wt = (wt == 0u) || (m_count > 16u);
+
+        for (uint b = 0u; b < bpr; ++b) {
+            for (uint ch = 0u; ch < 4u; ++ch) {
+                herald_amd_gfx1200_load_grouped_x_tile(As, x, x_tok_ids, lid, m_count, cols, b * 256u + ch * 64u);
+                herald_amd_gfx1200_dequant_tile_iq4_xs(Bs, lut, e_base, wg_r, rows, bpr, b, ch, lid);
+                barrier(CLK_LOCAL_MEM_FENCE);
+                if (active_wt) {
+#pragma unroll
+                    for (uint kk = 0u; kk < 64u; kk += 16u) {
+                        uint k_off = kk + hgrp * 8u;
+                        half8 a = vload8(0, &As[wt * 16u + lane16][k_off]);
+                        half8 b0 = vload8(0, &Bs[wr * 32u + lane16][k_off]);
+                        half8 b1 = vload8(0, &Bs[wr * 32u + 16u + lane16][k_off]);
+                        acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b0, acc0);
+                        acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b1, acc1);
+                    }
+                }
+                barrier(CLK_LOCAL_MEM_FENCE);
+            }
+        }
+        if (active_wt) {
+            uint m_base = wt * 16u + hgrp * 8u;
+            uint r0 = wg_r + wr * 32u + lane16;
+            herald_amd_gfx1200_scatter_wmma_tile(dst, acc0, slot_ids, m_base, m_count, r0, rows);
+            herald_amd_gfx1200_scatter_wmma_tile(dst, acc1, slot_ids, m_base, m_count, r0 + 16u, rows);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+}

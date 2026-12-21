@@ -1210,6 +1210,151 @@ void testLiveOracleParityIfAvailable(Compute::KernelProfile profile)
         testMoeFused(Gguf::TensorType::Q5_K, std::as_bytes(std::span(mq5)), "moeFusedSwiGlu Q5_K parity");
         testMoeFused(Gguf::TensorType::IQ4_XS, std::as_bytes(std::span(miq4)), "moeFusedSwiGlu IQ4_XS parity");
 
+        // Grouped MoE CSR schedule + RDNA 4 WMMA multi-tile parity (batch=48, topK=4, numExperts=8).
+        // Distribution: expert 0=0, 1=5 (<=16), 2=19 (17..32), 3=40 (>32 multi-tile), 4..7=remainder.
+        {
+            constexpr std::size_t gBatch = 48;
+            constexpr std::size_t gTopK = 4;
+            constexpr std::size_t gActive = gBatch * gTopK;
+            constexpr std::size_t gExp = 8;
+            constexpr std::size_t gRows = 128;
+            constexpr std::size_t gCols = 256;
+
+            std::vector<std::uint32_t> gIdsVec(gActive, 4U);
+            std::size_t cursor = 0;
+            auto assign = [&](std::uint32_t e, std::size_t count) {
+                for (std::size_t n = 0; n < count && cursor < gActive; ++n)
+                    gIdsVec[cursor++] = e;
+            };
+            assign(1U, 5);
+            assign(2U, 19);
+            assign(3U, 40);
+            assign(4U, 32);
+            assign(5U, 16);
+            assign(6U, 33);
+            while (cursor < gActive)
+                gIdsVec[cursor++] = 7U;
+            // Interleave deterministically so slot scatter is non-contiguous.
+            for (std::size_t i = 0; i + 7 < gActive; i += 3)
+                std::swap(gIdsVec[i], gIdsVec[(i * 11 + 5) % gActive]);
+
+            std::vector<float> gxVec(gBatch * gCols);
+            for (std::size_t i = 0; i < gxVec.size(); ++i)
+                gxVec[i] = 0.04F * std::sin(static_cast<float>(i) * 0.071F);
+            std::vector<float> gxStridedVec(gActive * gCols);
+            for (std::size_t i = 0; i < gxStridedVec.size(); ++i)
+                gxStridedVec[i] = 0.04F * std::cos(static_cast<float>(i) * 0.053F);
+
+            auto cGI = *cpu.allocate(gActive * sizeof(std::uint32_t));
+            auto cGO = *cpu.allocate((gExp + 1) * sizeof(std::uint32_t));
+            auto cGS = *cpu.allocate(gActive * sizeof(std::uint32_t));
+            auto cGX = uploadFloats(cpu, gxVec);
+            auto cGXs = uploadFloats(cpu, gxStridedVec);
+            auto cGOut = *cpu.allocate(gActive * gRows * sizeof(float));
+
+            auto gGI = *gpu.allocate(gActive * sizeof(std::uint32_t));
+            auto gGO = *gpu.allocate((gExp + 1) * sizeof(std::uint32_t));
+            auto gGS = *gpu.allocate(gActive * sizeof(std::uint32_t));
+            auto gGX = uploadFloats(gpu, gxVec);
+            auto gGXs = uploadFloats(gpu, gxStridedVec);
+            auto gGOut = *gpu.allocate(gActive * gRows * sizeof(float));
+
+            expect(cpu.upload(cGI, std::as_bytes(std::span(gIdsVec))).has_value()
+                    && gpu.upload(gGI, std::as_bytes(std::span(gIdsVec))).has_value(),
+                "upload grouped expert ids");
+            expect(cpu.moeBuildExpertSchedule(cGO, cGS, cGI, gActive, gExp).has_value()
+                    && gpu.moeBuildExpertSchedule(gGO, gGS, gGI, gActive, gExp).has_value(),
+                "moeBuildExpertSchedule ok");
+            std::vector<std::uint32_t> cOffs(gExp + 1, 0U), gOffs(gExp + 1, 0U);
+            expect(cpu.download(cGO, std::as_writable_bytes(std::span(cOffs))).has_value()
+                    && gpu.download(gGO, std::as_writable_bytes(std::span(gOffs))).has_value(),
+                "download grouped offsets");
+            for (std::size_t e = 0; e <= gExp; ++e)
+                expect(gOffs[e] == cOffs[e], "moeBuildExpertSchedule offset parity");
+
+            constexpr std::size_t gQkBlocks = gExp * gRows * (gCols / 256);
+            std::vector<Gguf::BlockQ4K> gq4(gQkBlocks);
+            std::vector<Gguf::BlockQ5K> gq5(gQkBlocks);
+            std::vector<Gguf::BlockQ6K> gq6(gQkBlocks);
+            std::vector<Gguf::BlockIQ4XS> giq4(gQkBlocks);
+            for (std::size_t b = 0; b < gQkBlocks; ++b) {
+                gq4[b].d = 0x3800U;
+                gq4[b].dmin = 0x3400U;
+                gq5[b].d = 0x3800U;
+                gq5[b].dmin = 0x3400U;
+                gq6[b].d = 0x3000U;
+                giq4[b].d = 0x3000U;
+                giq4[b].scalesH = static_cast<std::uint16_t>(b & 0xFFFFU);
+                for (std::size_t s = 0; s < 4; ++s)
+                    giq4[b].scalesL[s] = static_cast<std::uint8_t>((b + s * 3U) & 0xFFU);
+                for (std::size_t s = 0; s < 12; ++s) {
+                    gq4[b].scales[s] = static_cast<std::uint8_t>(((b + s) & 7U) + 1U);
+                    gq5[b].scales[s] = static_cast<std::uint8_t>(((b + s) & 7U) + 1U);
+                }
+                for (std::size_t s = 0; s < 16; ++s)
+                    gq6[b].scales[s] = static_cast<std::int8_t>(static_cast<int>((b + s) % 9U) - 4);
+                for (std::size_t q = 0; q < 32; ++q)
+                    gq5[b].qh[q] = static_cast<std::uint8_t>((b * 7U + q * 11U) & 0xFFU);
+                for (std::size_t q = 0; q < 64; ++q)
+                    gq6[b].qh[q] = static_cast<std::uint8_t>((b * 11U + q * 9U) & 0xFFU);
+                for (std::size_t q = 0; q < 128; ++q) {
+                    gq4[b].qs[q] = static_cast<std::uint8_t>((b * 3U + q * 5U) & 0xFFU);
+                    gq5[b].qs[q] = static_cast<std::uint8_t>((b * 13U + q * 3U) & 0xFFU);
+                    gq6[b].ql[q] = static_cast<std::uint8_t>((b * 5U + q * 7U) & 0xFFU);
+                    giq4[b].qs[q] = static_cast<std::uint8_t>((b * 9U + q * 11U) & 0xFFU);
+                }
+            }
+
+            auto checkWmmaParity = [&](const std::vector<float>& got, const std::vector<float>& ref, std::string_view label) {
+                float maxRef = 1.0F;
+                for (float v : ref)
+                    maxRef = std::max(maxRef, std::abs(v));
+                const float tol = std::max(2e-2F, 5e-3F * maxRef);
+                for (std::size_t i = 0; i < got.size(); ++i) {
+                    if (std::abs(got[i] - ref[i]) > tol) {
+                        std::cerr << label << " idx=" << i << " got=" << got[i] << " ref=" << ref[i]
+                                  << " diff=" << std::abs(got[i] - ref[i]) << " tol=" << tol << '\n';
+                        expect(false, label);
+                    }
+                }
+            };
+
+            auto testGroupedSwiGlu = [&](Gguf::TensorType type, std::span<const std::byte> bytes, std::string_view label) {
+                auto cw = *cpu.allocate(bytes.size()), gw = *gpu.allocate(bytes.size());
+                expect(cpu.upload(cw, bytes).has_value() && gpu.upload(gw, bytes).has_value(), label);
+                expect(cpu.moeGroupedFusedSwiGlu(cGOut, cw, cw, type, cGX, cGI, cGO, cGS, gRows, gCols, gExp, gActive, gTopK).has_value()
+                        && gpu.moeGroupedFusedSwiGlu(gGOut, gw, gw, type, gGX, gGI, gGO, gGS, gRows, gCols, gExp, gActive, gTopK).has_value(),
+                    label);
+                checkWmmaParity(downloadFloats(gpu, gGOut, gActive * gRows), downloadFloats(cpu, cGOut, gActive * gRows), label);
+                (void)cpu.free(cw);
+                (void)gpu.free(gw);
+            };
+            auto testGroupedMatMul = [&](Gguf::TensorType type, std::span<const std::byte> bytes, bool strided, std::string_view label) {
+                auto cw = *cpu.allocate(bytes.size()), gw = *gpu.allocate(bytes.size());
+                expect(cpu.upload(cw, bytes).has_value() && gpu.upload(gw, bytes).has_value(), label);
+                const std::size_t gs = strided ? 1 : gTopK;
+                expect(cpu.moeGroupedMatMul(cGOut, cw, type, strided ? cGXs : cGX, cGI, cGO, cGS, gRows, gCols, gExp, gActive, gs).has_value()
+                        && gpu.moeGroupedMatMul(gGOut, gw, type, strided ? gGXs : gGX, gGI, gGO, gGS, gRows, gCols, gExp, gActive, gs).has_value(),
+                    label);
+                checkWmmaParity(downloadFloats(gpu, gGOut, gActive * gRows), downloadFloats(cpu, cGOut, gActive * gRows), label);
+                (void)cpu.free(cw);
+                (void)gpu.free(gw);
+            };
+
+            testGroupedSwiGlu(Gguf::TensorType::Q4_K, std::as_bytes(std::span(gq4)), "moeGroupedFusedSwiGlu Q4_K parity");
+            testGroupedSwiGlu(Gguf::TensorType::Q5_K, std::as_bytes(std::span(gq5)), "moeGroupedFusedSwiGlu Q5_K parity");
+            testGroupedSwiGlu(Gguf::TensorType::IQ4_XS, std::as_bytes(std::span(giq4)), "moeGroupedFusedSwiGlu IQ4_XS parity");
+            testGroupedMatMul(Gguf::TensorType::Q4_K, std::as_bytes(std::span(gq4)), false, "moeGroupedMatMul Q4_K parity");
+            testGroupedMatMul(Gguf::TensorType::Q5_K, std::as_bytes(std::span(gq5)), false, "moeGroupedMatMul Q5_K parity");
+            testGroupedMatMul(Gguf::TensorType::Q6_K, std::as_bytes(std::span(gq6)), true, "moeGroupedMatMul Q6_K strided parity");
+            testGroupedMatMul(Gguf::TensorType::IQ4_XS, std::as_bytes(std::span(giq4)), true, "moeGroupedMatMul IQ4_XS strided parity");
+
+            for (auto id : { cGI, cGO, cGS, cGX, cGXs, cGOut })
+                (void)cpu.free(id);
+            for (auto id : { gGI, gGO, gGS, gGX, gGXs, gGOut })
+                (void)gpu.free(id);
+        }
+
         // Production-dimension router parity (256 experts, top-8, batch=4).
         {
             constexpr std::size_t prodExp = 256;

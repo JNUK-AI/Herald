@@ -632,6 +632,45 @@ public:
         std::size_t activeCount,
         std::size_t topK = 0) noexcept override;
 
+    /// @copydoc Backend::moeBuildExpertSchedule
+    [[nodiscard]] std::expected<void, ErrorCode> moeBuildExpertSchedule(
+        BufferId expertOffsets,
+        BufferId sortedSlots,
+        BufferId expertIds,
+        std::size_t activeCount,
+        std::size_t numExperts) noexcept override;
+
+    /// @copydoc Backend::moeGroupedFusedSwiGlu
+    [[nodiscard]] std::expected<void, ErrorCode> moeGroupedFusedSwiGlu(
+        BufferId dst,
+        BufferId gateWeights,
+        BufferId upWeights,
+        Gguf::TensorType weightType,
+        BufferId x,
+        BufferId expertIds,
+        BufferId expertOffsets,
+        BufferId sortedSlots,
+        std::size_t rows,
+        std::size_t cols,
+        std::size_t numExperts,
+        std::size_t activeCount,
+        std::size_t topK = 0) noexcept override;
+
+    /// @copydoc Backend::moeGroupedMatMul
+    [[nodiscard]] std::expected<void, ErrorCode> moeGroupedMatMul(
+        BufferId dst,
+        BufferId weights,
+        Gguf::TensorType weightType,
+        BufferId x,
+        BufferId expertIds,
+        BufferId expertOffsets,
+        BufferId sortedSlots,
+        std::size_t rows,
+        std::size_t cols,
+        std::size_t numExperts,
+        std::size_t activeCount,
+        std::size_t xGroupSize = 1) noexcept override;
+
 private:
     /// @brief Looks up a mutable buffer and verifies it holds at least `requiredBytes`.
     /// @param[in] id Buffer handle.

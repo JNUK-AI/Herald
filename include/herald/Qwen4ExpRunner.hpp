@@ -72,7 +72,7 @@ struct Qwen4ExpRunnerOptions {
     std::size_t prefixCacheSlots { 4 }; ///< Maximum cached prefix snapshots (`0` disables prefix caching, `REQ-019`).
     PrefixCachePrecision prefixCachePrecision { PrefixCachePrecision::F16 }; ///< Storage precision for cached recurrent state (`REQ-019`).
     std::optional<std::size_t> gpuMoeLayers { std::nullopt }; ///< MoE layers offloaded to GPU (`std::nullopt` = auto-size from VRAM, `0` = all CPU, `REQ-008`, `REQ-019`).
-    std::size_t maxPrefillBatch { 64 }; ///< Maximum prompt chunk size for batched prefill (`[1, 64]`, `REQ-008`, `REQ-019`).
+    std::size_t maxPrefillBatch { 512 }; ///< Maximum prompt chunk size for batched prefill (`[1, 512]`, `REQ-008`, `REQ-019`).
     std::size_t moeThreads { 0 }; ///< Worker threads for parallel top-K CPU MoE (`0` = auto up to 16).
     std::optional<std::uint64_t> seed { std::nullopt }; ///< Optional deterministic PRNG seed for sampling.
 };
@@ -345,7 +345,7 @@ private:
         Compute::BufferId bufArgmaxVal { Compute::invalidBufferId }; ///< On-device argmax value `[1]` (output device only).
         Compute::BufferId bufArgmaxIdx { Compute::invalidBufferId }; ///< On-device argmax index `[1]` (output device only).
 
-        // Lazily allocated batched prefill scratch buffers (`kMaxPrefillBatch = 64`, REQ-008, REQ-019).
+        // Lazily allocated batched prefill scratch buffers (`kMaxPrefillBatch = 512`, REQ-008, REQ-019).
         bool batchAllocated { false }; ///< `true` once batched prefill buffers are allocated on this device.
         Compute::BufferId bufBatchResHc { Compute::invalidBufferId }; ///< `[B, hcDim]`.
         Compute::BufferId bufBatchHcIn { Compute::invalidBufferId }; ///< `[B, hcDim]`.
@@ -356,6 +356,8 @@ private:
         Compute::BufferId bufBatchBlockOut { Compute::invalidBufferId }; ///< `[B, hiddenDim]`.
         Compute::BufferId bufBatchRouterLogits { Compute::invalidBufferId }; ///< `[B, expertCount]`.
         Compute::BufferId bufBatchExpIds { Compute::invalidBufferId }; ///< `[B, topK]` uint32.
+        Compute::BufferId bufBatchExpOffsets { Compute::invalidBufferId }; ///< CSR expert offsets `[expertCount + 1]` uint32.
+        Compute::BufferId bufBatchSortedSlots { Compute::invalidBufferId }; ///< CSR sorted active slots `[B * topK]` uint32.
         Compute::BufferId bufBatchExpWeights { Compute::invalidBufferId }; ///< `[B, topK]` float.
         Compute::BufferId bufBatchShGateScalar { Compute::invalidBufferId }; ///< `[B]` float.
         Compute::BufferId bufBatchMoeGate { Compute::invalidBufferId }; ///< `[B * topK, expertFfnDim]`.
@@ -388,7 +390,7 @@ private:
     };
 
     /// @brief Maximum prompt token chunk processed in one batched prefill pass (`REQ-008`, `REQ-019`).
-    static constexpr std::size_t kMaxPrefillBatch = 64;
+    static constexpr std::size_t kMaxPrefillBatch = 512;
 
     /// @brief Private constructor; use `loadFromFile()` or `loadFromBuffer()`.
     /// @param[in] model Owning `ShardedModel`.

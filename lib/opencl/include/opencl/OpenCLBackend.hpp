@@ -647,6 +647,45 @@ public:
         std::size_t activeCount,
         std::size_t topK = 0) noexcept override;
 
+    /// @copydoc Compute::Backend::moeBuildExpertSchedule
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> moeBuildExpertSchedule(
+        Compute::BufferId expertOffsets,
+        Compute::BufferId sortedSlots,
+        Compute::BufferId expertIds,
+        std::size_t activeCount,
+        std::size_t numExperts) noexcept override;
+
+    /// @copydoc Compute::Backend::moeGroupedFusedSwiGlu
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> moeGroupedFusedSwiGlu(
+        Compute::BufferId dst,
+        Compute::BufferId gateWeights,
+        Compute::BufferId upWeights,
+        Gguf::TensorType weightType,
+        Compute::BufferId x,
+        Compute::BufferId expertIds,
+        Compute::BufferId expertOffsets,
+        Compute::BufferId sortedSlots,
+        std::size_t rows,
+        std::size_t cols,
+        std::size_t numExperts,
+        std::size_t activeCount,
+        std::size_t topK = 0) noexcept override;
+
+    /// @copydoc Compute::Backend::moeGroupedMatMul
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> moeGroupedMatMul(
+        Compute::BufferId dst,
+        Compute::BufferId weights,
+        Gguf::TensorType weightType,
+        Compute::BufferId x,
+        Compute::BufferId expertIds,
+        Compute::BufferId expertOffsets,
+        Compute::BufferId sortedSlots,
+        std::size_t rows,
+        std::size_t cols,
+        std::size_t numExperts,
+        std::size_t activeCount,
+        std::size_t xGroupSize = 1) noexcept override;
+
 private:
     /// @brief Tracks a live `cl_mem` object together with its allocated byte size.
     struct BufferEntry {
@@ -787,6 +826,14 @@ private:
     ClKernel m_kMoeFusedSwiGluIQ4XS { nullptr }; ///< `herald_moe_fused_swiglu_iq4_xs` kernel (`REQ-019`).
     ClKernel m_kCopyFloatSliceBatch { nullptr }; ///< `herald_copy_float_slice_batch` kernel (`REQ-008`, `REQ-019`).
     ClKernel m_kMatMatWmmaQ80 { nullptr }; ///< `herald_amd_gfx1200_matmat_wmma_q8_0` kernel (`REQ-008`, `REQ-019`).
+    ClKernel m_kMoeBuildSchedule { nullptr }; ///< `herald_moe_build_schedule` CSR scheduler kernel (`REQ-008`, `REQ-019`).
+    ClKernel m_kMoeWmmaSwiGluQ4K { nullptr }; ///< `herald_amd_gfx1200_moe_wmma_swiglu_q4_k` kernel (`OCL-005`).
+    ClKernel m_kMoeWmmaSwiGluQ5K { nullptr }; ///< `herald_amd_gfx1200_moe_wmma_swiglu_q5_k` kernel (`OCL-005`).
+    ClKernel m_kMoeWmmaSwiGluIQ4XS { nullptr }; ///< `herald_amd_gfx1200_moe_wmma_swiglu_iq4_xs` kernel (`OCL-005`).
+    ClKernel m_kMoeWmmaQ4K { nullptr }; ///< `herald_amd_gfx1200_moe_wmma_q4_k` kernel (`OCL-005`).
+    ClKernel m_kMoeWmmaQ5K { nullptr }; ///< `herald_amd_gfx1200_moe_wmma_q5_k` kernel (`OCL-005`).
+    ClKernel m_kMoeWmmaQ6K { nullptr }; ///< `herald_amd_gfx1200_moe_wmma_q6_k` kernel (`OCL-005`).
+    ClKernel m_kMoeWmmaIQ4XS { nullptr }; ///< `herald_amd_gfx1200_moe_wmma_iq4_xs` kernel (`OCL-005`).
     std::size_t m_globalMemBytes { 0 }; ///< Queried `CL_DEVICE_GLOBAL_MEM_SIZE` in bytes.
     ClMem m_argmaxVals { nullptr }; ///< Internal 64-float argmax stage-1 scratch (not in `m_buffers`).
     ClMem m_argmaxIds { nullptr }; ///< Internal 64-uint32 argmax stage-1 scratch (not in `m_buffers`).

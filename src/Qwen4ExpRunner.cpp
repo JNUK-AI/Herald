@@ -492,6 +492,8 @@ void Qwen4ExpModelRunner::releaseBuffers() noexcept
         freeBuf(b, d.bufBatchBlockOut);
         freeBuf(b, d.bufBatchRouterLogits);
         freeBuf(b, d.bufBatchExpIds);
+        freeBuf(b, d.bufBatchExpOffsets);
+        freeBuf(b, d.bufBatchSortedSlots);
         freeBuf(b, d.bufBatchExpWeights);
         freeBuf(b, d.bufBatchShGateScalar);
         freeBuf(b, d.bufBatchMoeGate);
@@ -1899,6 +1901,18 @@ std::expected<void, APIError> Qwen4ExpModelRunner::ensureBatchBuffers(
             return std::unexpected(runnerError("Failed to allocate batched expert index buffer", "alloc_failed"));
         dev.bufBatchExpIds = *id;
     }
+    if (dev.bufBatchExpOffsets == Compute::invalidBufferId) {
+        auto id = dev.backend->allocate((c.expertCount + 1) * sizeof(std::uint32_t));
+        if (!id)
+            return std::unexpected(runnerError("Failed to allocate batched expert offset buffer", "alloc_failed"));
+        dev.bufBatchExpOffsets = *id;
+    }
+    if (dev.bufBatchSortedSlots == Compute::invalidBufferId) {
+        auto id = dev.backend->allocate(B * topK * sizeof(std::uint32_t));
+        if (!id)
+            return std::unexpected(runnerError("Failed to allocate batched sorted slot buffer", "alloc_failed"));
+        dev.bufBatchSortedSlots = *id;
+    }
     if (needsPle && pleTotalDim > 0) {
         if (!allocF32(B * pleTotalDim, dev.bufBatchPleEmb)
             || !allocF32(B * hcDim, dev.bufBatchPleKey)
@@ -2075,19 +2089,38 @@ std::expected<void, APIError> Qwen4ExpModelRunner::runMoeFfnBatch(
             && (layer.gateExps.type == Gguf::TensorType::Q4_K
                 || layer.gateExps.type == Gguf::TensorType::Q5_K
                 || layer.gateExps.type == Gguf::TensorType::IQ4_XS);
-        if (canFuseSwiGlu) {
-            if (auto ok = dev.backend->moeFusedSwiGlu(dev.bufBatchMoeGate, layer.gateExpsDev, layer.upExpsDev, layer.gateExps.type, dev.bufBatchMixed, dev.bufBatchExpIds, ff, hidden, active, topK); !ok)
+        if (batch >= 8) {
+            // Build CSR expert schedule once per layer and run tiled RDNA 4 WMMA grouped GEMMs (REQ-008, REQ-019).
+            if (auto ok = dev.backend->moeBuildExpertSchedule(dev.bufBatchExpOffsets, dev.bufBatchSortedSlots, dev.bufBatchExpIds, active, nExp); !ok)
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            if (canFuseSwiGlu) {
+                if (auto ok = dev.backend->moeGroupedFusedSwiGlu(dev.bufBatchMoeGate, layer.gateExpsDev, layer.upExpsDev, layer.gateExps.type, dev.bufBatchMixed, dev.bufBatchExpIds, dev.bufBatchExpOffsets, dev.bufBatchSortedSlots, ff, hidden, nExp, active, topK); !ok)
+                    return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            } else {
+                if (auto ok = dev.backend->moeGroupedMatMul(dev.bufBatchMoeGate, layer.gateExpsDev, layer.gateExps.type, dev.bufBatchMixed, dev.bufBatchExpIds, dev.bufBatchExpOffsets, dev.bufBatchSortedSlots, ff, hidden, nExp, active, topK); !ok)
+                    return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+                if (auto ok = dev.backend->moeGroupedMatMul(dev.bufBatchMoeUp, layer.upExpsDev, layer.upExps.type, dev.bufBatchMixed, dev.bufBatchExpIds, dev.bufBatchExpOffsets, dev.bufBatchSortedSlots, ff, hidden, nExp, active, topK); !ok)
+                    return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+                if (auto ok = dev.backend->siluMul(dev.bufBatchMoeGate, dev.bufBatchMoeGate, dev.bufBatchMoeUp, active * ff); !ok)
+                    return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            }
+            if (auto ok = dev.backend->moeGroupedMatMul(dev.bufBatchMoeOut, layer.downExpsDev, layer.downExps.type, dev.bufBatchMoeGate, dev.bufBatchExpIds, dev.bufBatchExpOffsets, dev.bufBatchSortedSlots, hidden, ff, nExp, active, 1); !ok)
                 return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
         } else {
-            if (auto ok = dev.backend->moeMatVec(dev.bufBatchMoeGate, layer.gateExpsDev, layer.gateExps.type, dev.bufBatchMixed, dev.bufBatchExpIds, ff, hidden, active, false, topK); !ok)
-                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
-            if (auto ok = dev.backend->moeMatVec(dev.bufBatchMoeUp, layer.upExpsDev, layer.upExps.type, dev.bufBatchMixed, dev.bufBatchExpIds, ff, hidden, active, false, topK); !ok)
-                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
-            if (auto ok = dev.backend->siluMul(dev.bufBatchMoeGate, dev.bufBatchMoeGate, dev.bufBatchMoeUp, active * ff); !ok)
+            if (canFuseSwiGlu) {
+                if (auto ok = dev.backend->moeFusedSwiGlu(dev.bufBatchMoeGate, layer.gateExpsDev, layer.upExpsDev, layer.gateExps.type, dev.bufBatchMixed, dev.bufBatchExpIds, ff, hidden, active, topK); !ok)
+                    return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            } else {
+                if (auto ok = dev.backend->moeMatVec(dev.bufBatchMoeGate, layer.gateExpsDev, layer.gateExps.type, dev.bufBatchMixed, dev.bufBatchExpIds, ff, hidden, active, false, topK); !ok)
+                    return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+                if (auto ok = dev.backend->moeMatVec(dev.bufBatchMoeUp, layer.upExpsDev, layer.upExps.type, dev.bufBatchMixed, dev.bufBatchExpIds, ff, hidden, active, false, topK); !ok)
+                    return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+                if (auto ok = dev.backend->siluMul(dev.bufBatchMoeGate, dev.bufBatchMoeGate, dev.bufBatchMoeUp, active * ff); !ok)
+                    return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            }
+            if (auto ok = dev.backend->moeMatVec(dev.bufBatchMoeOut, layer.downExpsDev, layer.downExps.type, dev.bufBatchMoeGate, dev.bufBatchExpIds, hidden, ff, active, true, 1); !ok)
                 return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
         }
-        if (auto ok = dev.backend->moeMatVec(dev.bufBatchMoeOut, layer.downExpsDev, layer.downExps.type, dev.bufBatchMoeGate, dev.bufBatchExpIds, hidden, ff, active, true, 1); !ok)
-            return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
         if (auto ok = matMat(dev, dev.bufBatchShGate, layer.gateShexp, dev.bufBatchMixed, batch); !ok)
             return std::unexpected(ok.error());
         if (auto ok = matMat(dev, dev.bufBatchShUp, layer.upShexp, dev.bufBatchMixed, batch); !ok)

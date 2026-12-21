@@ -144,7 +144,7 @@ package ComputeRequirements {
     }
 
     requirement def <'COMP-002'> QuantizedMatVecRequirement {
-        doc /* Backends shall support matrix-vector, batched matrix multiplication, expert-indexed Sparse MoE GEMV and fused SwiGLU (moeMatVec, moeFusedSwiGlu), and quantized host dot kernels (HostQuant / Zen 3 AVX2+FMA3+F16C) over F32, Q4_K, Q5_K, Q6_K, IQ4_XS (256-element / 136-byte), and Q8_0 (32-element) blocks with checked dimensions. */
+        doc /* Backends shall support matrix-vector, batched matrix multiplication, expert-indexed Sparse MoE GEMV and fused SwiGLU (moeMatVec, moeFusedSwiGlu), expert-grouped MoE WMMA GEMM and fused SwiGLU (moeGroupedMatMul, moeGroupedFusedSwiGlu), and quantized host dot kernels (HostQuant / Zen 3 AVX2+FMA3+F16C) over F32, Q4_K, Q5_K, Q6_K, IQ4_XS (256-element / 136-byte), and Q8_0 (32-element) blocks with checked dimensions. */
         @NormativeRef {
             spec_name = "GGUF v3";
             clause = "K-Quant Super-Blocks (Q4_K, Q5_K, Q6_K, QK_K = 256), IQ4_XS (256 elems / 136 B), and Q8_0 (QK8_0 = 32)";
@@ -157,7 +157,7 @@ package ComputeRequirements {
     }
 
     requirement def <'COMP-003'> HybridAttentionOpsRequirement {
-        doc /* Backends shall provide RMSNorm, RoPE, SiLU*Mul, softmax, add, Gated DeltaNet recurrent step, Grouped Query Attention, Hyper-Connections (groupedRmsNorm, hcActivateLo, hcCombineStreams, hcResidualInject), Sparse MoE (moeTopKRouter, moeWeightedCombine), and batched prefill (copyFloatSliceBatch, batched HC/MoE/RoPE) primitives required by Qwen3.5-4B and Qwen4-35B-A3B. */
+        doc /* Backends shall provide RMSNorm, RoPE, SiLU*Mul, softmax, add, Gated DeltaNet recurrent step, Grouped Query Attention, Hyper-Connections (groupedRmsNorm, hcActivateLo, hcCombineStreams, hcResidualInject), Sparse MoE (moeTopKRouter, moeBuildExpertSchedule, moeWeightedCombine), and batched prefill (copyFloatSliceBatch, batched HC/MoE/RoPE) primitives required by Qwen3.5-4B and Qwen4-35B-A3B. */
         @NormativeRef {
             spec_name = "Qwen3.5-4B";
             clause = "Hybrid 3:1 Gated DeltaNet + full GQA operator set";
@@ -268,7 +268,7 @@ package ComputeVerification {
     }
 
     verification def VerifyCOMP002_QuantizedMatVec {
-        doc /* Discharged by ComputeTest verifying matVecF32, matVecQ4K, matVecQ5K, matVecQ6K, matVecQ80, matMatQ80, IQ4_XS, moeMatVec, moeFusedSwiGlu, quantized HostQuant dot kernels, and copyBuffer accuracy and shape/bounds validation. */
+        doc /* Discharged by ComputeTest verifying matVecF32, matVecQ4K, matVecQ5K, matVecQ6K, matVecQ80, matMatQ80, IQ4_XS, moeMatVec, moeFusedSwiGlu, moeGroupedMatMul, moeGroupedFusedSwiGlu, quantized HostQuant dot kernels, and copyBuffer accuracy and shape/bounds validation. */
         @VerificationTrace {
             requirementId = "COMP-002";
             subsystem = "compute";
@@ -287,7 +287,7 @@ package ComputeVerification {
     }
 
     verification def VerifyCOMP003_HybridAttentionOps {
-        doc /* Discharged by ComputeTest verifying add, rmsNorm, siluMul, softmax, rope, gatedDeltaNetStep, gqaAttention (including F32, F16, Q8_0, and Q4_0 active KV cache formats), Hyper-Connections (groupedRmsNorm, hcActivateLo, hcCombineStreams, hcResidualInject), Sparse MoE (moeTopKRouter, moeWeightedCombine), and batched prefill (copyFloatSliceBatch, batched HC/MoE/RoPE) accuracy and parameter checks. */
+        doc /* Discharged by ComputeTest verifying add, rmsNorm, siluMul, softmax, rope, gatedDeltaNetStep, gqaAttention (including F32, F16, Q8_0, and Q4_0 active KV cache formats), Hyper-Connections (groupedRmsNorm, hcActivateLo, hcCombineStreams, hcResidualInject), Sparse MoE (moeTopKRouter, moeBuildExpertSchedule, moeWeightedCombine), and batched prefill (copyFloatSliceBatch, batched HC/MoE/RoPE) accuracy and parameter checks. */
         @VerificationTrace {
             requirementId = "COMP-003";
             subsystem = "compute";

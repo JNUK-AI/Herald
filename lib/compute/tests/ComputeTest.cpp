@@ -1146,6 +1146,90 @@ void testHostQuantDot()
     expect(approx(Compute::dotQuantizedRow(reinterpret_cast<const std::byte*>(&iq4), Gguf::TensorType::IQ4_XS, vec.data(), cols), refDot(iq4Ref.data()), 1e-3F), "dotQuantizedRow IQ4_XS");
 }
 
+/// @brief Tests CSR expert scheduling and grouped MoE dispatch parity (`REQ-008`, `REQ-019`, `COMP-002`, `COMP-003`).
+/// @throws None (aborts via `expect` on assertion failure).
+void testGroupedMoeCpuOps()
+{
+    Compute::CpuBackend cpu;
+    constexpr std::size_t numExperts = 6;
+    constexpr std::size_t rows = 64;
+    constexpr std::size_t cols = 256;
+    constexpr std::size_t batch = 8;
+    constexpr std::size_t topK = 3;
+    constexpr std::size_t active = batch * topK;
+
+    // Intentionally leave expert 0 empty and put > 0 items in experts 1..5.
+    std::vector<std::uint32_t> expertIds(active);
+    for (std::size_t k = 0; k < active; ++k)
+        expertIds[k] = static_cast<std::uint32_t>(1U + (k % (numExperts - 1)));
+
+    auto idBuf = *cpu.allocate(active * sizeof(std::uint32_t));
+    auto offBuf = *cpu.allocate((numExperts + 1) * sizeof(std::uint32_t));
+    auto slotBuf = *cpu.allocate(active * sizeof(std::uint32_t));
+    expect(cpu.upload(idBuf, std::as_bytes(std::span(expertIds))).has_value(), "upload grouped expert ids");
+    expect(cpu.moeBuildExpertSchedule(offBuf, slotBuf, idBuf, active, numExperts).has_value(), "cpu moeBuildExpertSchedule ok");
+
+    std::vector<std::uint32_t> offs(numExperts + 1, 0U);
+    std::vector<std::uint32_t> slots(active, 0U);
+    expect(cpu.download(offBuf, std::as_writable_bytes(std::span(offs))).has_value()
+            && cpu.download(slotBuf, std::as_writable_bytes(std::span(slots))).has_value(),
+        "download grouped CSR schedule");
+    expect(offs[0] == 0U && offs[1] == 0U && offs[numExperts] == active, "CSR offsets bounds");
+    for (std::size_t e = 0; e < numExperts; ++e) {
+        for (std::uint32_t p = offs[e]; p < offs[e + 1]; ++p)
+            expect(expertIds[slots[p]] == e, "CSR slot matches expert bucket");
+    }
+
+    std::vector<float> x(batch * cols);
+    for (std::size_t i = 0; i < x.size(); ++i)
+        x[i] = 0.05F * std::sin(static_cast<float>(i) * 0.17F);
+    auto xBuf = uploadFloats(cpu, x);
+    auto refOut = *cpu.allocate(active * rows * sizeof(float));
+    auto grpOut = *cpu.allocate(active * rows * sizeof(float));
+
+    const std::size_t qkBlocks = numExperts * rows * (cols / 256);
+    std::vector<Gguf::BlockQ4K> wq4(qkBlocks);
+    std::vector<Gguf::BlockIQ4XS> wiq4(qkBlocks);
+    for (std::size_t b = 0; b < qkBlocks; ++b) {
+        wq4[b].d = 0x3800U;
+        wq4[b].dmin = 0x3400U;
+        wiq4[b].d = 0x3000U;
+        wiq4[b].scalesH = static_cast<std::uint16_t>(b & 0xFFFFU);
+        for (std::size_t s = 0; s < 4; ++s)
+            wiq4[b].scalesL[s] = static_cast<std::uint8_t>((b + s * 3U) & 0xFFU);
+        for (std::size_t s = 0; s < 12; ++s)
+            wq4[b].scales[s] = static_cast<std::uint8_t>(((b + s) & 7U) + 1U);
+        for (std::size_t q = 0; q < 128; ++q) {
+            wq4[b].qs[q] = static_cast<std::uint8_t>((b * 3U + q * 5U) & 0xFFU);
+            wiq4[b].qs[q] = static_cast<std::uint8_t>((b * 9U + q * 11U) & 0xFFU);
+        }
+    }
+
+    auto gQ4 = *cpu.allocate(wq4.size() * sizeof(Gguf::BlockQ4K));
+    auto gIq4 = *cpu.allocate(wiq4.size() * sizeof(Gguf::BlockIQ4XS));
+    expect(cpu.upload(gQ4, std::as_bytes(std::span(wq4))).has_value()
+            && cpu.upload(gIq4, std::as_bytes(std::span(wiq4))).has_value(),
+        "upload grouped MoE weights");
+    expect(cpu.moeFusedSwiGlu(refOut, gQ4, gQ4, Gguf::TensorType::Q4_K, xBuf, idBuf, rows, cols, active, topK).has_value()
+            && cpu.moeGroupedFusedSwiGlu(grpOut, gQ4, gQ4, Gguf::TensorType::Q4_K, xBuf, idBuf, offBuf, slotBuf, rows, cols, numExperts, active, topK).has_value(),
+        "cpu moeGroupedFusedSwiGlu Q4_K ok");
+    const auto r0 = downloadFloats(cpu, refOut, active * rows);
+    const auto g0 = downloadFloats(cpu, grpOut, active * rows);
+    for (std::size_t i = 0; i < r0.size(); ++i)
+        expect(approx(g0[i], r0[i], 1e-6F), "cpu moeGroupedFusedSwiGlu Q4_K exact match");
+
+    expect(cpu.moeMatVec(refOut, gIq4, Gguf::TensorType::IQ4_XS, xBuf, idBuf, rows, cols, active, false, topK).has_value()
+            && cpu.moeGroupedMatMul(grpOut, gIq4, Gguf::TensorType::IQ4_XS, xBuf, idBuf, offBuf, slotBuf, rows, cols, numExperts, active, topK).has_value(),
+        "cpu moeGroupedMatMul IQ4_XS ok");
+    const auto r1 = downloadFloats(cpu, refOut, active * rows);
+    const auto g1 = downloadFloats(cpu, grpOut, active * rows);
+    for (std::size_t i = 0; i < r1.size(); ++i)
+        expect(approx(g1[i], r1[i], 1e-6F), "cpu moeGroupedMatMul IQ4_XS exact match");
+
+    for (auto id : { idBuf, offBuf, slotBuf, xBuf, refOut, grpOut, gQ4, gIq4 })
+        (void)cpu.free(id);
+}
+
 } // namespace
 
 /// @brief Entry point for standalone `lib/compute` tests (`REQ-007`..`REQ-011`).
@@ -1165,6 +1249,7 @@ int main()
     testKernelProfileParity();
     testQuantizedKvCacheParity();
     testHostQuantDot();
+    testGroupedMoeCpuOps();
     std::cout << "compute_tests PASSED\n";
     return EXIT_SUCCESS;
 }

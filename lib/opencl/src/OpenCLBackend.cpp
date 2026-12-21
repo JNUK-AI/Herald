@@ -267,7 +267,8 @@ std::expected<std::unique_ptr<OpenCLBackend>, Compute::ErrorCode> OpenCLBackend:
         || !makeKernel("herald_moe_fused_swiglu_q4_k", backend->m_kMoeFusedSwiGluQ4K)
         || !makeKernel("herald_moe_fused_swiglu_q5_k", backend->m_kMoeFusedSwiGluQ5K)
         || !makeKernel("herald_moe_fused_swiglu_iq4_xs", backend->m_kMoeFusedSwiGluIQ4XS)
-        || !makeKernel("herald_copy_float_slice_batch", backend->m_kCopyFloatSliceBatch)) {
+        || !makeKernel("herald_copy_float_slice_batch", backend->m_kCopyFloatSliceBatch)
+        || !makeKernel("herald_moe_build_schedule", backend->m_kMoeBuildSchedule)) {
         return std::unexpected(Compute::ErrorCode::BackendFailure);
     }
 
@@ -305,7 +306,14 @@ std::expected<std::unique_ptr<OpenCLBackend>, Compute::ErrorCode> OpenCLBackend:
             || !overrideKernel("herald_amd_gfx1200_moe_fused_swiglu_q4_k", backend->m_kMoeFusedSwiGluQ4K)
             || !overrideKernel("herald_amd_gfx1200_moe_fused_swiglu_q5_k", backend->m_kMoeFusedSwiGluQ5K)
             || !overrideKernel("herald_amd_gfx1200_moe_fused_swiglu_iq4_xs", backend->m_kMoeFusedSwiGluIQ4XS)
-            || !makeKernel("herald_amd_gfx1200_matmat_wmma_q8_0", backend->m_kMatMatWmmaQ80)) {
+            || !makeKernel("herald_amd_gfx1200_matmat_wmma_q8_0", backend->m_kMatMatWmmaQ80)
+            || !makeKernel("herald_amd_gfx1200_moe_wmma_swiglu_q4_k", backend->m_kMoeWmmaSwiGluQ4K)
+            || !makeKernel("herald_amd_gfx1200_moe_wmma_swiglu_q5_k", backend->m_kMoeWmmaSwiGluQ5K)
+            || !makeKernel("herald_amd_gfx1200_moe_wmma_swiglu_iq4_xs", backend->m_kMoeWmmaSwiGluIQ4XS)
+            || !makeKernel("herald_amd_gfx1200_moe_wmma_q4_k", backend->m_kMoeWmmaQ4K)
+            || !makeKernel("herald_amd_gfx1200_moe_wmma_q5_k", backend->m_kMoeWmmaQ5K)
+            || !makeKernel("herald_amd_gfx1200_moe_wmma_q6_k", backend->m_kMoeWmmaQ6K)
+            || !makeKernel("herald_amd_gfx1200_moe_wmma_iq4_xs", backend->m_kMoeWmmaIQ4XS)) {
             return std::unexpected(Compute::ErrorCode::BackendFailure);
         }
     }
@@ -430,6 +438,14 @@ OpenCLBackend::~OpenCLBackend() noexcept
     relKernel(m_kMoeFusedSwiGluIQ4XS);
     relKernel(m_kCopyFloatSliceBatch);
     relKernel(m_kMatMatWmmaQ80);
+    relKernel(m_kMoeBuildSchedule);
+    relKernel(m_kMoeWmmaSwiGluQ4K);
+    relKernel(m_kMoeWmmaSwiGluQ5K);
+    relKernel(m_kMoeWmmaSwiGluIQ4XS);
+    relKernel(m_kMoeWmmaQ4K);
+    relKernel(m_kMoeWmmaQ5K);
+    relKernel(m_kMoeWmmaQ6K);
+    relKernel(m_kMoeWmmaIQ4XS);
 
     if (m_argmaxVals && api.releaseMemObject)
         (void)api.releaseMemObject(m_argmaxVals);
@@ -3258,6 +3274,219 @@ std::expected<void, Compute::ErrorCode> OpenCLBackend::moeFusedSwiGlu(
         return std::unexpected(Compute::ErrorCode::BackendFailure);
     }
     return launch2DWithLocal(kernel, rows * 32, activeCount, 32, 1);
+}
+
+std::expected<void, Compute::ErrorCode> OpenCLBackend::moeBuildExpertSchedule(
+    Compute::BufferId expertOffsets,
+    Compute::BufferId sortedSlots,
+    Compute::BufferId expertIds,
+    std::size_t activeCount,
+    std::size_t numExperts) noexcept
+{
+    if (activeCount == 0 || numExperts == 0)
+        return std::unexpected(Compute::ErrorCode::InvalidShape);
+    const auto offBytes = checkedMul(numExperts + 1, sizeof(std::uint32_t));
+    const auto slotBytes = checkedMul(activeCount, sizeof(std::uint32_t));
+    if (!offBytes || !slotBytes)
+        return std::unexpected(Compute::ErrorCode::InvalidSize);
+    auto offB = requireBuffer(expertOffsets, *offBytes);
+    auto slotB = requireBuffer(sortedSlots, *slotBytes);
+    auto idB = requireBuffer(expertIds, *slotBytes);
+    if (!offB)
+        return std::unexpected(offB.error());
+    if (!slotB)
+        return std::unexpected(slotB.error());
+    if (!idB)
+        return std::unexpected(idB.error());
+
+    const auto& api = m_lib.api();
+    const auto actU = static_cast<ClUInt>(activeCount);
+    const auto neU = static_cast<ClUInt>(numExperts);
+    if (!setArg(api, m_kMoeBuildSchedule, 0, *offB)
+        || !setArg(api, m_kMoeBuildSchedule, 1, *slotB)
+        || !setArg(api, m_kMoeBuildSchedule, 2, *idB)
+        || !setArg(api, m_kMoeBuildSchedule, 3, actU)
+        || !setArg(api, m_kMoeBuildSchedule, 4, neU)) {
+        return std::unexpected(Compute::ErrorCode::BackendFailure);
+    }
+    return launch1DWithLocal(m_kMoeBuildSchedule, 256, 256);
+}
+
+std::expected<void, Compute::ErrorCode> OpenCLBackend::moeGroupedFusedSwiGlu(
+    Compute::BufferId dst,
+    Compute::BufferId gateWeights,
+    Compute::BufferId upWeights,
+    Gguf::TensorType weightType,
+    Compute::BufferId x,
+    Compute::BufferId expertIds,
+    Compute::BufferId expertOffsets,
+    Compute::BufferId sortedSlots,
+    std::size_t rows,
+    std::size_t cols,
+    std::size_t numExperts,
+    std::size_t activeCount,
+    std::size_t topK) noexcept
+{
+    if (rows == 0 || cols == 0 || numExperts == 0 || activeCount == 0)
+        return std::unexpected(Compute::ErrorCode::InvalidShape);
+    ClKernel wmmaKernel = nullptr;
+    switch (weightType) {
+    case Gguf::TensorType::Q4_K:
+        wmmaKernel = m_kMoeWmmaSwiGluQ4K;
+        break;
+    case Gguf::TensorType::Q5_K:
+        wmmaKernel = m_kMoeWmmaSwiGluQ5K;
+        break;
+    case Gguf::TensorType::IQ4_XS:
+        wmmaKernel = m_kMoeWmmaSwiGluIQ4XS;
+        break;
+    case Gguf::TensorType::F32:
+    case Gguf::TensorType::F16:
+    case Gguf::TensorType::BF16:
+    case Gguf::TensorType::Q4_0:
+    case Gguf::TensorType::Q4_1:
+    case Gguf::TensorType::Q5_0:
+    case Gguf::TensorType::Q5_1:
+    case Gguf::TensorType::Q8_0:
+    case Gguf::TensorType::Q8_1:
+    case Gguf::TensorType::Q2_K:
+    case Gguf::TensorType::Q3_K:
+    case Gguf::TensorType::Q6_K:
+    case Gguf::TensorType::Q8_K:
+    case Gguf::TensorType::IQ4_NL:
+        break;
+    }
+    if (!wmmaKernel || (cols % 256) != 0)
+        return moeFusedSwiGlu(dst, gateWeights, upWeights, weightType, x, expertIds, rows, cols, activeCount, topK);
+
+    const std::size_t effTopK = (topK > 0) ? topK : activeCount;
+    const std::size_t xTokens = (activeCount + effTopK - 1) / effTopK;
+    const auto offBytes = checkedMul(numExperts + 1, sizeof(std::uint32_t));
+    const auto slotBytes = checkedMul(activeCount, sizeof(std::uint32_t));
+    if (!offBytes || !slotBytes)
+        return std::unexpected(Compute::ErrorCode::InvalidSize);
+    auto dB = requireBuffer(dst, activeCount * rows * sizeof(float));
+    auto gB = requireBuffer(gateWeights, 1);
+    auto uB = requireBuffer(upWeights, 1);
+    auto xB = requireBuffer(x, xTokens * cols * sizeof(float));
+    auto offB = requireBuffer(expertOffsets, *offBytes);
+    auto slotB = requireBuffer(sortedSlots, *slotBytes);
+    if (!dB)
+        return std::unexpected(dB.error());
+    if (!gB)
+        return std::unexpected(gB.error());
+    if (!uB)
+        return std::unexpected(uB.error());
+    if (!xB)
+        return std::unexpected(xB.error());
+    if (!offB)
+        return std::unexpected(offB.error());
+    if (!slotB)
+        return std::unexpected(slotB.error());
+
+    const auto& api = m_lib.api();
+    const auto rU = static_cast<ClUInt>(rows);
+    const auto cU = static_cast<ClUInt>(cols);
+    const auto tkU = static_cast<ClUInt>(effTopK);
+    if (!setArg(api, wmmaKernel, 0, *dB)
+        || !setArg(api, wmmaKernel, 1, *gB)
+        || !setArg(api, wmmaKernel, 2, *uB)
+        || !setArg(api, wmmaKernel, 3, *xB)
+        || !setArg(api, wmmaKernel, 4, *offB)
+        || !setArg(api, wmmaKernel, 5, *slotB)
+        || !setArg(api, wmmaKernel, 6, rU)
+        || !setArg(api, wmmaKernel, 7, cU)
+        || !setArg(api, wmmaKernel, 8, tkU)) {
+        return std::unexpected(Compute::ErrorCode::BackendFailure);
+    }
+    return launch2DWithLocal(wmmaKernel, ((rows + 63) / 64) * 128, numExperts, 128, 1);
+}
+
+std::expected<void, Compute::ErrorCode> OpenCLBackend::moeGroupedMatMul(
+    Compute::BufferId dst,
+    Compute::BufferId weights,
+    Gguf::TensorType weightType,
+    Compute::BufferId x,
+    Compute::BufferId expertIds,
+    Compute::BufferId expertOffsets,
+    Compute::BufferId sortedSlots,
+    std::size_t rows,
+    std::size_t cols,
+    std::size_t numExperts,
+    std::size_t activeCount,
+    std::size_t xGroupSize) noexcept
+{
+    if (rows == 0 || cols == 0 || numExperts == 0 || activeCount == 0)
+        return std::unexpected(Compute::ErrorCode::InvalidShape);
+    ClKernel wmmaKernel = nullptr;
+    switch (weightType) {
+    case Gguf::TensorType::Q4_K:
+        wmmaKernel = m_kMoeWmmaQ4K;
+        break;
+    case Gguf::TensorType::Q5_K:
+        wmmaKernel = m_kMoeWmmaQ5K;
+        break;
+    case Gguf::TensorType::Q6_K:
+        wmmaKernel = m_kMoeWmmaQ6K;
+        break;
+    case Gguf::TensorType::IQ4_XS:
+        wmmaKernel = m_kMoeWmmaIQ4XS;
+        break;
+    case Gguf::TensorType::F32:
+    case Gguf::TensorType::F16:
+    case Gguf::TensorType::BF16:
+    case Gguf::TensorType::Q4_0:
+    case Gguf::TensorType::Q4_1:
+    case Gguf::TensorType::Q5_0:
+    case Gguf::TensorType::Q5_1:
+    case Gguf::TensorType::Q8_0:
+    case Gguf::TensorType::Q8_1:
+    case Gguf::TensorType::Q2_K:
+    case Gguf::TensorType::Q3_K:
+    case Gguf::TensorType::Q8_K:
+    case Gguf::TensorType::IQ4_NL:
+        break;
+    }
+    const std::size_t groupSize = (xGroupSize > 0) ? xGroupSize : 1;
+    if (!wmmaKernel || (cols % 256) != 0)
+        return moeMatVec(dst, weights, weightType, x, expertIds, rows, cols, activeCount, groupSize == 1, groupSize);
+
+    const std::size_t xTokens = (activeCount + groupSize - 1) / groupSize;
+    const auto offBytes = checkedMul(numExperts + 1, sizeof(std::uint32_t));
+    const auto slotBytes = checkedMul(activeCount, sizeof(std::uint32_t));
+    if (!offBytes || !slotBytes)
+        return std::unexpected(Compute::ErrorCode::InvalidSize);
+    auto dB = requireBuffer(dst, activeCount * rows * sizeof(float));
+    auto wB = requireBuffer(weights, 1);
+    auto xB = requireBuffer(x, xTokens * cols * sizeof(float));
+    auto offB = requireBuffer(expertOffsets, *offBytes);
+    auto slotB = requireBuffer(sortedSlots, *slotBytes);
+    if (!dB)
+        return std::unexpected(dB.error());
+    if (!wB)
+        return std::unexpected(wB.error());
+    if (!xB)
+        return std::unexpected(xB.error());
+    if (!offB)
+        return std::unexpected(offB.error());
+    if (!slotB)
+        return std::unexpected(slotB.error());
+
+    const auto& api = m_lib.api();
+    const auto rU = static_cast<ClUInt>(rows);
+    const auto cU = static_cast<ClUInt>(cols);
+    const auto gsU = static_cast<ClUInt>(groupSize);
+    if (!setArg(api, wmmaKernel, 0, *dB)
+        || !setArg(api, wmmaKernel, 1, *wB)
+        || !setArg(api, wmmaKernel, 2, *xB)
+        || !setArg(api, wmmaKernel, 3, *offB)
+        || !setArg(api, wmmaKernel, 4, *slotB)
+        || !setArg(api, wmmaKernel, 5, rU)
+        || !setArg(api, wmmaKernel, 6, cU)
+        || !setArg(api, wmmaKernel, 7, gsU)) {
+        return std::unexpected(Compute::ErrorCode::BackendFailure);
+    }
+    return launch2DWithLocal(wmmaKernel, ((rows + 63) / 64) * 128, numExperts, 128, 1);
 }
 
 } // namespace OpenCL

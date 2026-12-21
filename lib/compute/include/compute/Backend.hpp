@@ -1280,6 +1280,92 @@ public:
         std::size_t cols,
         std::size_t activeCount,
         std::size_t topK = 0) noexcept = 0;
+
+    /// @brief Builds a CSR expert-to-slot schedule grouping active MoE slots by expert ID (`REQ-008`, `REQ-019`, `COMP-003`).
+    /// @details Produces `expertOffsets[numExperts + 1]` and `sortedSlots[activeCount]` so that
+    ///          for every expert `e` in `[0, numExperts)`, the slice
+    ///          `sortedSlots[expertOffsets[e] .. expertOffsets[e + 1])` lists every slot `k`
+    ///          satisfying `expertIds[k] == e`.
+    /// @param[in] expertOffsets Output device `uint32_t` buffer (`numExperts + 1` elements).
+    /// @param[in] sortedSlots Output device `uint32_t` buffer (`activeCount` elements).
+    /// @param[in] expertIds Input device `uint32_t` buffer of `activeCount` expert IDs in `[0, numExperts)`.
+    /// @param[in] activeCount Total active expert slots (`batch * topK`).
+    /// @param[in] numExperts Total number of experts in the layer.
+    /// @return Empty expected on success, or `ErrorCode`.
+    /// @throws None (noexcept).
+    [[nodiscard]] virtual std::expected<void, ErrorCode> moeBuildExpertSchedule(
+        BufferId expertOffsets,
+        BufferId sortedSlots,
+        BufferId expertIds,
+        std::size_t activeCount,
+        std::size_t numExperts) noexcept = 0;
+
+    /// @brief Executes expert-grouped fused SwiGLU projection `silu(gate * x) * (up * x)` (`REQ-008`, `REQ-019`, `COMP-002`).
+    /// @details Consumes a CSR schedule produced by `moeBuildExpertSchedule()` so GPU backends
+    ///          can tile all tokens routed to each expert together via WMMA GEMMs and read each
+    ///          expert's weights once per tile. Writes outputs in canonical slot order
+    ///          `dst[slot * rows + r]`.
+    /// @param[in] dst Output buffer (`activeCount * rows` floats).
+    /// @param[in] gateWeights Contiguous 3D expert gate tensor (`[rows, cols]` per expert).
+    /// @param[in] upWeights Contiguous 3D expert up tensor (`[rows, cols]` per expert).
+    /// @param[in] weightType Shared storage format (`Q4_K`, `Q5_K`, `IQ4_XS`).
+    /// @param[in] x Input activation buffer (`ceil(activeCount / effectiveTopK) * cols` floats).
+    /// @param[in] expertIds Device `uint32_t` buffer of `activeCount` expert indices.
+    /// @param[in] expertOffsets CSR offsets buffer (`numExperts + 1` `uint32_t` elements).
+    /// @param[in] sortedSlots CSR slot permutation buffer (`activeCount` `uint32_t` elements).
+    /// @param[in] rows Output row count per expert.
+    /// @param[in] cols Inner dimension length per expert.
+    /// @param[in] numExperts Total number of experts in the layer.
+    /// @param[in] activeCount Total active expert slots (`batch * topK`).
+    /// @param[in] topK Experts per token (`0` defaults to `activeCount`).
+    /// @return Empty expected on success, or `ErrorCode`.
+    /// @throws None (noexcept).
+    [[nodiscard]] virtual std::expected<void, ErrorCode> moeGroupedFusedSwiGlu(
+        BufferId dst,
+        BufferId gateWeights,
+        BufferId upWeights,
+        Gguf::TensorType weightType,
+        BufferId x,
+        BufferId expertIds,
+        BufferId expertOffsets,
+        BufferId sortedSlots,
+        std::size_t rows,
+        std::size_t cols,
+        std::size_t numExperts,
+        std::size_t activeCount,
+        std::size_t topK = 0) noexcept = 0;
+
+    /// @brief Executes expert-grouped matrix multiplication `dst[slot] = weights[e] * x[slot / xGroupSize]` (`REQ-008`, `REQ-019`, `COMP-002`).
+    /// @details Consumes a CSR schedule produced by `moeBuildExpertSchedule()` so GPU backends
+    ///          can process all tokens routed to each expert via tiled WMMA GEMMs. Writes outputs
+    ///          in canonical slot order `dst[slot * rows + r]`.
+    /// @param[in] dst Output buffer (`activeCount * rows` floats).
+    /// @param[in] weights Contiguous 3D expert weight tensor (`[rows, cols]` per expert).
+    /// @param[in] weightType Storage format (`Q4_K`, `Q5_K`, `Q6_K`, `IQ4_XS`, `Q8_0`, `F32`).
+    /// @param[in] x Input activation buffer (`ceil(activeCount / effectiveGroupSize) * cols` floats).
+    /// @param[in] expertIds Device `uint32_t` buffer of `activeCount` expert indices.
+    /// @param[in] expertOffsets CSR offsets buffer (`numExperts + 1` `uint32_t` elements).
+    /// @param[in] sortedSlots CSR slot permutation buffer (`activeCount` `uint32_t` elements).
+    /// @param[in] rows Output row count per expert.
+    /// @param[in] cols Inner dimension length per expert.
+    /// @param[in] numExperts Total number of experts in the layer.
+    /// @param[in] activeCount Total active expert slots (`batch * topK`).
+    /// @param[in] xGroupSize Consecutive slots sharing one input slice (`1` for per-slot inputs such as `ffn_down`).
+    /// @return Empty expected on success, or `ErrorCode`.
+    /// @throws None (noexcept).
+    [[nodiscard]] virtual std::expected<void, ErrorCode> moeGroupedMatMul(
+        BufferId dst,
+        BufferId weights,
+        Gguf::TensorType weightType,
+        BufferId x,
+        BufferId expertIds,
+        BufferId expertOffsets,
+        BufferId sortedSlots,
+        std::size_t rows,
+        std::size_t cols,
+        std::size_t numExperts,
+        std::size_t activeCount,
+        std::size_t xGroupSize = 1) noexcept = 0;
 };
 
 } // namespace Compute
