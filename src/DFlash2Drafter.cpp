@@ -165,10 +165,18 @@ namespace {
         c.slidingWindow = view.getUInt32("dflash.attention.sliding_window").value_or(2048U);
         c.maskTokenId = view.getUInt32("tokenizer.ggml.mask_token_id").value_or(0U);
 
-        if (const auto tLayers = view.getUInt32Array("dflash.target_layers"); tLayers && !tLayers->empty())
+        if (const auto tLayers = view.getUInt32Array("dflash.target_layers"); tLayers && !tLayers->empty()) {
             c.targetLayers = *tLayers;
-        else
+        } else if (const auto iLayers = view.getInt32Array("dflash.target_layers"); iLayers && !iLayers->empty()) {
+            c.targetLayers.reserve(iLayers->size());
+            for (const std::int32_t idx : *iLayers) {
+                if (idx < 0)
+                    return std::unexpected(dflashError("Negative index in dflash.target_layers", "invalid_metadata"));
+                c.targetLayers.push_back(static_cast<std::uint32_t>(idx));
+            }
+        } else {
             return std::unexpected(dflashError("Missing dflash.target_layers metadata array", "invalid_metadata"));
+        }
 
         if (c.numLayers == 0 || c.blockSize < 2 || c.hiddenDim == 0 || c.convGroupSize == 0
             || (c.hiddenDim % c.convGroupSize) != 0 || c.selectorRank == 0 || c.selectorTopK == 0) {

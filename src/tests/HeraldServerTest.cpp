@@ -3423,13 +3423,15 @@ std::vector<std::byte> buildSyntheticDFlash2Gguf()
         pushU32(6U);
         pushF32(v);
     };
-    auto kvU32Arr = [&](std::string_view k, const std::vector<std::uint32_t>& vals) {
+    auto kvI32Arr = [&](std::string_view k, const std::vector<std::int32_t>& vals) {
         pushStr(k);
         pushU32(9U);
-        pushU32(4U);
+        pushU32(5U);
         pushU64(vals.size());
-        for (const auto v : vals)
-            pushU32(v);
+        for (const auto v : vals) {
+            const auto* p = reinterpret_cast<const std::byte*>(&v);
+            out.insert(out.end(), p, p + sizeof(v));
+        }
     };
 
     constexpr std::uint64_t kvCount = 19U;
@@ -3456,7 +3458,8 @@ std::vector<std::byte> buildSyntheticDFlash2Gguf()
     kvF32("dflash.logit_scale", 1.0F);
     kvU32("dflash.attention.sliding_window", 64U);
     kvU32("tokenizer.ggml.mask_token_id", 0U);
-    kvU32Arr("dflash.target_layers", { 0U, 1U });
+    // Match real dflash2-Qwen4-35B-A3B-Q8_0.gguf metadata encoding (arr<i32>).
+    kvI32Arr("dflash.target_layers", { 0, 1 });
 
     for (const auto& t : specs) {
         pushStr(t.name);
