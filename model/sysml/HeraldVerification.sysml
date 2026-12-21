@@ -420,7 +420,7 @@ package HeraldVerification {
     }
 
     verification def VerifyREQ019_MultiArchitectureGGUF {
-        doc /* Discharged by lib/gguf/model/GgufLoader.tla, model/tla/PrefixCacheSync.tla (TLC: LiveTokensSoundnessInv, NoStaleStateCorruptionInv, EventuallyDone incl. pending_snapshot), gguf_tests (BF16/IQ4_NL/IQ4_XS, typed array getters, ShardedModel), tokenizer_tests (formatQwen4Chat), herald_tests (testQwen4ExpSyntheticForward, kvGrowStep=4 reallocation regression, Turn-2 prefix-cache parity, TP=2 parity), and live 2-shard Qwen4-35B-A3B-UD-Q4_K_M verification on dual gfx1200 + Zen 3. */
+        doc /* Discharged by lib/gguf/model/GgufLoader.tla, model/tla/PrefixCacheSync.tla (TLC: LiveTokensSoundnessInv, NoStaleStateCorruptionInv, EventuallyDone incl. pending_snapshot), gguf_tests (BF16/IQ4_NL/IQ4_XS, typed array getters, ShardedModel), tokenizer_tests (formatQwen4Chat), herald_tests (testPipelineLayerPlacementOverflow, testQwen4ExpSyntheticForward, kvGrowStep=4 reallocation regression, Turn-2 prefix-cache parity, TP=2 parity), and live 2-shard Qwen4-35B-A3B-UD-Q4_K_M verification on dual gfx1200 + Zen 3. */
         @VerificationTrace {
             requirementId = "REQ-019";
             subsystem = "runner";
@@ -435,7 +435,7 @@ package HeraldVerification {
         subject server : InferenceServer;
         attribute result : VerificationRecord {
             :>> verdict = "pass";
-            :>> evidence = "GgufLoader.tla and PrefixCacheSync.tla (incl. pending_snapshot, LiveTokensSoundnessInv, NoStaleStateCorruptionInv), Release default CMake build, topology-aware --gpus auto ordering and exact free-VRAM ledger, --kv-grow/--no-kv-grow (verified with kvGrowStep=4 regression test in herald_tests) and --kv-streaming (PinnedHostZeroCopy above 32K), on-GPU f32ToF16 ssmState prefix snapshots, --ubatch <64..2048> (default 512) with 2-slot VRAM cold-expert staging ring, native device F16 2D projection storage, blk.40 MTP (DeviceLocal preferred with PinnedHostZeroCopy fallback), --moe-profile/--moe-profile-out/--pcie-frac/--mtp-p-min/--pipeline-windows CLI options, QSA sparse FlashAttention, and dual-GPU PP/TP verified";
+            :>> evidence = "GgufLoader.tla and PrefixCacheSync.tla (incl. pending_snapshot, LiveTokensSoundnessInv, NoStaleStateCorruptionInv), Release default CMake build, topology-aware --gpus auto ordering and exact free-VRAM ledger with overflow-safe proportional multi-GPU layer placement (testPipelineLayerPlacementOverflow), --kv-grow/--no-kv-grow (verified with kvGrowStep=4 regression test in herald_tests) and --kv-streaming (PinnedHostZeroCopy above 32K), on-GPU f32ToF16 ssmState prefix snapshots, --ubatch <64..2048> (default 512) with 2-slot VRAM cold-expert staging ring, native device F16 2D projection storage, blk.40 MTP (DeviceLocal preferred with PinnedHostZeroCopy fallback), --moe-profile/--moe-profile-out/--pcie-frac/--mtp-p-min/--pipeline-windows CLI options, QSA sparse FlashAttention, and dual-GPU PP/TP verified";
         }
         objective {
             verify req019 : MultiArchitectureGGUFRequirement;

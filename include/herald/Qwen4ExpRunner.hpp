@@ -94,6 +94,41 @@ struct Qwen4ExpRunnerOptions {
     Speculative::NgramConfig specConfig { }; ///< Optional draftless SAM/PLD or n-gram speculative decoding (`REQ-020`).
 };
 
+/// @brief Multi-GPU pipeline-parallel trunk layer placement plan (`REQ-008`, `REQ-019`).
+/// @details Assigns each trunk layer to a compute device slot and records whether its routed
+///          MoE weights should reside on that device, keeping proportional shares overflow-safe
+///          across multi-GiB VRAM budgets.
+struct PipelineLayerPlan {
+    std::vector<std::size_t> layerDevice; ///< Target device index per trunk layer (`0..numDevices-1`).
+    std::vector<bool> wantMoeOnDevice; ///< Whether each trunk layer's MoE weights should be placed on its assigned device.
+    std::size_t outputDeviceIdx { 0 }; ///< Device index hosting the output norm and LM head.
+};
+
+/// @brief Computes an overflow-safe pipeline-parallel layer placement across devices (`REQ-008`, `REQ-019`).
+/// @details Balances trunk layers proportionally to each device's available VRAM budget without
+///          64-bit multiplication overflow (`ISO/IEC 14882:2024 [basic.fundamental]`). On full-fit
+///          multi-GPU placements, reserves `outputBytes` on the last device and re-evaluates the
+///          active device's proportional share whenever `curDev` advances so 3+ GPUs remain balanced.
+///          When total weights exceed combined VRAM, partitions dense layers proportionally and
+///          greedily packs MoE layers onto each assigned device while within budget.
+/// @param[in] deviceBudgets Available byte budget per device slot.
+/// @param[in] denseBytes Dense tensor byte footprint per trunk layer.
+/// @param[in] moeBytes Routed MoE tensor byte footprint per trunk layer.
+/// @param[in] moeSupported Per-layer flag indicating whether GPU MoE offload is supported.
+/// @param[in] outputBytes Output norm and LM head byte footprint placed on `outputDeviceIdx`.
+/// @param[in] targetGpuMoeLayers Maximum number of trunk layers requested for GPU MoE offload.
+/// @param[in] explicitMoeCount If `true`, honors `targetGpuMoeLayers` on single-GPU even past budget.
+/// @return Computed `PipelineLayerPlan` covering all `denseBytes.size()` trunk layers.
+/// @throws std::bad_alloc if internal vectors fail to allocate.
+[[nodiscard]] PipelineLayerPlan planPipelineLayerPlacement(
+    std::span<const std::size_t> deviceBudgets,
+    std::span<const std::size_t> denseBytes,
+    std::span<const std::size_t> moeBytes,
+    const std::vector<bool>& moeSupported,
+    std::size_t outputBytes,
+    std::size_t targetGpuMoeLayers,
+    bool explicitMoeCount);
+
 /// @brief Multi-shard `qwen4exp` `ModelRunner` with Hyper-Connections, PLE n-gram table, and Sparse MoE (`REQ-019`).
 /// @details Keeps dense weights (`~2.95 GB`) on the supplied `Compute::Backend` (e.g., OpenCL `gfx1200`)
 ///          and executes 256-expert MoE FFNs and `IQ4_NL` PLE lookups directly from zero-copy POSIX

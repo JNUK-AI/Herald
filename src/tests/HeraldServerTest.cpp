@@ -3162,6 +3162,104 @@ void testQwen4ExpQsaSparseAttention()
         "qwen4exp QSA frees all buffers with zero leaks");
 }
 
+/// @brief Verifies overflow-safe proportional multi-GPU layer placement at multi-GiB scales (`REQ-008`, `REQ-019`).
+/// @details Guards against 64-bit unsigned multiplication overflow when `effBudget[d] * totalLayerBytes`
+///          or `budget[d] * totalDense` exceeds `SIZE_MAX`, and checks 3-GPU share re-evaluation inside
+///          the device-advance loop.
+/// @throws None (aborts via `expect` on assertion failure).
+void testPipelineLayerPlacementOverflow()
+{
+    constexpr std::size_t miB = 1024ULL * 1024ULL;
+    constexpr std::size_t giB = 1024ULL * miB;
+
+    // 1. Dual 16 GiB full-fit repro: 11 GiB * 21 GiB > UINT64_MAX.
+    {
+        const std::vector<std::size_t> budgets { 11ULL * giB, 14ULL * giB };
+        const std::vector<std::size_t> dense(40, 75ULL * miB);
+        const std::vector<std::size_t> moe(40, 450ULL * miB);
+        const std::vector<bool> moeSupported(40, true);
+        const std::size_t outputBytes = 1ULL * giB;
+        const auto plan = Herald::planPipelineLayerPlacement(budgets, dense, moe, moeSupported, outputBytes, 40, false);
+
+        expect(plan.layerDevice.size() == 40 && plan.wantMoeOnDevice.size() == 40, "dual-GPU plan covers 40 layers");
+        expect(plan.outputDeviceIdx == 1, "dual-GPU output resides on last GPU");
+        std::size_t count0 = 0;
+        std::size_t count1 = 0;
+        std::array<std::size_t, 2> used { 0, 0 };
+        for (std::size_t i = 0; i < 40; ++i) {
+            expect(plan.wantMoeOnDevice[i], "dual-GPU full-fit enables MoE on all 40 layers");
+            const std::size_t d = plan.layerDevice[i];
+            expect(d < 2, "dual-GPU device index in range");
+            if (d == 0)
+                ++count0;
+            else
+                ++count1;
+            used[d] += dense[i] + moe[i];
+        }
+        used[plan.outputDeviceIdx] += outputBytes;
+        expect(count0 >= 16 && count0 <= 20, "dual-GPU 0 receives proportional 16..20 layers");
+        expect(count1 >= 20 && count1 <= 24, "dual-GPU 1 receives proportional 20..24 layers");
+        expect(count0 + count1 == 40, "dual-GPU layer counts sum to 40");
+        expect(used[0] <= budgets[0] && used[1] <= budgets[1], "dual-GPU usage stays within free-VRAM budgets");
+    }
+
+    // 2. 3-GPU full-fit proportional split verifying share re-evaluation on curDev advance.
+    {
+        const std::vector<std::size_t> budgets { 10ULL * giB, 16ULL * giB, 16ULL * giB };
+        const std::vector<std::size_t> dense(40, 75ULL * miB);
+        const std::vector<std::size_t> moe(40, 450ULL * miB);
+        const std::vector<bool> moeSupported(40, true);
+        const std::size_t outputBytes = 1ULL * giB;
+        const auto plan = Herald::planPipelineLayerPlacement(budgets, dense, moe, moeSupported, outputBytes, 40, false);
+
+        expect(plan.outputDeviceIdx == 2, "tri-GPU output resides on last GPU");
+        std::array<std::size_t, 3> counts { 0, 0, 0 };
+        std::array<std::size_t, 3> used { 0, 0, 0 };
+        for (std::size_t i = 0; i < 40; ++i) {
+            expect(plan.wantMoeOnDevice[i], "tri-GPU full-fit enables MoE on all 40 layers");
+            const std::size_t d = plan.layerDevice[i];
+            expect(d < 3, "tri-GPU device index in range");
+            ++counts[d];
+            used[d] += dense[i] + moe[i];
+        }
+        used[plan.outputDeviceIdx] += outputBytes;
+        expect(counts[0] > 0 && counts[1] > 0 && counts[2] > 0, "tri-GPU assigns layers to all 3 devices");
+        expect(counts[0] < counts[1], "tri-GPU 10 GiB device receives fewer layers than 16 GiB device");
+        expect(counts[0] + counts[1] + counts[2] == 40, "tri-GPU layer counts sum to 40");
+        expect(used[0] <= budgets[0] && used[1] <= budgets[1] && used[2] <= budgets[2],
+            "tri-GPU usage stays within free-VRAM budgets");
+    }
+
+    // 3. Exceeds-VRAM else-branch overflow repro: 12 GiB * 7 GiB > UINT64_MAX.
+    {
+        const std::vector<std::size_t> budgets { 12ULL * giB, 16ULL * giB };
+        const std::vector<std::size_t> dense(40, 150ULL * miB);
+        const std::vector<std::size_t> moe(40, 800ULL * miB);
+        const std::vector<bool> moeSupported(40, true);
+        const std::size_t outputBytes = 1ULL * giB;
+        const auto plan = Herald::planPipelineLayerPlacement(budgets, dense, moe, moeSupported, outputBytes, 40, false);
+
+        std::size_t count0 = 0;
+        std::size_t count1 = 0;
+        std::array<std::size_t, 2> used { 0, 0 };
+        for (std::size_t i = 0; i < 40; ++i) {
+            const std::size_t d = plan.layerDevice[i];
+            expect(d < 2, "overflow-branch device index in range");
+            if (d == 0)
+                ++count0;
+            else
+                ++count1;
+            used[d] += dense[i] + (plan.wantMoeOnDevice[i] ? moe[i] : 0);
+        }
+        used[plan.outputDeviceIdx] += outputBytes;
+        expect(count0 >= 15 && count0 <= 20, "overflow-branch GPU 0 receives proportional 15..20 dense layers");
+        expect(count1 >= 20 && count1 <= 25, "overflow-branch GPU 1 receives proportional 20..25 dense layers");
+        expect(count0 + count1 == 40, "overflow-branch layer counts sum to 40");
+        expect(used[0] <= budgets[0] && used[1] <= budgets[1],
+            "overflow-branch usage stays within free-VRAM budgets");
+    }
+}
+
 /// @brief Entry point for Herald core server end-to-end tests (`REQ-001`..`REQ-020`).
 /// @return `EXIT_SUCCESS` when all assertions pass.
 /// @throws None (aborts via `expect` on assertion failure).
@@ -3184,6 +3282,7 @@ int main()
     testReasoningContentExtraction();
     testHttpTransportErgonomics();
     testOperationalTelemetry();
+    testPipelineLayerPlacementOverflow();
     testQwen4ExpSyntheticForward();
     testQwen4ExpMtpEquivalence();
     testQwen4ExpQsaSparseAttention();

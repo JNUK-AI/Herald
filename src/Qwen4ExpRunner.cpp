@@ -47,6 +47,30 @@ namespace {
         return x / (1.0F + std::exp(-x));
     }
 
+    /// @brief Computes `floor(amount * weight / totalWeight)` without integer overflow (`REQ-008`, `REQ-019`).
+    /// @details Uses `long double` scaling so multi-GiB VRAM budgets multiplied by multi-GiB
+    ///          model footprints never wrap modulo `2^64` (`ISO/IEC 14882:2024 [basic.fundamental]`).
+    /// @param[in] weight Numerator share weight for the target device.
+    /// @param[in] totalWeight Denominator total weight across all eligible devices.
+    /// @param[in] amount Total byte amount to apportion.
+    /// @return Clamped share in `[0, amount]`.
+    /// @throws None (noexcept).
+    [[nodiscard]] std::size_t proportionalShare(std::size_t weight, std::size_t totalWeight, std::size_t amount) noexcept
+    {
+        if (totalWeight == 0 || weight == 0 || amount == 0)
+            return 0;
+        if (weight >= totalWeight)
+            return amount;
+        const long double ratio = static_cast<long double>(weight) / static_cast<long double>(totalWeight);
+        const long double scaled = ratio * static_cast<long double>(amount);
+        if (scaled <= 0.0L)
+            return 0;
+        const long double maxAmount = static_cast<long double>(amount);
+        if (scaled >= maxAmount)
+            return amount;
+        return static_cast<std::size_t>(scaled);
+    }
+
     /// @brief Converts raw bytes of a quantized tensor row into `out` floats (`REQ-019`, `GGUF-003`).
     /// @param[in] src Pointer to the encoded row bytes.
     /// @param[in] type Quantization/element format.
@@ -308,6 +332,125 @@ namespace {
     }
 
 } // namespace
+
+PipelineLayerPlan planPipelineLayerPlacement(
+    std::span<const std::size_t> deviceBudgets,
+    std::span<const std::size_t> denseBytes,
+    std::span<const std::size_t> moeBytes,
+    const std::vector<bool>& moeSupported,
+    std::size_t outputBytes,
+    std::size_t targetGpuMoeLayers,
+    bool explicitMoeCount)
+{
+    PipelineLayerPlan plan;
+    const std::size_t numDevices = deviceBudgets.size();
+    const std::size_t numLayers = denseBytes.size();
+    if (numDevices == 0 || numLayers == 0)
+        return plan;
+
+    plan.layerDevice.assign(numLayers, 0);
+    plan.wantMoeOnDevice.assign(numLayers, false);
+
+    std::size_t totalBudget = 0;
+    for (std::size_t b : deviceBudgets)
+        totalBudget += b;
+
+    if (numDevices == 1) {
+        plan.outputDeviceIdx = 0;
+        std::size_t used = outputBytes;
+        for (std::size_t i = 0; i < numLayers; ++i)
+            used += denseBytes[i];
+        std::size_t moeCount = 0;
+        for (std::size_t i = 0; i < numLayers && moeCount < targetGpuMoeLayers; ++i) {
+            if (!moeSupported[i])
+                continue;
+            if (!explicitMoeCount && deviceBudgets[0] > 0 && used + moeBytes[i] > deviceBudgets[0])
+                break;
+            plan.wantMoeOnDevice[i] = true;
+            used += moeBytes[i];
+            ++moeCount;
+        }
+        return plan;
+    }
+
+    if (totalBudget == 0) {
+        // Multi-device CPU/synthetic backends: balanced contiguous split.
+        for (std::size_t i = 0; i < numLayers; ++i) {
+            plan.layerDevice[i] = (i * numDevices) / numLayers;
+            if (i < targetGpuMoeLayers && moeSupported[i])
+                plan.wantMoeOnDevice[i] = true;
+        }
+        plan.outputDeviceIdx = plan.layerDevice.back();
+        return plan;
+    }
+
+    std::size_t totalDense = outputBytes;
+    std::size_t totalTargetMoe = 0;
+    for (std::size_t i = 0; i < numLayers; ++i) {
+        totalDense += denseBytes[i];
+        if (i < targetGpuMoeLayers && moeSupported[i])
+            totalTargetMoe += moeBytes[i];
+    }
+
+    if (totalDense + totalTargetMoe <= totalBudget) {
+        // Full model + target MoE layers fit across combined GPU VRAM:
+        // balance proportionally to each GPU's free VRAM (reserving outputBytes on the last GPU)
+        // so neither card sits near 100% capacity where KV growth triggers amdgpu GTT eviction.
+        const std::size_t totalLayerBytes = (totalDense - outputBytes) + totalTargetMoe;
+        std::vector<std::size_t> effBudget(deviceBudgets.begin(), deviceBudgets.end());
+        const std::size_t lastIdx = numDevices - 1;
+        effBudget[lastIdx] = effBudget[lastIdx] > outputBytes ? (effBudget[lastIdx] - outputBytes) : 0;
+        std::size_t effTotal = 0;
+        for (std::size_t d = 0; d < numDevices; ++d)
+            effTotal += effBudget[d];
+        if (effTotal == 0)
+            effTotal = 1;
+
+        std::vector<std::size_t> used(numDevices, 0);
+        std::size_t curDev = 0;
+        for (std::size_t i = 0; i < numLayers; ++i) {
+            const bool loadMoe = (i < targetGpuMoeLayers && moeSupported[i]);
+            const std::size_t need = denseBytes[i] + (loadMoe ? moeBytes[i] : 0);
+            // Re-evaluate proportionalShare inside the loop so 3+ GPUs always compare against curDev's share.
+            while (curDev + 1 < numDevices && used[curDev] > 0
+                && (used[curDev] + need > effBudget[curDev]
+                    || used[curDev] + (need / 2) > proportionalShare(effBudget[curDev], effTotal, totalLayerBytes))) {
+                ++curDev;
+            }
+            plan.layerDevice[i] = curDev;
+            used[curDev] += need;
+            plan.wantMoeOnDevice[i] = loadMoe;
+        }
+        plan.outputDeviceIdx = plan.layerDevice.back();
+        return plan;
+    }
+
+    // Exceeds combined VRAM: partition dense layers proportionally, then fill MoE per device.
+    std::vector<std::size_t> used(numDevices, 0);
+    std::size_t curDev = 0;
+    for (std::size_t i = 0; i < numLayers; ++i) {
+        while (curDev + 1 < numDevices && used[curDev] > 0
+            && used[curDev] + denseBytes[i] > proportionalShare(deviceBudgets[curDev], totalBudget, totalDense)) {
+            ++curDev;
+        }
+        plan.layerDevice[i] = curDev;
+        used[curDev] += denseBytes[i];
+    }
+    plan.outputDeviceIdx = plan.layerDevice.back();
+    used[plan.outputDeviceIdx] += outputBytes;
+    std::size_t moeCount = 0;
+    for (std::size_t i = 0; i < numLayers && moeCount < targetGpuMoeLayers; ++i) {
+        if (!moeSupported[i])
+            continue;
+        const std::size_t d = plan.layerDevice[i];
+        if (used[d] + moeBytes[i] <= deviceBudgets[d]) {
+            plan.wantMoeOnDevice[i] = true;
+            used[d] += moeBytes[i];
+            ++moeCount;
+        }
+    }
+    return plan;
+}
 
 Qwen4ExpModelRunner::ExpertPool::ExpertPool(std::size_t threadCount)
 {
@@ -1898,97 +2041,12 @@ std::expected<std::unique_ptr<Qwen4ExpModelRunner>, APIError> Qwen4ExpModelRunne
     else if (totalBudget > 0)
         targetGpuMoeLayers = c.numLayers;
 
-    std::vector<std::size_t> layerDevice(c.numLayers, 0);
-    std::vector<bool> wantMoeOnDevice(c.numLayers, false);
     const bool explicitMoeCount = options.gpuMoeLayers.has_value();
-
-    if (numDevices == 1) {
-        runner->m_outputDeviceIdx = 0;
-        std::size_t used = outputBytes;
-        for (std::uint32_t i = 0; i < c.numLayers; ++i)
-            used += denseBytes[i];
-        std::size_t moeCount = 0;
-        for (std::uint32_t i = 0; i < c.numLayers && moeCount < targetGpuMoeLayers; ++i) {
-            if (!moeSupported[i])
-                continue;
-            if (!explicitMoeCount && budget[0] > 0 && used + moeBytes[i] > budget[0])
-                break;
-            wantMoeOnDevice[i] = true;
-            used += moeBytes[i];
-            ++moeCount;
-        }
-    } else if (totalBudget == 0) {
-        // Multi-device CPU/synthetic backends: balanced contiguous split.
-        for (std::uint32_t i = 0; i < c.numLayers; ++i) {
-            layerDevice[i] = (static_cast<std::size_t>(i) * numDevices) / std::max<std::uint32_t>(c.numLayers, 1);
-            if (i < targetGpuMoeLayers && moeSupported[i])
-                wantMoeOnDevice[i] = true;
-        }
-        runner->m_outputDeviceIdx = c.numLayers > 0 ? layerDevice.back() : 0;
-    } else {
-        std::size_t totalDense = outputBytes;
-        std::size_t totalTargetMoe = 0;
-        for (std::uint32_t i = 0; i < c.numLayers; ++i) {
-            totalDense += denseBytes[i];
-            if (i < targetGpuMoeLayers && moeSupported[i])
-                totalTargetMoe += moeBytes[i];
-        }
-
-        if (totalDense + totalTargetMoe <= totalBudget) {
-            // Full model + target MoE layers fit across combined GPU VRAM:
-            // balance proportionally to each GPU's free VRAM (reserving outputBytes on the last GPU)
-            // so neither card sits near 100% capacity where KV growth triggers amdgpu GTT eviction.
-            const std::size_t totalLayerBytes = (totalDense - outputBytes) + totalTargetMoe;
-            std::vector<std::size_t> effBudget = budget;
-            const std::size_t lastIdx = numDevices - 1;
-            effBudget[lastIdx] = effBudget[lastIdx] > outputBytes ? (effBudget[lastIdx] - outputBytes) : 0;
-            std::size_t effTotal = 0;
-            for (std::size_t d = 0; d < numDevices; ++d)
-                effTotal += effBudget[d];
-            if (effTotal == 0)
-                effTotal = 1;
-
-            std::vector<std::size_t> used(numDevices, 0);
-            std::size_t curDev = 0;
-            for (std::uint32_t i = 0; i < c.numLayers; ++i) {
-                const bool loadMoe = (i < targetGpuMoeLayers && moeSupported[i]);
-                const std::size_t need = denseBytes[i] + (loadMoe ? moeBytes[i] : 0);
-                const std::size_t shareTarget = (effBudget[curDev] * totalLayerBytes) / effTotal;
-                while (curDev + 1 < numDevices && used[curDev] > 0
-                    && (used[curDev] + need > effBudget[curDev] || used[curDev] + (need / 2) > shareTarget)) {
-                    ++curDev;
-                }
-                layerDevice[i] = curDev;
-                used[curDev] += need;
-                wantMoeOnDevice[i] = loadMoe;
-            }
-            runner->m_outputDeviceIdx = c.numLayers > 0 ? layerDevice.back() : 0;
-        } else {
-            // Exceeds combined VRAM: partition dense layers proportionally, then fill MoE per device.
-            std::vector<std::size_t> used(numDevices, 0);
-            std::size_t curDev = 0;
-            for (std::uint32_t i = 0; i < c.numLayers; ++i) {
-                const std::size_t shareBudget = (budget[curDev] * totalDense) / totalBudget;
-                while (curDev + 1 < numDevices && used[curDev] > 0 && used[curDev] + denseBytes[i] > shareBudget)
-                    ++curDev;
-                layerDevice[i] = curDev;
-                used[curDev] += denseBytes[i];
-            }
-            runner->m_outputDeviceIdx = c.numLayers > 0 ? layerDevice.back() : 0;
-            used[runner->m_outputDeviceIdx] += outputBytes;
-            std::size_t moeCount = 0;
-            for (std::uint32_t i = 0; i < c.numLayers && moeCount < targetGpuMoeLayers; ++i) {
-                if (!moeSupported[i])
-                    continue;
-                const std::size_t d = layerDevice[i];
-                if (used[d] + moeBytes[i] <= budget[d]) {
-                    wantMoeOnDevice[i] = true;
-                    used[d] += moeBytes[i];
-                    ++moeCount;
-                }
-            }
-        }
-    }
+    const auto placement = planPipelineLayerPlacement(
+        budget, denseBytes, moeBytes, moeSupported, outputBytes, targetGpuMoeLayers, explicitMoeCount);
+    const std::vector<std::size_t>& layerDevice = placement.layerDevice;
+    const std::vector<bool>& wantMoeOnDevice = placement.wantMoeOnDevice;
+    runner->m_outputDeviceIdx = placement.outputDeviceIdx;
 
     // Load host embeddings and output-device model-level tensors.
     if (auto ok = bindHost("token_embd.weight", runner->m_tokEmbd, true); !ok)
