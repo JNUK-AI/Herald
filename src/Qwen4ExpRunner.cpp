@@ -4059,9 +4059,10 @@ std::expected<TokenUsage, APIError> Qwen4ExpModelRunner::generateStreaming(
     if (promptIds.size() >= m_options.maxContextTokens)
         return std::unexpected(makeApiError(Http::StatusCode::BadRequest, "Prompt exceeds max context length", "invalid_request_error", "context_length_exceeded"));
 
-    const std::uint64_t maxNew = std::min<std::uint64_t>(
-        request.maxTokens.value_or(256),
-        static_cast<std::uint64_t>(m_options.maxContextTokens - promptIds.size()));
+    const std::uint64_t remainingCtx = static_cast<std::uint64_t>(m_options.maxContextTokens - promptIds.size());
+    const std::uint64_t maxNew = request.maxTokens
+        ? std::min<std::uint64_t>(*request.maxTokens, remainingCtx)
+        : remainingCtx;
 
     // Prefix state cache lookup: reuse longest strict prefix snapshot across turns (REQ-018, REQ-019).
     std::size_t startPos = 0;
@@ -4112,11 +4113,15 @@ std::expected<TokenUsage, APIError> Qwen4ExpModelRunner::generateStreaming(
         const bool isLast = (end == promptIds.size());
         const auto chunk = std::span<const std::uint32_t>(promptIds.data() + cur, end - cur);
         if (chunk.size() > 1) {
-            if (auto ok = forwardPrefillBatch(chunk, cur, isLast); !ok)
+            if (auto ok = forwardPrefillBatch(chunk, cur, isLast); !ok) {
+                m_liveTokens.clear();
                 return std::unexpected(ok.error());
+            }
         } else {
-            if (auto ok = forwardToken(chunk[0], cur, isLast); !ok)
+            if (auto ok = forwardToken(chunk[0], cur, isLast); !ok) {
+                m_liveTokens.clear();
                 return std::unexpected(ok.error());
+            }
         }
         for (const std::uint32_t tok : chunk)
             m_liveTokens.push_back(tok);
@@ -4140,9 +4145,13 @@ std::expected<TokenUsage, APIError> Qwen4ExpModelRunner::generateStreaming(
     std::size_t pos = promptIds.size();
     const bool toolsActive = !request.tools.empty() && request.toolChoiceMode != ToolChoiceMode::None;
     std::optional<StreamingToolCallParser> toolParser;
-    if (toolsActive)
-        toolParser.emplace(request.tools, "q4_" + std::to_string(request.seed.value_or(0)));
-    StreamingThinkingParser thinkParser(thinking);
+    if (toolsActive) {
+        const std::uint64_t tcBatchId = request.seed
+            ? static_cast<std::uint64_t>(*request.seed)
+            : (m_nextToolCallBatchId.fetch_add(1, std::memory_order_relaxed) + 1);
+        toolParser.emplace(request.tools, "q4_" + std::to_string(tcBatchId));
+    }
+    StreamingThinkingParser thinkParser(formatted.startsInThinking);
     std::string fullText;
     bool cancelled = false;
     bool hitStop = false;
@@ -4199,8 +4208,12 @@ std::expected<TokenUsage, APIError> Qwen4ExpModelRunner::generateStreaming(
         }
 
         if (!cancelled && !hitStop && step + 1 < maxNew && pos < m_options.maxContextTokens) {
-            if (auto ok = forwardToken(*nextId, pos++, true); !ok)
+            if (auto ok = forwardToken(*nextId, pos++, true); !ok) {
+                m_liveTokens.clear();
                 return std::unexpected(ok.error());
+            }
+            // Keep m_liveTokens synchronized with live KV/DeltaNet/conv1d/PLE state across decode steps (REQ-019).
+            m_liveTokens.push_back(*nextId);
         }
     }
 

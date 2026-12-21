@@ -259,11 +259,13 @@ package HeraldTypes {
     }
 
     attribute def ToolCallingProfile {
-        doc /* Native OpenAI tool calling and Qwen3.5 XML parsing profile (REQ-013). */
+        doc /* Native OpenAI tool calling and Qwen3.5/Qwen4 XML parsing profile (REQ-013). */
         attribute supports_tool_definitions : Boolean;
         attribute supports_tool_choice : Boolean;
         attribute supports_qwen35_xml_tool_calls : Boolean;
         attribute supports_streaming_tool_calls : Boolean;
+        attribute suppresses_truncated_tool_markup : Boolean;
+        attribute emits_unique_tool_call_ids : Boolean;
     }
 
     attribute def AdmissionQueueProfile {
@@ -283,11 +285,12 @@ package HeraldTypes {
     }
 
     attribute def ReasoningExtractionProfile {
-        doc /* Structured reasoning_content extraction profile for Qwen3.5 thinking mode (REQ-016). */
+        doc /* Structured reasoning_content extraction profile for Qwen3.5/Qwen4 thinking mode (REQ-016). */
         attribute extracts_think_blocks : Boolean;
         attribute emits_message_reasoning_content : Boolean;
         attribute emits_streaming_reasoning_delta : Boolean;
         attribute preserves_clean_content_for_tools_and_json : Boolean;
+        attribute syncs_parser_with_reasoning_effort : Boolean;
     }
 
     attribute def HttpTransportErgonomicsProfile {
@@ -318,6 +321,7 @@ package HeraldTypes {
         attribute supports_batched_prefill : Boolean;
         attribute supports_prefix_caching : Boolean;
         attribute supports_multi_gpu_moe_offload : Boolean;
+        attribute synchronizes_live_tokens_across_decode : Boolean;
     }
 
     attribute def VerificationRecord {

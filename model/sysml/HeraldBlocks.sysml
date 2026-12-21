@@ -112,6 +112,8 @@ package HeraldBlocks {
             :>> supports_tool_choice = true;
             :>> supports_qwen35_xml_tool_calls = true;
             :>> supports_streaming_tool_calls = true;
+            :>> suppresses_truncated_tool_markup = true;
+            :>> emits_unique_tool_call_ids = true;
         }
         attribute admission_queue : AdmissionQueueProfile {
             :>> enforces_fifo_order = true;
@@ -130,6 +132,7 @@ package HeraldBlocks {
             :>> emits_message_reasoning_content = true;
             :>> emits_streaming_reasoning_delta = true;
             :>> preserves_clean_content_for_tools_and_json = true;
+            :>> syncs_parser_with_reasoning_effort = true;
         }
         attribute http_transport : HttpTransportErgonomicsProfile {
             :>> supports_cors_preflight = true;
@@ -154,6 +157,7 @@ package HeraldBlocks {
             :>> supports_batched_prefill = true;
             :>> supports_prefix_caching = true;
             :>> supports_multi_gpu_moe_offload = true;
+            :>> synchronizes_live_tokens_across_decode = true;
         }
         port http : HttpPort;
 

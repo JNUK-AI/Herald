@@ -242,6 +242,7 @@ FormattedChatPrompt formatQwen35ChatPrompt(
     }
 
     result.historyPrefixChars = out.size();
+    result.startsInThinking = enableThinking;
     if (enableThinking)
         out.append("<|im_start|>assistant\n<think>\n");
     else
@@ -325,6 +326,7 @@ FormattedChatPrompt formatQwen4ChatPrompt(
     }
 
     result.historyPrefixChars = out.size();
+    result.startsInThinking = (effort != "off");
     out.append("<|im_start|>assistant\n<think>");
     if (effort == "off")
         out.append("</think>");
@@ -371,12 +373,14 @@ std::optional<ToolCall> parseToolCallBlock(
             const std::size_t pNameStart = pStart + paramOpen.size();
             const std::size_t pNameEnd = fnBody.find('>', pNameStart);
             if (pNameEnd == std::string_view::npos)
-                break;
+                return std::nullopt;
             const std::string_view pName = trimWs(fnBody.substr(pNameStart, pNameEnd - pNameStart));
+            if (pName.empty())
+                return std::nullopt;
             const std::size_t pValStart = pNameEnd + 1;
             const std::size_t pValEnd = fnBody.find(paramClose, pValStart);
             if (pValEnd == std::string_view::npos)
-                break;
+                return std::nullopt;
             const std::string_view rawVal = stripEdgeNewlines(fnBody.substr(pValStart, pValEnd - pValStart));
             std::string_view declaredType;
             if (toolDef) {
@@ -427,6 +431,140 @@ std::optional<ToolCall> parseToolCallBlock(
     return std::nullopt;
 }
 
+namespace {
+
+    /// @brief Reports whether `sv` resembles structured tool-call markup rather than plain text (`REQ-013`).
+    /// @param[in] sv Raw slice inside an unclosed or unparseable `<tool_call>` block.
+    /// @return `true` when `sv` is empty, starts with XML/JSON tool delimiters, or is a prefix of them.
+    /// @throws None (noexcept).
+    [[nodiscard]] bool looksLikeToolMarkup(std::string_view sv) noexcept
+    {
+        constexpr std::string_view fnOpen { "<function=" };
+        constexpr std::string_view paramOpen { "<parameter=" };
+        while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' || sv.front() == '\n'))
+            sv.remove_prefix(1);
+        if (sv.empty())
+            return true;
+        if (sv.starts_with(fnOpen) || sv.starts_with(paramOpen) || sv.starts_with(openToolTag) || sv.starts_with('{'))
+            return true;
+        if (fnOpen.starts_with(sv) || openToolTag.starts_with(sv))
+            return true;
+        return false;
+    }
+
+    /// @brief Finds an embedded `<tool_call>` followed by optional whitespace and `<function=` (`REQ-013`).
+    /// @details Distinguishes an abandoned/restarted tool-call block from literal `"<tool_call>"`
+    ///          strings appearing inside shell commands or quoted parameter values.
+    /// @param[in] slice Substring to scan for a restarted `<tool_call>` header.
+    /// @return Byte offset of the restarted `openToolTag` within `slice`, or `std::string_view::npos`.
+    /// @throws None (noexcept).
+    [[nodiscard]] std::size_t findRestartedToolCall(std::string_view slice) noexcept
+    {
+        constexpr std::string_view fnOpen { "<function=" };
+        std::size_t pos = 0;
+        while (pos < slice.size()) {
+            const std::size_t hit = slice.find(openToolTag, pos);
+            if (hit == std::string_view::npos)
+                return std::string_view::npos;
+            std::size_t after = hit + openToolTag.size();
+            while (after < slice.size()
+                && (slice[after] == ' ' || slice[after] == '\t' || slice[after] == '\r' || slice[after] == '\n')) {
+                ++after;
+            }
+            if (slice.substr(after).starts_with(fnOpen))
+                return hit;
+            pos = hit + openToolTag.size();
+        }
+        return std::string_view::npos;
+    }
+
+    /// @brief Extracts one or more structured `ToolCall`s from a `<tool_call>` body (`REQ-013`).
+    /// @details Recovers from abandoned/restarted `<tool_call><function=` prefixes and supports
+    ///          multiple `<function=...>` blocks. When `requireClosedFunction` is `true` (at EOF or
+    ///          when splitting consecutive unclosed blocks), skips incomplete `<function=` entries
+    ///          lacking `</function>`.
+    /// @param[in] blockBody Inner text following `<tool_call>`.
+    /// @param[in] tools Declared tool definitions for parameter typing.
+    /// @param[in] requireClosedFunction `true` to require `</function>` before emitting an XML call.
+    /// @param[in,out] emittedCalls Running call counter incremented for each emitted `ToolCall`.
+    /// @param[in] idPrefix Request-unique prefix used to synthesize `ToolCall::id`.
+    /// @return Extracted structured `ToolCall`s in emission order.
+    /// @throws std::bad_alloc if constructing IDs or parsed JSON values fails.
+    [[nodiscard]] std::vector<ToolCall> extractToolCallsFromBody(
+        std::string_view blockBody,
+        std::span<const ToolDefinition> tools,
+        bool requireClosedFunction,
+        std::size_t& emittedCalls,
+        std::string_view idPrefix)
+    {
+        constexpr std::string_view fnOpen { "<function=" };
+        constexpr std::string_view fnClose { "</function>" };
+        std::vector<ToolCall> calls;
+
+        if (blockBody.find(fnOpen) != std::string_view::npos) {
+            std::size_t cursor = 0;
+            while (cursor < blockBody.size()) {
+                const std::size_t fnStart = blockBody.find(fnOpen, cursor);
+                if (fnStart == std::string_view::npos)
+                    break;
+                const std::size_t nameEnd = blockBody.find('>', fnStart + fnOpen.size());
+                if (nameEnd == std::string_view::npos)
+                    break;
+                const std::size_t bodyStart = nameEnd + 1;
+                const std::size_t fnClosePos = blockBody.find(fnClose, bodyStart);
+                if (fnClosePos == std::string_view::npos) {
+                    if (requireClosedFunction)
+                        break;
+                    if (const std::size_t rel = findRestartedToolCall(blockBody.substr(bodyStart));
+                        rel != std::string_view::npos) {
+                        cursor = bodyStart + rel + openToolTag.size();
+                        continue;
+                    }
+                    std::string callId = "call_";
+                    callId.append(idPrefix);
+                    callId.push_back('_');
+                    callId.append(std::to_string(emittedCalls));
+                    if (auto call = parseToolCallBlock(blockBody.substr(fnStart), tools, std::move(callId))) {
+                        ++emittedCalls;
+                        calls.push_back(std::move(*call));
+                    }
+                    break;
+                }
+
+                // If an inner <tool_call><function= appears before </function>, the outer block was abandoned.
+                if (const std::size_t rel = findRestartedToolCall(blockBody.substr(bodyStart, fnClosePos - bodyStart));
+                    rel != std::string_view::npos) {
+                    cursor = bodyStart + rel + openToolTag.size();
+                    continue;
+                }
+
+                const std::size_t fnEnd = fnClosePos + fnClose.size();
+                std::string callId = "call_";
+                callId.append(idPrefix);
+                callId.push_back('_');
+                callId.append(std::to_string(emittedCalls));
+                if (auto call = parseToolCallBlock(blockBody.substr(fnStart, fnEnd - fnStart), tools, std::move(callId))) {
+                    ++emittedCalls;
+                    calls.push_back(std::move(*call));
+                }
+                cursor = fnEnd;
+            }
+            return calls;
+        }
+
+        std::string callId = "call_";
+        callId.append(idPrefix);
+        callId.push_back('_');
+        callId.append(std::to_string(emittedCalls));
+        if (auto call = parseToolCallBlock(blockBody, tools, std::move(callId))) {
+            ++emittedCalls;
+            calls.push_back(std::move(*call));
+        }
+        return calls;
+    }
+
+} // namespace
+
 StreamingToolCallParser::StreamingToolCallParser(
     std::span<const ToolDefinition> tools,
     std::string idPrefix)
@@ -462,6 +600,30 @@ std::vector<TokenEvent> StreamingToolCallParser::feed(std::string_view text)
         }
 
         const std::size_t closePos = m_buffer.find(closeToolTag);
+        constexpr std::string_view fnClose { "</function>" };
+        const std::size_t fnClosePos = m_buffer.find(fnClose);
+        if (fnClosePos != std::string::npos && (closePos == std::string::npos || fnClosePos < closePos)) {
+            const std::size_t fnCloseEnd = fnClosePos + fnClose.size();
+            const std::size_t relRestart = findRestartedToolCall(m_buffer.substr(fnCloseEnd));
+            if (relRestart != std::string::npos) {
+                const std::size_t nextOpen = fnCloseEnd + relRestart;
+                if (closePos == std::string::npos || nextOpen < closePos) {
+                    // Consecutive <tool_call> where the first omitted </tool_call>.
+                    auto calls = extractToolCallsFromBody(
+                        std::string_view(m_buffer).substr(0, fnCloseEnd),
+                        m_tools,
+                        true,
+                        m_emittedCalls,
+                        m_idPrefix);
+                    for (auto& call : calls)
+                        events.push_back(TokenEvent { .text = { }, .toolCall = std::move(call) });
+                    m_buffer.erase(0, nextOpen + openToolTag.size());
+                    m_inToolCall = true;
+                    continue;
+                }
+            }
+        }
+
         if (closePos == std::string::npos)
             break;
 
@@ -469,12 +631,12 @@ std::vector<TokenEvent> StreamingToolCallParser::feed(std::string_view text)
         m_buffer.erase(0, closePos + closeToolTag.size());
         m_inToolCall = false;
 
-        std::string callId = "call_" + m_idPrefix + "_" + std::to_string(m_emittedCalls);
-        if (auto call = parseToolCallBlock(body, m_tools, std::move(callId))) {
-            ++m_emittedCalls;
-            events.push_back(TokenEvent { .text = { }, .toolCall = std::move(*call) });
-        } else {
-            // Preserve unparseable blocks as plain text rather than silently dropping model output.
+        auto calls = extractToolCallsFromBody(body, m_tools, false, m_emittedCalls, m_idPrefix);
+        if (!calls.empty()) {
+            for (auto& call : calls)
+                events.push_back(TokenEvent { .text = { }, .toolCall = std::move(call) });
+        } else if (!looksLikeToolMarkup(body)) {
+            // Preserve non-tool text rather than silently dropping ordinary output.
             std::string raw;
             raw.append(openToolTag);
             raw.append(body);
@@ -492,10 +654,16 @@ std::vector<TokenEvent> StreamingToolCallParser::flush()
     if (m_buffer.empty())
         return events;
     if (m_inToolCall) {
-        std::string raw;
-        raw.append(openToolTag);
-        raw.append(m_buffer);
-        events.push_back(TokenEvent { .text = std::move(raw) });
+        auto calls = extractToolCallsFromBody(m_buffer, m_tools, true, m_emittedCalls, m_idPrefix);
+        if (!calls.empty()) {
+            for (auto& call : calls)
+                events.push_back(TokenEvent { .text = { }, .toolCall = std::move(call) });
+        } else if (!looksLikeToolMarkup(m_buffer)) {
+            std::string raw;
+            raw.append(openToolTag);
+            raw.append(m_buffer);
+            events.push_back(TokenEvent { .text = std::move(raw) });
+        }
         m_inToolCall = false;
     } else {
         events.push_back(TokenEvent { .text = std::move(m_buffer) });

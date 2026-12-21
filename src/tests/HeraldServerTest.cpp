@@ -1386,6 +1386,140 @@ void testToolCallingEndToEnd()
         const auto args1 = Json::parse(parsedCalls[1].function.arguments);
         expect(args1.has_value() && args1->find("location")->asString() == "Paris",
             "JSON fallback tool call parsed");
+
+        // 2b. Truncated parameter XML must not parse as empty-arg tool call, and must not leak into content (REQ-013).
+        Herald::ToolDefinition shellDef;
+        shellDef.type = "function";
+        shellDef.function.name = "shell";
+        shellDef.function.parameterTypes.emplace("command", "string");
+        const std::vector<Herald::ToolDefinition> shellTools { shellDef };
+
+        expect(!Herald::parseToolCallBlock("<function=shell><parameter=command>unclosed", shellTools, "t0").has_value(),
+            "truncated <parameter=...> returns nullopt");
+
+        {
+            // Case 1: Truncated unclosed <tool_call> with restarted header at EOF -> 0 calls, 0 leaked markup.
+            Herald::StreamingToolCallParser truncParser(shellTools, "trunc");
+            std::string leaked;
+            std::size_t calls = 0;
+            for (const auto& ev : truncParser.feed(
+                     "<tool_call>\n<function=shell>\n<parameter=command>\ncd /home/agent/Harness && echo \"===<tool_call>\n<function=shell>")) {
+                if (ev.toolCall)
+                    ++calls;
+                else
+                    leaked.append(ev.text);
+            }
+            for (const auto& ev : truncParser.flush()) {
+                if (ev.toolCall)
+                    ++calls;
+                else
+                    leaked.append(ev.text);
+            }
+            expect(calls == 0 && leaked.empty(),
+                "truncated unclosed <tool_call> emits no bogus calls and leaks no XML into content");
+        }
+        {
+            // Case 2: Complete <function=...>...</function> missing </tool_call> at EOF -> recovered cleanly.
+            Herald::StreamingToolCallParser eofRecover(shellTools, "eof");
+            std::vector<Herald::ToolCall> recovered;
+            std::string leaked;
+            for (const auto& ev : eofRecover.feed("<tool_call>\n<function=shell>\n<parameter=command>\nls -la\n</parameter>\n</function>")) {
+                if (ev.toolCall)
+                    recovered.push_back(*ev.toolCall);
+                else
+                    leaked.append(ev.text);
+            }
+            for (const auto& ev : eofRecover.flush()) {
+                if (ev.toolCall)
+                    recovered.push_back(*ev.toolCall);
+                else
+                    leaked.append(ev.text);
+            }
+            expect(recovered.size() == 1 && leaked.empty()
+                    && recovered[0].function.name == "shell"
+                    && Json::parse(recovered[0].function.arguments)->find("command")->asString() == "ls -la",
+                "complete <function=...> missing </tool_call> recovered on flush");
+        }
+        {
+            // Case 3: Abandoned/restarted <tool_call><function= prefix inside a block -> recovers restarted call.
+            Herald::StreamingToolCallParser restartParser(shellTools, "rst");
+            std::vector<Herald::ToolCall> recovered;
+            std::string leaked;
+            for (const auto& ev : restartParser.feed(
+                     "<tool_call>\n<function=shell>\n<parameter=command>\ncd ... && echo \"===<tool_call>\n<function=shell>\n<parameter=command>\npwd\n</parameter>\n</function>\n</tool_call>")) {
+                if (ev.toolCall)
+                    recovered.push_back(*ev.toolCall);
+                else
+                    leaked.append(ev.text);
+            }
+            for (const auto& ev : restartParser.flush()) {
+                if (ev.toolCall)
+                    recovered.push_back(*ev.toolCall);
+                else
+                    leaked.append(ev.text);
+            }
+            expect(recovered.size() == 1 && leaked.empty()
+                    && Json::parse(recovered[0].function.arguments)->find("command")->asString() == "pwd",
+                "abandoned/restarted <tool_call> recovers final call without leaking");
+        }
+        {
+            // Case 4: Two consecutive tool calls where the first omits </tool_call> -> emits both calls.
+            Herald::StreamingToolCallParser consecParser(shellTools, "consec");
+            std::vector<Herald::ToolCall> recovered;
+            std::string leaked;
+            for (const auto& ev : consecParser.feed(
+                     "<tool_call><function=shell><parameter=command>a</parameter></function>\n"
+                     "<tool_call><function=shell><parameter=command>b</parameter></function></tool_call>")) {
+                if (ev.toolCall)
+                    recovered.push_back(*ev.toolCall);
+                else
+                    leaked.append(ev.text);
+            }
+            for (const auto& ev : consecParser.flush()) {
+                if (ev.toolCall)
+                    recovered.push_back(*ev.toolCall);
+                else
+                    leaked.append(ev.text);
+            }
+            expect(recovered.size() == 2 && leaked.empty()
+                    && Json::parse(recovered[0].function.arguments)->find("command")->asString() == "a"
+                    && Json::parse(recovered[1].function.arguments)->find("command")->asString() == "b",
+                "consecutive tool calls missing first </tool_call> both emitted");
+        }
+        {
+            // Case 5: Literal "<tool_call>" inside a quoted parameter value is preserved intact.
+            Herald::StreamingToolCallParser literalParser(shellTools, "lit");
+            std::vector<Herald::ToolCall> recovered;
+            std::string leaked;
+            for (const auto& ev : literalParser.feed(
+                     "<tool_call><function=shell><parameter=command>grep \"<tool_call>\" src</parameter></function></tool_call>")) {
+                if (ev.toolCall)
+                    recovered.push_back(*ev.toolCall);
+                else
+                    leaked.append(ev.text);
+            }
+            for (const auto& ev : literalParser.flush()) {
+                if (ev.toolCall)
+                    recovered.push_back(*ev.toolCall);
+                else
+                    leaked.append(ev.text);
+            }
+            expect(recovered.size() == 1 && leaked.empty()
+                    && Json::parse(recovered[0].function.arguments)->find("command")->asString() == "grep \"<tool_call>\" src",
+                "literal <tool_call> inside parameter value preserved");
+        }
+        {
+            // 2c. formatQwen4ChatPrompt synchronizes startsInThinking with resolved reasoning_effort (REQ-016).
+            Herald::ChatCompletionRequest effortReq;
+            effortReq.model = "qwen4";
+            effortReq.messages.push_back(Herald::ChatMessage { .role = Herald::MessageRole::User, .content = "hi" });
+            effortReq.reasoningEffort = "off";
+            expect(!Herald::formatQwen4ChatPrompt(effortReq, true).startsInThinking,
+                "formatQwen4ChatPrompt sets startsInThinking=false when reasoning_effort=off");
+            effortReq.reasoningEffort = "high";
+            expect(Herald::formatQwen4ChatPrompt(effortReq, false).startsInThinking,
+                "formatQwen4ChatPrompt sets startsInThinking=true when reasoning_effort=high");
+        }
     }
 
     // 3. Full HTTP non-streaming & streaming tool_calls + tool_choice validation.
@@ -2227,12 +2361,62 @@ void testQwen4ExpSyntheticForward()
     expect(parsed.has_value(), "synthetic qwen4exp valid JSON");
     expect(Json::validate(*parsed, Herald::chatCompletionResponseSchema()).has_value(),
         "synthetic qwen4exp matches response schema");
-    // Follow-up turn sharing the first turn prefix must hit the prefix state cache.
+    // Follow-up turn sharing the first turn prefix must hit the prefix state cache and match uncached output (m_liveTokens sync).
     const std::string body2 = R"({"model":"qwen4exp-tiny","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"ok"},{"role":"user","content":"hi"}],"temperature":0.0,"max_tokens":4})";
     const auto resp2 = server.handleRawRequest(makePostRequest(body2));
     expect(resp2.status == Http::StatusCode::Ok, "synthetic qwen4exp follow-up HTTP 200");
     const auto tel = (*runner)->telemetrySnapshot();
     expect(tel.prefixCacheHits >= 1 && tel.prefixCacheTokensReused > 0, "synthetic qwen4exp prefix cache hit");
+    {
+        auto cpuNoCache = std::make_shared<Compute::CpuBackend>();
+        auto noCacheRunner = Herald::Qwen4ExpModelRunner::loadFromBuffer(
+            ggufBytes,
+            cpuNoCache,
+            Herald::Qwen4ExpRunnerOptions {
+                .maxConcurrent = 1,
+                .maxContextTokens = 128,
+                .enableThinking = false,
+                .prefixCacheSlots = 0,
+                .moeThreads = 1 });
+        expect(noCacheRunner.has_value(), "load synthetic qwen4exp uncached");
+        Herald::InferenceServer noCacheServer(**noCacheRunner);
+        const auto noCacheResp2 = noCacheServer.handleRawRequest(makePostRequest(body2));
+        expect(noCacheResp2.status == Http::StatusCode::Ok, "uncached qwen4exp follow-up HTTP 200");
+        const auto cachedJson2 = Json::parse(extractBody(resp2.wireBytes));
+        const auto uncachedJson2 = Json::parse(extractBody(noCacheResp2.wireBytes));
+        expect(cachedJson2.has_value() && uncachedJson2.has_value()
+                && cachedJson2->find("choices")->asArray()[0].find("message")->find("content")->asString()
+                    == uncachedJson2->find("choices")->asArray()[0].find("message")->find("content")->asString(),
+            "cached turn2 matches uncached greedy output after multi-token turn1 decode");
+        noCacheRunner->reset();
+        expect(cpuNoCache->liveBufferCount() == 0, "uncached qwen4exp frees all buffers");
+    }
+    // Omitting max_tokens must not silently truncate at 256 tokens (REQ-013, REQ-019).
+    {
+        auto cpuLong = std::make_shared<Compute::CpuBackend>();
+        auto longRunner = Herald::Qwen4ExpModelRunner::loadFromBuffer(
+            ggufBytes,
+            cpuLong,
+            Herald::Qwen4ExpRunnerOptions {
+                .maxConcurrent = 1,
+                .maxContextTokens = 320,
+                .enableThinking = false,
+                .prefixCacheSlots = 0,
+                .moeThreads = 1 });
+        expect(longRunner.has_value(), "load synthetic qwen4exp for omitted max_tokens");
+        Herald::InferenceServer longServer(**longRunner);
+        const std::string noMaxBody = R"({"model":"qwen4exp-tiny","messages":[{"role":"user","content":"hi"}],"temperature":0.0})";
+        const auto longResp = longServer.handleRawRequest(makePostRequest(noMaxBody));
+        expect(longResp.status == Http::StatusCode::Ok, "omitted max_tokens HTTP 200");
+        const auto longJson = Json::parse(extractBody(longResp.wireBytes));
+        expect(longJson.has_value(), "omitted max_tokens JSON valid");
+        const auto compTokens = static_cast<std::uint64_t>(longJson->find("usage")->find("completion_tokens")->asNumber());
+        const auto finishReason = longJson->find("choices")->asArray()[0].find("finish_reason")->asString();
+        expect(compTokens > 256 || finishReason == "stop",
+            "omitted max_tokens is not artificially capped at 256");
+        longRunner->reset();
+        expect(cpuLong->liveBufferCount() == 0, "long qwen4exp frees all buffers");
+    }
     runner->reset();
     expect(cpu->liveBufferCount() == 0, "synthetic qwen4exp frees all backend buffers");
 

@@ -17,6 +17,7 @@ struct FormattedChatPrompt {
     std::string fullPrompt; ///< Complete ChatML prompt ready for BPE tokenization.
     std::size_t systemPrefixChars { 0 }; ///< Byte length of the leading system + `<tools>` block (`0` if absent).
     std::size_t historyPrefixChars { 0 }; ///< Byte length of all completed turns before the final assistant prompt.
+    bool startsInThinking { false }; ///< `true` when `fullPrompt` ends with an unclosed `<think>` tag (`REQ-016`).
 };
 
 /// @brief Formats an OpenAI `ChatCompletionRequest` using Qwen3.5's exact ChatML tool template (`REQ-009`, `REQ-013`).
@@ -79,7 +80,7 @@ public:
     [[nodiscard]] std::vector<TokenEvent> feed(std::string_view text);
 
     /// @brief Flushes any buffered trailing text at end-of-generation (`REQ-013`).
-    /// @return Remaining `TokenEvent`s (plain text if a `<tool_call>` tag was never closed).
+    /// @return Remaining `TokenEvent`s; recovers complete unclosed tool calls and suppresses truncated `<tool_call>` markup rather than leaking raw XML into `content`.
     /// @throws std::bad_alloc if building output events allocates.
     [[nodiscard]] std::vector<TokenEvent> flush();
 

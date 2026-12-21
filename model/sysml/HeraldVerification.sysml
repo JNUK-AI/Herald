@@ -282,22 +282,22 @@ package HeraldVerification {
     }
 
     verification def VerifyREQ013_ToolCalling {
-        doc /* Discharged by test_schemas.py (test_tool_calling_schemas_req013), herald_tests (testToolCallingEndToEnd), and live Qwen3.5-4B gfx1200 multi-turn tool calling verification. */
+        doc /* Discharged by model/tla/ToolCallParser.tla (TLC: NoToolMarkupLeakInv, CompleteToolCallsRecoveredInv, FlushedBufferEmptyInv, EventuallyFlushed), test_schemas.py (test_tool_calling_schemas_req013), herald_tests (testToolCallingEndToEnd incl. truncated/EOF-recovery/restart/consecutive/literal regressions), and live Qwen3.5-4B / Qwen4-35B-A3B gfx1200 multi-turn tool calling verification. */
         @VerificationTrace {
             requirementId = "REQ-013";
             subsystem = "runner";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/ToolCalling.hpp, src/ToolCalling.cpp, include/herald/RequestHandler.hpp, src/RequestHandler.cpp, include/herald/ResponseSerializer.hpp, src/ResponseSerializer.cpp, src/Qwen35Runner.cpp";
+            component = "include/herald/ToolCalling.hpp, src/ToolCalling.cpp, include/herald/RequestHandler.hpp, src/RequestHandler.cpp, include/herald/ResponseSerializer.hpp, src/ResponseSerializer.cpp, src/Qwen35Runner.cpp, src/Qwen4ExpRunner.cpp";
             smtProof = "";
             bmcProof = "";
-            tlaModel = "model/tla/HeraldServer.tla";
+            tlaModel = "model/tla/ToolCallParser.tla";
             runtimeTest = "src/tests/HeraldServerTest.cpp";
         }
         subject server : InferenceServer;
         attribute result : VerificationRecord {
             :>> verdict = "pass";
-            :>> evidence = "OpenAI tools/tool_choice validation, Qwen3.5 XML <tools>/<tool_call>/<tool_response> ChatML formatting, streaming/non-streaming tool_calls with finish_reason=tool_calls, and multi-turn role=tool verified";
+            :>> evidence = "ToolCallParser.tla (NoToolMarkupLeakInv, CompleteToolCallsRecoveredInv), OpenAI tools/tool_choice validation, Qwen3.5/Qwen4 XML <tools>/<tool_call>/<tool_response> ChatML formatting, unique per-turn IDs, EOF/restart/consecutive recovery, truncated markup suppression, and streaming/non-streaming tool_calls with finish_reason=tool_calls verified";
         }
         objective {
             verify req013 : ToolCallingRequirement;
@@ -351,13 +351,13 @@ package HeraldVerification {
     }
 
     verification def VerifyREQ016_ReasoningContentExtraction {
-        doc /* Discharged by test_schemas.py (test_reasoning_content_schemas_req016), herald_tests (testReasoningContentExtraction), and live Qwen3.5-4B gfx1200 thinking + json_schema tests. */
+        doc /* Discharged by test_schemas.py (test_reasoning_content_schemas_req016), herald_tests (testReasoningContentExtraction, testToolCallingEndToEnd startsInThinking sync), and live Qwen3.5-4B / Qwen4-35B-A3B gfx1200 thinking + json_schema tests. */
         @VerificationTrace {
             requirementId = "REQ-016";
             subsystem = "runner";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/ToolCalling.hpp, src/ToolCalling.cpp, include/herald/ResponseSerializer.hpp, src/ResponseSerializer.cpp, src/InferenceServer.cpp, src/Qwen35Runner.cpp";
+            component = "include/herald/ToolCalling.hpp, src/ToolCalling.cpp, include/herald/ResponseSerializer.hpp, src/ResponseSerializer.cpp, src/InferenceServer.cpp, src/Qwen35Runner.cpp, src/Qwen4ExpRunner.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -366,7 +366,7 @@ package HeraldVerification {
         subject server : InferenceServer;
         attribute result : VerificationRecord {
             :>> verdict = "pass";
-            :>> evidence = "StreamingThinkingParser extracts Qwen3.5 <think>...</think> into message.reasoning_content and delta.reasoning_content while keeping content clean for tool calls and json_schema";
+            :>> evidence = "StreamingThinkingParser extracts Qwen3.5/Qwen4 <think>...</think> into message.reasoning_content and delta.reasoning_content, syncs startsInThinking with resolved reasoning_effort, and keeps content clean for tool calls and json_schema";
         }
         objective {
             verify req016 : ReasoningContentExtractionRequirement;
@@ -420,7 +420,7 @@ package HeraldVerification {
     }
 
     verification def VerifyREQ019_MultiArchitectureGGUF {
-        doc /* Discharged by gguf_tests (BF16/IQ4_NL/IQ4_XS, typed array getters, ShardedModel), tokenizer_tests (formatQwen4Chat), herald_tests (testQwen4ExpSyntheticForward incl. maxPrefillBatch=512 vs 1 parity and testQwen4ExpTensorParallelParity single-vs-TP=2 exact token match), and live 2-shard Qwen4-35B-A3B-UD-Q4_K_M verification on dual gfx1200 + Zen 3 (40/40 GPU MoE offload, grouped MoE WMMA prefill, fused Hyper-Connections hcResidualInjectAndNorm and hcActivateLo slice extraction, dual-GPU tensor parallelism sharding MoE/GQA/DeltaNet/LM head, prefix state caching, quantized KV cache). */
+        doc /* Discharged by lib/gguf/model/GgufLoader.tla, model/tla/PrefixCacheSync.tla (TLC: LiveTokensSoundnessInv, NoStaleStateCorruptionInv, EventuallyDone), gguf_tests (BF16/IQ4_NL/IQ4_XS, typed array getters, ShardedModel), tokenizer_tests (formatQwen4Chat), herald_tests (testQwen4ExpSyntheticForward incl. maxPrefillBatch=512 vs 1 parity, Turn-2 prefix-cache exact parity, omitted max_tokens context-window defaulting, and testQwen4ExpTensorParallelParity single-vs-TP=2 exact token match), and live 2-shard Qwen4-35B-A3B-UD-Q4_K_M verification on dual gfx1200 + Zen 3. */
         @VerificationTrace {
             requirementId = "REQ-019";
             subsystem = "runner";
@@ -429,13 +429,13 @@ package HeraldVerification {
             component = "lib/gguf, lib/tokenizer, include/herald/Qwen4ExpRunner.hpp, src/Qwen4ExpRunner.cpp, src/main.cpp";
             smtProof = "";
             bmcProof = "";
-            tlaModel = "lib/gguf/model/GgufLoader.tla";
+            tlaModel = "model/tla/PrefixCacheSync.tla";
             runtimeTest = "src/tests/HeraldServerTest.cpp";
         }
         subject server : InferenceServer;
         attribute result : VerificationRecord {
             :>> verdict = "pass";
-            :>> evidence = "Multi-shard GGUF v3 loading, BF16/IQ4_NL/IQ4_XS dequantization, formatQwen4Chat, and Qwen4ExpModelRunner (Hyper-Connections with fused hcResidualInjectAndNorm and hcActivateLo slice extraction, PLE n-gram, DeltaNet+QSA, 256-expert MoE, batched prefill maxPrefillBatch=512 with grouped MoE WMMA GEMM vs 1 parity, dual-GPU tensor parallelism sharding MoE/GQA/DeltaNet/LM head with exact TP=2 parity, prefix state caching, q4_0/q8_0/f16/f32 KV cache, and dual-GPU 40/40 VRAM MoE offload) verified";
+            :>> evidence = "GgufLoader.tla and PrefixCacheSync.tla (LiveTokensSoundnessInv, NoStaleStateCorruptionInv), multi-shard GGUF v3 loading, BF16/IQ4_NL/IQ4_XS dequantization, formatQwen4Chat, and Qwen4ExpModelRunner (Hyper-Connections with fused hcResidualInjectAndNorm and hcActivateLo, PLE n-gram, DeltaNet+QSA, 256-expert MoE, batched prefill maxPrefillBatch=512 with grouped MoE WMMA GEMM vs 1 parity, dual-GPU tensor parallelism TP=2 parity, prefix state caching with Turn-2 live-token sync parity, omitted max_tokens defaulting to remaining context, q4_0/q8_0/f16/f32 KV cache, and dual-GPU 40/40 VRAM MoE offload) verified";
         }
         objective {
             verify req019 : MultiArchitectureGGUFRequirement;

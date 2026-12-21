@@ -324,7 +324,7 @@ package HeraldRequirements {
     }
 
     requirement def <'REQ-013'> ToolCallingRequirement {
-        doc /* The server shall accept OpenAI tool definitions and tool_choice policies, inject Qwen3.5 XML tool schemas into the ChatML prompt, parse streaming and non-streaming <tool_call> blocks into structured tool_calls with finish_reason="tool_calls", and support multi-turn role="tool" responses. */
+        doc /* The server shall accept OpenAI tool definitions and tool_choice policies, inject Qwen3.5/Qwen4 XML tool schemas into the ChatML prompt, parse streaming and non-streaming <tool_call> blocks into structured tool_calls with unique per-turn IDs and finish_reason="tool_calls", recover complete unclosed <function=...>...</function> blocks, suppress truncated or restarted <tool_call> markup from content, and support multi-turn role="tool" responses. */
         @NormativeRef {
             spec_name = "OpenAI Chat Completions API";
             clause = "tools, tool_choice, choices[].message.tool_calls, finish_reason=tool_calls";
@@ -334,6 +334,11 @@ package HeraldRequirements {
             spec_name = "Qwen3.5-4B";
             clause = "<tools> system injection, <tool_call><function=...><parameter=...> XML format, <tool_response>";
             uri = "https://huggingface.co/unsloth/Qwen3.5-4B-MTP-GGUF";
+        }
+        @NormativeRef {
+            spec_name = "Qwen4-35B-A3B";
+            clause = "<|im_start|>tool native tool-result turn and <tool_call> control token handling";
+            uri = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF";
         }
         @NormativeRef {
             spec_name = "JSON Schema Draft-07";
@@ -351,6 +356,8 @@ package HeraldRequirements {
             and tc.supports_tool_choice
             and tc.supports_qwen35_xml_tool_calls
             and tc.supports_streaming_tool_calls
+            and tc.suppresses_truncated_tool_markup
+            and tc.emits_unique_tool_call_ids
         }
     }
 
@@ -407,7 +414,7 @@ package HeraldRequirements {
     }
 
     requirement def <'REQ-016'> ReasoningContentExtractionRequirement {
-        doc /* The server shall parse Qwen3.5 <think>...</think> reasoning blocks into separate reasoning_content fields on non-streaming messages and streaming SSE deltas, keeping content clean for plain text, tool calls, and structured JSON outputs. */
+        doc /* The server shall parse Qwen3.5/Qwen4 <think>...</think> reasoning blocks into separate reasoning_content fields on non-streaming messages and streaming SSE deltas, synchronize parser phase with resolved reasoning_effort, and keep content clean for plain text, tool calls, and structured JSON outputs. */
         @NormativeRef {
             spec_name = "OpenAI Chat Completions API";
             clause = "choices[].message.reasoning_content, choices[].delta.reasoning_content";
@@ -417,6 +424,11 @@ package HeraldRequirements {
             spec_name = "Qwen3.5-4B";
             clause = "<think>...</think> reasoning section delineation";
             uri = "https://huggingface.co/unsloth/Qwen3.5-4B-MTP-GGUF";
+        }
+        @NormativeRef {
+            spec_name = "Qwen4-35B-A3B";
+            clause = "reasoning_effort (off/low/high/xhigh) and <think>...</think> prompt synchronization";
+            uri = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF";
         }
         @NormativeRef {
             spec_name = "JSON Schema Draft-07";
@@ -429,6 +441,7 @@ package HeraldRequirements {
             and reasoning.emits_message_reasoning_content
             and reasoning.emits_streaming_reasoning_delta
             and reasoning.preserves_clean_content_for_tools_and_json
+            and reasoning.syncs_parser_with_reasoning_effort
         }
     }
 
@@ -503,6 +516,7 @@ package HeraldRequirements {
             and multi_arch.supports_batched_prefill
             and multi_arch.supports_prefix_caching
             and multi_arch.supports_multi_gpu_moe_offload
+            and multi_arch.synchronizes_live_tokens_across_decode
         }
     }
 
@@ -518,10 +532,10 @@ package HeraldRequirements {
     dependency req010_standards from ReusableLibraryIsolationRequirement to ISO_IEC_25010_2023_SQuaRE, ISO_IEC_14882_2024_Cpp23;
     dependency req011_standards from ScopedLibraryFormalVerificationRequirement to IEEE_1012_2016_VV, OMG_SysML_v2_0, TLAPlus_SpecifyingSystems;
     dependency req012_standards from ClientCompatibilityEndpointsRequirement to OpenAIChatCompletionsSpec, RFC9110_HTTPSemantics, RFC6750_BearerToken, RFC8259_JSON, JSONSchemaDraft07;
-    dependency req013_standards from ToolCallingRequirement to OpenAIChatCompletionsSpec, Qwen35_ModelSpec, JSONSchemaDraft07, RFC8259_JSON;
+    dependency req013_standards from ToolCallingRequirement to OpenAIChatCompletionsSpec, Qwen35_ModelSpec, Qwen4_35B_A3B_Model, JSONSchemaDraft07, RFC8259_JSON;
     dependency req014_standards from BoundedAdmissionQueueRequirement to RFC6585_HTTPStatusCodes, POSIX_2024_Interface, ISO_IEC_14882_2024_Cpp23;
     dependency req015_standards from StructuredOutputsRequirement to OpenAIChatCompletionsSpec, RFC8259_JSON, JSONSchemaDraft07;
-    dependency req016_standards from ReasoningContentExtractionRequirement to OpenAIChatCompletionsSpec, Qwen35_ModelSpec, JSONSchemaDraft07;
+    dependency req016_standards from ReasoningContentExtractionRequirement to OpenAIChatCompletionsSpec, Qwen35_ModelSpec, Qwen4_35B_A3B_Model, JSONSchemaDraft07;
     dependency req017_standards from HttpTransportErgonomicsRequirement to RFC9112_HTTP11, RFC9110_HTTPSemantics;
     dependency req018_standards from OperationalTelemetryRequirement to RFC9110_HTTPSemantics, RFC8259_JSON;
     dependency req019_standards from MultiArchitectureGGUFRequirement to GGUF_v3_Spec, Qwen35_ModelSpec, Qwen4_35B_A3B_Model;

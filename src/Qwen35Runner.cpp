@@ -2062,8 +2062,12 @@ std::expected<TokenUsage, APIError> Qwen35ModelRunner::generateStreaming(
         }
     }
 
-    const std::uint64_t defaultMax = 256;
-    const std::uint64_t maxGen = request.maxTokens.value_or(defaultMax);
+    const std::uint64_t remainingCtx = (m_options.maxContextTokens > promptIds.size())
+        ? static_cast<std::uint64_t>(m_options.maxContextTokens - promptIds.size())
+        : 1ULL;
+    const std::uint64_t maxGen = request.maxTokens
+        ? std::min<std::uint64_t>(*request.maxTokens, remainingCtx)
+        : remainingCtx;
     const SamplingParams sampling {
         .temperature = request.temperature.value_or(0.0),
         .topP = request.topP.value_or(1.0),
@@ -2094,8 +2098,12 @@ std::expected<TokenUsage, APIError> Qwen35ModelRunner::generateStreaming(
     bool stopLoop = false;
     const bool toolsActive = !request.tools.empty() && request.toolChoiceMode != ToolChoiceMode::None;
     std::optional<StreamingToolCallParser> toolParser;
-    if (toolsActive)
-        toolParser.emplace(request.tools, std::to_string(effectiveSeed));
+    if (toolsActive) {
+        const std::uint64_t tcBatchId = request.seed
+            ? static_cast<std::uint64_t>(*request.seed)
+            : (m_nextToolCallBatchId.fetch_add(1, std::memory_order_relaxed) + 1);
+        toolParser.emplace(request.tools, std::to_string(tcBatchId));
+    }
 
     std::optional<Json::JsonConstraint> jsonConstraint;
     if (!toolsActive && request.responseFormat.type == ResponseFormatType::JsonObject) {
@@ -2128,7 +2136,7 @@ std::expected<TokenUsage, APIError> Qwen35ModelRunner::generateStreaming(
         }
     }
     bool constraintActive = jsonConstraint.has_value() && !effectiveThinking;
-    StreamingThinkingParser thinkingParser(effectiveThinking);
+    StreamingThinkingParser thinkingParser(formatted.startsInThinking);
 
     auto emitToken = [&](std::uint32_t nextId) -> std::expected<bool, APIError> {
         ++completionTokens;
