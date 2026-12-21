@@ -2037,6 +2037,115 @@ void testLiveOracleParityIfAvailable(Compute::KernelProfile profile)
             for (auto id : { gPool, gRing, gK1, gK2, gKN, gIQ, gSelIdx, gSelCnt, gQA, gKA, gVA })
                 (void)gpu.free(id);
         }
+
+        // Optimization B: QSA Wave32 decode (batch=1), multi-tile WMMA prefill (batch=40, maxPools=72,
+        // causal skip), and groupSize=8 (n_waves=8) shared-LDS gqaAttentionBatchSparse parity.
+        {
+            constexpr std::size_t bIdxDim = 128;
+            constexpr std::size_t bIdxHeads = 4;
+            constexpr std::size_t bCr = 4;
+            constexpr std::size_t bTopK = 32;
+            constexpr std::size_t bTopPools = bTopK / bCr;
+            constexpr std::size_t bMaxSel = bTopPools * bCr + (bCr - 1);
+            constexpr std::size_t bSeq = 288; // 72 pools
+            constexpr std::size_t bMaxPools = bSeq / bCr;
+            constexpr std::size_t bQHeads = 8;
+            constexpr std::size_t bKVHeads = 1;
+            constexpr std::size_t bHD = 256;
+
+            std::vector<float> bPoolF(bMaxPools * bIdxDim);
+            std::vector<std::uint16_t> bPoolH(bPoolF.size());
+            for (std::size_t i = 0; i < bPoolF.size(); ++i) {
+                bPoolF[i] = 0.2F * std::sin(static_cast<float>(i) * 0.031F + 0.13F);
+                bPoolH[i] = Gguf::float32ToFp16(bPoolF[i]);
+            }
+            auto cBPool = *cpu.allocate(bPoolH.size() * sizeof(std::uint16_t));
+            auto gBPool = *gpu.allocate(bPoolH.size() * sizeof(std::uint16_t));
+            expect(cpu.upload(cBPool, std::as_bytes(std::span(bPoolH))).has_value()
+                    && gpu.upload(gBPool, std::as_bytes(std::span(bPoolH))).has_value(),
+                "upload QSA Opt-B pooled cache");
+
+            // 1) batch = 1 (exercises herald_amd_gfx1200_qsa_score_pools_wave32)
+            std::vector<float> bQ1(bIdxHeads * bIdxDim);
+            for (std::size_t i = 0; i < bQ1.size(); ++i)
+                bQ1[i] = 0.25F * std::cos(static_cast<float>(i) * 0.047F - 0.2F);
+            auto cBQ1 = uploadFloats(cpu, bQ1), gBQ1 = uploadFloats(gpu, bQ1);
+            auto cBI1 = *cpu.allocate(bMaxSel * sizeof(std::uint32_t)), gBI1 = *gpu.allocate(bMaxSel * sizeof(std::uint32_t));
+            auto cBC1 = *cpu.allocate(sizeof(std::uint32_t)), gBC1 = *gpu.allocate(sizeof(std::uint32_t));
+            expect(cpu.qsaScoreAndSelectTopK(cBI1, cBC1, cBQ1, cBPool, 127, 1, bIdxHeads, bIdxDim, bCr, bTopK).has_value()
+                    && gpu.qsaScoreAndSelectTopK(gBI1, gBC1, gBQ1, gBPool, 127, 1, bIdxHeads, bIdxDim, bCr, bTopK).has_value(),
+                "QSA Wave32 batch=1 ok");
+            std::vector<std::uint32_t> cC1(1), gC1(1), cI1(bMaxSel), gI1(bMaxSel);
+            expect(cpu.download(cBC1, std::as_writable_bytes(std::span(cC1))).has_value()
+                    && gpu.download(gBC1, std::as_writable_bytes(std::span(gC1))).has_value()
+                    && cpu.download(cBI1, std::as_writable_bytes(std::span(cI1))).has_value()
+                    && gpu.download(gBI1, std::as_writable_bytes(std::span(gI1))).has_value(),
+                "download QSA Wave32 batch=1");
+            expect(cC1[0] == gC1[0], "QSA Wave32 batch=1 count parity");
+            for (std::size_t i = 0; i < cC1[0]; ++i)
+                expect(cI1[i] == gI1[i], "QSA Wave32 batch=1 index parity");
+
+            // 2) batch = 40, posStart = 248 (maxPools = 72, multi-tile BT=32+8, BP=64+8, causal skip)
+            constexpr std::size_t bBatch = 40;
+            constexpr std::size_t bPosStart = 248;
+            std::vector<float> bQ40(bBatch * bIdxHeads * bIdxDim);
+            for (std::size_t i = 0; i < bQ40.size(); ++i)
+                bQ40[i] = 0.22F * std::sin(static_cast<float>(i) * 0.019F + 0.37F);
+            auto cBQ40 = uploadFloats(cpu, bQ40), gBQ40 = uploadFloats(gpu, bQ40);
+            auto cBI40 = *cpu.allocate(bBatch * bMaxSel * sizeof(std::uint32_t)), gBI40 = *gpu.allocate(bBatch * bMaxSel * sizeof(std::uint32_t));
+            auto cBC40 = *cpu.allocate(bBatch * sizeof(std::uint32_t)), gBC40 = *gpu.allocate(bBatch * sizeof(std::uint32_t));
+            expect(cpu.qsaScoreAndSelectTopK(cBI40, cBC40, cBQ40, cBPool, bPosStart, bBatch, bIdxHeads, bIdxDim, bCr, bTopK).has_value()
+                    && gpu.qsaScoreAndSelectTopK(gBI40, gBC40, gBQ40, gBPool, bPosStart, bBatch, bIdxHeads, bIdxDim, bCr, bTopK).has_value(),
+                "QSA WMMA batch=40 ok");
+            std::vector<std::uint32_t> cC40(bBatch), gC40(bBatch), cI40(bBatch * bMaxSel), gI40(bBatch * bMaxSel);
+            expect(cpu.download(cBC40, std::as_writable_bytes(std::span(cC40))).has_value()
+                    && gpu.download(gBC40, std::as_writable_bytes(std::span(gC40))).has_value()
+                    && cpu.download(cBI40, std::as_writable_bytes(std::span(cI40))).has_value()
+                    && gpu.download(gBI40, std::as_writable_bytes(std::span(gI40))).has_value(),
+                "download QSA WMMA batch=40");
+            for (std::size_t t = 0; t < bBatch; ++t) {
+                expect(cC40[t] == gC40[t], "QSA WMMA batch=40 count parity");
+                for (std::size_t i = 0; i < cC40[t]; ++i)
+                    expect(cI40[t * bMaxSel + i] == gI40[t * bMaxSel + i], "QSA WMMA batch=40 index parity");
+            }
+
+            // 3) groupSize = 8 (n_waves = 8 shared-LDS path in gqaAttentionBatchSparse) on F32 and Q4_0
+            constexpr std::size_t bABatch = 4;
+            std::vector<float> bQA(bABatch * bQHeads * bHD);
+            std::vector<float> bKA(bSeq * bKVHeads * bHD);
+            std::vector<float> bVA(bSeq * bKVHeads * bHD);
+            for (std::size_t i = 0; i < bQA.size(); ++i)
+                bQA[i] = 0.1F * std::sin(static_cast<float>(i) * 0.013F);
+            for (std::size_t i = 0; i < bKA.size(); ++i) {
+                bKA[i] = 0.15F * std::cos(static_cast<float>(i) * 0.017F);
+                bVA[i] = 0.15F * std::sin(static_cast<float>(i) * 0.021F + 0.3F);
+            }
+            auto cBQA = uploadFloats(cpu, bQA), gBQA = uploadFloats(gpu, bQA);
+            auto cBKA = uploadFloats(cpu, bKA), gBKA = uploadFloats(gpu, bKA);
+            auto cBVA = uploadFloats(cpu, bVA), gBVA = uploadFloats(gpu, bVA);
+            const float bScale = 1.0F / std::sqrt(static_cast<float>(bHD));
+            for (const auto kvType : { Compute::KvCacheType::F32, Compute::KvCacheType::Q4_0 }) {
+                const std::size_t rb = Compute::kvCacheRowBytes(kvType, bKVHeads * bHD);
+                auto cKC = *cpu.allocate(bSeq * rb), cVC = *cpu.allocate(bSeq * rb);
+                auto gKC = *gpu.allocate(bSeq * rb), gVC = *gpu.allocate(bSeq * rb);
+                auto cOB = *cpu.allocate(bABatch * bQHeads * bHD * sizeof(float)), gOB = *gpu.allocate(bABatch * bQHeads * bHD * sizeof(float));
+                expect(cpu.kvCacheAppendBatch(cKC, cVC, cBKA, cBVA, 0, bKVHeads * bHD, bSeq, kvType).has_value()
+                        && gpu.kvCacheAppendBatch(gKC, gVC, gBKA, gBVA, 0, bKVHeads * bHD, bSeq, kvType).has_value()
+                        && cpu.gqaAttentionBatchSparse(cOB, cBQA, cKC, cVC, cBI40, cBC40, bMaxSel, bQHeads, bKVHeads, bHD, bABatch, bScale, kvType).has_value()
+                        && gpu.gqaAttentionBatchSparse(gOB, gBQA, gKC, gVC, gBI40, gBC40, bMaxSel, bQHeads, bKVHeads, bHD, bABatch, bScale, kvType).has_value(),
+                    "QSA groupSize=8 gqaAttentionBatchSparse ok");
+                checkParity(downloadFloats(gpu, gOB, bABatch * bQHeads * bHD), downloadFloats(cpu, cOB, bABatch * bQHeads * bHD), "QSA groupSize=8 gqaAttentionBatchSparse parity", kvType == Compute::KvCacheType::Q4_0 ? 5e-2F : 5e-3F);
+                for (auto id : { cKC, cVC, cOB })
+                    (void)cpu.free(id);
+                for (auto id : { gKC, gVC, gOB })
+                    (void)gpu.free(id);
+            }
+
+            for (auto id : { cBPool, cBQ1, cBI1, cBC1, cBQ40, cBI40, cBC40, cBQA, cBKA, cBVA })
+                (void)cpu.free(id);
+            for (auto id : { gBPool, gBQ1, gBI1, gBC1, gBQ40, gBI40, gBC40, gBQA, gBKA, gBVA })
+                (void)gpu.free(id);
+        }
     }
 
     expect(gpu.liveBufferCount() == 0, "no leaked OpenCL buffers");

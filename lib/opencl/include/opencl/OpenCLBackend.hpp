@@ -994,6 +994,8 @@ private:
     ClKernel m_kQsaPoolKeys { nullptr }; ///< `herald_qsa_pool_keys` QSA block pooling kernel (`REQ-008`, `REQ-019`).
     ClKernel m_kQsaUpdateRawRing { nullptr }; ///< `herald_qsa_update_raw_ring` QSA raw ring update (`REQ-008`, `REQ-019`).
     ClKernel m_kQsaScorePools { nullptr }; ///< `herald_qsa_score_pools` QSA indexer scoring (`REQ-008`, `REQ-019`).
+    ClKernel m_kQsaScorePoolsWmma { nullptr }; ///< `herald_amd_gfx1200_qsa_score_pools_wmma` RDNA 4 WMMA prefill scorer (`REQ-008`, `REQ-019`, `OCL-005`).
+    ClKernel m_kQsaScorePoolsWave32 { nullptr }; ///< `herald_amd_gfx1200_qsa_score_pools_wave32` Wave32 decode scorer (`REQ-008`, `REQ-019`, `OCL-005`).
     ClKernel m_kQsaSelectTopKPools { nullptr }; ///< `herald_qsa_select_topk_pools` radix top-K selector (`REQ-008`, `REQ-019`).
     ClKernel m_kGqaAttentionSparse { nullptr }; ///< `herald_gqa_attention_sparse` generic sparse decode (`REQ-008`, `REQ-019`).
     ClKernel m_kGqaAttentionBatchSparse { nullptr }; ///< `herald_gqa_attention_batch_sparse` generic sparse batch (`REQ-008`, `REQ-019`).

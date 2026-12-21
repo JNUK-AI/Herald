@@ -341,7 +341,9 @@ std::expected<std::unique_ptr<OpenCLBackend>, Compute::ErrorCode> OpenCLBackend:
             || !makeKernel("herald_amd_gfx1200_moe_dedup_matvec_q4_k", backend->m_kMoeDedupMatVecQ4K)
             || !makeKernel("herald_amd_gfx1200_moe_dedup_matvec_q5_k", backend->m_kMoeDedupMatVecQ5K)
             || !makeKernel("herald_amd_gfx1200_moe_dedup_matvec_q6_k", backend->m_kMoeDedupMatVecQ6K)
-            || !makeKernel("herald_amd_gfx1200_moe_dedup_matvec_iq4_xs", backend->m_kMoeDedupMatVecIQ4XS)) {
+            || !makeKernel("herald_amd_gfx1200_moe_dedup_matvec_iq4_xs", backend->m_kMoeDedupMatVecIQ4XS)
+            || !makeKernel("herald_amd_gfx1200_qsa_score_pools_wmma", backend->m_kQsaScorePoolsWmma)
+            || !makeKernel("herald_amd_gfx1200_qsa_score_pools_wave32", backend->m_kQsaScorePoolsWave32)) {
             return std::unexpected(Compute::ErrorCode::BackendFailure);
         }
     }
@@ -494,6 +496,8 @@ OpenCLBackend::~OpenCLBackend() noexcept
     relKernel(m_kQsaPoolKeys);
     relKernel(m_kQsaUpdateRawRing);
     relKernel(m_kQsaScorePools);
+    relKernel(m_kQsaScorePoolsWmma);
+    relKernel(m_kQsaScorePoolsWave32);
     relKernel(m_kQsaSelectTopKPools);
     relKernel(m_kGqaAttentionSparse);
     relKernel(m_kGqaAttentionBatchSparse);
@@ -4179,19 +4183,52 @@ std::expected<void, Compute::ErrorCode> OpenCLBackend::qsaScoreAndSelectTopK(
         const auto ihU = static_cast<ClUInt>(idxHeads);
         const auto idU = static_cast<ClUInt>(idxDim);
         const auto crU = static_cast<ClUInt>(compressRatio);
-        if (!setArg(api, m_kQsaScorePools, 0, m_qsaScoresBuf)
-            || !setArg(api, m_kQsaScorePools, 1, *qB)
-            || !setArg(api, m_kQsaScorePools, 2, *pB)
-            || !setArg(api, m_kQsaScorePools, 3, psU)
-            || !setArg(api, m_kQsaScorePools, 4, mpU)
-            || !setArg(api, m_kQsaScorePools, 5, ihU)
-            || !setArg(api, m_kQsaScorePools, 6, idU)
-            || !setArg(api, m_kQsaScorePools, 7, crU)) {
-            return std::unexpected(Compute::ErrorCode::BackendFailure);
+        if (m_kQsaScorePoolsWmma && batch >= 8 && (idxDim % 16) == 0) {
+            const auto bU = static_cast<ClUInt>(batch);
+            if (!setArg(api, m_kQsaScorePoolsWmma, 0, m_qsaScoresBuf)
+                || !setArg(api, m_kQsaScorePoolsWmma, 1, *qB)
+                || !setArg(api, m_kQsaScorePoolsWmma, 2, *pB)
+                || !setArg(api, m_kQsaScorePoolsWmma, 3, psU)
+                || !setArg(api, m_kQsaScorePoolsWmma, 4, mpU)
+                || !setArg(api, m_kQsaScorePoolsWmma, 5, ihU)
+                || !setArg(api, m_kQsaScorePoolsWmma, 6, idU)
+                || !setArg(api, m_kQsaScorePoolsWmma, 7, crU)
+                || !setArg(api, m_kQsaScorePoolsWmma, 8, bU)) {
+                return std::unexpected(Compute::ErrorCode::BackendFailure);
+            }
+            const std::size_t g0 = ((scoreStride + 63U) / 64U) * 128U;
+            const std::size_t g1 = (batch + 31U) / 32U;
+            if (auto ok = launch2DWithLocal(m_kQsaScorePoolsWmma, g0, g1, 128, 1); !ok)
+                return ok;
+        } else if (m_kQsaScorePoolsWave32 && (idxDim % 128) == 0) {
+            if (!setArg(api, m_kQsaScorePoolsWave32, 0, m_qsaScoresBuf)
+                || !setArg(api, m_kQsaScorePoolsWave32, 1, *qB)
+                || !setArg(api, m_kQsaScorePoolsWave32, 2, *pB)
+                || !setArg(api, m_kQsaScorePoolsWave32, 3, psU)
+                || !setArg(api, m_kQsaScorePoolsWave32, 4, mpU)
+                || !setArg(api, m_kQsaScorePoolsWave32, 5, ihU)
+                || !setArg(api, m_kQsaScorePoolsWave32, 6, idU)
+                || !setArg(api, m_kQsaScorePoolsWave32, 7, crU)) {
+                return std::unexpected(Compute::ErrorCode::BackendFailure);
+            }
+            const std::size_t g0 = ((scoreStride + 3U) / 4U) * 128U;
+            if (auto ok = launch2DWithLocal(m_kQsaScorePoolsWave32, g0, batch, 128, 1); !ok)
+                return ok;
+        } else {
+            if (!setArg(api, m_kQsaScorePools, 0, m_qsaScoresBuf)
+                || !setArg(api, m_kQsaScorePools, 1, *qB)
+                || !setArg(api, m_kQsaScorePools, 2, *pB)
+                || !setArg(api, m_kQsaScorePools, 3, psU)
+                || !setArg(api, m_kQsaScorePools, 4, mpU)
+                || !setArg(api, m_kQsaScorePools, 5, ihU)
+                || !setArg(api, m_kQsaScorePools, 6, idU)
+                || !setArg(api, m_kQsaScorePools, 7, crU)) {
+                return std::unexpected(Compute::ErrorCode::BackendFailure);
+            }
+            const std::size_t g0 = ((scoreStride + 63U) / 64U) * 64U;
+            if (auto ok = launch2DWithLocal(m_kQsaScorePools, g0, batch, 64, 1); !ok)
+                return ok;
         }
-        const std::size_t g0 = ((scoreStride + 63U) / 64U) * 64U;
-        if (auto ok = launch2DWithLocal(m_kQsaScorePools, g0, batch, 64, 1); !ok)
-            return ok;
     }
 
     ClMem scoreArg = m_qsaScoresBuf ? m_qsaScoresBuf : *qB;

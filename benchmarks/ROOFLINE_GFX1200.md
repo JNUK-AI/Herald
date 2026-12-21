@@ -126,3 +126,25 @@
 | `--no-mtp` | `tech` | `682.4` | `63.01` | `28.26` | `27.10` | — |
 | `--mtp-drafts 2` | `tech` | `541.9` | `79.36` | `19.40` | **`27.11`** (+39.7%) | `64/124` (51.6%) |
 | `--mtp-drafts 3` | `tech` | `537.3` | `80.03` | `20.43` | `23.43` (+14.7%) | `64/186` (34.4%) |
+
+---
+
+## Optimization B — RDNA 4 QSA WMMA Prefill & Wave32 Decode Scorers (`lib/opencl/` only)
+
+- **Changes kept:**
+  1. Added `herald_amd_gfx1200_qsa_score_pools_wmma` (`BT=32 × BP=64`, bank-conflict-free LDS stride `72`, workgroup-uniform causal tile skip, `batch >= 8 && (idxDim % 16) == 0`).
+  2. Added `herald_amd_gfx1200_qsa_score_pools_wave32` (1 Wave32/pool, zero LDS/barriers, single `vload_half4` key reuse across heads when `idxDim == 128`, `batch < 8 && (idxDim % 128) == 0`).
+  3. **Negative result reverted cleanly:** LDS `K_s[8][256]/V_s[8][256]` tiling in `herald_amd_gfx1200_gqa_batch_sparse` regressed `prefill_sparse_q4_0` by ~5–10% (`22.26 → 24.55 ms` on `pp_16q2kv`, `11.78 → 12.37 ms` on `tp_8q1kv`) due to per-tile barrier overhead vs RDNA 4 L1 reuse; reverted to the faster zero-LDS `local = (32, 1)` kernel while keeping the `groupSize = 8` parity test.
+
+### QSA Attention Roofline Before vs After (`amd/gfx1200`, `headDim = 256`, `q4_0` KV, `topK = 2048`)
+
+| Config | Seq | `qsa_score_topk_pre` Before | `qsa_score_topk_pre` After | Speedup | Total QSA Prefill Before | Total QSA Prefill After | vs Dense Prefill |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `pp_16q2kv` | 8K | `21.85 ms` | **`0.325 ms`** | **67.2×** | `44.17 ms` | **`22.98 ms`** | 1.2× faster (`28.16 ms`) |
+| `pp_16q2kv` | 16K | `59.80 ms` | **`0.639 ms`** | **93.6×** | `82.37 ms` | **`23.25 ms`** | 2.4× faster (`55.39 ms`) |
+| `pp_16q2kv` | 32K | `135.41 ms` | **`1.071 ms`** | **126.4×** | `157.70 ms` | **`23.97 ms`** | **4.6× faster** (`111.12 ms`) |
+| `tp_8q1kv` | 8K | `21.81 ms` | **`0.321 ms`** | **68.0×** | `33.46 ms` | **`12.16 ms`** | 1.2× faster (`14.40 ms`) |
+| `tp_8q1kv` | 16K | `49.24 ms` | **`0.485 ms`** | **101.5×** | `60.99 ms` | **`12.37 ms`** | 2.3× faster (`28.24 ms`) |
+| `tp_8q1kv` | 32K | `133.14 ms` | **`1.093 ms`** | **121.8×** | `144.95 ms` | **`13.11 ms`** | **4.3× faster** (`56.08 ms`) |
+
+- **Decode scorer (`qsa_score_topk_dec`, `B = 1`, `s = 32768`):** `147.1 → 134.6 us` (`pp_16q2kv`), `144.5 → 132.7 us` (`tp_8q1kv`).

@@ -5152,6 +5152,206 @@ __kernel void herald_amd_gfx1200_gqa_sparse_splitk_stage1(
     }
 }
 
+/// @brief RDNA 4 Wave32 16x16x16 WMMA tiled QSA pooled-key indexer scorer (`REQ-008`, `REQ-019`, `OCL-005`).
+/// @details Processes `BT = 32` query tokens by `BP = 64` pooled key blocks per 4-wave workgroup with
+///          workgroup-uniform causal tile skip and bank-conflict-free LDS stride `72`.
+///          Must be launched as `global = (ceil(max_pools / 64) * 128, ceil(batch / 32)), local = (128, 1)`
+///          with `(idx_dim % 16) == 0`.
+/// @param[out] scores Output score matrix `[batch, max_pools]` (`float`).
+/// @param[in] idx_q Indexer query vectors `[batch, idx_heads, idx_dim]` (`float`).
+/// @param[in] idx_k_pool_cache Pooled indexer key cache `[max_pools, idx_dim]` (`half`).
+/// @param[in] pos_start Starting sequence position of token `0`.
+/// @param[in] max_pools Stride between per-token rows in `scores`.
+/// @param[in] idx_heads Number of indexer query heads.
+/// @param[in] idx_dim Indexer head dimension (multiple of `16`).
+/// @param[in] compress_ratio Cells per pooled block.
+/// @param[in] batch Number of query tokens in the batch.
+__kernel void herald_amd_gfx1200_qsa_score_pools_wmma(
+    __global float* scores,
+    __global const float* idx_q,
+    __global const half* idx_k_pool_cache,
+    uint pos_start,
+    uint max_pools,
+    uint idx_heads,
+    uint idx_dim,
+    uint compress_ratio,
+    uint batch)
+{
+    uint b_base = (uint)get_group_id(0) * 64u;
+    uint t_base = (uint)get_group_id(1) * 32u;
+    uint t_end = min(batch, t_base + 32u);
+    uint max_np = (pos_start + t_end) / compress_ratio;
+    uint lid = (uint)get_local_id(0);
+
+    // Workgroup-uniform causal tile skip: fill -1.0f for strictly future pool blocks and exit before LDS barriers.
+    if (b_base >= max_np) {
+        uint b_end = min(max_pools, b_base + 64u);
+        uint b_cnt = b_end - b_base;
+        uint total = (t_end - t_base) * b_cnt;
+        for (uint idx = lid; idx < total; idx += 128u) {
+            uint tr = idx / b_cnt;
+            uint bc = idx - tr * b_cnt;
+            scores[(size_t)(t_base + tr) * (size_t)max_pools + (size_t)(b_base + bc)] = -1.0f;
+        }
+        return;
+    }
+
+    uint wid = lid >> 5;
+    uint lane = lid & 31u;
+    uint lane16 = lane & 15u;
+    uint hgrp = lane >> 4;
+    uint wt = wid >> 1;
+    uint wb = wid & 1u;
+
+    __local half Q_s[32][72];
+    __local half K_s[64][72];
+
+    float8 tot0 = (float8)(0.0f);
+    float8 tot1 = (float8)(0.0f);
+
+    for (uint h = 0u; h < idx_heads; ++h) {
+        float8 acc0 = (float8)(0.0f);
+        float8 acc1 = (float8)(0.0f);
+        for (uint d_base = 0u; d_base < idx_dim; d_base += 64u) {
+            uint d_cnt = min(64u, idx_dim - d_base);
+
+            // Cooperative coalesced load of Q[t_base..+32, h, d_base..+64] as FP16.
+            for (uint idx = lid; idx < 32u * 16u; idx += 128u) {
+                uint r = idx >> 4;
+                uint d4 = (idx & 15u) * 4u;
+                uint t = t_base + r;
+                half4 qh = (half4)(0.0h);
+                if (t < batch && d4 < d_cnt) {
+                    size_t q_off = ((size_t)t * (size_t)idx_heads + (size_t)h) * (size_t)idx_dim + (size_t)(d_base + d4);
+                    qh = convert_half4(vload4(0, idx_q + q_off));
+                }
+                vstore4(qh, 0, &Q_s[r][d4]);
+            }
+
+            // Cooperative coalesced load of K_pool[b_base..+64, d_base..+64] (already FP16).
+            for (uint idx = lid; idx < 64u * 16u; idx += 128u) {
+                uint r = idx >> 4;
+                uint d4 = (idx & 15u) * 4u;
+                uint b = b_base + r;
+                half4 kh = (half4)(0.0h);
+                if (b < max_pools && d4 < d_cnt) {
+                    size_t k_off = (size_t)b * (size_t)idx_dim + (size_t)(d_base + d4);
+                    kh = vload4(0, idx_k_pool_cache + k_off);
+                }
+                vstore4(kh, 0, &K_s[r][d4]);
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+
+            if (t_base + wt * 16u < batch) {
+                for (uint kk = 0u; kk < d_cnt; kk += 16u) {
+                    uint k_off = kk + hgrp * 8u;
+                    half8 a = vload8(0, &Q_s[wt * 16u + lane16][k_off]);
+                    half8 kb0 = vload8(0, &K_s[wb * 32u + lane16][k_off]);
+                    half8 kb1 = vload8(0, &K_s[wb * 32u + 16u + lane16][k_off]);
+                    acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, kb0, acc0);
+                    acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, kb1, acc1);
+                }
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        tot0 += fmax(acc0, (float8)(0.0f));
+        tot1 += fmax(acc1, (float8)(0.0f));
+    }
+
+    float inv_sqrt = rsqrt((float)idx_dim);
+    uint t0 = t_base + wt * 16u + hgrp * 8u;
+    uint b0 = b_base + wb * 32u + lane16;
+    uint b1 = b0 + 16u;
+    float v0[8] = { tot0.s0, tot0.s1, tot0.s2, tot0.s3, tot0.s4, tot0.s5, tot0.s6, tot0.s7 };
+    float v1[8] = { tot1.s0, tot1.s1, tot1.s2, tot1.s3, tot1.s4, tot1.s5, tot1.s6, tot1.s7 };
+    for (uint i = 0u; i < 8u; ++i) {
+        uint t = t0 + i;
+        if (t < batch) {
+            uint np = (pos_start + t + 1u) / compress_ratio;
+            size_t row_off = (size_t)t * (size_t)max_pools;
+            if (b0 < max_pools) {
+                scores[row_off + (size_t)b0] = (b0 < np) ? (v0[i] * inv_sqrt) : -1.0f;
+            }
+            if (b1 < max_pools) {
+                scores[row_off + (size_t)b1] = (b1 < np) ? (v1[i] * inv_sqrt) : -1.0f;
+            }
+        }
+    }
+}
+
+/// @brief Wave32 coalesced QSA pooled-key indexer scorer for small batches (`REQ-008`, `REQ-019`, `OCL-005`).
+/// @details One Wave32 per pooled block `b` with zero LDS and zero barriers, loading `idx_k_pool_cache`
+///          once when `idx_dim == 128`. Must be launched as
+///          `global = (ceil(max_pools / 4) * 128, batch), local = (128, 1)` with `(idx_dim % 128) == 0`.
+/// @param[out] scores Output score matrix `[batch, max_pools]` (`float`).
+/// @param[in] idx_q Indexer query vectors `[batch, idx_heads, idx_dim]` (`float`).
+/// @param[in] idx_k_pool_cache Pooled indexer key cache `[max_pools, idx_dim]` (`half`).
+/// @param[in] pos_start Starting sequence position of token `0`.
+/// @param[in] max_pools Stride between per-token rows in `scores`.
+/// @param[in] idx_heads Number of indexer query heads.
+/// @param[in] idx_dim Indexer head dimension (multiple of `128`).
+/// @param[in] compress_ratio Cells per pooled block.
+__kernel void herald_amd_gfx1200_qsa_score_pools_wave32(
+    __global float* scores,
+    __global const float* idx_q,
+    __global const half* idx_k_pool_cache,
+    uint pos_start,
+    uint max_pools,
+    uint idx_heads,
+    uint idx_dim,
+    uint compress_ratio)
+{
+    uint lid = (uint)get_local_id(0);
+    uint wid = lid >> 5;
+    uint lane = lid & 31u;
+    uint b = (uint)get_group_id(0) * 4u + wid;
+    uint t = (uint)get_group_id(1);
+    if (b >= max_pools) {
+        return;
+    }
+    uint num_pools = (pos_start + t + 1u) / compress_ratio;
+    if (b >= num_pools) {
+        if (lane == 0u) {
+            scores[(size_t)t * (size_t)max_pools + (size_t)b] = -1.0f;
+        }
+        return;
+    }
+
+    float inv_sqrt = rsqrt((float)idx_dim);
+    size_t k_base = (size_t)b * (size_t)idx_dim;
+    size_t q_tok_base = (size_t)t * (size_t)idx_heads * (size_t)idx_dim;
+    float total = 0.0f;
+
+    if (idx_dim == 128u) {
+        float4 kv = vload_half4(0, idx_k_pool_cache + k_base + (size_t)(lane * 4u));
+        for (uint h = 0u; h < idx_heads; ++h) {
+            float4 qv = vload4(0, idx_q + q_tok_base + (size_t)h * 128u + (size_t)(lane * 4u));
+            float dot_v = herald_amd_gfx1200_wave32_sum(dot(qv, kv));
+            if (dot_v > 0.0f) {
+                total += dot_v;
+            }
+        }
+    } else {
+        for (uint h = 0u; h < idx_heads; ++h) {
+            size_t q_base = q_tok_base + (size_t)h * (size_t)idx_dim;
+            float acc = 0.0f;
+            for (uint d = lane * 4u; d < idx_dim; d += 128u) {
+                float4 qv = vload4(0, idx_q + q_base + (size_t)d);
+                float4 kv = vload_half4(0, idx_k_pool_cache + k_base + (size_t)d);
+                acc = fma(qv.x, kv.x, fma(qv.y, kv.y, fma(qv.z, kv.z, fma(qv.w, kv.w, acc))));
+            }
+            float dot_v = herald_amd_gfx1200_wave32_sum(acc);
+            if (dot_v > 0.0f) {
+                total += dot_v;
+            }
+        }
+    }
+
+    if (lane == 0u) {
+        scores[(size_t)t * (size_t)max_pools + (size_t)b] = total * inv_sqrt;
+    }
+}
+
 /// @brief Wave32 register-resident batched sparse GQA attention for `head_dim == 256` (`REQ-008`, `REQ-019`, `OCL-005`).
 /// @details One Wave32 per `(query_head, token)` pair using `__builtin_amdgcn_ds_bpermute` with zero LDS.
 ///          Must be launched as `global = (num_q_heads * 32, batch), local = (32, 1)`.
