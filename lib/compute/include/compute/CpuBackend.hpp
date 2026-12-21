@@ -687,6 +687,21 @@ public:
         std::size_t activeCount,
         std::size_t xGroupSize = 1) noexcept override;
 
+    /// @copydoc Backend::flush
+    [[nodiscard]] std::expected<void, ErrorCode> flush() noexcept override;
+
+    /// @copydoc Backend::f32ToF16
+    [[nodiscard]] std::expected<void, ErrorCode> f32ToF16(
+        BufferId dstF16,
+        BufferId srcF32,
+        std::size_t count) noexcept override;
+
+    /// @copydoc Backend::f16ToF32
+    [[nodiscard]] std::expected<void, ErrorCode> f16ToF32(
+        BufferId dstF32,
+        BufferId srcF16,
+        std::size_t count) noexcept override;
+
 private:
     /// @brief Looks up a mutable buffer and verifies it holds at least `requiredBytes`.
     /// @param[in] id Buffer handle.

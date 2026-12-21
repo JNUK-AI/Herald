@@ -71,6 +71,7 @@ struct CliOptions {
     bool logRequests { true }; ///< Emit compact JSON access log lines to `stderr` (`REQ-018`).
     std::optional<std::size_t> gpuMoeLayers { std::nullopt }; ///< Offloaded MoE layers (`std::nullopt` = auto, `REQ-008`, `REQ-019`).
     std::optional<std::size_t> maxGpus { std::nullopt }; ///< Maximum OpenCL GPUs to use (`std::nullopt` = auto, `REQ-008`, `REQ-019`).
+    bool tensorParallel { false }; ///< Enable multi-GPU tensor parallelism (`--tensor-parallel` / `--split-mode tensor`, `REQ-008`, `REQ-019`).
     bool showHelp { false }; ///< Print usage and exit cleanly when `true`.
 };
 
@@ -83,7 +84,7 @@ void printUsage()
                  "[--max-context <64..262144>] [--enable-thinking] [--kv-cache-type f16|q8_0|q4_0|f32] [--prefix-cache-type f16|q8_0|q4_0|f32] "
                  "[--prefix-cache-slots <0..64>] [--no-prefix-cache] [--max-connections <n>] [--max-queued <0..64>] "
                  "[--queue-timeout-ms <0..600000>] [--read-timeout-ms <ms>] [--cors-origin <origin>] "
-                 "[--keep-alive-timeout-ms <0..600000>] [--max-keep-alive-requests <1..1024>] [--gpus auto|N] [--gpu-moe-layers auto|N] [--log-requests|--no-log-requests] [--no-mtp] [--mtp-drafts <1..3>]\n";
+                 "[--keep-alive-timeout-ms <0..600000>] [--max-keep-alive-requests <1..1024>] [--gpus auto|N] [--split-mode layer|tensor] [--tensor-parallel] [--gpu-moe-layers auto|N] [--log-requests|--no-log-requests] [--no-mtp] [--mtp-drafts <1..3>]\n";
 }
 
 /// @brief Parses CLI arguments into `CliOptions`.
@@ -239,6 +240,16 @@ void printUsage()
                     return std::nullopt;
                 opts.maxGpus = count;
             }
+        } else if (arg == "--tensor-parallel") {
+            opts.tensorParallel = true;
+        } else if (arg == "--split-mode" && i + 1 < argc) {
+            const std::string_view mode(argv[++i]);
+            if (mode == "layer")
+                opts.tensorParallel = false;
+            else if (mode == "tensor")
+                opts.tensorParallel = true;
+            else
+                return std::nullopt;
         } else if (arg == "--gpu-moe-layers" && i + 1 < argc) {
             const std::string_view valStr(argv[++i]);
             if (valStr == "auto") {
@@ -373,6 +384,7 @@ int main(int argc, char* argv[])
             q4Opts.prefixCacheSlots = opts->prefixCacheSlots;
             q4Opts.prefixCachePrecision = opts->prefixCachePrecision;
             q4Opts.gpuMoeLayers = opts->gpuMoeLayers;
+            q4Opts.tensorParallel = opts->tensorParallel;
             auto loaded = Herald::Qwen4ExpModelRunner::loadFromFile(*opts->modelPath, std::move(backends), q4Opts);
             if (!loaded) {
                 std::cerr << "Failed to load Qwen4Exp model: " << loaded.error().message << '\n';
@@ -387,10 +399,14 @@ int main(int argc, char* argv[])
             }
             std::string splitStr;
             const auto& counts = qwen4Runner->perDeviceLayerCounts();
-            for (std::size_t d = 0; d < counts.size(); ++d) {
-                if (d > 0)
-                    splitStr.push_back('+');
-                splitStr.append(std::to_string(counts[d]));
+            if (qwen4Runner->tensorParallelActive()) {
+                splitStr = "TP " + std::to_string(qwen4Runner->config().numLayers) + "x" + std::to_string(counts.size());
+            } else {
+                for (std::size_t d = 0; d < counts.size(); ++d) {
+                    if (d > 0)
+                        splitStr.push_back('+');
+                    splitStr.append(std::to_string(counts[d]));
+                }
             }
             const std::string_view pcName = [&]() noexcept -> std::string_view {
                 switch (opts->prefixCachePrecision) {

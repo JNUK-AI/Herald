@@ -3221,4 +3221,57 @@ std::expected<void, ErrorCode> CpuBackend::moeGroupedMatMul(
     return moeMatVec(dst, weights, weightType, x, expertIds, rows, cols, activeCount, xGroupSize == 1, xGroupSize);
 }
 
+std::expected<void, ErrorCode> CpuBackend::flush() noexcept
+{
+    return { };
+}
+
+std::expected<void, ErrorCode> CpuBackend::f32ToF16(
+    BufferId dstF16,
+    BufferId srcF32,
+    std::size_t count) noexcept
+{
+    if (count == 0)
+        return std::unexpected(ErrorCode::InvalidShape);
+    const auto dBytes = checkedMul(count, sizeof(std::uint16_t));
+    const auto sBytes = floatBytes(count);
+    if (!dBytes || !sBytes)
+        return std::unexpected(ErrorCode::InvalidSize);
+    auto dB = requireMutable(dstF16, *dBytes);
+    auto sB = requireConst(srcF32, *sBytes);
+    if (!dB)
+        return std::unexpected(dB.error());
+    if (!sB)
+        return std::unexpected(sB.error());
+    auto* dst = reinterpret_cast<std::uint16_t*>((*dB)->data());
+    const auto* src = reinterpret_cast<const float*>((*sB)->data());
+    for (std::size_t i = 0; i < count; ++i)
+        dst[i] = Gguf::float32ToFp16(src[i]);
+    return { };
+}
+
+std::expected<void, ErrorCode> CpuBackend::f16ToF32(
+    BufferId dstF32,
+    BufferId srcF16,
+    std::size_t count) noexcept
+{
+    if (count == 0)
+        return std::unexpected(ErrorCode::InvalidShape);
+    const auto dBytes = floatBytes(count);
+    const auto sBytes = checkedMul(count, sizeof(std::uint16_t));
+    if (!dBytes || !sBytes)
+        return std::unexpected(ErrorCode::InvalidSize);
+    auto dB = requireMutable(dstF32, *dBytes);
+    auto sB = requireConst(srcF16, *sBytes);
+    if (!dB)
+        return std::unexpected(dB.error());
+    if (!sB)
+        return std::unexpected(sB.error());
+    auto* dst = reinterpret_cast<float*>((*dB)->data());
+    const auto* src = reinterpret_cast<const std::uint16_t*>((*sB)->data());
+    for (std::size_t i = 0; i < count; ++i)
+        dst[i] = Gguf::fp16ToFloat32(src[i]);
+    return { };
+}
+
 } // namespace Compute

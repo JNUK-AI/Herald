@@ -1463,6 +1463,22 @@ void testLiveOracleParityIfAvailable(Compute::KernelProfile profile)
                 for (auto id : { gBRf, gBNf, gBWf })
                     (void)gpu.free(id);
             }
+            {
+                expect(gpu.flush().has_value(), "gpu flush ok");
+                const std::vector<float> fpSrc { 0.0F, 1.0F, -2.5F, 0.125F, 42.0F, -0.0625F, 3.25F, -7.5F };
+                auto cS = uploadFloats(cpu, fpSrc), cH = *cpu.allocate(fpSrc.size() * sizeof(std::uint16_t)), cO = *cpu.allocate(fpSrc.size() * sizeof(float));
+                auto gS = uploadFloats(gpu, fpSrc), gH = *gpu.allocate(fpSrc.size() * sizeof(std::uint16_t)), gO = *gpu.allocate(fpSrc.size() * sizeof(float));
+                expect(cpu.f32ToF16(cH, cS, fpSrc.size()).has_value()
+                        && cpu.f16ToF32(cO, cH, fpSrc.size()).has_value()
+                        && gpu.f32ToF16(gH, gS, fpSrc.size()).has_value()
+                        && gpu.f16ToF32(gO, gH, fpSrc.size()).has_value(),
+                    "gpu f32ToF16/f16ToF32 ok");
+                checkParity(downloadFloats(gpu, gO, fpSrc.size()), downloadFloats(cpu, cO, fpSrc.size()), "f32/f16 round-trip parity");
+                for (auto id : { cS, cH, cO })
+                    (void)cpu.free(id);
+                for (auto id : { gS, gH, gO })
+                    (void)gpu.free(id);
+            }
             for (auto id : { cBX, cBW, cBG, cBXn, cBL, cBM, cBR, cBB })
                 (void)cpu.free(id);
             for (auto id : { gBX, gBW, gBG, gBXn, gBL, gBM, gBR, gBB })

@@ -167,7 +167,7 @@ package HeraldVerification {
     }
 
     verification def VerifyREQ008_PortableComputePlatform {
-        doc /* Partially discharged: POSIX.1-2024 (sockets, mmap, dlopen), lib/compute 3-tier CPU hierarchy (generic/, fused x86_64/generic SSE2, runtime CPUID+XGETBV-dispatched amd/zen3 AVX2+FMA3+F16C incl. HostQuant) with 3-way parity, and lib/opencl modular generic/ + qwen/qwen35/ + amd/gfx1200/ 98-kernel (68 generic + 30 amd/gfx1200) dlopen OpenCL backend with dual-GPU pipeline-parallel offload (--gpus, --gpu-moe-layers), Wave32 ds_bpermute zero-LDS/zero-barrier dense/MoE/small-batch GEMV and fused SwiGLU, vectorized Q5_K/Q6_K GEMV, fused hcResidualInjectAndNorm, native RDNA 4 16x16x16 WMMA dense prefill GEMMs (Q4_K/Q5_K/Q6_K/Q8_0), 7 expert-grouped MoE WMMA GEMM/SwiGLU kernels (Q4_K/Q5_K/Q6_K/IQ4_XS), and register-resident gated_deltanet_batch verified on live AMD gfx1200; Apple Metal (M1) remains pending. */
+        doc /* Partially discharged: POSIX.1-2024 (sockets, mmap, dlopen), lib/compute 3-tier CPU hierarchy (generic/, fused x86_64/generic SSE2, runtime CPUID+XGETBV-dispatched amd/zen3 AVX2+FMA3+F16C incl. HostQuant) with 3-way parity, and lib/opencl modular generic/ + qwen/qwen35/ + amd/gfx1200/ 100-kernel (70 generic + 30 amd/gfx1200) dlopen OpenCL backend with dual-GPU pipeline-parallel and tensor-parallel offload (--gpus, --gpu-moe-layers, --tensor-parallel, --split-mode layer|tensor), Wave32 ds_bpermute zero-LDS/zero-barrier dense/MoE/small-batch GEMV and fused SwiGLU, vectorized Q5_K/Q6_K GEMV, fused hcResidualInjectAndNorm, native RDNA 4 16x16x16 WMMA dense prefill GEMMs (Q4_K/Q5_K/Q6_K/Q8_0), 7 expert-grouped MoE WMMA GEMM/SwiGLU kernels (Q4_K/Q5_K/Q6_K/IQ4_XS), and register-resident gated_deltanet_batch verified on live AMD gfx1200; Apple Metal (M1) remains pending. */
         @VerificationTrace {
             requirementId = "REQ-008";
             subsystem = "compute";
@@ -182,7 +182,7 @@ package HeraldVerification {
         subject server : InferenceServer;
         attribute result : VerificationRecord {
             :>> verdict = "partial";
-            :>> evidence = "POSIX.1-2024 host (sockets/mmap/dlopen), lib/compute kernels/{generic,x86_64/generic,amd/zen3} (ComputeBackend.tla 116 states, compute_tests 3-way parity + ThreadPool exact-once + HostQuant, benchmarks/OPT10_CPU_ZEN3.md: x86_64/generic 6.33 tok/s fused SSE2 vs amd/zen3 10.08 tok/s AVX2+FMA3+F16C), and lib/opencl kernels/{generic,amd/gfx1200} + qwen/qwen35/ 98-kernel (68 generic + 30 amd/gfx1200) dlopen OpenCL (OpenCLBackend.tla 18 states, live dual-GPU AMD gfx1200 opencl_tests both profiles, Wave32 ds_bpermute reductions, vectorized Q5_K/Q6_K GEMV, fused hcResidualInjectAndNorm, native RDNA 4 16x16x16 WMMA Q4_K/Q5_K/Q6_K/Q8_0 + grouped MoE WMMA Q4_K/Q5_K/Q6_K/IQ4_XS prefill, reg-resident DeltaNet) verified; Apple Metal (M1) pending";
+            :>> evidence = "POSIX.1-2024 host (sockets/mmap/dlopen), lib/compute kernels/{generic,x86_64/generic,amd/zen3} (ComputeBackend.tla 116 states, compute_tests 3-way parity + ThreadPool exact-once + HostQuant, benchmarks/OPT10_CPU_ZEN3.md: x86_64/generic 6.33 tok/s fused SSE2 vs amd/zen3 10.08 tok/s AVX2+FMA3+F16C), and lib/opencl kernels/{generic,amd/gfx1200} + qwen/qwen35/ 100-kernel (70 generic + 30 amd/gfx1200) dlopen OpenCL (OpenCLBackend.tla 18 states, live dual-GPU AMD gfx1200 opencl_tests both profiles, dual-GPU pipeline and tensor parallelism with FP16 All-Reduce, Wave32 ds_bpermute reductions, vectorized Q5_K/Q6_K GEMV, fused hcResidualInjectAndNorm, native RDNA 4 16x16x16 WMMA Q4_K/Q5_K/Q6_K/Q8_0 + grouped MoE WMMA Q4_K/Q5_K/Q6_K/IQ4_XS prefill, reg-resident DeltaNet) verified; Apple Metal (M1) pending";
         }
         objective {
             verify req008 : PortableComputePlatformRequirement;
@@ -420,7 +420,7 @@ package HeraldVerification {
     }
 
     verification def VerifyREQ019_MultiArchitectureGGUF {
-        doc /* Discharged by gguf_tests (BF16/IQ4_NL/IQ4_XS, typed array getters, ShardedModel), tokenizer_tests (formatQwen4Chat), herald_tests (testQwen4ExpSyntheticForward incl. maxPrefillBatch=512 vs 1 parity), and live 2-shard Qwen4-35B-A3B-UD-Q4_K_M verification on dual gfx1200 + Zen 3 (40/40 GPU MoE offload, grouped MoE WMMA prefill, fused Hyper-Connections hcResidualInjectAndNorm and hcActivateLo slice extraction, prefix state caching, quantized KV cache). */
+        doc /* Discharged by gguf_tests (BF16/IQ4_NL/IQ4_XS, typed array getters, ShardedModel), tokenizer_tests (formatQwen4Chat), herald_tests (testQwen4ExpSyntheticForward incl. maxPrefillBatch=512 vs 1 parity and testQwen4ExpTensorParallelParity single-vs-TP=2 exact token match), and live 2-shard Qwen4-35B-A3B-UD-Q4_K_M verification on dual gfx1200 + Zen 3 (40/40 GPU MoE offload, grouped MoE WMMA prefill, fused Hyper-Connections hcResidualInjectAndNorm and hcActivateLo slice extraction, dual-GPU tensor parallelism sharding MoE/GQA/DeltaNet/LM head, prefix state caching, quantized KV cache). */
         @VerificationTrace {
             requirementId = "REQ-019";
             subsystem = "runner";
@@ -435,7 +435,7 @@ package HeraldVerification {
         subject server : InferenceServer;
         attribute result : VerificationRecord {
             :>> verdict = "pass";
-            :>> evidence = "Multi-shard GGUF v3 loading, BF16/IQ4_NL/IQ4_XS dequantization, formatQwen4Chat, and Qwen4ExpModelRunner (Hyper-Connections with fused hcResidualInjectAndNorm and hcActivateLo slice extraction, PLE n-gram, DeltaNet+QSA, 256-expert MoE, batched prefill maxPrefillBatch=512 with grouped MoE WMMA GEMM vs 1 parity, prefix state caching, q4_0/q8_0/f16/f32 KV cache, and dual-GPU 40/40 VRAM MoE offload) verified";
+            :>> evidence = "Multi-shard GGUF v3 loading, BF16/IQ4_NL/IQ4_XS dequantization, formatQwen4Chat, and Qwen4ExpModelRunner (Hyper-Connections with fused hcResidualInjectAndNorm and hcActivateLo slice extraction, PLE n-gram, DeltaNet+QSA, 256-expert MoE, batched prefill maxPrefillBatch=512 with grouped MoE WMMA GEMM vs 1 parity, dual-GPU tensor parallelism sharding MoE/GQA/DeltaNet/LM head with exact TP=2 parity, prefix state caching, q4_0/q8_0/f16/f32 KV cache, and dual-GPU 40/40 VRAM MoE offload) verified";
         }
         objective {
             verify req019 : MultiArchitectureGGUFRequirement;

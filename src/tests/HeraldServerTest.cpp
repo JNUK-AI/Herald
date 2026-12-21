@@ -1973,25 +1973,22 @@ void testOperationalTelemetry()
 ///          `hcCount = 2`, `hcLowRank = 4`, and Sparse MoE (`2` experts, top-`1`, plus shared expert).
 /// @return Complete GGUF v3 binary image.
 /// @throws std::bad_alloc if buffer allocation fails.
-std::vector<std::byte> buildSyntheticQwen4ExpGguf()
+std::vector<std::byte> buildSyntheticQwen4ExpGguf(std::uint32_t qHeads = 2, std::uint32_t kvHeads = 1, std::uint32_t ssmRank = 2)
 {
     constexpr std::uint32_t layers = 2;
     constexpr std::uint32_t hidden = 8;
     constexpr std::uint32_t hc = 2;
     constexpr std::uint32_t hcDim = hc * hidden; // 16
     constexpr std::uint32_t hcLo = 4;
-    constexpr std::uint32_t qHeads = 2;
-    constexpr std::uint32_t kvHeads = 1;
     constexpr std::uint32_t headDim = 4;
     constexpr std::uint32_t ropeDim = 4;
     constexpr std::uint32_t ssmConv = 4;
     constexpr std::uint32_t ssmState = 4;
     constexpr std::uint32_t ssmGroups = 2;
-    constexpr std::uint32_t ssmRank = 2;
-    constexpr std::uint32_t ssmInner = ssmRank * ssmState; // 8
-    constexpr std::uint32_t keyDim = ssmGroups * ssmState; // 8
-    constexpr std::uint32_t valDim = ssmRank * ssmState; // 8
-    constexpr std::uint32_t convDim = 2 * keyDim + valDim; // 24
+    const std::uint32_t ssmInner = ssmRank * ssmState;
+    constexpr std::uint32_t keyDim = ssmGroups * ssmState;
+    const std::uint32_t valDim = ssmRank * ssmState;
+    const std::uint32_t convDim = 2 * keyDim + valDim;
     constexpr std::uint32_t experts = 2;
     constexpr std::uint32_t expertsUsed = 1;
     constexpr std::uint32_t expFf = 8;
@@ -2298,6 +2295,66 @@ void testQwen4ExpSyntheticForward()
         expect(sContent == dContent, "dual-device qwen4exp matches single-device greedy output");
         dualRunner->reset();
         expect(cpu0->liveBufferCount() == 0 && cpu1->liveBufferCount() == 0, "dual-device qwen4exp frees all buffers");
+    }
+
+    // Verify dual-device tensor-parallel (TP=2) rejects indivisible kvHeads=1 and matches single-device on kvHeads=2/ssmRatio=2 (REQ-008, REQ-019).
+    {
+        auto bad0 = std::make_shared<Compute::CpuBackend>();
+        auto bad1 = std::make_shared<Compute::CpuBackend>();
+        Herald::Qwen4ExpRunnerOptions badOpts;
+        badOpts.maxContextTokens = 128;
+        badOpts.gpuMoeLayers = 2;
+        badOpts.tensorParallel = true;
+        auto badRes = Herald::Qwen4ExpModelRunner::loadFromBuffer(
+            ggufBytes, std::vector<std::shared_ptr<Compute::Backend>> { bad0, bad1 }, badOpts);
+        expect(!badRes.has_value(), "TP=2 rejects indivisible kvHeads=1");
+
+        const auto tpGguf = buildSyntheticQwen4ExpGguf(4U, 2U, 4U);
+        auto refCpu = std::make_shared<Compute::CpuBackend>();
+        Herald::Qwen4ExpRunnerOptions refOpts;
+        refOpts.maxConcurrent = 1;
+        refOpts.maxContextTokens = 128;
+        refOpts.enableThinking = false;
+        refOpts.maxPrefillBatch = 16;
+        refOpts.gpuMoeLayers = 2;
+        refOpts.moeThreads = 1;
+        auto refRunner = Herald::Qwen4ExpModelRunner::loadFromBuffer(tpGguf, refCpu, refOpts);
+        expect(refRunner.has_value(), "load TP reference single-device qwen4exp");
+        Herald::InferenceServer refServer(**refRunner);
+        const auto refResp = refServer.handleRawRequest(makePostRequest(body));
+        expect(refResp.status == Http::StatusCode::Ok, "TP reference single-device HTTP 200");
+
+        auto tp0 = std::make_shared<Compute::CpuBackend>();
+        auto tp1 = std::make_shared<Compute::CpuBackend>();
+        Herald::Qwen4ExpRunnerOptions tpOpts = refOpts;
+        tpOpts.tensorParallel = true;
+        auto tpRunner = Herald::Qwen4ExpModelRunner::loadFromBuffer(
+            tpGguf, std::vector<std::shared_ptr<Compute::Backend>> { tp0, tp1 }, tpOpts);
+        expect(tpRunner.has_value(), "load TP=2 qwen4exp");
+        expect((*tpRunner)->tensorParallelActive(), "TP=2 mode active");
+        expect((*tpRunner)->deviceCount() == 2 && (*tpRunner)->perDeviceLayerCounts().size() == 2
+                && (*tpRunner)->perDeviceLayerCounts()[0] == 2 && (*tpRunner)->perDeviceLayerCounts()[1] == 2,
+            "TP=2 replicates layer count across both devices");
+        expect((*tpRunner)->gpuMoeLayerCount() == 2, "TP=2 offloads MoE shards to both devices");
+        Herald::InferenceServer tpServer(**tpRunner);
+        const auto tpResp = tpServer.handleRawRequest(makePostRequest(body));
+        expect(tpResp.status == Http::StatusCode::Ok, "TP=2 qwen4exp non-stream 200");
+        const auto refJson = Json::parse(extractBody(refResp.wireBytes));
+        const auto tpParsed = Json::parse(extractBody(tpResp.wireBytes));
+        expect(refJson.has_value() && tpParsed.has_value(), "TP=2 JSON parse");
+        const auto* rChoices = refJson->find("choices");
+        const auto* tpChoices = tpParsed->find("choices");
+        expect(rChoices != nullptr && tpChoices != nullptr, "TP=2 choices present");
+        const auto& tpContent = tpChoices->asArray()[0].find("message")->find("content")->asString();
+        expect(tpContent == rChoices->asArray()[0].find("message")->find("content")->asString(),
+            "TP=2 qwen4exp matches single-device greedy output");
+        // Verify TP=2 prefix cache hit path as well.
+        const auto tpResp2 = tpServer.handleRawRequest(makePostRequest(body2));
+        expect(tpResp2.status == Http::StatusCode::Ok, "TP=2 qwen4exp warm prefix cache 200");
+        refRunner->reset();
+        tpRunner->reset();
+        expect(refCpu->liveBufferCount() == 0 && tp0->liveBufferCount() == 0 && tp1->liveBufferCount() == 0,
+            "TP=2 qwen4exp frees all buffers");
     }
 
     // Verify Qwen4 native chat template formatting (reasoning effort + <tools> + assistant thinking history).

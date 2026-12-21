@@ -1401,6 +1401,37 @@ public:
         std::size_t numExperts,
         std::size_t activeCount,
         std::size_t xGroupSize = 1) noexcept = 0;
+
+    /// @brief Submits all queued commands to the device without blocking the host (`REQ-008`, `REQ-019`, `COMP-003`).
+    /// @details Enables concurrent execution across multiple GPU command queues before host
+    ///          synchronization during dual-GPU tensor parallelism.
+    /// @return Empty expected on success, or `ErrorCode`.
+    /// @throws None (noexcept).
+    [[nodiscard]] virtual std::expected<void, ErrorCode> flush() noexcept = 0;
+
+    /// @brief Converts a contiguous FP32 vector to IEEE-754 binary16 on device (`REQ-008`, `REQ-019`, `COMP-003`).
+    /// @details Used to halve host/PCIe transfer bandwidth during batched multi-GPU All-Reduce.
+    /// @param[out] dstF16 Destination buffer holding at least `count` `uint16_t` FP16 elements.
+    /// @param[in] srcF32 Source buffer holding at least `count` FP32 floats.
+    /// @param[in] count Number of elements to convert (`> 0`).
+    /// @return Empty expected on success, or `ErrorCode`.
+    /// @throws None (noexcept).
+    [[nodiscard]] virtual std::expected<void, ErrorCode> f32ToF16(
+        BufferId dstF16,
+        BufferId srcF32,
+        std::size_t count) noexcept = 0;
+
+    /// @brief Converts a contiguous IEEE-754 binary16 vector to FP32 on device (`REQ-008`, `REQ-019`, `COMP-003`).
+    /// @details Restores FP32 activations after FP16-compressed multi-GPU All-Reduce.
+    /// @param[out] dstF32 Destination buffer holding at least `count` FP32 floats.
+    /// @param[in] srcF16 Source buffer holding at least `count` `uint16_t` FP16 elements.
+    /// @param[in] count Number of elements to convert (`> 0`).
+    /// @return Empty expected on success, or `ErrorCode`.
+    /// @throws None (noexcept).
+    [[nodiscard]] virtual std::expected<void, ErrorCode> f16ToF32(
+        BufferId dstF32,
+        BufferId srcF16,
+        std::size_t count) noexcept = 0;
 };
 
 } // namespace Compute

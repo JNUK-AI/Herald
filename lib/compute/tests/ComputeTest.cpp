@@ -1310,6 +1310,23 @@ void testFusedHyperConnectionOps()
         "reject zero eps");
     for (auto id : { loRef, loOnlyRef, loFused, loOnlyFused, blkBuf, wBuf, wbBuf, tmpR, tmpN })
         (void)cpu.free(id);
+
+    // 3. Verify flush(), f32ToF16(), and f16ToF32() round-trip and validation (REQ-008, REQ-019, COMP-003).
+    expect(cpu.flush().has_value(), "cpu flush ok");
+    const std::vector<float> fpSrc { 0.0F, 1.0F, -2.5F, 0.125F, 42.0F, -0.0625F };
+    auto srcB = uploadFloats(cpu, fpSrc);
+    auto f16B = *cpu.allocate(fpSrc.size() * sizeof(std::uint16_t));
+    auto outB = *cpu.allocate(fpSrc.size() * sizeof(float));
+    expect(cpu.f32ToF16(f16B, srcB, fpSrc.size()).has_value()
+            && cpu.f16ToF32(outB, f16B, fpSrc.size()).has_value(),
+        "cpu f32ToF16/f16ToF32 ok");
+    const auto fpOut = downloadFloats(cpu, outB, fpSrc.size());
+    for (std::size_t i = 0; i < fpSrc.size(); ++i)
+        expect(approx(fpOut[i], fpSrc[i], 1e-4F), "cpu f32/f16 round-trip match");
+    expect(!cpu.f32ToF16(f16B, srcB, 0).has_value() && !cpu.f16ToF32(outB, f16B, 0).has_value(),
+        "reject zero count in f32/f16 conversions");
+    for (auto id : { srcB, f16B, outB })
+        (void)cpu.free(id);
 }
 
 } // namespace

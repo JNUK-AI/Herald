@@ -257,6 +257,8 @@ std::expected<std::unique_ptr<OpenCLBackend>, Compute::ErrorCode> OpenCLBackend:
         || !makeKernel("herald_hc_combine_streams", backend->m_kHcCombineStreams)
         || !makeKernel("herald_hc_residual_inject", backend->m_kHcResidualInject)
         || !makeKernel("herald_hc_residual_inject_and_norm", backend->m_kHcResidualInjectAndNorm)
+        || !makeKernel("herald_f32_to_f16", backend->m_kF32ToF16)
+        || !makeKernel("herald_f16_to_f32", backend->m_kF16ToF32)
         || !makeKernel("herald_moe_topk_router", backend->m_kMoeTopKRouter)
         || !makeKernel("herald_moe_weighted_combine", backend->m_kMoeWeightedCombine)
         || !makeKernel("herald_moe_matvec_f32", backend->m_kMoeMatVecF32)
@@ -427,6 +429,8 @@ OpenCLBackend::~OpenCLBackend() noexcept
     relKernel(m_kHcCombineStreams);
     relKernel(m_kHcResidualInject);
     relKernel(m_kHcResidualInjectAndNorm);
+    relKernel(m_kF32ToF16);
+    relKernel(m_kF16ToF32);
     relKernel(m_kMoeTopKRouter);
     relKernel(m_kMoeWeightedCombine);
     relKernel(m_kMoeMatVecF32);
@@ -3561,6 +3565,61 @@ std::expected<void, Compute::ErrorCode> OpenCLBackend::moeGroupedMatMul(
         return std::unexpected(Compute::ErrorCode::BackendFailure);
     }
     return launch2DWithLocal(wmmaKernel, ((rows + 63) / 64) * 128, numExperts, 128, 1);
+}
+
+std::expected<void, Compute::ErrorCode> OpenCLBackend::flush() noexcept
+{
+    if (!m_queue || !m_lib.api().flush)
+        return std::unexpected(Compute::ErrorCode::BackendFailure);
+    return (m_lib.api().flush(m_queue) == clSuccess)
+        ? std::expected<void, Compute::ErrorCode> { }
+        : std::unexpected(Compute::ErrorCode::BackendFailure);
+}
+
+std::expected<void, Compute::ErrorCode> OpenCLBackend::f32ToF16(
+    Compute::BufferId dstF16,
+    Compute::BufferId srcF32,
+    std::size_t count) noexcept
+{
+    if (count == 0)
+        return std::unexpected(Compute::ErrorCode::InvalidShape);
+    auto dB = requireBuffer(dstF16, count * sizeof(std::uint16_t));
+    auto sB = requireBuffer(srcF32, count * sizeof(float));
+    if (!dB)
+        return std::unexpected(dB.error());
+    if (!sB)
+        return std::unexpected(sB.error());
+    const auto& api = m_lib.api();
+    const auto nU = static_cast<ClUInt>(count);
+    if (!setArg(api, m_kF32ToF16, 0, *dB)
+        || !setArg(api, m_kF32ToF16, 1, *sB)
+        || !setArg(api, m_kF32ToF16, 2, nU)) {
+        return std::unexpected(Compute::ErrorCode::BackendFailure);
+    }
+    return launch1D(m_kF32ToF16, count);
+}
+
+std::expected<void, Compute::ErrorCode> OpenCLBackend::f16ToF32(
+    Compute::BufferId dstF32,
+    Compute::BufferId srcF16,
+    std::size_t count) noexcept
+{
+    if (count == 0)
+        return std::unexpected(Compute::ErrorCode::InvalidShape);
+    auto dB = requireBuffer(dstF32, count * sizeof(float));
+    auto sB = requireBuffer(srcF16, count * sizeof(std::uint16_t));
+    if (!dB)
+        return std::unexpected(dB.error());
+    if (!sB)
+        return std::unexpected(sB.error());
+    const auto& api = m_lib.api();
+    const auto nU = static_cast<ClUInt>(count);
+    if (!setArg(api, m_kF16ToF32, 0, *dB)
+        || !setArg(api, m_kF16ToF32, 1, *sB)
+        || !setArg(api, m_kF16ToF32, 2, nU)) {
+        return std::unexpected(Compute::ErrorCode::BackendFailure);
+    }
+    return launch1D(m_kF16ToF32, count);
 }
 
 } // namespace OpenCL

@@ -96,6 +96,8 @@ struct ApiTable {
     ClCommandQueue (*createCommandQueue)(ClContext, ClDeviceId, ClQueueProperties, ClInt*) { nullptr };
     /// @brief Pointer to `clReleaseCommandQueue`.
     ClInt (*releaseCommandQueue)(ClCommandQueue) { nullptr };
+    /// @brief Pointer to `clFlush`.
+    ClInt (*flush)(ClCommandQueue) { nullptr };
     /// @brief Pointer to `clFinish`.
     ClInt (*finish)(ClCommandQueue) { nullptr };
     /// @brief Pointer to `clCreateBuffer`.

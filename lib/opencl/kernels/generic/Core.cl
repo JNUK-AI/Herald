@@ -1259,6 +1259,40 @@ __kernel void herald_hc_residual_inject_and_norm(
     }
 }
 
+/// @brief Converts FP32 activations to IEEE-754 binary16 for bandwidth-halved All-Reduce (`REQ-008`, `REQ-019`, `OCL-002`).
+/// @details Uses OpenCL C 1.2 §6.12.7 `vstore_half` so no `cl_khr_fp16` pragma is required.
+/// @param[out] dst Output buffer of `count` packed `ushort` FP16 elements.
+/// @param[in] src Input buffer of `count` FP32 floats.
+/// @param[in] count Number of elements to convert.
+__kernel void herald_f32_to_f16(
+    __global ushort* dst,
+    __global const float* src,
+    uint count)
+{
+    uint idx = (uint)get_global_id(0);
+    if (idx >= count) {
+        return;
+    }
+    vstore_half(src[idx], idx, (__global half*)dst);
+}
+
+/// @brief Converts IEEE-754 binary16 activations back to FP32 after All-Reduce (`REQ-008`, `REQ-019`, `OCL-002`).
+/// @details Uses OpenCL C 1.2 §6.12.7 `vload_half` so no `cl_khr_fp16` pragma is required.
+/// @param[out] dst Output buffer of `count` FP32 floats.
+/// @param[in] src Input buffer of `count` packed `ushort` FP16 elements.
+/// @param[in] count Number of elements to convert.
+__kernel void herald_f16_to_f32(
+    __global float* dst,
+    __global const ushort* src,
+    uint count)
+{
+    uint idx = (uint)get_global_id(0);
+    if (idx >= count) {
+        return;
+    }
+    dst[idx] = vload_half(idx, (__global const half*)src);
+}
+
 /// @brief Softmax + top-K expert selection + renormalization on device (`REQ-019`, `OCL-002`).
 /// @details Must be launched as `global = (256, batch), local = (256, 1)`.
 ///          Uses parallel 256-lane LDS argmax reductions for `num_experts <= 256` (matching

@@ -702,6 +702,21 @@ public:
         std::size_t activeCount,
         std::size_t xGroupSize = 1) noexcept override;
 
+    /// @copydoc Compute::Backend::flush
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> flush() noexcept override;
+
+    /// @copydoc Compute::Backend::f32ToF16
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> f32ToF16(
+        Compute::BufferId dstF16,
+        Compute::BufferId srcF32,
+        std::size_t count) noexcept override;
+
+    /// @copydoc Compute::Backend::f16ToF32
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> f16ToF32(
+        Compute::BufferId dstF32,
+        Compute::BufferId srcF16,
+        std::size_t count) noexcept override;
+
 private:
     /// @brief Tracks a live `cl_mem` object together with its allocated byte size.
     struct BufferEntry {
@@ -830,6 +845,8 @@ private:
     ClKernel m_kHcCombineStreams { nullptr }; ///< `herald_hc_combine_streams` kernel (`REQ-019`).
     ClKernel m_kHcResidualInject { nullptr }; ///< `herald_hc_residual_inject` kernel (`REQ-019`).
     ClKernel m_kHcResidualInjectAndNorm { nullptr }; ///< `herald_hc_residual_inject_and_norm` kernel (`REQ-008`, `REQ-019`).
+    ClKernel m_kF32ToF16 { nullptr }; ///< `herald_f32_to_f16` kernel (`REQ-008`, `REQ-019`).
+    ClKernel m_kF16ToF32 { nullptr }; ///< `herald_f16_to_f32` kernel (`REQ-008`, `REQ-019`).
     ClKernel m_kMoeTopKRouter { nullptr }; ///< `herald_moe_topk_router` kernel (`REQ-019`).
     ClKernel m_kMoeWeightedCombine { nullptr }; ///< `herald_moe_weighted_combine` kernel (`REQ-019`).
     ClKernel m_kMoeMatVecF32 { nullptr }; ///< `herald_moe_matvec_f32` kernel (`REQ-019`).

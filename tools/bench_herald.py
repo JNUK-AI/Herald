@@ -627,6 +627,7 @@ def main() -> int:
         help="Kernel hierarchy selection.",
     )
     parser.add_argument("--gpus", type=int, default=None, help="Number of OpenCL GPUs to use.")
+    parser.add_argument("--tensor-parallel", action="store_true", help="Enable dual/multi-GPU tensor parallelism.")
     parser.add_argument("--gpu-moe-layers", type=int, default=None, help="MoE layers offloaded to GPU.")
     parser.add_argument("--no-mtp", action="store_true", help="Disable MTP speculative decoding.")
     parser.add_argument("--mtp-drafts", type=int, choices=(1, 2, 3), default=None, help="MTP draft count (1..3).")
@@ -670,6 +671,8 @@ def main() -> int:
     ]
     if args.gpus is not None:
         cmd.extend(["--gpus", str(args.gpus)])
+    if args.tensor_parallel:
+        cmd.append("--tensor-parallel")
     if args.gpu_moe_layers is not None:
         cmd.extend(["--gpu-moe-layers", str(args.gpu_moe_layers)])
     if args.no_mtp:

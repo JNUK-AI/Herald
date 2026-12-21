@@ -383,6 +383,11 @@ Qwen4ExpModelRunner::Qwen4ExpModelRunner(
 Qwen4ExpModelRunner::~Qwen4ExpModelRunner() noexcept
 {
     m_admission.shutdown();
+    m_tpStop.store(true, std::memory_order_release);
+    for (auto& t : m_tpWorkers) {
+        if (t.joinable())
+            t.join();
+    }
     releaseBuffers();
 }
 
@@ -394,7 +399,63 @@ void Qwen4ExpModelRunner::releaseBuffers() noexcept
             id = Compute::invalidBufferId;
         }
     };
-    if (m_outputDeviceIdx < m_devices.size() && m_devices[m_outputDeviceIdx].backend) {
+    if (m_tensorParallel) {
+        for (std::size_t r = 0; r < m_devices.size(); ++r) {
+            if (!m_devices[r].backend)
+                continue;
+            auto& b = *m_devices[r].backend;
+            if (r < m_outputHcNormShards.size())
+                freeBuf(b, m_outputHcNormShards[r]);
+            if (r < m_outputHcDownShards.size())
+                freeBuf(b, m_outputHcDownShards[r].id);
+            if (r < m_outputHcUpShards.size())
+                freeBuf(b, m_outputHcUpShards[r].id);
+            if (r < m_lmHeadShards.size())
+                freeBuf(b, m_lmHeadShards[r].id);
+        }
+        for (auto& l : m_layers) {
+            if (!m_devices.empty() && m_devices[0].backend) {
+                freeBuf(*m_devices[0].backend, l.pleKey.id);
+                freeBuf(*m_devices[0].backend, l.pleValue.id);
+            }
+            for (auto& sh : l.shards) {
+                if (sh.deviceIdx >= m_devices.size() || !m_devices[sh.deviceIdx].backend)
+                    continue;
+                auto& b = *m_devices[sh.deviceIdx].backend;
+                freeBuf(b, sh.hcAttnNormDev);
+                freeBuf(b, sh.hcAttnDownInject.id);
+                freeBuf(b, sh.hcAttnUp.id);
+                freeBuf(b, sh.hcFfnNormDev);
+                freeBuf(b, sh.hcFfnDownInject.id);
+                freeBuf(b, sh.hcFfnUp.id);
+                freeBuf(b, sh.attnQkvGate.id);
+                freeBuf(b, sh.ssmBetaAlpha.id);
+                freeBuf(b, sh.ssmConv1d.id);
+                freeBuf(b, sh.ssmDtBias.id);
+                freeBuf(b, sh.ssmA.id);
+                freeBuf(b, sh.ssmNorm.id);
+                freeBuf(b, sh.ssmOut.id);
+                freeBuf(b, sh.convState);
+                freeBuf(b, sh.ssmState);
+                freeBuf(b, sh.attnQ.id);
+                freeBuf(b, sh.attnK.id);
+                freeBuf(b, sh.attnV.id);
+                freeBuf(b, sh.attnOutput.id);
+                freeBuf(b, sh.attnQNorm.id);
+                freeBuf(b, sh.attnKNorm.id);
+                freeBuf(b, sh.kCache);
+                freeBuf(b, sh.vCache);
+                freeBuf(b, sh.routerWeightDev.id);
+                freeBuf(b, sh.sharedGateWeightDev.id);
+                freeBuf(b, sh.gateExpsDev);
+                freeBuf(b, sh.upExpsDev);
+                freeBuf(b, sh.downExpsDev);
+                freeBuf(b, sh.gateShexp.id);
+                freeBuf(b, sh.upShexp.id);
+                freeBuf(b, sh.downShexp.id);
+            }
+        }
+    } else if (m_outputDeviceIdx < m_devices.size() && m_devices[m_outputDeviceIdx].backend) {
         auto& outB = *m_devices[m_outputDeviceIdx].backend;
         freeBuf(outB, m_outputHcNormDev);
         freeBuf(outB, m_outputHcDown.id);
@@ -523,6 +584,7 @@ void Qwen4ExpModelRunner::releaseBuffers() noexcept
         freeBuf(b, d.bufBatchPleEmb);
         freeBuf(b, d.bufBatchPleKey);
         freeBuf(b, d.bufBatchPleVal);
+        freeBuf(b, d.bufBatchAllReduceF16);
         d.batchAllocated = false;
     }
 }
@@ -774,7 +836,642 @@ std::expected<std::unique_ptr<Qwen4ExpModelRunner>, APIError> Qwen4ExpModelRunne
         }
     }
 
+    auto quantBlockSize = [](Gguf::TensorType t) noexcept -> std::size_t {
+        switch (t) {
+        case Gguf::TensorType::Q2_K:
+        case Gguf::TensorType::Q3_K:
+        case Gguf::TensorType::Q4_K:
+        case Gguf::TensorType::Q5_K:
+        case Gguf::TensorType::Q6_K:
+        case Gguf::TensorType::Q8_K:
+        case Gguf::TensorType::IQ4_XS:
+            return 256;
+        case Gguf::TensorType::Q4_0:
+        case Gguf::TensorType::Q4_1:
+        case Gguf::TensorType::Q5_0:
+        case Gguf::TensorType::Q5_1:
+        case Gguf::TensorType::Q8_0:
+        case Gguf::TensorType::Q8_1:
+        case Gguf::TensorType::IQ4_NL:
+            return 32;
+        case Gguf::TensorType::F32:
+        case Gguf::TensorType::F16:
+        case Gguf::TensorType::BF16:
+            return 1;
+        }
+        return 0;
+    };
+
     const std::size_t numDevices = runner->m_devices.size();
+    const bool useTp = options.tensorParallel && numDevices >= 2;
+    if (useTp) {
+        const std::size_t tp = numDevices;
+        if (c.numQHeads == 0 || (c.numQHeads % tp) != 0
+            || c.numKVHeads == 0 || (c.numKVHeads % tp) != 0
+            || c.ssmGroupCount == 0 || (c.ssmGroupCount % tp) != 0
+            || c.ssmTimeStepRank == 0 || (c.ssmTimeStepRank % tp) != 0
+            || (c.ssmTimeStepRank % c.ssmGroupCount) != 0
+            || c.expertFfnDim == 0 || (c.expertFfnDim % tp) != 0
+            || c.sharedExpertFfnDim == 0 || (c.sharedExpertFfnDim % tp) != 0) {
+            return std::unexpected(runnerError("Model dimensions are not evenly divisible by TP world size", "invalid_tp_shape"));
+        }
+
+        const std::size_t localQHeads = c.numQHeads / tp;
+        const std::size_t localKVHeads = c.numKVHeads / tp;
+        const std::size_t localSsmG = c.ssmGroupCount / tp;
+        const std::size_t localSsmV = c.ssmTimeStepRank / tp;
+        const std::size_t ssmRatio = c.ssmTimeStepRank / c.ssmGroupCount;
+        const std::size_t localFf = c.expertFfnDim / tp;
+        const std::size_t localShFfn = c.sharedExpertFfnDim / tp;
+        const std::size_t localQDim = localQHeads * c.headDim;
+        const std::size_t localKvDim = localKVHeads * c.headDim;
+        const std::size_t localKeyDim = localSsmG * c.ssmStateSize;
+        const std::size_t localValDim = localSsmV * c.ssmStateSize;
+        const std::size_t localConvDim = localKeyDim * 2 + localValDim;
+        const std::size_t localKvRowBytes = Compute::kvCacheRowBytes(options.kvCacheType, localKvDim);
+        if (localKvRowBytes == 0)
+            return std::unexpected(runnerError("Invalid KV cache type for TP", "invalid_kv_cache_type"));
+
+        auto uploadBytesOn = [](Compute::Backend& backend, std::span<const std::byte> bytes) -> std::expected<Compute::BufferId, APIError> {
+            auto id = backend.allocate(bytes.size());
+            if (!id)
+                return std::unexpected(runnerError(std::string(Compute::describeError(id.error())), "alloc_failed"));
+            if (auto ok = backend.upload(*id, bytes); !ok) {
+                (void)backend.free(*id);
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error())), "upload_failed"));
+            }
+            return *id;
+        };
+
+        auto sliceRowSpan = [&](const Gguf::TensorRef& ref, std::size_t rowOffset, std::size_t rowCount, std::vector<std::byte>& tmp, Gguf::TensorType& outType) -> std::expected<std::span<const std::byte>, APIError> {
+            const std::size_t cols = static_cast<std::size_t>(ref.info->dimensions[0]);
+            const auto rowBytesOpt = Gguf::computeTensorByteSize(ref.info->type, std::array<std::uint64_t, 1> { cols });
+            if (!rowBytesOpt)
+                return std::unexpected(runnerError("Invalid row byte size during TP shard", "invalid_tensor"));
+            const std::size_t rowBytes = static_cast<std::size_t>(*rowBytesOpt);
+            if (isNativeQuant(ref.info->type)) {
+                outType = ref.info->type;
+                return ref.data.subspan(rowOffset * rowBytes, rowCount * rowBytes);
+            }
+            std::vector<float> f32(rowCount * cols);
+            if (!dequantizeRow(ref.data.data() + rowOffset * rowBytes, ref.info->type, rowCount * cols, f32.data()))
+                return std::unexpected(runnerError("Unsupported tensor type during TP row shard", "unsupported_type"));
+            tmp.resize(f32.size() * sizeof(float));
+            std::memcpy(tmp.data(), f32.data(), tmp.size());
+            outType = Gguf::TensorType::F32;
+            return std::span<const std::byte>(tmp);
+        };
+
+        auto uploadRowSliceOn = [&](Compute::Backend& backend, std::string_view name, std::size_t rowOffset, std::size_t rowCount, DeviceWeight& out) -> std::expected<void, APIError> {
+            const auto ref = runner->m_model->findTensor(name);
+            if (!ref)
+                return std::unexpected(runnerError("Missing tensor: " + std::string(name), "missing_tensor"));
+            const std::size_t cols = static_cast<std::size_t>(ref->info->dimensions[0]);
+            std::vector<std::byte> tmp;
+            Gguf::TensorType outType = ref->info->type;
+            auto span = sliceRowSpan(*ref, rowOffset, rowCount, tmp, outType);
+            if (!span)
+                return std::unexpected(span.error());
+            auto id = uploadBytesOn(backend, *span);
+            if (!id)
+                return std::unexpected(id.error());
+            out = DeviceWeight { .id = *id, .type = outType, .rows = rowCount, .cols = cols };
+            return { };
+        };
+
+        auto uploadColSliceOn = [&](Compute::Backend& backend, std::string_view name, std::size_t colOffset, std::size_t colCount, DeviceWeight& out) -> std::expected<void, APIError> {
+            const auto ref = runner->m_model->findTensor(name);
+            if (!ref)
+                return std::unexpected(runnerError("Missing tensor: " + std::string(name), "missing_tensor"));
+            const std::size_t cols = static_cast<std::size_t>(ref->info->dimensions[0]);
+            const std::size_t rows = ref->info->dimensionCount >= 2 ? static_cast<std::size_t>(ref->info->dimensions[1]) : 1;
+            const std::size_t qBlk = quantBlockSize(ref->info->type);
+            if (qBlk == 0 || (colOffset % qBlk) != 0 || (colCount % qBlk) != 0 || (cols % qBlk) != 0)
+                return std::unexpected(runnerError("Unaligned TP column slice: " + std::string(name), "unaligned_tp_slice"));
+            const auto srcRowOpt = Gguf::computeTensorByteSize(ref->info->type, std::array<std::uint64_t, 1> { cols });
+            const auto offByteOpt = (colOffset == 0)
+                ? std::expected<std::uint64_t, Gguf::ErrorCode> { 0 }
+                : Gguf::computeTensorByteSize(ref->info->type, std::array<std::uint64_t, 1> { colOffset });
+            const auto dstRowOpt = Gguf::computeTensorByteSize(ref->info->type, std::array<std::uint64_t, 1> { colCount });
+            if (!srcRowOpt || !offByteOpt || !dstRowOpt)
+                return std::unexpected(runnerError("Invalid column slice byte size", "invalid_tensor"));
+            const std::size_t srcRowB = static_cast<std::size_t>(*srcRowOpt);
+            const std::size_t offB = static_cast<std::size_t>(*offByteOpt);
+            const std::size_t dstRowB = static_cast<std::size_t>(*dstRowOpt);
+            std::vector<std::byte> packed(rows * dstRowB);
+            for (std::size_t r = 0; r < rows; ++r)
+                std::memcpy(packed.data() + r * dstRowB, ref->data.data() + r * srcRowB + offB, dstRowB);
+            if (isNativeQuant(ref->info->type)) {
+                auto id = uploadBytesOn(backend, packed);
+                if (!id)
+                    return std::unexpected(id.error());
+                out = DeviceWeight { .id = *id, .type = ref->info->type, .rows = rows, .cols = colCount };
+                return { };
+            }
+            std::vector<float> tmp(rows * colCount);
+            if (!dequantizeRow(packed.data(), ref->info->type, tmp.size(), tmp.data()))
+                return std::unexpected(runnerError("Unsupported tensor type during TP col shard", "unsupported_type"));
+            auto id = uploadBytesOn(backend, std::as_bytes(std::span(tmp)));
+            if (!id)
+                return std::unexpected(id.error());
+            out = DeviceWeight { .id = *id, .type = Gguf::TensorType::F32, .rows = rows, .cols = colCount };
+            return { };
+        };
+
+        // Cyclic head sharding for DeltaNet preserves lvh % localSsmG == lkh identically with zero kernel changes.
+        auto uploadDeltaNetQkvGateShardOn = [&](Compute::Backend& backend, std::string_view name, std::size_t rank, DeviceWeight& out) -> std::expected<void, APIError> {
+            const auto ref = runner->m_model->findTensor(name);
+            if (!ref)
+                return std::unexpected(runnerError("Missing tensor: " + std::string(name), "missing_tensor"));
+            const std::size_t cols = static_cast<std::size_t>(ref->info->dimensions[0]);
+            const auto rowOpt = Gguf::computeTensorByteSize(ref->info->type, std::array<std::uint64_t, 1> { cols });
+            if (!rowOpt || !isNativeQuant(ref->info->type))
+                return std::unexpected(runnerError("Unsupported DeltaNet qkv_gate type for TP", "unsupported_type"));
+            const std::size_t rowB = static_cast<std::size_t>(*rowOpt);
+            const std::size_t sd = c.ssmStateSize;
+            const std::size_t fullKeyDim = static_cast<std::size_t>(c.ssmGroupCount) * sd;
+            const std::size_t fullValDim = static_cast<std::size_t>(c.ssmTimeStepRank) * sd;
+            const std::size_t outRows = localConvDim + localValDim;
+            std::vector<std::byte> packed(outRows * rowB);
+            std::size_t dstR = 0;
+            auto copyRows = [&](std::size_t srcStart, std::size_t count) {
+                std::memcpy(packed.data() + dstR * rowB, ref->data.data() + srcStart * rowB, count * rowB);
+                dstR += count;
+            };
+            copyRows(rank * localKeyDim, localKeyDim); // Q
+            copyRows(fullKeyDim + rank * localKeyDim, localKeyDim); // K
+            for (std::size_t rep = 0; rep < ssmRatio; ++rep)
+                copyRows(fullKeyDim * 2 + (rep * c.ssmGroupCount + rank * localSsmG) * sd, localKeyDim); // V
+            for (std::size_t rep = 0; rep < ssmRatio; ++rep)
+                copyRows(fullKeyDim * 2 + fullValDim + (rep * c.ssmGroupCount + rank * localSsmG) * sd, localKeyDim); // Z
+            auto id = uploadBytesOn(backend, packed);
+            if (!id)
+                return std::unexpected(id.error());
+            out = DeviceWeight { .id = *id, .type = ref->info->type, .rows = outRows, .cols = cols };
+            return { };
+        };
+
+        auto uploadDeltaNetBetaAlphaShardOn = [&](Compute::Backend& backend, std::string_view name, std::size_t rank, DeviceWeight& out) -> std::expected<void, APIError> {
+            const auto ref = runner->m_model->findTensor(name);
+            if (!ref)
+                return std::unexpected(runnerError("Missing tensor: " + std::string(name), "missing_tensor"));
+            const std::size_t cols = static_cast<std::size_t>(ref->info->dimensions[0]);
+            const auto rowOpt = Gguf::computeTensorByteSize(ref->info->type, std::array<std::uint64_t, 1> { cols });
+            if (!rowOpt || !isNativeQuant(ref->info->type))
+                return std::unexpected(runnerError("Unsupported DeltaNet beta_alpha type for TP", "unsupported_type"));
+            const std::size_t rowB = static_cast<std::size_t>(*rowOpt);
+            std::vector<std::byte> packed(localSsmV * 2 * rowB);
+            std::size_t dstR = 0;
+            for (std::size_t rep = 0; rep < ssmRatio; ++rep) {
+                std::memcpy(packed.data() + dstR * rowB, ref->data.data() + (rep * c.ssmGroupCount + rank * localSsmG) * rowB, localSsmG * rowB);
+                dstR += localSsmG;
+            }
+            for (std::size_t rep = 0; rep < ssmRatio; ++rep) {
+                std::memcpy(packed.data() + dstR * rowB, ref->data.data() + (c.ssmTimeStepRank + rep * c.ssmGroupCount + rank * localSsmG) * rowB, localSsmG * rowB);
+                dstR += localSsmG;
+            }
+            auto id = uploadBytesOn(backend, packed);
+            if (!id)
+                return std::unexpected(id.error());
+            out = DeviceWeight { .id = *id, .type = ref->info->type, .rows = localSsmV * 2, .cols = cols };
+            return { };
+        };
+
+        auto uploadDeltaNetConv1dShardOn = [&](Compute::Backend& backend, std::string_view name, std::size_t rank, DeviceWeight& out) -> std::expected<void, APIError> {
+            std::vector<float> full;
+            if (auto ok = loadHostF32(name, full); !ok)
+                return std::unexpected(ok.error());
+            const std::size_t k = c.ssmConvKernel;
+            const std::size_t sd = c.ssmStateSize;
+            const std::size_t fullKeyDim = static_cast<std::size_t>(c.ssmGroupCount) * sd;
+            std::vector<float> packed(localConvDim * k);
+            std::size_t dstC = 0;
+            auto copyCh = [&](std::size_t srcC, std::size_t count) {
+                std::memcpy(packed.data() + dstC * k, full.data() + srcC * k, count * k * sizeof(float));
+                dstC += count;
+            };
+            copyCh(rank * localKeyDim, localKeyDim);
+            copyCh(fullKeyDim + rank * localKeyDim, localKeyDim);
+            for (std::size_t rep = 0; rep < ssmRatio; ++rep)
+                copyCh(fullKeyDim * 2 + (rep * c.ssmGroupCount + rank * localSsmG) * sd, localKeyDim);
+            auto id = uploadBytesOn(backend, std::as_bytes(std::span(packed)));
+            if (!id)
+                return std::unexpected(id.error());
+            out = DeviceWeight { .id = *id, .type = Gguf::TensorType::F32, .rows = localConvDim, .cols = k };
+            return { };
+        };
+
+        auto uploadDeltaNetVecShardOn = [&](Compute::Backend& backend, std::string_view name, std::size_t rank, DeviceWeight& out) -> std::expected<void, APIError> {
+            std::vector<float> full;
+            if (auto ok = loadHostF32(name, full); !ok)
+                return std::unexpected(ok.error());
+            std::vector<float> packed(localSsmV);
+            std::size_t dstI = 0;
+            for (std::size_t rep = 0; rep < ssmRatio; ++rep) {
+                std::memcpy(packed.data() + dstI, full.data() + rep * c.ssmGroupCount + rank * localSsmG, localSsmG * sizeof(float));
+                dstI += localSsmG;
+            }
+            auto id = uploadBytesOn(backend, std::as_bytes(std::span(packed)));
+            if (!id)
+                return std::unexpected(id.error());
+            out = DeviceWeight { .id = *id, .type = Gguf::TensorType::F32, .rows = 1, .cols = localSsmV };
+            return { };
+        };
+
+        auto uploadDeltaNetSsmOutShardOn = [&](Compute::Backend& backend, std::string_view name, std::size_t rank, DeviceWeight& out) -> std::expected<void, APIError> {
+            const auto ref = runner->m_model->findTensor(name);
+            if (!ref)
+                return std::unexpected(runnerError("Missing tensor: " + std::string(name), "missing_tensor"));
+            const std::size_t cols = static_cast<std::size_t>(ref->info->dimensions[0]);
+            const std::size_t rows = static_cast<std::size_t>(ref->info->dimensions[1]);
+            const std::size_t qBlk = quantBlockSize(ref->info->type);
+            if (qBlk == 0 || (localKeyDim % qBlk) != 0 || (cols % qBlk) != 0 || !isNativeQuant(ref->info->type))
+                return std::unexpected(runnerError("Unaligned DeltaNet ssm_out for TP", "unaligned_tp_slice"));
+            const auto srcRowOpt = Gguf::computeTensorByteSize(ref->info->type, std::array<std::uint64_t, 1> { cols });
+            const auto segOpt = Gguf::computeTensorByteSize(ref->info->type, std::array<std::uint64_t, 1> { localKeyDim });
+            if (!srcRowOpt || !segOpt)
+                return std::unexpected(runnerError("Invalid ssm_out byte size for TP", "invalid_tensor"));
+            const std::size_t srcRowB = static_cast<std::size_t>(*srcRowOpt);
+            const std::size_t segB = static_cast<std::size_t>(*segOpt);
+            const std::size_t dstRowB = segB * ssmRatio;
+            std::vector<std::byte> packed(rows * dstRowB);
+            for (std::size_t r = 0; r < rows; ++r) {
+                for (std::size_t rep = 0; rep < ssmRatio; ++rep) {
+                    const std::size_t colOff = (rep * c.ssmGroupCount + rank * localSsmG) * c.ssmStateSize;
+                    const std::size_t offB = (colOff == 0)
+                        ? 0
+                        : static_cast<std::size_t>(*Gguf::computeTensorByteSize(ref->info->type, std::array<std::uint64_t, 1> { colOff }));
+                    std::memcpy(packed.data() + r * dstRowB + rep * segB, ref->data.data() + r * srcRowB + offB, segB);
+                }
+            }
+            auto id = uploadBytesOn(backend, packed);
+            if (!id)
+                return std::unexpected(id.error());
+            out = DeviceWeight { .id = *id, .type = ref->info->type, .rows = rows, .cols = localValDim };
+            return { };
+        };
+
+        auto uploadMoe3DRowShardOn = [&](Compute::Backend& backend, const Gguf::TensorRef& ref, std::size_t rowOffset, std::size_t rowCount, Compute::BufferId& outId) -> std::expected<void, APIError> {
+            const std::size_t cols = static_cast<std::size_t>(ref.info->dimensions[0]);
+            const std::size_t fullRows = static_cast<std::size_t>(ref.info->dimensions[1]);
+            const std::size_t nExp = static_cast<std::size_t>(ref.info->dimensions[2]);
+            const auto rowOpt = Gguf::computeTensorByteSize(ref.info->type, std::array<std::uint64_t, 1> { cols });
+            if (!rowOpt)
+                return std::unexpected(runnerError("Invalid MoE 3D row size", "invalid_tensor"));
+            const std::size_t rowB = static_cast<std::size_t>(*rowOpt);
+            const std::size_t srcExpB = fullRows * rowB;
+            const std::size_t dstExpB = rowCount * rowB;
+            std::vector<std::byte> packed(nExp * dstExpB);
+            for (std::size_t e = 0; e < nExp; ++e)
+                std::memcpy(packed.data() + e * dstExpB, ref.data.data() + e * srcExpB + rowOffset * rowB, dstExpB);
+            auto id = uploadBytesOn(backend, packed);
+            if (!id)
+                return std::unexpected(id.error());
+            outId = *id;
+            return { };
+        };
+
+        auto uploadMoe3DColShardOn = [&](Compute::Backend& backend, const Gguf::TensorRef& ref, std::size_t colOffset, std::size_t colCount, Compute::BufferId& outId) -> std::expected<void, APIError> {
+            const std::size_t cols = static_cast<std::size_t>(ref.info->dimensions[0]);
+            const std::size_t rows = static_cast<std::size_t>(ref.info->dimensions[1]);
+            const std::size_t nExp = static_cast<std::size_t>(ref.info->dimensions[2]);
+            const std::size_t qBlk = quantBlockSize(ref.info->type);
+            if (qBlk == 0 || (colOffset % qBlk) != 0 || (colCount % qBlk) != 0 || (cols % qBlk) != 0)
+                return std::unexpected(runnerError("Unaligned MoE down_exps column shard for TP", "unaligned_tp_slice"));
+            const auto srcRowOpt = Gguf::computeTensorByteSize(ref.info->type, std::array<std::uint64_t, 1> { cols });
+            const auto offOpt = (colOffset == 0)
+                ? std::expected<std::uint64_t, Gguf::ErrorCode> { 0 }
+                : Gguf::computeTensorByteSize(ref.info->type, std::array<std::uint64_t, 1> { colOffset });
+            const auto dstRowOpt = Gguf::computeTensorByteSize(ref.info->type, std::array<std::uint64_t, 1> { colCount });
+            if (!srcRowOpt || !offOpt || !dstRowOpt)
+                return std::unexpected(runnerError("Invalid MoE 3D column size", "invalid_tensor"));
+            const std::size_t srcRowB = static_cast<std::size_t>(*srcRowOpt);
+            const std::size_t offB = static_cast<std::size_t>(*offOpt);
+            const std::size_t dstRowB = static_cast<std::size_t>(*dstRowOpt);
+            const std::size_t totalRows = nExp * rows;
+            std::vector<std::byte> packed(totalRows * dstRowB);
+            for (std::size_t r = 0; r < totalRows; ++r)
+                std::memcpy(packed.data() + r * dstRowB, ref.data.data() + r * srcRowB + offB, dstRowB);
+            auto id = uploadBytesOn(backend, packed);
+            if (!id)
+                return std::unexpected(id.error());
+            outId = *id;
+            return { };
+        };
+
+        runner->m_tensorParallel = true;
+        runner->m_tpSize = tp;
+        runner->m_tpLocalQHeads = localQHeads;
+        runner->m_tpLocalKVHeads = localKVHeads;
+        runner->m_tpLocalSsmG = localSsmG;
+        runner->m_tpLocalSsmV = localSsmV;
+        runner->m_tpLocalExpFfn = localFf;
+        runner->m_tpLocalShFfn = localShFfn;
+        runner->m_outputDeviceIdx = 0;
+
+        if (auto ok = bindHost("token_embd.weight", runner->m_tokEmbd, true); !ok)
+            return std::unexpected(ok.error());
+        const bool hasAnyPle = std::any_of(c.pleLayers.begin(), c.pleLayers.end(), [](bool v) { return v; });
+        const std::size_t pleTotalDim = static_cast<std::size_t>(c.pleHeadOffsets.size()) * c.pleEmbedDim;
+        if (hasAnyPle) {
+            if (auto ok = bindHost("per_layer_token_embd.weight", runner->m_pleTable, true); !ok)
+                return std::unexpected(ok.error());
+        }
+
+        // Load replicated output HC + row-sharded LM head across all TP ranks.
+        if (auto ok = loadHostF32("output_hc_norm.weight", runner->m_outputHcNorm); !ok)
+            return std::unexpected(ok.error());
+        runner->m_outputHcNormElems = runner->m_outputHcNorm.size();
+        runner->m_outputHcNormShards.assign(tp, Compute::invalidBufferId);
+        runner->m_outputHcDownShards.resize(tp);
+        runner->m_outputHcUpShards.resize(tp);
+        runner->m_lmHeadShards.resize(tp);
+        runner->m_lmHeadRowOffsets.resize(tp);
+        const std::string_view lmHeadName = hasOutputWeight ? "output.weight" : "token_embd.weight";
+        const std::size_t baseVocab = c.vocabSize / tp;
+        const std::size_t remVocab = c.vocabSize % tp;
+        std::size_t vOff = 0;
+        for (std::size_t r = 0; r < tp; ++r) {
+            auto& devB = *runner->m_devices[r].backend;
+            const std::size_t vCount = baseVocab + (r < remVocab ? 1 : 0);
+            runner->m_lmHeadRowOffsets[r] = vOff;
+            if (!uploadF32VecOn(devB, runner->m_outputHcNorm, runner->m_outputHcNormShards[r]))
+                return std::unexpected(runnerError("Failed to upload TP output_hc_norm", "upload_failed"));
+            if (auto ok = uploadDeviceOn(devB, "output_hc_down.weight", runner->m_outputHcDownShards[r]); !ok)
+                return std::unexpected(ok.error());
+            if (auto ok = uploadDeviceOn(devB, "output_hc_up.weight", runner->m_outputHcUpShards[r]); !ok)
+                return std::unexpected(ok.error());
+            if (auto ok = uploadRowSliceOn(devB, lmHeadName, vOff, vCount, runner->m_lmHeadShards[r]); !ok)
+                return std::unexpected(ok.error());
+            vOff += vCount;
+        }
+
+        // Compute per-GPU VRAM budget and load all layers tensor-sharded across every rank.
+        std::size_t minGpuBudget = std::numeric_limits<std::size_t>::max();
+        bool anyGpu = false;
+        for (std::size_t r = 0; r < tp; ++r) {
+            const auto& b = *runner->m_devices[r].backend;
+            if (b.info().kind != Compute::BackendKind::CpuReference && b.deviceGlobalMemBytes() > 0) {
+                anyGpu = true;
+                const std::size_t headroom = (r == 0) ? (1800ULL * 1024ULL * 1024ULL) : (3200ULL * 1024ULL * 1024ULL);
+                const std::size_t avail = b.deviceGlobalMemBytes() > headroom ? (b.deviceGlobalMemBytes() - headroom) : 0;
+                minGpuBudget = std::min(minGpuBudget, avail);
+            }
+        }
+        std::size_t perRankUsed = outputBytes;
+        for (std::uint32_t i = 0; i < c.numLayers; ++i)
+            perRankUsed += denseBytes[i];
+        const std::size_t targetMoe = options.gpuMoeLayers.has_value()
+            ? std::min<std::size_t>(*options.gpuMoeLayers, c.numLayers)
+            : (anyGpu ? c.numLayers : 0);
+
+        runner->m_layers.resize(c.numLayers);
+        for (std::uint32_t i = 0; i < c.numLayers; ++i) {
+            const std::string pfx = "blk." + std::to_string(i) + ".";
+            LayerWeights& l = runner->m_layers[i];
+            l.deviceIdx = 0;
+            l.isRecurrent = c.recurrentLayers[i];
+            l.hasPle = c.pleLayers[i];
+            l.shards.resize(tp);
+
+            if (auto ok = loadHostF32(pfx + "hc_attn_norm.weight", l.hcAttnNorm); !ok)
+                return std::unexpected(ok.error());
+            if (auto ok = loadHostF32(pfx + "hc_ffn_norm.weight", l.hcFfnNorm); !ok)
+                return std::unexpected(ok.error());
+            if (auto ok = loadHostF32(pfx + "ffn_gate_inp.weight", l.routerWeight); !ok)
+                return std::unexpected(ok.error());
+            if (auto ok = loadHostF32(pfx + "ffn_gate_inp_shexp.weight", l.sharedGateWeight); !ok)
+                return std::unexpected(ok.error());
+            if (auto ok = bindHost(pfx + "ffn_gate_exps.weight", l.gateExps, true); !ok)
+                return std::unexpected(ok.error());
+            if (auto ok = bindHost(pfx + "ffn_up_exps.weight", l.upExps, true); !ok)
+                return std::unexpected(ok.error());
+            if (auto ok = bindHost(pfx + "ffn_down_exps.weight", l.downExps, true); !ok)
+                return std::unexpected(ok.error());
+
+            if (l.hasPle) {
+                auto& pleB = *runner->m_devices[0].backend;
+                if (auto ok = uploadDeviceOn(pleB, pfx + "ple_key.weight", l.pleKey, true); !ok)
+                    return std::unexpected(ok.error());
+                if (auto ok = uploadDeviceOn(pleB, pfx + "ple_value.weight", l.pleValue, true); !ok)
+                    return std::unexpected(ok.error());
+                if (auto ok = loadHostF32(pfx + "ple_norm_key.weight", l.pleNormKey); !ok)
+                    return std::unexpected(ok.error());
+                if (auto ok = loadHostF32(pfx + "ple_norm_query.weight", l.pleNormQuery); !ok)
+                    return std::unexpected(ok.error());
+                if (auto ok = loadHostF32(pfx + "ple_norm_conv.weight", l.pleNormConv); !ok)
+                    return std::unexpected(ok.error());
+                if (auto ok = loadHostF32(pfx + "ple_conv1d.weight", l.pleConv1d); !ok)
+                    return std::unexpected(ok.error());
+                const std::size_t histLen = static_cast<std::size_t>(c.pleConvKernel - 1) * c.pleNgramSize;
+                l.pleConvHistory.assign(histLen * hcDim, 0.0F);
+            }
+
+            const std::size_t shardMoeNeed = moeBytes[i] / tp;
+            const bool loadMoe = moeSupported[i]
+                && runner->m_gpuMoeLayerCount < targetMoe
+                && (!anyGpu || options.gpuMoeLayers.has_value() || perRankUsed + shardMoeNeed <= minGpuBudget);
+
+            const auto gRef = loadMoe ? runner->m_model->findTensor(pfx + "ffn_gate_exps.weight") : std::nullopt;
+            const auto uRef = loadMoe ? runner->m_model->findTensor(pfx + "ffn_up_exps.weight") : std::nullopt;
+            const auto dRef = loadMoe ? runner->m_model->findTensor(pfx + "ffn_down_exps.weight") : std::nullopt;
+
+            for (std::size_t r = 0; r < tp; ++r) {
+                LayerShard& sh = l.shards[r];
+                sh.deviceIdx = r;
+                auto& devB = *runner->m_devices[r].backend;
+                ++runner->m_perDeviceLayerCounts[r];
+
+                if (!uploadF32VecOn(devB, l.hcAttnNorm, sh.hcAttnNormDev))
+                    return std::unexpected(runnerError("Failed to upload TP hc_attn_norm", "upload_failed"));
+                sh.hcAttnNormElems = l.hcAttnNorm.size();
+                if (auto ok = uploadDeviceOn(devB, pfx + "hc_attn_down_inject.weight", sh.hcAttnDownInject); !ok)
+                    return std::unexpected(ok.error());
+                if (auto ok = uploadDeviceOn(devB, pfx + "hc_attn_up.weight", sh.hcAttnUp); !ok)
+                    return std::unexpected(ok.error());
+                if (!uploadF32VecOn(devB, l.hcFfnNorm, sh.hcFfnNormDev))
+                    return std::unexpected(runnerError("Failed to upload TP hc_ffn_norm", "upload_failed"));
+                sh.hcFfnNormElems = l.hcFfnNorm.size();
+                if (auto ok = uploadDeviceOn(devB, pfx + "hc_ffn_down_inject.weight", sh.hcFfnDownInject); !ok)
+                    return std::unexpected(ok.error());
+                if (auto ok = uploadDeviceOn(devB, pfx + "hc_ffn_up.weight", sh.hcFfnUp); !ok)
+                    return std::unexpected(ok.error());
+
+                if (l.isRecurrent) {
+                    if (auto ok = uploadDeltaNetQkvGateShardOn(devB, pfx + "attn_qkv_gate.weight", r, sh.attnQkvGate); !ok)
+                        return std::unexpected(ok.error());
+                    if (auto ok = uploadDeltaNetBetaAlphaShardOn(devB, pfx + "ssm_beta_alpha.weight", r, sh.ssmBetaAlpha); !ok)
+                        return std::unexpected(ok.error());
+                    if (auto ok = uploadDeltaNetConv1dShardOn(devB, pfx + "ssm_conv1d.weight", r, sh.ssmConv1d); !ok)
+                        return std::unexpected(ok.error());
+                    if (auto ok = uploadDeltaNetVecShardOn(devB, pfx + "ssm_dt.bias", r, sh.ssmDtBias); !ok)
+                        return std::unexpected(ok.error());
+                    if (auto ok = uploadDeltaNetVecShardOn(devB, pfx + "ssm_a", r, sh.ssmA); !ok)
+                        return std::unexpected(ok.error());
+                    if (auto ok = uploadDeviceOn(devB, pfx + "ssm_norm.weight", sh.ssmNorm, true); !ok)
+                        return std::unexpected(ok.error());
+                    if (auto ok = uploadDeltaNetSsmOutShardOn(devB, pfx + "ssm_out.weight", r, sh.ssmOut); !ok)
+                        return std::unexpected(ok.error());
+                    if (!allocF32On(devB, localConvDim * (c.ssmConvKernel - 1), sh.convState)
+                        || !allocF32On(devB, localSsmV * c.ssmStateSize * c.ssmStateSize, sh.ssmState)) {
+                        return std::unexpected(runnerError("Failed to allocate TP DeltaNet state buffers", "alloc_failed"));
+                    }
+                } else {
+                    if (auto ok = uploadRowSliceOn(devB, pfx + "attn_q.weight", r * localQDim * 2, localQDim * 2, sh.attnQ); !ok)
+                        return std::unexpected(ok.error());
+                    if (auto ok = uploadRowSliceOn(devB, pfx + "attn_k.weight", r * localKvDim, localKvDim, sh.attnK); !ok)
+                        return std::unexpected(ok.error());
+                    if (auto ok = uploadRowSliceOn(devB, pfx + "attn_v.weight", r * localKvDim, localKvDim, sh.attnV); !ok)
+                        return std::unexpected(ok.error());
+                    if (auto ok = uploadColSliceOn(devB, pfx + "attn_output.weight", r * localQDim, localQDim, sh.attnOutput); !ok)
+                        return std::unexpected(ok.error());
+                    if (auto ok = uploadDeviceOn(devB, pfx + "attn_q_norm.weight", sh.attnQNorm, true); !ok)
+                        return std::unexpected(ok.error());
+                    if (auto ok = uploadDeviceOn(devB, pfx + "attn_k_norm.weight", sh.attnKNorm, true); !ok)
+                        return std::unexpected(ok.error());
+                    auto kc = devB.allocate(options.maxContextTokens * localKvRowBytes);
+                    auto vc = devB.allocate(options.maxContextTokens * localKvRowBytes);
+                    if (!kc || !vc)
+                        return std::unexpected(runnerError("Failed to allocate TP KV cache", "alloc_failed"));
+                    sh.kCache = *kc;
+                    sh.vCache = *vc;
+                }
+
+                if (auto ok = uploadRowSliceOn(devB, pfx + "ffn_gate_shexp.weight", r * localShFfn, localShFfn, sh.gateShexp); !ok)
+                    return std::unexpected(ok.error());
+                if (auto ok = uploadRowSliceOn(devB, pfx + "ffn_up_shexp.weight", r * localShFfn, localShFfn, sh.upShexp); !ok)
+                    return std::unexpected(ok.error());
+                if (auto ok = uploadColSliceOn(devB, pfx + "ffn_down_shexp.weight", r * localShFfn, localShFfn, sh.downShexp); !ok)
+                    return std::unexpected(ok.error());
+
+                if (loadMoe && gRef && uRef && dRef) {
+                    if (auto ok = uploadMoe3DRowShardOn(devB, *gRef, r * localFf, localFf, sh.gateExpsDev); !ok)
+                        return std::unexpected(ok.error());
+                    if (auto ok = uploadMoe3DRowShardOn(devB, *uRef, r * localFf, localFf, sh.upExpsDev); !ok)
+                        return std::unexpected(ok.error());
+                    if (auto ok = uploadMoe3DColShardOn(devB, *dRef, r * localFf, localFf, sh.downExpsDev); !ok)
+                        return std::unexpected(ok.error());
+                    if (!uploadF32VecOn(devB, l.routerWeight, sh.routerWeightDev.id)
+                        || !uploadF32VecOn(devB, l.sharedGateWeight, sh.sharedGateWeightDev.id)) {
+                        return std::unexpected(runnerError("Failed to upload TP MoE router weights", "upload_failed"));
+                    }
+                    sh.routerWeightDev.type = Gguf::TensorType::F32;
+                    sh.routerWeightDev.rows = c.expertCount;
+                    sh.routerWeightDev.cols = c.hiddenDim;
+                    sh.sharedGateWeightDev.type = Gguf::TensorType::F32;
+                    sh.sharedGateWeightDev.rows = 1;
+                    sh.sharedGateWeightDev.cols = c.hiddenDim;
+                    sh.moeOnDevice = true;
+                }
+            }
+            if (loadMoe && gRef && uRef && dRef) {
+                ++runner->m_gpuMoeLayerCount;
+                perRankUsed += shardMoeNeed;
+            }
+        }
+
+        // Allocate sharded per-device scratch buffers on every TP rank.
+        for (std::size_t r = 0; r < tp; ++r) {
+            DeviceSlot& slot = runner->m_devices[r];
+            auto& devB = *slot.backend;
+            const std::size_t vCount = runner->m_lmHeadShards[r].rows;
+            if (!allocF32On(devB, hcDim, slot.bufResHc)
+                || !allocF32On(devB, hcDim, slot.bufHcIn)
+                || !allocF32On(devB, c.hcLowRank + c.hcCount, slot.bufHcLo)
+                || !allocF32On(devB, hcDim, slot.bufHcGate)
+                || !allocF32On(devB, c.hiddenDim, slot.bufMixed)
+                || !allocF32On(devB, c.hiddenDim, slot.bufBlockOut)
+                || !allocF32On(devB, c.expertCount, slot.bufRouterLogits)
+                || !allocF32On(devB, c.expertUsedCount, slot.bufExpWeights)
+                || !allocF32On(devB, 1, slot.bufShGateScalar)
+                || !allocF32On(devB, static_cast<std::size_t>(c.expertUsedCount) * localFf, slot.bufMoeGate)
+                || !allocF32On(devB, static_cast<std::size_t>(c.expertUsedCount) * localFf, slot.bufMoeUp)
+                || !allocF32On(devB, static_cast<std::size_t>(c.expertUsedCount) * c.hiddenDim, slot.bufMoeOut)
+                || !allocF32On(devB, localConvDim + localValDim, slot.bufQkvGate)
+                || !allocF32On(devB, localConvDim, slot.bufQkv)
+                || !allocF32On(devB, localValDim, slot.bufZGate)
+                || !allocF32On(devB, localSsmV * 2, slot.bufBetaAlpha)
+                || !allocF32On(devB, localSsmV, slot.bufBetaRaw)
+                || !allocF32On(devB, localSsmV, slot.bufAlphaRaw)
+                || !allocF32On(devB, localConvDim, slot.bufConvOut)
+                || !allocF32On(devB, localValDim, slot.bufGdnQ)
+                || !allocF32On(devB, localValDim, slot.bufGdnK)
+                || !allocF32On(devB, localValDim, slot.bufGdnV)
+                || !allocF32On(devB, localSsmV, slot.bufDecay)
+                || !allocF32On(devB, localSsmV, slot.bufBeta)
+                || !allocF32On(devB, localValDim, slot.bufGdnOut)
+                || !allocF32On(devB, localQDim * 2, slot.bufQFull)
+                || !allocF32On(devB, localQDim, slot.bufQ)
+                || !allocF32On(devB, localQDim, slot.bufQGate)
+                || !allocF32On(devB, localKvDim, slot.bufK)
+                || !allocF32On(devB, localKvDim, slot.bufV)
+                || !allocF32On(devB, localQDim, slot.bufAttnOut)
+                || !allocF32On(devB, localShFfn, slot.bufShGate)
+                || !allocF32On(devB, localShFfn, slot.bufShUp)
+                || !allocF32On(devB, vCount, slot.bufLogits)
+                || !allocF32On(devB, 1, slot.bufArgmaxVal)) {
+                return std::unexpected(runnerError("Failed to allocate TP device scratch buffers", "alloc_failed"));
+            }
+            auto expIdsBuf = devB.allocate(static_cast<std::size_t>(c.expertUsedCount) * sizeof(std::uint32_t));
+            auto idxBuf = devB.allocate(sizeof(std::uint32_t));
+            if (!expIdsBuf || !idxBuf)
+                return std::unexpected(runnerError("Failed to allocate TP index buffers", "alloc_failed"));
+            slot.bufExpIds = *expIdsBuf;
+            slot.bufArgmaxIdx = *idxBuf;
+            if (r == 0 && hasAnyPle && pleTotalDim > 0) {
+                if (!allocF32On(devB, pleTotalDim, slot.bufPleEmb)
+                    || !allocF32On(devB, hcDim, slot.bufPleKey)
+                    || !allocF32On(devB, c.hiddenDim, slot.bufPleVal)) {
+                    return std::unexpected(runnerError("Failed to allocate TP PLE scratch buffers", "alloc_failed"));
+                }
+            }
+        }
+
+        runner->m_hResHc.resize(hcDim);
+        runner->m_hXn.resize(hcDim);
+        runner->m_hLoInject.resize(c.hcLowRank + c.hcCount);
+        runner->m_hGate.resize(hcDim);
+        runner->m_hMixed.resize(c.hiddenDim);
+        runner->m_hBlockOut.resize(c.hiddenDim);
+        runner->m_hInject.resize(c.hcCount);
+        runner->m_hRouterLogits.resize(c.expertCount);
+        runner->m_hMoeOut.resize(c.hiddenDim);
+        runner->m_hShOut.resize(c.hiddenDim);
+        runner->m_hTpPartials.assign(tp, std::vector<float>(c.hiddenDim));
+        runner->m_hTpPartialsF16.assign(tp, std::vector<std::uint16_t>(c.hiddenDim));
+        runner->m_tpResults.assign(tp, std::expected<void, APIError> { });
+        if (hasAnyPle && pleTotalDim > 0) {
+            runner->m_hPleEmb.resize(pleTotalDim);
+            runner->m_hPleKey.resize(hcDim);
+            runner->m_hPleVal.resize(c.hiddenDim);
+            runner->m_hPleQNorm.resize(hcDim);
+            runner->m_hPleGated.resize(hcDim);
+            runner->m_hPleConvIn.resize(hcDim);
+        }
+        runner->m_hExpOut.assign(c.expertUsedCount, std::vector<float>(c.hiddenDim));
+        runner->m_hExpInter.assign(c.expertUsedCount, std::vector<float>(c.expertFfnDim));
+
+        // Spawn persistent spin-yield workers for TP ranks 1..N-1 (main thread drives rank 0).
+        runner->m_tpWorkers.reserve(tp - 1);
+        for (std::size_t r = 1; r < tp; ++r) {
+            runner->m_tpWorkers.emplace_back([raw = runner.get(), r]() {
+                std::uint64_t seen = 0;
+                for (;;) {
+                    while (!raw->m_tpStop.load(std::memory_order_acquire)
+                        && raw->m_tpGen.load(std::memory_order_acquire) == seen) {
+                        std::this_thread::yield();
+                    }
+                    if (raw->m_tpStop.load(std::memory_order_acquire))
+                        return;
+                    seen = raw->m_tpGen.load(std::memory_order_acquire);
+                    raw->m_tpResults[r] = (*raw->m_tpTask)(r);
+                    raw->m_tpPending.fetch_sub(1, std::memory_order_release);
+                }
+            });
+        }
+        return runner;
+    }
+
     std::vector<std::size_t> budget(numDevices, 0);
     std::size_t totalBudget = 0;
     for (std::size_t d = 0; d < numDevices; ++d) {
@@ -1179,6 +1876,28 @@ RunnerTelemetry Qwen4ExpModelRunner::telemetrySnapshot() const noexcept
 
 void Qwen4ExpModelRunner::resetState() noexcept
 {
+    if (m_tensorParallel) {
+        const std::size_t localKeyDim = m_tpLocalSsmG * m_config.ssmStateSize;
+        const std::size_t localValDim = m_tpLocalSsmV * m_config.ssmStateSize;
+        const std::size_t localConvDim = localKeyDim * 2 + localValDim;
+        const std::size_t convBytes = localConvDim * (m_config.ssmConvKernel - 1) * sizeof(float);
+        const std::size_t ssmBytes = m_tpLocalSsmV * m_config.ssmStateSize * m_config.ssmStateSize * sizeof(float);
+        std::vector<std::byte> zeros(std::max(convBytes, ssmBytes), std::byte { 0 });
+        for (auto& l : m_layers) {
+            if (l.isRecurrent) {
+                for (auto& sh : l.shards) {
+                    auto& b = *m_devices[sh.deviceIdx].backend;
+                    (void)b.upload(sh.convState, std::span<const std::byte>(zeros.data(), convBytes));
+                    (void)b.upload(sh.ssmState, std::span<const std::byte>(zeros.data(), ssmBytes));
+                }
+            }
+            if (l.hasPle)
+                std::fill(l.pleConvHistory.begin(), l.pleConvHistory.end(), 0.0F);
+        }
+        m_tokHistory.clear();
+        m_liveTokens.clear();
+        return;
+    }
     const std::size_t keyDim = static_cast<std::size_t>(m_config.ssmGroupCount) * m_config.ssmStateSize;
     const std::size_t valDim = static_cast<std::size_t>(m_config.ssmTimeStepRank) * m_config.ssmStateSize;
     const std::size_t convDim = keyDim * 2 + valDim;
@@ -1204,12 +1923,15 @@ std::expected<void, APIError> Qwen4ExpModelRunner::capturePrefixSnapshot(std::sp
         return { };
 
     const std::size_t seqLen = prefixTokens.size();
-    const std::size_t keyDim = static_cast<std::size_t>(m_config.ssmGroupCount) * m_config.ssmStateSize;
-    const std::size_t valDim = static_cast<std::size_t>(m_config.ssmTimeStepRank) * m_config.ssmStateSize;
+    const std::size_t effSsmG = m_tensorParallel ? m_tpLocalSsmG : static_cast<std::size_t>(m_config.ssmGroupCount);
+    const std::size_t effSsmV = m_tensorParallel ? m_tpLocalSsmV : static_cast<std::size_t>(m_config.ssmTimeStepRank);
+    const std::size_t effKvHeads = m_tensorParallel ? m_tpLocalKVHeads : static_cast<std::size_t>(m_config.numKVHeads);
+    const std::size_t keyDim = effSsmG * m_config.ssmStateSize;
+    const std::size_t valDim = effSsmV * m_config.ssmStateSize;
     const std::size_t convDim = keyDim * 2 + valDim;
     const std::size_t convBytes = convDim * (m_config.ssmConvKernel - 1) * sizeof(float);
-    const std::size_t ssmElems = static_cast<std::size_t>(m_config.ssmTimeStepRank) * m_config.ssmStateSize * m_config.ssmStateSize;
-    const std::size_t kvDim = static_cast<std::size_t>(m_config.numKVHeads) * m_config.headDim;
+    const std::size_t ssmElems = effSsmV * m_config.ssmStateSize * m_config.ssmStateSize;
+    const std::size_t kvDim = effKvHeads * m_config.headDim;
     const std::size_t kvBytes = seqLen * Compute::kvCacheRowBytes(m_options.kvCacheType, kvDim);
 
     PrefixSnapshot snap;
@@ -1221,17 +1943,16 @@ std::expected<void, APIError> Qwen4ExpModelRunner::capturePrefixSnapshot(std::sp
     const bool packF16 = (m_options.prefixCachePrecision != PrefixCachePrecision::F32);
     std::vector<float> ssmTmp(packF16 ? ssmElems : 0);
 
-    for (const auto& l : m_layers) {
-        const auto& b = *m_devices[l.deviceIdx].backend;
-        if (l.isRecurrent) {
+    auto captureOne = [&](const Compute::Backend& b, bool isRecurrent, Compute::BufferId convSt, Compute::BufferId ssmSt, Compute::BufferId kC, Compute::BufferId vC) -> std::expected<void, APIError> {
+        if (isRecurrent) {
             std::vector<std::byte> conv(convBytes);
-            if (auto ok = b.download(l.convState, conv); !ok)
+            if (auto ok = b.download(convSt, conv); !ok)
                 return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
             snap.totalBytes += conv.size();
             snap.convStates.push_back(std::move(conv));
 
             if (packF16) {
-                if (auto ok = b.download(l.ssmState, std::as_writable_bytes(std::span(ssmTmp))); !ok)
+                if (auto ok = b.download(ssmSt, std::as_writable_bytes(std::span(ssmTmp))); !ok)
                     return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
                 std::vector<std::byte> packed(ssmElems * sizeof(std::uint16_t));
                 for (std::size_t i = 0; i < ssmElems; ++i) {
@@ -1242,7 +1963,7 @@ std::expected<void, APIError> Qwen4ExpModelRunner::capturePrefixSnapshot(std::sp
                 snap.ssmStates.push_back(std::move(packed));
             } else {
                 std::vector<std::byte> raw(ssmElems * sizeof(float));
-                if (auto ok = b.download(l.ssmState, raw); !ok)
+                if (auto ok = b.download(ssmSt, raw); !ok)
                     return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
                 snap.totalBytes += raw.size();
                 snap.ssmStates.push_back(std::move(raw));
@@ -1251,14 +1972,27 @@ std::expected<void, APIError> Qwen4ExpModelRunner::capturePrefixSnapshot(std::sp
             std::vector<std::byte> kRaw(kvBytes);
             std::vector<std::byte> vRaw(kvBytes);
             if (kvBytes > 0) {
-                if (auto ok = b.download(l.kCache, kRaw); !ok)
+                if (auto ok = b.download(kC, kRaw); !ok)
                     return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
-                if (auto ok = b.download(l.vCache, vRaw); !ok)
+                if (auto ok = b.download(vC, vRaw); !ok)
                     return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
             }
             snap.totalBytes += kRaw.size() + vRaw.size();
             snap.kCaches.push_back(std::move(kRaw));
             snap.vCaches.push_back(std::move(vRaw));
+        }
+        return { };
+    };
+
+    for (const auto& l : m_layers) {
+        if (m_tensorParallel) {
+            for (const auto& sh : l.shards) {
+                if (auto ok = captureOne(*m_devices[sh.deviceIdx].backend, l.isRecurrent, sh.convState, sh.ssmState, sh.kCache, sh.vCache); !ok)
+                    return std::unexpected(ok.error());
+            }
+        } else {
+            if (auto ok = captureOne(*m_devices[l.deviceIdx].backend, l.isRecurrent, l.convState, l.ssmState, l.kCache, l.vCache); !ok)
+                return std::unexpected(ok.error());
         }
         if (l.hasPle) {
             snap.totalBytes += l.pleConvHistory.size() * sizeof(float);
@@ -1292,17 +2026,17 @@ std::expected<void, APIError> Qwen4ExpModelRunner::capturePrefixSnapshot(std::sp
 
 std::expected<void, APIError> Qwen4ExpModelRunner::restorePrefixSnapshot(const PrefixSnapshot& snap)
 {
-    const std::size_t ssmElems = static_cast<std::size_t>(m_config.ssmTimeStepRank) * m_config.ssmStateSize * m_config.ssmStateSize;
+    const std::size_t effSsmV = m_tensorParallel ? m_tpLocalSsmV : static_cast<std::size_t>(m_config.ssmTimeStepRank);
+    const std::size_t ssmElems = effSsmV * m_config.ssmStateSize * m_config.ssmStateSize;
     const bool packF16 = (m_options.prefixCachePrecision != PrefixCachePrecision::F32);
     std::vector<float> ssmTmp(packF16 ? ssmElems : 0);
 
     std::size_t recIdx = 0;
     std::size_t attnIdx = 0;
     std::size_t pleIdx = 0;
-    for (auto& l : m_layers) {
-        auto& b = *m_devices[l.deviceIdx].backend;
-        if (l.isRecurrent) {
-            if (auto ok = b.upload(l.convState, snap.convStates[recIdx]); !ok)
+    auto restoreOne = [&](Compute::Backend& b, bool isRecurrent, Compute::BufferId convSt, Compute::BufferId ssmSt, Compute::BufferId kC, Compute::BufferId vC) -> std::expected<void, APIError> {
+        if (isRecurrent) {
+            if (auto ok = b.upload(convSt, snap.convStates[recIdx]); !ok)
                 return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
             if (packF16) {
                 const auto& packed = snap.ssmStates[recIdx];
@@ -1311,21 +2045,33 @@ std::expected<void, APIError> Qwen4ExpModelRunner::restorePrefixSnapshot(const P
                     std::memcpy(&h, packed.data() + i * 2, 2);
                     ssmTmp[i] = Gguf::fp16ToFloat32(h);
                 }
-                if (auto ok = b.upload(l.ssmState, std::as_bytes(std::span(ssmTmp))); !ok)
+                if (auto ok = b.upload(ssmSt, std::as_bytes(std::span(ssmTmp))); !ok)
                     return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
             } else {
-                if (auto ok = b.upload(l.ssmState, snap.ssmStates[recIdx]); !ok)
+                if (auto ok = b.upload(ssmSt, snap.ssmStates[recIdx]); !ok)
                     return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
             }
             ++recIdx;
         } else {
             if (!snap.kCaches[attnIdx].empty()) {
-                if (auto ok = b.upload(l.kCache, snap.kCaches[attnIdx]); !ok)
+                if (auto ok = b.upload(kC, snap.kCaches[attnIdx]); !ok)
                     return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
-                if (auto ok = b.upload(l.vCache, snap.vCaches[attnIdx]); !ok)
+                if (auto ok = b.upload(vC, snap.vCaches[attnIdx]); !ok)
                     return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
             }
             ++attnIdx;
+        }
+        return { };
+    };
+    for (auto& l : m_layers) {
+        if (m_tensorParallel) {
+            for (auto& sh : l.shards) {
+                if (auto ok = restoreOne(*m_devices[sh.deviceIdx].backend, l.isRecurrent, sh.convState, sh.ssmState, sh.kCache, sh.vCache); !ok)
+                    return std::unexpected(ok.error());
+            }
+        } else {
+            if (auto ok = restoreOne(*m_devices[l.deviceIdx].backend, l.isRecurrent, l.convState, l.ssmState, l.kCache, l.vCache); !ok)
+                return std::unexpected(ok.error());
         }
         if (l.hasPle)
             l.pleConvHistory = snap.pleConvHistories[pleIdx++];
@@ -1657,6 +2403,8 @@ std::expected<void, APIError> Qwen4ExpModelRunner::forwardToken(
     std::size_t position,
     bool computeLogits)
 {
+    if (m_tensorParallel)
+        return forwardTokenTp(tokenId, position, computeLogits);
     const std::size_t hc = m_config.hcCount;
     const std::size_t hidden = m_config.hiddenDim;
     const std::size_t keyDim = static_cast<std::size_t>(m_config.ssmGroupCount) * m_config.ssmStateSize;
@@ -1891,11 +2639,17 @@ std::expected<void, APIError> Qwen4ExpModelRunner::ensureBatchBuffers(
     const Qwen4ExpConfig& c = m_config;
     const std::size_t B = kMaxPrefillBatch;
     const std::size_t hcDim = static_cast<std::size_t>(c.hcCount) * c.hiddenDim;
-    const std::size_t keyDim = static_cast<std::size_t>(c.ssmGroupCount) * c.ssmStateSize;
-    const std::size_t valDim = static_cast<std::size_t>(c.ssmTimeStepRank) * c.ssmStateSize;
+    const std::size_t effSsmG = m_tensorParallel ? m_tpLocalSsmG : static_cast<std::size_t>(c.ssmGroupCount);
+    const std::size_t effSsmV = m_tensorParallel ? m_tpLocalSsmV : static_cast<std::size_t>(c.ssmTimeStepRank);
+    const std::size_t effQHeads = m_tensorParallel ? m_tpLocalQHeads : static_cast<std::size_t>(c.numQHeads);
+    const std::size_t effKvHeads = m_tensorParallel ? m_tpLocalKVHeads : static_cast<std::size_t>(c.numKVHeads);
+    const std::size_t effExpFfn = m_tensorParallel ? m_tpLocalExpFfn : static_cast<std::size_t>(c.expertFfnDim);
+    const std::size_t effShFfn = m_tensorParallel ? m_tpLocalShFfn : static_cast<std::size_t>(c.sharedExpertFfnDim);
+    const std::size_t keyDim = effSsmG * c.ssmStateSize;
+    const std::size_t valDim = effSsmV * c.ssmStateSize;
     const std::size_t convDim = keyDim * 2 + valDim;
-    const std::size_t qDim = static_cast<std::size_t>(c.numQHeads) * c.headDim;
-    const std::size_t kvDim = static_cast<std::size_t>(c.numKVHeads) * c.headDim;
+    const std::size_t qDim = effQHeads * c.headDim;
+    const std::size_t kvDim = effKvHeads * c.headDim;
     const std::size_t pleTotalDim = static_cast<std::size_t>(c.pleHeadOffsets.size()) * c.pleEmbedDim;
     const std::size_t topK = c.expertUsedCount;
 
@@ -1919,21 +2673,21 @@ std::expected<void, APIError> Qwen4ExpModelRunner::ensureBatchBuffers(
         || !allocF32(B * c.expertCount, dev.bufBatchRouterLogits)
         || !allocF32(B * topK, dev.bufBatchExpWeights)
         || !allocF32(B, dev.bufBatchShGateScalar)
-        || !allocF32(B * topK * c.expertFfnDim, dev.bufBatchMoeGate)
-        || !allocF32(B * topK * c.expertFfnDim, dev.bufBatchMoeUp)
+        || !allocF32(B * topK * effExpFfn, dev.bufBatchMoeGate)
+        || !allocF32(B * topK * effExpFfn, dev.bufBatchMoeUp)
         || !allocF32(B * topK * c.hiddenDim, dev.bufBatchMoeOut)
         || !allocF32(B * (convDim + valDim), dev.bufBatchQkvGate)
         || !allocF32(B * convDim, dev.bufBatchQkv)
         || !allocF32(B * valDim, dev.bufBatchZGate)
-        || !allocF32(B * c.ssmTimeStepRank * 2, dev.bufBatchBetaAlpha)
-        || !allocF32(B * c.ssmTimeStepRank, dev.bufBatchBetaRaw)
-        || !allocF32(B * c.ssmTimeStepRank, dev.bufBatchAlphaRaw)
+        || !allocF32(B * effSsmV * 2, dev.bufBatchBetaAlpha)
+        || !allocF32(B * effSsmV, dev.bufBatchBetaRaw)
+        || !allocF32(B * effSsmV, dev.bufBatchAlphaRaw)
         || !allocF32(B * convDim, dev.bufBatchConvOut)
         || !allocF32(B * valDim, dev.bufBatchGdnQ)
         || !allocF32(B * valDim, dev.bufBatchGdnK)
         || !allocF32(B * valDim, dev.bufBatchGdnV)
-        || !allocF32(B * c.ssmTimeStepRank, dev.bufBatchDecay)
-        || !allocF32(B * c.ssmTimeStepRank, dev.bufBatchBeta)
+        || !allocF32(B * effSsmV, dev.bufBatchDecay)
+        || !allocF32(B * effSsmV, dev.bufBatchBeta)
         || !allocF32(B * valDim, dev.bufBatchGdnOut)
         || !allocF32(B * qDim * 2, dev.bufBatchQFull)
         || !allocF32(B * qDim, dev.bufBatchQ)
@@ -1941,9 +2695,15 @@ std::expected<void, APIError> Qwen4ExpModelRunner::ensureBatchBuffers(
         || !allocF32(B * kvDim, dev.bufBatchK)
         || !allocF32(B * kvDim, dev.bufBatchV)
         || !allocF32(B * qDim, dev.bufBatchAttnOut)
-        || !allocF32(B * c.sharedExpertFfnDim, dev.bufBatchShGate)
-        || !allocF32(B * c.sharedExpertFfnDim, dev.bufBatchShUp)) {
+        || !allocF32(B * effShFfn, dev.bufBatchShGate)
+        || !allocF32(B * effShFfn, dev.bufBatchShUp)) {
         return std::unexpected(runnerError("Failed to allocate batched prefill scratch buffers", "alloc_failed"));
+    }
+    if (m_tensorParallel && dev.bufBatchAllReduceF16 == Compute::invalidBufferId) {
+        auto id = dev.backend->allocate(B * c.hiddenDim * sizeof(std::uint16_t));
+        if (!id)
+            return std::unexpected(runnerError("Failed to allocate TP FP16 All-Reduce buffer", "alloc_failed"));
+        dev.bufBatchAllReduceF16 = *id;
     }
     if (dev.bufBatchExpIds == Compute::invalidBufferId) {
         auto id = dev.backend->allocate(B * topK * sizeof(std::uint32_t));
@@ -2294,6 +3054,8 @@ std::expected<void, APIError> Qwen4ExpModelRunner::forwardPrefillBatch(
     std::size_t startPos,
     bool computeLogits)
 {
+    if (m_tensorParallel)
+        return forwardPrefillBatchTp(tokens, startPos, computeLogits);
     const std::size_t batch = tokens.size();
     if (batch == 0 || batch > kMaxPrefillBatch)
         return std::unexpected(runnerError("Invalid prefill batch size", "invalid_batch"));
@@ -2484,6 +3246,651 @@ std::expected<void, APIError> Qwen4ExpModelRunner::forwardPrefillBatch(
     return matVec(outDev, outDev.bufLogits, m_lmHead, outDev.bufMixed);
 }
 
+std::expected<void, APIError> Qwen4ExpModelRunner::parallelDevices(
+    const std::function<std::expected<void, APIError>(std::size_t)>& task) noexcept
+{
+    if (m_tpSize <= 1)
+        return task(0);
+    m_tpTask = &task;
+    m_tpPending.store(m_tpSize - 1, std::memory_order_release);
+    m_tpGen.fetch_add(1, std::memory_order_release);
+    m_tpResults[0] = task(0);
+    while (m_tpPending.load(std::memory_order_acquire) != 0)
+        std::this_thread::yield();
+    for (std::size_t r = 0; r < m_tpSize; ++r) {
+        if (!m_tpResults[r])
+            return std::unexpected(m_tpResults[r].error());
+    }
+    return { };
+}
+
+std::expected<void, APIError> Qwen4ExpModelRunner::allReduceBlockOut(std::size_t batch)
+{
+    const std::size_t count = batch * m_config.hiddenDim;
+    const bool useFp16 = (batch >= 16);
+    if (useFp16) {
+        for (std::size_t r = 0; r < m_tpSize; ++r) {
+            if (m_hTpPartialsF16[r].size() < count)
+                m_hTpPartialsF16[r].resize(count);
+        }
+        auto dlRes = parallelDevices([&](std::size_t r) -> std::expected<void, APIError> {
+            DeviceSlot& dev = m_devices[r];
+            if (auto ok = dev.backend->f32ToF16(dev.bufBatchAllReduceF16, dev.bufBatchBlockOut, count); !ok)
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            if (auto ok = dev.backend->download(dev.bufBatchAllReduceF16, std::as_writable_bytes(std::span(m_hTpPartialsF16[r].data(), count))); !ok)
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            return { };
+        });
+        if (!dlRes)
+            return dlRes;
+
+        std::uint16_t* dst = m_hTpPartialsF16[0].data();
+        for (std::size_t i = 0; i < count; ++i) {
+            float sum = Gguf::fp16ToFloat32(dst[i]);
+            for (std::size_t r = 1; r < m_tpSize; ++r)
+                sum += Gguf::fp16ToFloat32(m_hTpPartialsF16[r][i]);
+            dst[i] = Gguf::float32ToFp16(sum);
+        }
+
+        return parallelDevices([&](std::size_t r) -> std::expected<void, APIError> {
+            DeviceSlot& dev = m_devices[r];
+            if (auto ok = dev.backend->upload(dev.bufBatchAllReduceF16, std::as_bytes(std::span(dst, count))); !ok)
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            if (auto ok = dev.backend->f16ToF32(dev.bufBatchBlockOut, dev.bufBatchAllReduceF16, count); !ok)
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            if (auto ok = dev.backend->flush(); !ok)
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            return { };
+        });
+    }
+
+    for (std::size_t r = 0; r < m_tpSize; ++r) {
+        if (m_hTpPartials[r].size() < count)
+            m_hTpPartials[r].resize(count);
+    }
+    auto dlRes = parallelDevices([&](std::size_t r) -> std::expected<void, APIError> {
+        DeviceSlot& dev = m_devices[r];
+        const Compute::BufferId buf = (batch == 1) ? dev.bufBlockOut : dev.bufBatchBlockOut;
+        if (auto ok = dev.backend->download(buf, std::as_writable_bytes(std::span(m_hTpPartials[r].data(), count))); !ok)
+            return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+        return { };
+    });
+    if (!dlRes)
+        return dlRes;
+
+    float* dst = m_hTpPartials[0].data();
+    for (std::size_t r = 1; r < m_tpSize; ++r) {
+        const float* src = m_hTpPartials[r].data();
+        for (std::size_t i = 0; i < count; ++i)
+            dst[i] += src[i];
+    }
+
+    return parallelDevices([&](std::size_t r) -> std::expected<void, APIError> {
+        DeviceSlot& dev = m_devices[r];
+        const Compute::BufferId buf = (batch == 1) ? dev.bufBlockOut : dev.bufBatchBlockOut;
+        if (auto ok = dev.backend->upload(buf, std::as_bytes(std::span(dst, count))); !ok)
+            return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+        if (auto ok = dev.backend->flush(); !ok)
+            return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+        return { };
+    });
+}
+
+std::expected<void, APIError> Qwen4ExpModelRunner::runMoeFfnShard(
+    DeviceSlot& dev,
+    const LayerWeights& layer,
+    const LayerShard& shard) noexcept
+{
+    const std::size_t nExp = m_config.expertCount;
+    const std::size_t topK = m_config.expertUsedCount;
+    const std::size_t hidden = m_config.hiddenDim;
+    const std::size_t localFf = m_tpLocalExpFfn;
+    const std::size_t localShFfn = m_tpLocalShFfn;
+
+    if (!shard.moeOnDevice)
+        return std::unexpected(runnerError("TP mode requires GPU-resident MoE expert shards", "tp_cpu_moe_unsupported"));
+
+    if (auto ok = matVec(dev, dev.bufRouterLogits, shard.routerWeightDev, dev.bufMixed); !ok)
+        return std::unexpected(ok.error());
+    if (auto ok = dev.backend->moeTopKRouter(dev.bufExpIds, dev.bufExpWeights, dev.bufRouterLogits, nExp, topK); !ok)
+        return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+    const bool canFuseSwiGlu = (layer.gateExps.type == layer.upExps.type)
+        && (layer.gateExps.type == Gguf::TensorType::Q4_K
+            || layer.gateExps.type == Gguf::TensorType::Q5_K
+            || layer.gateExps.type == Gguf::TensorType::IQ4_XS);
+    if (canFuseSwiGlu) {
+        if (auto ok = dev.backend->moeFusedSwiGlu(dev.bufMoeGate, shard.gateExpsDev, shard.upExpsDev, layer.gateExps.type, dev.bufMixed, dev.bufExpIds, localFf, hidden, topK); !ok)
+            return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+    } else {
+        if (auto ok = dev.backend->moeMatVec(dev.bufMoeGate, shard.gateExpsDev, layer.gateExps.type, dev.bufMixed, dev.bufExpIds, localFf, hidden, topK, false); !ok)
+            return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+        if (auto ok = dev.backend->moeMatVec(dev.bufMoeUp, shard.upExpsDev, layer.upExps.type, dev.bufMixed, dev.bufExpIds, localFf, hidden, topK, false); !ok)
+            return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+        if (auto ok = dev.backend->siluMul(dev.bufMoeGate, dev.bufMoeGate, dev.bufMoeUp, topK * localFf); !ok)
+            return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+    }
+    if (auto ok = dev.backend->moeMatVec(dev.bufMoeOut, shard.downExpsDev, layer.downExps.type, dev.bufMoeGate, dev.bufExpIds, hidden, localFf, topK, true); !ok)
+        return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+    if (auto ok = matVec(dev, dev.bufShGate, shard.gateShexp, dev.bufMixed); !ok)
+        return std::unexpected(ok.error());
+    if (auto ok = matVec(dev, dev.bufShUp, shard.upShexp, dev.bufMixed); !ok)
+        return std::unexpected(ok.error());
+    if (auto ok = dev.backend->siluMul(dev.bufShGate, dev.bufShGate, dev.bufShUp, localShFfn); !ok)
+        return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+    if (auto ok = matVec(dev, dev.bufBlockOut, shard.downShexp, dev.bufShGate); !ok)
+        return std::unexpected(ok.error());
+    if (auto ok = matVec(dev, dev.bufShGateScalar, shard.sharedGateWeightDev, dev.bufMixed); !ok)
+        return std::unexpected(ok.error());
+    if (auto ok = dev.backend->moeWeightedCombine(dev.bufBlockOut, dev.bufMoeOut, dev.bufExpWeights, dev.bufBlockOut, dev.bufShGateScalar, hidden, topK); !ok)
+        return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+    return { };
+}
+
+std::expected<void, APIError> Qwen4ExpModelRunner::runMoeFfnBatchShard(
+    DeviceSlot& dev,
+    const LayerWeights& layer,
+    const LayerShard& shard,
+    std::size_t batch) noexcept
+{
+    const std::size_t nExp = m_config.expertCount;
+    const std::size_t topK = m_config.expertUsedCount;
+    const std::size_t hidden = m_config.hiddenDim;
+    const std::size_t localFf = m_tpLocalExpFfn;
+    const std::size_t localShFfn = m_tpLocalShFfn;
+    const std::size_t active = batch * topK;
+
+    if (!shard.moeOnDevice)
+        return std::unexpected(runnerError("TP mode requires GPU-resident MoE expert shards", "tp_cpu_moe_unsupported"));
+
+    if (auto ok = matMat(dev, dev.bufBatchRouterLogits, shard.routerWeightDev, dev.bufBatchMixed, batch); !ok)
+        return std::unexpected(ok.error());
+    if (auto ok = dev.backend->moeTopKRouter(dev.bufBatchExpIds, dev.bufBatchExpWeights, dev.bufBatchRouterLogits, nExp, topK, batch); !ok)
+        return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+    const bool canFuseSwiGlu = (layer.gateExps.type == layer.upExps.type)
+        && (layer.gateExps.type == Gguf::TensorType::Q4_K
+            || layer.gateExps.type == Gguf::TensorType::Q5_K
+            || layer.gateExps.type == Gguf::TensorType::IQ4_XS);
+    if (batch >= 8) {
+        if (auto ok = dev.backend->moeBuildExpertSchedule(dev.bufBatchExpOffsets, dev.bufBatchSortedSlots, dev.bufBatchExpIds, active, nExp); !ok)
+            return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+        if (canFuseSwiGlu) {
+            if (auto ok = dev.backend->moeGroupedFusedSwiGlu(dev.bufBatchMoeGate, shard.gateExpsDev, shard.upExpsDev, layer.gateExps.type, dev.bufBatchMixed, dev.bufBatchExpIds, dev.bufBatchExpOffsets, dev.bufBatchSortedSlots, localFf, hidden, nExp, active, topK); !ok)
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+        } else {
+            if (auto ok = dev.backend->moeGroupedMatMul(dev.bufBatchMoeGate, shard.gateExpsDev, layer.gateExps.type, dev.bufBatchMixed, dev.bufBatchExpIds, dev.bufBatchExpOffsets, dev.bufBatchSortedSlots, localFf, hidden, nExp, active, topK); !ok)
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            if (auto ok = dev.backend->moeGroupedMatMul(dev.bufBatchMoeUp, shard.upExpsDev, layer.upExps.type, dev.bufBatchMixed, dev.bufBatchExpIds, dev.bufBatchExpOffsets, dev.bufBatchSortedSlots, localFf, hidden, nExp, active, topK); !ok)
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            if (auto ok = dev.backend->siluMul(dev.bufBatchMoeGate, dev.bufBatchMoeGate, dev.bufBatchMoeUp, active * localFf); !ok)
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+        }
+        if (auto ok = dev.backend->moeGroupedMatMul(dev.bufBatchMoeOut, shard.downExpsDev, layer.downExps.type, dev.bufBatchMoeGate, dev.bufBatchExpIds, dev.bufBatchExpOffsets, dev.bufBatchSortedSlots, hidden, localFf, nExp, active, 1); !ok)
+            return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+    } else {
+        if (canFuseSwiGlu) {
+            if (auto ok = dev.backend->moeFusedSwiGlu(dev.bufBatchMoeGate, shard.gateExpsDev, shard.upExpsDev, layer.gateExps.type, dev.bufBatchMixed, dev.bufBatchExpIds, localFf, hidden, active, topK); !ok)
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+        } else {
+            if (auto ok = dev.backend->moeMatVec(dev.bufBatchMoeGate, shard.gateExpsDev, layer.gateExps.type, dev.bufBatchMixed, dev.bufBatchExpIds, localFf, hidden, active, false, topK); !ok)
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            if (auto ok = dev.backend->moeMatVec(dev.bufBatchMoeUp, shard.upExpsDev, layer.upExps.type, dev.bufBatchMixed, dev.bufBatchExpIds, localFf, hidden, active, false, topK); !ok)
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            if (auto ok = dev.backend->siluMul(dev.bufBatchMoeGate, dev.bufBatchMoeGate, dev.bufBatchMoeUp, active * localFf); !ok)
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+        }
+        if (auto ok = dev.backend->moeMatVec(dev.bufBatchMoeOut, shard.downExpsDev, layer.downExps.type, dev.bufBatchMoeGate, dev.bufBatchExpIds, hidden, localFf, active, true, 1); !ok)
+            return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+    }
+    if (auto ok = matMat(dev, dev.bufBatchShGate, shard.gateShexp, dev.bufBatchMixed, batch); !ok)
+        return std::unexpected(ok.error());
+    if (auto ok = matMat(dev, dev.bufBatchShUp, shard.upShexp, dev.bufBatchMixed, batch); !ok)
+        return std::unexpected(ok.error());
+    if (auto ok = dev.backend->siluMul(dev.bufBatchShGate, dev.bufBatchShGate, dev.bufBatchShUp, batch * localShFfn); !ok)
+        return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+    if (auto ok = matMat(dev, dev.bufBatchBlockOut, shard.downShexp, dev.bufBatchShGate, batch); !ok)
+        return std::unexpected(ok.error());
+    if (auto ok = matMat(dev, dev.bufBatchShGateScalar, shard.sharedGateWeightDev, dev.bufBatchMixed, batch); !ok)
+        return std::unexpected(ok.error());
+    if (auto ok = dev.backend->moeWeightedCombine(dev.bufBatchBlockOut, dev.bufBatchMoeOut, dev.bufBatchExpWeights, dev.bufBatchBlockOut, dev.bufBatchShGateScalar, hidden, topK, batch); !ok)
+        return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+    return { };
+}
+
+std::expected<void, APIError> Qwen4ExpModelRunner::forwardTokenTp(
+    std::uint32_t tokenId,
+    std::size_t position,
+    bool computeLogits)
+{
+    const std::size_t hc = m_config.hcCount;
+    const std::size_t hidden = m_config.hiddenDim;
+    const std::size_t localKeyDim = m_tpLocalSsmG * m_config.ssmStateSize;
+    const std::size_t localValDim = m_tpLocalSsmV * m_config.ssmStateSize;
+    const std::size_t localConvDim = localKeyDim * 2 + localValDim;
+    const std::size_t localQDim = m_tpLocalQHeads * m_config.headDim;
+    const std::size_t localKvDim = m_tpLocalKVHeads * m_config.headDim;
+    const float eps = m_config.rmsEps;
+    const float attnScale = 1.0F / std::sqrt(static_cast<float>(m_config.headDim));
+
+    if (tokenId >= m_config.vocabSize)
+        return std::unexpected(runnerError("Token ID out of range", "invalid_token"));
+
+    const std::byte* embRow = m_tokEmbd.data + static_cast<std::size_t>(tokenId) * m_tokEmbd.rowBytes;
+    if (!dequantizeRow(embRow, m_tokEmbd.type, hidden, m_hResHc.data()))
+        return std::unexpected(runnerError("Unsupported token_embd type", "unsupported_type"));
+    for (std::size_t s = 1; s < hc; ++s)
+        std::memcpy(m_hResHc.data() + s * hidden, m_hResHc.data(), hidden * sizeof(float));
+
+    if (auto ok = parallelDevices([&](std::size_t r) -> std::expected<void, APIError> {
+            DeviceSlot& dev = m_devices[r];
+            if (auto u = dev.backend->upload(dev.bufResHc, std::as_bytes(std::span(m_hResHc))); !u)
+                return std::unexpected(runnerError(std::string(Compute::describeError(u.error()))));
+            return { };
+        });
+        !ok) {
+        return ok;
+    }
+
+    bool normReady = false;
+    for (std::size_t il = 0; il < m_layers.size(); ++il) {
+        LayerWeights& l = m_layers[il];
+        if (l.hasPle) {
+            DeviceSlot& dev0 = m_devices[0];
+            if (auto ok = dev0.backend->download(dev0.bufResHc, std::as_writable_bytes(std::span(m_hResHc))); !ok)
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            if (auto ok = runPleLayer(dev0, m_hResHc, l, tokenId); !ok)
+                return std::unexpected(ok.error());
+            if (auto ok = parallelDevices([&](std::size_t r) -> std::expected<void, APIError> {
+                    if (auto u = m_devices[r].backend->upload(m_devices[r].bufResHc, std::as_bytes(std::span(m_hResHc))); !u)
+                        return std::unexpected(runnerError(std::string(Compute::describeError(u.error()))));
+                    return { };
+                });
+                !ok) {
+                return ok;
+            }
+            normReady = false;
+        }
+
+        // Sublayer 1: Hyper-Connection mix + sharded Attention/DeltaNet across all ranks.
+        if (auto ok = parallelDevices([&](std::size_t r) -> std::expected<void, APIError> {
+                DeviceSlot& dev = m_devices[r];
+                LayerShard& sh = l.shards[r];
+                if (normReady) {
+                    if (auto h = runHcMixPostNormDevice(dev, sh.hcAttnDownInject, sh.hcAttnUp); !h)
+                        return h;
+                } else {
+                    if (auto h = runHcMixDevice(dev, sh.hcAttnNormDev, sh.hcAttnNormElems, sh.hcAttnDownInject, sh.hcAttnUp); !h)
+                        return h;
+                }
+                if (l.isRecurrent) {
+                    if (auto e = matVec(dev, dev.bufQkvGate, sh.attnQkvGate, dev.bufMixed); !e)
+                        return e;
+                    if (auto e = dev.backend->copyFloatSlice(dev.bufQkv, dev.bufQkvGate, 0, localConvDim); !e)
+                        return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
+                    if (auto e = dev.backend->copyFloatSlice(dev.bufZGate, dev.bufQkvGate, localConvDim, localValDim); !e)
+                        return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
+                    if (auto e = matVec(dev, dev.bufBetaAlpha, sh.ssmBetaAlpha, dev.bufMixed); !e)
+                        return e;
+                    if (auto e = dev.backend->copyFloatSlice(dev.bufBetaRaw, dev.bufBetaAlpha, 0, m_tpLocalSsmV); !e)
+                        return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
+                    if (auto e = dev.backend->copyFloatSlice(dev.bufAlphaRaw, dev.bufBetaAlpha, m_tpLocalSsmV, m_tpLocalSsmV); !e)
+                        return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
+                    if (auto e = dev.backend->causalConv1dSilu(dev.bufConvOut, sh.convState, dev.bufQkv, sh.ssmConv1d.id, localConvDim, m_config.ssmConvKernel); !e)
+                        return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
+                    if (auto e = dev.backend->deltaNetPrepare(
+                            dev.bufGdnQ, dev.bufGdnK, dev.bufGdnV, dev.bufDecay, dev.bufBeta,
+                            dev.bufConvOut, dev.bufAlphaRaw, dev.bufBetaRaw, sh.ssmDtBias.id, sh.ssmA.id,
+                            m_tpLocalSsmG, m_tpLocalSsmV, m_config.ssmStateSize, eps);
+                        !e) {
+                        return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
+                    }
+                    if (auto e = dev.backend->gatedDeltaNetStep(
+                            dev.bufGdnOut, sh.ssmState, dev.bufGdnQ, dev.bufGdnK, dev.bufGdnV, dev.bufDecay, dev.bufBeta,
+                            m_tpLocalSsmV, m_config.ssmStateSize);
+                        !e) {
+                        return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
+                    }
+                    if (auto e = dev.backend->headRmsNorm(dev.bufGdnOut, dev.bufGdnOut, sh.ssmNorm.id, m_tpLocalSsmV, m_config.ssmStateSize, eps); !e)
+                        return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
+                    if (auto e = dev.backend->sigmoidMul(dev.bufGdnOut, dev.bufGdnOut, dev.bufZGate, localValDim); !e)
+                        return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
+                    if (auto e = matVec(dev, dev.bufBlockOut, sh.ssmOut, dev.bufGdnOut); !e)
+                        return e;
+                } else {
+                    if (auto e = matVec(dev, dev.bufQFull, sh.attnQ, dev.bufMixed); !e)
+                        return e;
+                    if (auto e = matVec(dev, dev.bufK, sh.attnK, dev.bufMixed); !e)
+                        return e;
+                    if (auto e = matVec(dev, dev.bufV, sh.attnV, dev.bufMixed); !e)
+                        return e;
+                    if (auto e = dev.backend->splitInterleaved(dev.bufQ, dev.bufQGate, dev.bufQFull, m_tpLocalQHeads, m_config.headDim); !e)
+                        return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
+                    if (auto e = dev.backend->headRmsNorm(dev.bufQ, dev.bufQ, sh.attnQNorm.id, m_tpLocalQHeads, m_config.headDim, eps); !e)
+                        return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
+                    if (auto e = dev.backend->headRmsNorm(dev.bufK, dev.bufK, sh.attnKNorm.id, m_tpLocalKVHeads, m_config.headDim, eps); !e)
+                        return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
+                    if (auto e = dev.backend->rope(dev.bufQ, dev.bufQ, m_tpLocalQHeads, m_config.headDim, position, m_config.ropeFreqBase, m_config.ropeDim); !e)
+                        return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
+                    if (auto e = dev.backend->rope(dev.bufK, dev.bufK, m_tpLocalKVHeads, m_config.headDim, position, m_config.ropeFreqBase, m_config.ropeDim); !e)
+                        return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
+                    if (auto e = dev.backend->kvCacheAppend(sh.kCache, sh.vCache, dev.bufK, dev.bufV, position, localKvDim, m_options.kvCacheType); !e)
+                        return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
+                    if (auto e = dev.backend->gqaAttention(
+                            dev.bufAttnOut, dev.bufQ, sh.kCache, sh.vCache, m_tpLocalQHeads, m_tpLocalKVHeads,
+                            m_config.headDim, position + 1, attnScale, m_options.kvCacheType);
+                        !e) {
+                        return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
+                    }
+                    if (auto e = dev.backend->sigmoidMul(dev.bufAttnOut, dev.bufAttnOut, dev.bufQGate, localQDim); !e)
+                        return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
+                    if (auto e = matVec(dev, dev.bufBlockOut, sh.attnOutput, dev.bufAttnOut); !e)
+                        return e;
+                }
+                if (auto f = dev.backend->flush(); !f)
+                    return std::unexpected(runnerError(std::string(Compute::describeError(f.error()))));
+                return { };
+            });
+            !ok) {
+            return ok;
+        }
+        if (auto ok = allReduceBlockOut(1); !ok)
+            return ok;
+
+        // Sublayer 2: Fused HC inject+norm + sharded Sparse MoE across all ranks.
+        if (auto ok = parallelDevices([&](std::size_t r) -> std::expected<void, APIError> {
+                DeviceSlot& dev = m_devices[r];
+                LayerShard& sh = l.shards[r];
+                if (auto e = dev.backend->hcResidualInjectAndNorm(
+                        dev.bufResHc, dev.bufHcIn, dev.bufBlockOut, dev.bufHcLo, sh.hcFfnNormDev,
+                        m_config.hcLowRank, hc, hidden, sh.hcFfnNormElems == hidden, eps, hc);
+                    !e) {
+                    return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
+                }
+                if (auto h = runHcMixPostNormDevice(dev, sh.hcFfnDownInject, sh.hcFfnUp); !h)
+                    return h;
+                if (auto m = runMoeFfnShard(dev, l, sh); !m)
+                    return m;
+                if (auto f = dev.backend->flush(); !f)
+                    return std::unexpected(runnerError(std::string(Compute::describeError(f.error()))));
+                return { };
+            });
+            !ok) {
+            return ok;
+        }
+        if (auto ok = allReduceBlockOut(1); !ok)
+            return ok;
+
+        const bool fuseNextAttn = (il + 1 < m_layers.size() && !m_layers[il + 1].hasPle);
+        const bool fuseOut = (il + 1 == m_layers.size() && computeLogits);
+        if (auto ok = parallelDevices([&](std::size_t r) -> std::expected<void, APIError> {
+                DeviceSlot& dev = m_devices[r];
+                if (fuseNextAttn) {
+                    const LayerShard& next = m_layers[il + 1].shards[r];
+                    if (auto e = dev.backend->hcResidualInjectAndNorm(
+                            dev.bufResHc, dev.bufHcIn, dev.bufBlockOut, dev.bufHcLo, next.hcAttnNormDev,
+                            m_config.hcLowRank, hc, hidden, next.hcAttnNormElems == hidden, eps, hc);
+                        !e) {
+                        return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
+                    }
+                } else if (fuseOut) {
+                    if (auto e = dev.backend->hcResidualInjectAndNorm(
+                            dev.bufResHc, dev.bufHcIn, dev.bufBlockOut, dev.bufHcLo, m_outputHcNormShards[r],
+                            m_config.hcLowRank, hc, hidden, m_outputHcNormElems == hidden, eps, hc);
+                        !e) {
+                        return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
+                    }
+                } else {
+                    if (auto e = dev.backend->hcResidualInject(dev.bufResHc, dev.bufBlockOut, dev.bufHcLo, m_config.hcLowRank, hc, hidden); !e)
+                        return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
+                }
+                return { };
+            });
+            !ok) {
+            return ok;
+        }
+        normReady = (fuseNextAttn || fuseOut);
+    }
+
+    m_tokHistory.push_back(tokenId);
+    if (!computeLogits)
+        return { };
+
+    return parallelDevices([&](std::size_t r) -> std::expected<void, APIError> {
+        DeviceSlot& dev = m_devices[r];
+        if (normReady) {
+            if (auto h = runHcMixPostNormDevice(dev, m_outputHcDownShards[r], m_outputHcUpShards[r]); !h)
+                return h;
+        } else {
+            if (auto h = runHcMixDevice(dev, m_outputHcNormShards[r], m_outputHcNormElems, m_outputHcDownShards[r], m_outputHcUpShards[r]); !h)
+                return h;
+        }
+        if (auto m = matVec(dev, dev.bufLogits, m_lmHeadShards[r], dev.bufMixed); !m)
+            return m;
+        if (auto f = dev.backend->flush(); !f)
+            return std::unexpected(runnerError(std::string(Compute::describeError(f.error()))));
+        return { };
+    });
+}
+
+std::expected<void, APIError> Qwen4ExpModelRunner::forwardPrefillBatchTp(
+    std::span<const std::uint32_t> tokens,
+    std::size_t startPos,
+    bool computeLogits)
+{
+    const std::size_t batch = tokens.size();
+    if (batch == 0 || batch > kMaxPrefillBatch)
+        return std::unexpected(runnerError("Invalid prefill batch size", "invalid_batch"));
+    if (batch == 1)
+        return forwardTokenTp(tokens[0], startPos, computeLogits);
+
+    const std::size_t hc = m_config.hcCount;
+    const std::size_t hidden = m_config.hiddenDim;
+    const std::size_t hcDim = hc * hidden;
+    const std::size_t localKeyDim = m_tpLocalSsmG * m_config.ssmStateSize;
+    const std::size_t localValDim = m_tpLocalSsmV * m_config.ssmStateSize;
+    const std::size_t localConvDim = localKeyDim * 2 + localValDim;
+    const std::size_t localQDim = m_tpLocalQHeads * m_config.headDim;
+    const std::size_t localKvDim = m_tpLocalKVHeads * m_config.headDim;
+    const float eps = m_config.rmsEps;
+    const float attnScale = 1.0F / std::sqrt(static_cast<float>(m_config.headDim));
+
+    for (std::size_t r = 0; r < m_tpSize; ++r) {
+        const bool needsPle = (r == 0) && std::any_of(m_layers.begin(), m_layers.end(), [](const LayerWeights& l) { return l.hasPle; });
+        if (auto ok = ensureBatchBuffers(m_devices[r], needsPle); !ok)
+            return std::unexpected(ok.error());
+    }
+
+    m_hBatchResHc.resize(batch * hcDim);
+    for (std::size_t t = 0; t < batch; ++t) {
+        const std::uint32_t tok = tokens[t];
+        if (tok >= m_config.vocabSize)
+            return std::unexpected(runnerError("Token ID out of range", "invalid_token"));
+        float* dst = m_hBatchResHc.data() + t * hcDim;
+        const std::byte* embRow = m_tokEmbd.data + static_cast<std::size_t>(tok) * m_tokEmbd.rowBytes;
+        if (!dequantizeRow(embRow, m_tokEmbd.type, hidden, dst))
+            return std::unexpected(runnerError("Unsupported token_embd type", "unsupported_type"));
+        for (std::size_t s = 1; s < hc; ++s)
+            std::memcpy(dst + s * hidden, dst, hidden * sizeof(float));
+    }
+
+    if (auto ok = parallelDevices([&](std::size_t r) -> std::expected<void, APIError> {
+            if (auto u = m_devices[r].backend->upload(m_devices[r].bufBatchResHc, std::as_bytes(std::span(m_hBatchResHc))); !u)
+                return std::unexpected(runnerError(std::string(Compute::describeError(u.error()))));
+            return { };
+        });
+        !ok) {
+        return ok;
+    }
+
+    bool normReady = false;
+    for (std::size_t il = 0; il < m_layers.size(); ++il) {
+        LayerWeights& l = m_layers[il];
+        if (l.hasPle) {
+            DeviceSlot& dev0 = m_devices[0];
+            if (auto ok = dev0.backend->download(dev0.bufBatchResHc, std::as_writable_bytes(std::span(m_hBatchResHc))); !ok)
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            if (auto ok = runPleLayerBatch(dev0, m_hBatchResHc, l, tokens); !ok)
+                return std::unexpected(ok.error());
+            if (auto ok = parallelDevices([&](std::size_t r) -> std::expected<void, APIError> {
+                    if (auto u = m_devices[r].backend->upload(m_devices[r].bufBatchResHc, std::as_bytes(std::span(m_hBatchResHc))); !u)
+                        return std::unexpected(runnerError(std::string(Compute::describeError(u.error()))));
+                    return { };
+                });
+                !ok) {
+                return ok;
+            }
+            normReady = false;
+        }
+
+        if (auto ok = parallelDevices([&](std::size_t r) -> std::expected<void, APIError> {
+                DeviceSlot& dev = m_devices[r];
+                LayerShard& sh = l.shards[r];
+                if (normReady) {
+                    if (auto h = runHcMixPostNormBatch(dev, sh.hcAttnDownInject, sh.hcAttnUp, batch); !h)
+                        return h;
+                } else {
+                    if (auto h = runHcMixBatch(dev, sh.hcAttnNormDev, sh.hcAttnNormElems, sh.hcAttnDownInject, sh.hcAttnUp, batch); !h)
+                        return h;
+                }
+                if (l.isRecurrent) {
+                    if (auto e = matMat(dev, dev.bufBatchQkvGate, sh.attnQkvGate, dev.bufBatchMixed, batch); !e)
+                        return e;
+                    if (auto e = dev.backend->copyFloatSliceBatch(dev.bufBatchQkv, dev.bufBatchQkvGate, localConvDim + localValDim, 0, localConvDim, batch); !e)
+                        return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
+                    if (auto e = dev.backend->copyFloatSliceBatch(dev.bufBatchZGate, dev.bufBatchQkvGate, localConvDim + localValDim, localConvDim, localValDim, batch); !e)
+                        return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
+                    if (auto e = matMat(dev, dev.bufBatchBetaAlpha, sh.ssmBetaAlpha, dev.bufBatchMixed, batch); !e)
+                        return e;
+                    if (auto e = dev.backend->copyFloatSliceBatch(dev.bufBatchBetaRaw, dev.bufBatchBetaAlpha, m_tpLocalSsmV * 2, 0, m_tpLocalSsmV, batch); !e)
+                        return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
+                    if (auto e = dev.backend->copyFloatSliceBatch(dev.bufBatchAlphaRaw, dev.bufBatchBetaAlpha, m_tpLocalSsmV * 2, m_tpLocalSsmV, m_tpLocalSsmV, batch); !e)
+                        return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
+                    if (auto e = dev.backend->causalConv1dSiluBatch(dev.bufBatchConvOut, sh.convState, dev.bufBatchQkv, sh.ssmConv1d.id, localConvDim, m_config.ssmConvKernel, batch); !e)
+                        return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
+                    if (auto e = dev.backend->deltaNetPrepareBatch(
+                            dev.bufBatchGdnQ, dev.bufBatchGdnK, dev.bufBatchGdnV, dev.bufBatchDecay, dev.bufBatchBeta,
+                            dev.bufBatchConvOut, dev.bufBatchAlphaRaw, dev.bufBatchBetaRaw, sh.ssmDtBias.id, sh.ssmA.id,
+                            m_tpLocalSsmG, m_tpLocalSsmV, m_config.ssmStateSize, eps, batch);
+                        !e) {
+                        return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
+                    }
+                    if (auto e = dev.backend->gatedDeltaNetBatch(
+                            dev.bufBatchGdnOut, sh.ssmState, dev.bufBatchGdnQ, dev.bufBatchGdnK, dev.bufBatchGdnV,
+                            dev.bufBatchDecay, dev.bufBatchBeta, m_tpLocalSsmV, m_config.ssmStateSize, batch);
+                        !e) {
+                        return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
+                    }
+                    if (auto e = dev.backend->headRmsNorm(dev.bufBatchGdnOut, dev.bufBatchGdnOut, sh.ssmNorm.id, batch * m_tpLocalSsmV, m_config.ssmStateSize, eps); !e)
+                        return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
+                    if (auto e = dev.backend->sigmoidMul(dev.bufBatchGdnOut, dev.bufBatchGdnOut, dev.bufBatchZGate, batch * localValDim); !e)
+                        return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
+                    if (auto e = matMat(dev, dev.bufBatchBlockOut, sh.ssmOut, dev.bufBatchGdnOut, batch); !e)
+                        return e;
+                } else {
+                    if (auto e = matMat(dev, dev.bufBatchQFull, sh.attnQ, dev.bufBatchMixed, batch); !e)
+                        return e;
+                    if (auto e = matMat(dev, dev.bufBatchK, sh.attnK, dev.bufBatchMixed, batch); !e)
+                        return e;
+                    if (auto e = matMat(dev, dev.bufBatchV, sh.attnV, dev.bufBatchMixed, batch); !e)
+                        return e;
+                    if (auto e = dev.backend->splitInterleaved(dev.bufBatchQ, dev.bufBatchQGate, dev.bufBatchQFull, batch * m_tpLocalQHeads, m_config.headDim); !e)
+                        return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
+                    if (auto e = dev.backend->headRmsNorm(dev.bufBatchQ, dev.bufBatchQ, sh.attnQNorm.id, batch * m_tpLocalQHeads, m_config.headDim, eps); !e)
+                        return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
+                    if (auto e = dev.backend->headRmsNorm(dev.bufBatchK, dev.bufBatchK, sh.attnKNorm.id, batch * m_tpLocalKVHeads, m_config.headDim, eps); !e)
+                        return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
+                    if (auto e = dev.backend->ropeBatch(dev.bufBatchQ, dev.bufBatchQ, m_tpLocalQHeads, m_config.headDim, startPos, m_config.ropeFreqBase, m_config.ropeDim, batch); !e)
+                        return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
+                    if (auto e = dev.backend->ropeBatch(dev.bufBatchK, dev.bufBatchK, m_tpLocalKVHeads, m_config.headDim, startPos, m_config.ropeFreqBase, m_config.ropeDim, batch); !e)
+                        return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
+                    if (auto e = dev.backend->kvCacheAppendBatch(sh.kCache, sh.vCache, dev.bufBatchK, dev.bufBatchV, startPos, localKvDim, batch, m_options.kvCacheType); !e)
+                        return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
+                    if (auto e = dev.backend->gqaAttentionBatch(
+                            dev.bufBatchAttnOut, dev.bufBatchQ, sh.kCache, sh.vCache, m_tpLocalQHeads, m_tpLocalKVHeads,
+                            m_config.headDim, startPos, batch, attnScale, m_options.kvCacheType);
+                        !e) {
+                        return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
+                    }
+                    if (auto e = dev.backend->sigmoidMul(dev.bufBatchAttnOut, dev.bufBatchAttnOut, dev.bufBatchQGate, batch * localQDim); !e)
+                        return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
+                    if (auto e = matMat(dev, dev.bufBatchBlockOut, sh.attnOutput, dev.bufBatchAttnOut, batch); !e)
+                        return e;
+                }
+                if (auto f = dev.backend->flush(); !f)
+                    return std::unexpected(runnerError(std::string(Compute::describeError(f.error()))));
+                return { };
+            });
+            !ok) {
+            return ok;
+        }
+        if (auto ok = allReduceBlockOut(batch); !ok)
+            return ok;
+
+        if (auto ok = parallelDevices([&](std::size_t r) -> std::expected<void, APIError> {
+                DeviceSlot& dev = m_devices[r];
+                LayerShard& sh = l.shards[r];
+                if (auto e = dev.backend->hcResidualInjectAndNorm(
+                        dev.bufBatchResHc, dev.bufBatchHcIn, dev.bufBatchBlockOut, dev.bufBatchHcLo, sh.hcFfnNormDev,
+                        m_config.hcLowRank, hc, hidden, sh.hcFfnNormElems == hidden, eps, hc, batch);
+                    !e) {
+                    return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
+                }
+                if (auto h = runHcMixPostNormBatch(dev, sh.hcFfnDownInject, sh.hcFfnUp, batch); !h)
+                    return h;
+                if (auto m = runMoeFfnBatchShard(dev, l, sh, batch); !m)
+                    return m;
+                if (auto f = dev.backend->flush(); !f)
+                    return std::unexpected(runnerError(std::string(Compute::describeError(f.error()))));
+                return { };
+            });
+            !ok) {
+            return ok;
+        }
+        if (auto ok = allReduceBlockOut(batch); !ok)
+            return ok;
+
+        const bool fuseNextAttn = (il + 1 < m_layers.size() && !m_layers[il + 1].hasPle);
+        if (auto ok = parallelDevices([&](std::size_t r) -> std::expected<void, APIError> {
+                DeviceSlot& dev = m_devices[r];
+                if (fuseNextAttn) {
+                    const LayerShard& next = m_layers[il + 1].shards[r];
+                    if (auto e = dev.backend->hcResidualInjectAndNorm(
+                            dev.bufBatchResHc, dev.bufBatchHcIn, dev.bufBatchBlockOut, dev.bufBatchHcLo, next.hcAttnNormDev,
+                            m_config.hcLowRank, hc, hidden, next.hcAttnNormElems == hidden, eps, hc, batch);
+                        !e) {
+                        return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
+                    }
+                } else {
+                    if (auto e = dev.backend->hcResidualInject(dev.bufBatchResHc, dev.bufBatchBlockOut, dev.bufBatchHcLo, m_config.hcLowRank, hc, hidden, batch); !e)
+                        return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
+                }
+                return { };
+            });
+            !ok) {
+            return ok;
+        }
+        normReady = fuseNextAttn;
+    }
+
+    for (const std::uint32_t tok : tokens)
+        m_tokHistory.push_back(tok);
+    if (!computeLogits)
+        return { };
+
+    const std::size_t lastOffset = (batch - 1) * hcDim;
+    return parallelDevices([&](std::size_t r) -> std::expected<void, APIError> {
+        DeviceSlot& dev = m_devices[r];
+        if (auto e = dev.backend->copyFloatSlice(dev.bufResHc, dev.bufBatchResHc, lastOffset, hcDim); !e)
+            return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
+        if (auto h = runHcMixDevice(dev, m_outputHcNormShards[r], m_outputHcNormElems, m_outputHcDownShards[r], m_outputHcUpShards[r]); !h)
+            return h;
+        if (auto m = matVec(dev, dev.bufLogits, m_lmHeadShards[r], dev.bufMixed); !m)
+            return m;
+        if (auto f = dev.backend->flush(); !f)
+            return std::unexpected(runnerError(std::string(Compute::describeError(f.error()))));
+        return { };
+    });
+}
+
 std::expected<std::uint32_t, APIError> Qwen4ExpModelRunner::sampleNextToken(
     const ChatCompletionRequest& request,
     std::span<const std::uint32_t> generatedTokens)
@@ -2497,7 +3904,35 @@ std::expected<std::uint32_t, APIError> Qwen4ExpModelRunner::sampleNextToken(
     const bool hasRepPenalty = std::abs(repPenalty - 1.0F) > 1e-6F;
     DeviceSlot& outDev = m_devices[m_outputDeviceIdx];
 
-    if (temperature <= 0.0F && presencePenalty == 0.0F && !hasRepPenalty) {
+    if (m_tensorParallel) {
+        if (temperature <= 0.0F && presencePenalty == 0.0F && !hasRepPenalty) {
+            std::vector<float> vals(m_tpSize, -std::numeric_limits<float>::infinity());
+            std::vector<std::uint32_t> idxs(m_tpSize, 0);
+            if (auto ok = parallelDevices([&](std::size_t r) -> std::expected<void, APIError> {
+                    DeviceSlot& dev = m_devices[r];
+                    if (auto e = dev.backend->argmax(dev.bufArgmaxVal, dev.bufArgmaxIdx, dev.bufLogits, m_lmHeadShards[r].rows); !e)
+                        return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
+                    if (auto e = dev.backend->download(dev.bufArgmaxVal, std::as_writable_bytes(std::span(&vals[r], 1))); !e)
+                        return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
+                    if (auto e = dev.backend->download(dev.bufArgmaxIdx, std::as_writable_bytes(std::span(&idxs[r], 1))); !e)
+                        return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
+                    return { };
+                });
+                !ok) {
+                return std::unexpected(ok.error());
+            }
+            std::uint32_t bestId = static_cast<std::uint32_t>(m_lmHeadRowOffsets[0]) + idxs[0];
+            float bestVal = vals[0];
+            for (std::size_t r = 1; r < m_tpSize; ++r) {
+                const std::uint32_t candId = static_cast<std::uint32_t>(m_lmHeadRowOffsets[r]) + idxs[r];
+                if (vals[r] > bestVal || (vals[r] == bestVal && candId < bestId)) {
+                    bestVal = vals[r];
+                    bestId = candId;
+                }
+            }
+            return bestId;
+        }
+    } else if (temperature <= 0.0F && presencePenalty == 0.0F && !hasRepPenalty) {
         if (auto ok = outDev.backend->argmax(outDev.bufArgmaxVal, outDev.bufArgmaxIdx, outDev.bufLogits, m_config.vocabSize); !ok)
             return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
         std::uint32_t bestId = 0;
@@ -2507,8 +3942,20 @@ std::expected<std::uint32_t, APIError> Qwen4ExpModelRunner::sampleNextToken(
     }
 
     std::vector<float> logits(m_config.vocabSize);
-    if (auto ok = outDev.backend->download(outDev.bufLogits, std::as_writable_bytes(std::span(logits))); !ok)
+    if (m_tensorParallel) {
+        if (auto ok = parallelDevices([&](std::size_t r) -> std::expected<void, APIError> {
+                DeviceSlot& dev = m_devices[r];
+                const auto slice = std::span<float>(logits.data() + m_lmHeadRowOffsets[r], m_lmHeadShards[r].rows);
+                if (auto e = dev.backend->download(dev.bufLogits, std::as_writable_bytes(slice)); !e)
+                    return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
+                return { };
+            });
+            !ok) {
+            return std::unexpected(ok.error());
+        }
+    } else if (auto ok = outDev.backend->download(outDev.bufLogits, std::as_writable_bytes(std::span(logits))); !ok) {
         return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+    }
     if ((presencePenalty != 0.0F || hasRepPenalty) && !generatedTokens.empty()) {
         std::unordered_set<std::uint32_t> seen(generatedTokens.begin(), generatedTokens.end());
         for (const std::uint32_t id : seen) {

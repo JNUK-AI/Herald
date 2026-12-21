@@ -43,6 +43,7 @@ namespace {
             && resolveSymbol(handle, "clReleaseContext", api.releaseContext)
             && resolveSymbol(handle, "clCreateCommandQueue", api.createCommandQueue)
             && resolveSymbol(handle, "clReleaseCommandQueue", api.releaseCommandQueue)
+            && resolveSymbol(handle, "clFlush", api.flush)
             && resolveSymbol(handle, "clFinish", api.finish)
             && resolveSymbol(handle, "clCreateBuffer", api.createBuffer)
             && resolveSymbol(handle, "clReleaseMemObject", api.releaseMemObject)

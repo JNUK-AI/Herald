@@ -73,6 +73,7 @@ struct Qwen4ExpRunnerOptions {
     PrefixCachePrecision prefixCachePrecision { PrefixCachePrecision::F16 }; ///< Storage precision for cached recurrent state (`REQ-019`).
     std::optional<std::size_t> gpuMoeLayers { std::nullopt }; ///< MoE layers offloaded to GPU (`std::nullopt` = auto-size from VRAM, `0` = all CPU, `REQ-008`, `REQ-019`).
     std::size_t maxPrefillBatch { 512 }; ///< Maximum prompt chunk size for batched prefill (`[1, 512]`, `REQ-008`, `REQ-019`).
+    bool tensorParallel { false }; ///< Enables multi-GPU tensor parallelism when `backends.size() >= 2` (`REQ-008`, `REQ-019`).
     std::size_t moeThreads { 0 }; ///< Worker threads for parallel top-K CPU MoE (`0` = auto up to 16).
     std::optional<std::uint64_t> seed { std::nullopt }; ///< Optional deterministic PRNG seed for sampling.
 };
@@ -161,9 +162,14 @@ public:
     [[nodiscard]] std::size_t deviceCount() const noexcept { return m_devices.size(); }
 
     /// @brief Returns the count of trunk layers assigned to each device slot (`REQ-008`, `REQ-019`).
-    /// @return Vector indexed by device slot whose elements sum to `config().numLayers`.
+    /// @return Vector indexed by device slot whose elements sum to `config().numLayers` in PP mode, or equal `config().numLayers` per GPU in TP mode.
     /// @throws None (noexcept).
     [[nodiscard]] const std::vector<std::size_t>& perDeviceLayerCounts() const noexcept { return m_perDeviceLayerCounts; }
+
+    /// @brief Returns `true` when dual/multi-GPU tensor parallelism is active (`REQ-008`, `REQ-019`).
+    /// @return `true` if layers are tensor-sharded across all attached backends.
+    /// @throws None (noexcept).
+    [[nodiscard]] bool tensorParallelActive() const noexcept { return m_tensorParallel; }
 
     /// @copydoc ModelRunner::tryAcquireSlot
     [[nodiscard]] bool tryAcquireSlot() noexcept override;
@@ -205,11 +211,51 @@ private:
         std::size_t rowBytes { 0 }; ///< Encoded byte length of one `ne0`-element row.
     };
 
+    /// @brief Per-rank tensor-parallel weights and states for one layer (`REQ-008`, `REQ-019`).
+    struct LayerShard {
+        std::size_t deviceIdx { 0 }; ///< Owning device slot index in `m_devices`.
+        Compute::BufferId hcAttnNormDev { Compute::invalidBufferId }; ///< Replicated `hc_attn_norm`.
+        std::size_t hcAttnNormElems { 0 }; ///< Element count of `hcAttnNormDev`.
+        DeviceWeight hcAttnDownInject; ///< Replicated `hc_attn_down_inject`.
+        DeviceWeight hcAttnUp; ///< Replicated `hc_attn_up`.
+        Compute::BufferId hcFfnNormDev { Compute::invalidBufferId }; ///< Replicated `hc_ffn_norm`.
+        std::size_t hcFfnNormElems { 0 }; ///< Element count of `hcFfnNormDev`.
+        DeviceWeight hcFfnDownInject; ///< Replicated `hc_ffn_down_inject`.
+        DeviceWeight hcFfnUp; ///< Replicated `hc_ffn_up`.
+        DeviceWeight attnQkvGate; ///< Sharded DeltaNet `[Q_loc, K_loc, V_cyc, Z_cyc]`.
+        DeviceWeight ssmBetaAlpha; ///< Sharded DeltaNet `[beta_cyc, alpha_cyc]`.
+        DeviceWeight ssmConv1d; ///< Sharded DeltaNet conv1d weights `[localConvDim * kernel]`.
+        DeviceWeight ssmDtBias; ///< Sharded DeltaNet `dt_bias [localValHeads]`.
+        DeviceWeight ssmA; ///< Sharded DeltaNet `ssm_a [localValHeads]`.
+        DeviceWeight ssmNorm; ///< Replicated per-head RMSNorm `[stateDim]`.
+        DeviceWeight ssmOut; ///< Column-sharded DeltaNet output `[hiddenDim, localValDim]`.
+        Compute::BufferId convState { Compute::invalidBufferId }; ///< Sharded conv1d history.
+        Compute::BufferId ssmState { Compute::invalidBufferId }; ///< Sharded DeltaNet state.
+        DeviceWeight attnQ; ///< Row-sharded Q+gate `[localQDim * 2, hiddenDim]`.
+        DeviceWeight attnK; ///< Row-sharded K `[localKvDim, hiddenDim]`.
+        DeviceWeight attnV; ///< Row-sharded V `[localKvDim, hiddenDim]`.
+        DeviceWeight attnOutput; ///< Column-sharded O `[hiddenDim, localQDim]`.
+        DeviceWeight attnQNorm; ///< Replicated Q norm `[headDim]`.
+        DeviceWeight attnKNorm; ///< Replicated K norm `[headDim]`.
+        Compute::BufferId kCache { Compute::invalidBufferId }; ///< Sharded key cache.
+        Compute::BufferId vCache { Compute::invalidBufferId }; ///< Sharded value cache.
+        bool moeOnDevice { false }; ///< `true` when this rank's MoE expert shard is in VRAM.
+        DeviceWeight routerWeightDev; ///< Replicated router `[expertCount, hiddenDim]`.
+        DeviceWeight sharedGateWeightDev; ///< Replicated shared gate `[1, hiddenDim]`.
+        Compute::BufferId gateExpsDev { Compute::invalidBufferId }; ///< Row-sharded 3D gate experts.
+        Compute::BufferId upExpsDev { Compute::invalidBufferId }; ///< Row-sharded 3D up experts.
+        Compute::BufferId downExpsDev { Compute::invalidBufferId }; ///< Column-sharded 3D down experts.
+        DeviceWeight gateShexp; ///< Row-sharded shared expert gate `[localShFfn, hiddenDim]`.
+        DeviceWeight upShexp; ///< Row-sharded shared expert up `[localShFfn, hiddenDim]`.
+        DeviceWeight downShexp; ///< Column-sharded shared expert down `[hiddenDim, localShFfn]`.
+    };
+
     /// @brief All weights and persistent state owned by one `qwen4exp` trunk layer.
     struct LayerWeights {
         std::size_t deviceIdx { 0 }; ///< Index into `m_devices` owning this layer's device tensors and states (`REQ-008`, `REQ-019`).
         bool isRecurrent { false }; ///< `true` for Gated DeltaNet, `false` for full GQA/QSA attention.
         bool hasPle { false }; ///< `true` when this layer injects PLE n-gram features.
+        std::vector<LayerShard> shards; ///< Populated with `tpSize` shards when `m_tensorParallel` is active.
 
         // Hyper-Connection parameters (attention and FFN mixers).
         std::vector<float> hcAttnNorm; ///< Grouped RMSNorm gamma `[hiddenDim]` (or `[hcDim]`).
@@ -387,6 +433,7 @@ private:
         Compute::BufferId bufBatchPleEmb { Compute::invalidBufferId }; ///< `[B, pleTotalDim]`.
         Compute::BufferId bufBatchPleKey { Compute::invalidBufferId }; ///< `[B, hcDim]`.
         Compute::BufferId bufBatchPleVal { Compute::invalidBufferId }; ///< `[B, hiddenDim]`.
+        Compute::BufferId bufBatchAllReduceF16 { Compute::invalidBufferId }; ///< Packed FP16 staging `[B * hiddenDim]` for TP All-Reduce (`REQ-008`, `REQ-019`).
     };
 
     /// @brief Maximum prompt token chunk processed in one batched prefill pass (`REQ-008`, `REQ-019`).
@@ -591,6 +638,67 @@ private:
         DeviceSlot& dev,
         const LayerWeights& layer);
 
+    /// @brief Executes `task(rank)` across all tensor-parallel ranks in parallel (`REQ-008`, `REQ-019`).
+    /// @param[in] task Callable invoked once per rank `0..m_devices.size()-1`.
+    /// @return First `APIError` observed across ranks, or empty expected on success.
+    /// @throws None (assumes `task` handles recoverable errors via `std::expected`).
+    [[nodiscard]] std::expected<void, APIError> parallelDevices(
+        const std::function<std::expected<void, APIError>(std::size_t)>& task) noexcept;
+
+    /// @brief Sums `bufBlockOut` / `bufBatchBlockOut` across all TP ranks and broadcasts the sum (`REQ-008`, `REQ-019`).
+    /// @details Uses direct FP32 transfers for `batch < 16` (latency-bound decode) and GPU-assisted
+    ///          FP16 compression for `batch >= 16` (halves PCIe bandwidth on prefill).
+    /// @param[in] batch Number of tokens in the active `blockOut` buffer.
+    /// @return Empty expected on success, or `500` `APIError`.
+    /// @throws std::bad_alloc if host staging buffers fail to resize.
+    [[nodiscard]] std::expected<void, APIError> allReduceBlockOut(std::size_t batch);
+
+    /// @brief Executes single-token forward pass in tensor-parallel mode (`REQ-008`, `REQ-019`).
+    /// @param[in] tokenId Input token ID.
+    /// @param[in] position Sequence position index.
+    /// @param[in] computeLogits When `true`, computes sharded output logits on every rank.
+    /// @return Empty expected on success, or `500` `APIError`.
+    /// @throws std::bad_alloc if host staging buffers fail to resize.
+    [[nodiscard]] std::expected<void, APIError> forwardTokenTp(
+        std::uint32_t tokenId,
+        std::size_t position,
+        bool computeLogits);
+
+    /// @brief Executes batched prefill chunk in tensor-parallel mode (`REQ-008`, `REQ-019`).
+    /// @param[in] tokens Prompt token slice (`2 <= tokens.size() <= kMaxPrefillBatch`).
+    /// @param[in] startPos Sequence position of `tokens[0]`.
+    /// @param[in] computeLogits When `true`, computes sharded output logits for `tokens.back()` on every rank.
+    /// @return Empty expected on success, or `500` `APIError`.
+    /// @throws std::bad_alloc if host staging buffers fail to resize.
+    [[nodiscard]] std::expected<void, APIError> forwardPrefillBatchTp(
+        std::span<const std::uint32_t> tokens,
+        std::size_t startPos,
+        bool computeLogits);
+
+    /// @brief Executes one rank's tensor-sharded Sparse MoE FFN (`REQ-008`, `REQ-019`).
+    /// @param[in,out] dev Rank device slot.
+    /// @param[in] layer Owning layer metadata.
+    /// @param[in] shard Rank-local sharded MoE weights.
+    /// @return Empty expected on success, or `500` `APIError`.
+    /// @throws None (noexcept).
+    [[nodiscard]] std::expected<void, APIError> runMoeFfnShard(
+        DeviceSlot& dev,
+        const LayerWeights& layer,
+        const LayerShard& shard) noexcept;
+
+    /// @brief Executes one rank's batched tensor-sharded Sparse MoE FFN (`REQ-008`, `REQ-019`).
+    /// @param[in,out] dev Rank device slot.
+    /// @param[in] layer Owning layer metadata.
+    /// @param[in] shard Rank-local sharded MoE weights.
+    /// @param[in] batch Number of tokens.
+    /// @return Empty expected on success, or `500` `APIError`.
+    /// @throws None (noexcept).
+    [[nodiscard]] std::expected<void, APIError> runMoeFfnBatchShard(
+        DeviceSlot& dev,
+        const LayerWeights& layer,
+        const LayerShard& shard,
+        std::size_t batch) noexcept;
+
     /// @brief Samples the next token ID from `m_devices[m_outputDeviceIdx].bufLogits` using request sampling controls.
     /// @param[in] request Active request parameters.
     /// @param[in] generatedTokens Tokens emitted so far (for `presence_penalty`).
@@ -605,6 +713,28 @@ private:
     std::vector<DeviceSlot> m_devices; ///< Ordered pipeline-parallel device slots (`REQ-008`, `REQ-019`).
     std::vector<std::size_t> m_perDeviceLayerCounts; ///< Layer counts assigned to each device slot.
     std::size_t m_outputDeviceIdx { 0 }; ///< Device slot owning `output_hc_*`, `lmHead`, and logit buffers.
+    bool m_tensorParallel { false }; ///< `true` when layers are tensor-sharded across `m_devices` (`REQ-008`, `REQ-019`).
+    std::size_t m_tpSize { 1 }; ///< Active tensor-parallel world size (`1` in PP mode).
+    std::size_t m_tpLocalQHeads { 0 }; ///< Per-rank full-attn Q heads in TP mode.
+    std::size_t m_tpLocalKVHeads { 0 }; ///< Per-rank full-attn KV heads in TP mode.
+    std::size_t m_tpLocalSsmG { 0 }; ///< Per-rank DeltaNet key/query heads in TP mode.
+    std::size_t m_tpLocalSsmV { 0 }; ///< Per-rank DeltaNet value/state heads in TP mode.
+    std::size_t m_tpLocalExpFfn { 0 }; ///< Per-rank routed expert intermediate width in TP mode.
+    std::size_t m_tpLocalShFfn { 0 }; ///< Per-rank shared expert intermediate width in TP mode.
+    std::vector<DeviceWeight> m_lmHeadShards; ///< Per-rank row-sharded LM head weights in TP mode.
+    std::vector<std::size_t> m_lmHeadRowOffsets; ///< Per-rank starting vocab row index in TP mode.
+    std::vector<Compute::BufferId> m_outputHcNormShards; ///< Replicated output HC norm per rank in TP mode.
+    std::vector<DeviceWeight> m_outputHcDownShards; ///< Replicated output HC down per rank in TP mode.
+    std::vector<DeviceWeight> m_outputHcUpShards; ///< Replicated output HC up per rank in TP mode.
+    std::vector<std::vector<float>> m_hTpPartials; ///< Host FP32 staging buffers per TP rank.
+    std::vector<std::vector<std::uint16_t>> m_hTpPartialsF16; ///< Host FP16 staging buffers per TP rank.
+    std::vector<std::thread> m_tpWorkers; ///< Dedicated low-latency workers for TP ranks `1..N-1`.
+    std::mutex m_tpMutex; ///< Protects TP worker shutdown/wait fallback.
+    std::atomic<std::uint64_t> m_tpGen { 0 }; ///< Monotonic TP dispatch generation counter.
+    std::atomic<std::size_t> m_tpPending { 0 }; ///< Remaining TP workers for active dispatch.
+    std::atomic<bool> m_tpStop { false }; ///< Shutdown flag for TP worker threads.
+    const std::function<std::expected<void, APIError>(std::size_t)>* m_tpTask { nullptr }; ///< Active TP rank callable.
+    std::vector<std::expected<void, APIError>> m_tpResults; ///< Per-rank status slots for active TP dispatch.
     Qwen4ExpConfig m_config; ///< Parsed hyperparameters.
     Qwen4ExpRunnerOptions m_options; ///< Runtime options.
     AdmissionQueue m_admission; ///< Bounded FIFO request admission queue (`REQ-014`).
