@@ -3035,6 +3035,27 @@ void testQwen4ExpMtpEquivalence()
                                    ->asString();
     expect(ppText == refText, "qwen4exp PP MTP greedy matches baseline verbatim");
     expect((*ppRunner)->lastMtpStats().draftsProposed > 0, "qwen4exp PP MTP proposed drafts > 0");
+
+    // Regression: kvGrow with small step forces ensureKvCapacity() copyBuffer reallocations.
+    auto growCpu = std::make_shared<Compute::CpuBackend>();
+    Herald::Qwen4ExpRunnerOptions growOpts;
+    growOpts.maxContextTokens = 64;
+    growOpts.kvGrow = true;
+    growOpts.kvGrowStep = 4;
+    growOpts.prefixCacheSlots = 0;
+    growOpts.enableMtp = false;
+    auto growRunner = Herald::Qwen4ExpModelRunner::loadFromBuffer(mtpGguf, growCpu, growOpts);
+    expect(growRunner.has_value(), "load qwen4exp kvGrow regression runner");
+    Herald::InferenceServer growServer(**growRunner);
+    const auto growResp = growServer.handleRawRequest(makePostRequest(bodyGreedy));
+    expect(growResp.status == Http::StatusCode::Ok, "qwen4exp kvGrow regression HTTP 200");
+    const std::string growText = Json::parse(extractBody(growResp.wireBytes))
+                                     ->find("choices")
+                                     ->asArray()[0]
+                                     .find("message")
+                                     ->find("content")
+                                     ->asString();
+    expect(growText == refText, "qwen4exp kvGrow greedy matches non-growing baseline verbatim");
     const auto ppWarmResp = ppServer.handleRawRequest(makePostRequest(bodyWarm));
     expect(ppWarmResp.status == Http::StatusCode::Ok, "qwen4exp PP MTP warm prefix HTTP 200");
     const std::string ppWarmText = Json::parse(extractBody(ppWarmResp.wireBytes))

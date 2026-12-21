@@ -2085,8 +2085,9 @@ std::expected<std::unique_ptr<Qwen4ExpModelRunner>, APIError> Qwen4ExpModelRunne
                 return std::unexpected(ok.error());
             if (auto ok = uploadDeviceOn(devB, pfx + "attn_k_norm.weight", l.attnKNorm, true); !ok)
                 return std::unexpected(ok.error());
+            const std::size_t growStep = std::max<std::size_t>(1, options.kvGrowStep);
             const std::size_t initKvCap = options.kvGrow
-                ? std::min<std::size_t>(options.maxContextTokens, 8192)
+                ? std::min<std::size_t>(options.maxContextTokens, growStep)
                 : options.maxContextTokens;
             auto kc = devB.allocate(initKvCap * kvRowBytes);
             auto vc = devB.allocate(initKvCap * kvRowBytes);
@@ -4023,7 +4024,7 @@ std::expected<void, APIError> Qwen4ExpModelRunner::ensureKvCapacity(std::size_t 
         static_cast<std::size_t>(m_config.numKVHeads) * m_config.headDim);
     if (kvRowBytes == 0)
         return { };
-    constexpr std::size_t kGrowStep = 8192;
+    const std::size_t kGrowStep = std::max<std::size_t>(1, m_options.kvGrowStep);
     constexpr std::size_t kVramKvCapTokens = 32768;
     for (LayerWeights& l : m_layers) {
         if (l.isRecurrent || l.kCache == Compute::invalidBufferId || l.kvCapacity >= requiredTokens)
