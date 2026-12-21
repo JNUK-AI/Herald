@@ -3068,13 +3068,6 @@ std::expected<void, APIError> Qwen4ExpModelRunner::runHcMixPostNormDevice(
         return std::unexpected(ok.error());
     if (auto ok = dev.backend->hcActivateLo(dev.bufHcLo, loDim, hc); !ok)
         return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
-    if (up.type == Gguf::TensorType::F16) {
-        auto fused = dev.backend->hcUpCombine(dev.bufMixed, dev.bufHcIn, up.id, dev.bufHcLo, hc, h, loDim, loDim + hc, 1);
-        if (fused)
-            return { };
-        if (fused.error() != Compute::ErrorCode::NotSupported)
-            return std::unexpected(runnerError(std::string(Compute::describeError(fused.error()))));
-    }
     if (auto ok = matVec(dev, dev.bufHcGate, up, dev.bufHcLo); !ok)
         return std::unexpected(ok.error());
     if (auto ok = dev.backend->hcCombineStreams(dev.bufMixed, dev.bufHcIn, dev.bufHcGate, hc, h); !ok)
@@ -3772,22 +3765,9 @@ std::expected<void, APIError> Qwen4ExpModelRunner::runHcMixPostNormBatch(
 
     if (auto ok = matMat(dev, dev.bufBatchHcLo, downInject, dev.bufBatchHcIn, batch); !ok)
         return std::unexpected(ok.error());
-    if (up.type == Gguf::TensorType::F16) {
-        if (auto ok = dev.backend->hcActivateLo(dev.bufBatchHcLo, loDim, hc, batch); !ok)
-            return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
-        auto fused = dev.backend->hcUpCombine(dev.bufBatchMixed, dev.bufBatchHcIn, up.id, dev.bufBatchHcLo, hc, h, loDim, loDim + hc, batch);
-        if (fused)
-            return { };
-        if (fused.error() != Compute::ErrorCode::NotSupported)
-            return std::unexpected(runnerError(std::string(Compute::describeError(fused.error()))));
-        // Fallback when backend reports NotSupported: extract loOnly slice and run matMat + hcCombineStreams.
-        if (auto ok = dev.backend->copyFloatSliceBatch(dev.bufBatchHcLoOnly, dev.bufBatchHcLo, loDim + hc, 0, loDim, batch); !ok)
-            return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
-    } else {
-        // Write activated [batch, loDim] slice directly to bufBatchHcLoOnly (eliminates copy dispatch).
-        if (auto ok = dev.backend->hcActivateLo(dev.bufBatchHcLo, loDim, hc, batch, dev.bufBatchHcLoOnly); !ok)
-            return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
-    }
+    // Write activated [batch, loDim] slice directly to bufBatchHcLoOnly (eliminates copy dispatch).
+    if (auto ok = dev.backend->hcActivateLo(dev.bufBatchHcLo, loDim, hc, batch, dev.bufBatchHcLoOnly); !ok)
+        return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
     if (auto ok = matMat(dev, dev.bufBatchHcGate, up, dev.bufBatchHcLoOnly, batch); !ok)
         return std::unexpected(ok.error());
     if (auto ok = dev.backend->hcCombineStreams(dev.bufBatchMixed, dev.bufBatchHcIn, dev.bufBatchHcGate, hc, h, batch); !ok)
@@ -6638,9 +6618,10 @@ std::expected<TokenUsage, APIError> Qwen4ExpModelRunner::generateStreaming(
     while (cur < promptIds.size()) {
         std::size_t end = std::min(cur + maxChunk, promptIds.size());
         if (m_options.prefixCacheSlots > 0) {
-            if (sysEnd > cur && sysEnd < end)
+            // Avoid splitting tiny prefill chunks below WMMA-efficient sizes for mid-prompt snapshots.
+            if (sysEnd >= 256 && sysEnd > cur && sysEnd < end)
                 end = sysEnd;
-            if (histEnd > sysEnd && histEnd > cur && histEnd < end)
+            if (histEnd >= 512 && histEnd > sysEnd && histEnd > cur && histEnd < end)
                 end = histEnd;
         }
         const bool isLast = (end == promptIds.size());
@@ -6660,7 +6641,7 @@ std::expected<TokenUsage, APIError> Qwen4ExpModelRunner::generateStreaming(
             m_liveTokens.push_back(tok);
         cur = end;
         if (m_options.prefixCacheSlots > 0 && !isLast) {
-            if ((sysEnd > 0 && cur == sysEnd) || (histEnd > sysEnd && cur == histEnd)) {
+            if ((sysEnd >= 256 && cur == sysEnd) || (histEnd >= 512 && histEnd > sysEnd && cur == histEnd)) {
                 if (auto ok = capturePrefixSnapshot(std::span<const std::uint32_t>(promptIds.data(), cur)); !ok)
                     return std::unexpected(ok.error());
             }
