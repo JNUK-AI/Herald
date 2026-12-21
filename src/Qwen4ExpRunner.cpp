@@ -531,9 +531,16 @@ void Qwen4ExpModelRunner::releaseBuffers() noexcept
         freeBuf(b, l.idxKPoolCache);
         freeBuf(b, l.routerWeightDev.id);
         freeBuf(b, l.sharedGateWeightDev.id);
+        if (l.gateExpsHost != l.gateExpsDev)
+            freeBuf(b, l.gateExpsHost);
+        if (l.upExpsHost != l.upExpsDev)
+            freeBuf(b, l.upExpsHost);
+        if (l.downExpsHost != l.downExpsDev)
+            freeBuf(b, l.downExpsHost);
         freeBuf(b, l.gateExpsDev);
         freeBuf(b, l.upExpsDev);
         freeBuf(b, l.downExpsDev);
+        freeBuf(b, l.expertRemapDev);
         freeBuf(b, l.gateShexp.id);
         freeBuf(b, l.upShexp.id);
         freeBuf(b, l.downShexp.id);
@@ -2142,8 +2149,62 @@ std::expected<std::unique_ptr<Qwen4ExpModelRunner>, APIError> Qwen4ExpModelRunne
             l.sharedGateWeightDev.type = Gguf::TensorType::F32;
             l.sharedGateWeightDev.rows = 1;
             l.sharedGateWeightDev.cols = c.hiddenDim;
+            l.vramExpertCount = c.expertCount;
+            l.coldExpertCount = 0;
             l.moeOnDevice = true;
             ++runner->m_gpuMoeLayerCount;
+        } else if (moeSupported[i] && devB.info().kind != Compute::BackendKind::CpuReference) {
+            // REQ-008, REQ-019: PinnedHostZeroCopy fallback for overflow trunk layers eliminates
+            // stop-the-world CPU fallback while keeping PCIe reads limited to active experts.
+            const auto gRef = runner->m_model->findTensor(pfx + "ffn_gate_exps.weight");
+            const auto uRef = runner->m_model->findTensor(pfx + "ffn_up_exps.weight");
+            const auto dRef = runner->m_model->findTensor(pfx + "ffn_down_exps.weight");
+            if (gRef && uRef && dRef) {
+                auto gId = devB.allocateTiered(gRef->data.size(), Compute::MemoryTier::PinnedHostZeroCopy, true);
+                auto uId = devB.allocateTiered(uRef->data.size(), Compute::MemoryTier::PinnedHostZeroCopy, true);
+                auto dId = devB.allocateTiered(dRef->data.size(), Compute::MemoryTier::PinnedHostZeroCopy, true);
+                std::vector<std::int32_t> remapHost(c.expertCount, 0);
+                for (std::uint32_t e = 0; e < c.expertCount; ++e)
+                    remapHost[e] = -static_cast<std::int32_t>(e) - 1;
+                auto rmId = devB.allocate(remapHost.size() * sizeof(std::int32_t));
+                if (gId && uId && dId && rmId
+                    && devB.upload(*gId, gRef->data)
+                    && devB.upload(*uId, uRef->data)
+                    && devB.upload(*dId, dRef->data)
+                    && devB.upload(*rmId, std::as_bytes(std::span(remapHost)))
+                    && uploadF32VecOn(devB, l.routerWeight, l.routerWeightDev.id)
+                    && uploadF32VecOn(devB, l.sharedGateWeight, l.sharedGateWeightDev.id)) {
+                    l.gateExpsDev = *gId;
+                    l.upExpsDev = *uId;
+                    l.downExpsDev = *dId;
+                    l.gateExpsHost = *gId;
+                    l.upExpsHost = *uId;
+                    l.downExpsHost = *dId;
+                    l.expertRemapDev = *rmId;
+                    l.vramExpertCount = 0;
+                    l.coldExpertCount = c.expertCount;
+                    l.routerWeightDev = DeviceWeight { .id = l.routerWeightDev.id, .type = Gguf::TensorType::F32, .rows = c.expertCount, .cols = c.hiddenDim };
+                    l.sharedGateWeightDev = DeviceWeight { .id = l.sharedGateWeightDev.id, .type = Gguf::TensorType::F32, .rows = 1, .cols = c.hiddenDim };
+                    l.moeOnDevice = true;
+                } else {
+                    if (gId)
+                        (void)devB.free(*gId);
+                    if (uId)
+                        (void)devB.free(*uId);
+                    if (dId)
+                        (void)devB.free(*dId);
+                    if (rmId)
+                        (void)devB.free(*rmId);
+                    if (l.routerWeightDev.id != Compute::invalidBufferId) {
+                        (void)devB.free(l.routerWeightDev.id);
+                        l.routerWeightDev.id = Compute::invalidBufferId;
+                    }
+                    if (l.sharedGateWeightDev.id != Compute::invalidBufferId) {
+                        (void)devB.free(l.sharedGateWeightDev.id);
+                        l.sharedGateWeightDev.id = Compute::invalidBufferId;
+                    }
+                }
+            }
         }
     }
 
@@ -2314,22 +2375,51 @@ std::expected<std::unique_ptr<Qwen4ExpModelRunner>, APIError> Qwen4ExpModelRunne
         const auto gRef = runner->m_model->findTensor(mtpPfx + "ffn_gate_exps.weight");
         const auto uRef = runner->m_model->findTensor(mtpPfx + "ffn_up_exps.weight");
         const auto dRef = runner->m_model->findTensor(mtpPfx + "ffn_down_exps.weight");
+        // REQ-008, REQ-019: Place blk.40 MTP routed experts in PinnedHostZeroCopy RAM
+        // (K_40 = 0) on GPU backends, freeing 448 MiB of GDDR6 VRAM for +256 trunk experts.
         if (gRef && uRef && dRef
             && isGpuMoeSupportedType(gRef->info->type)
             && isGpuMoeSupportedType(uRef->info->type)
             && isGpuMoeSupportedType(dRef->info->type)) {
-            auto gId = outBackend.allocate(gRef->data.size());
-            auto uId = outBackend.allocate(uRef->data.size());
-            auto dId = outBackend.allocate(dRef->data.size());
-            if (gId && uId && dId
+            const bool usePinnedTiered = (outBackend.info().kind != Compute::BackendKind::CpuReference);
+            auto gId = usePinnedTiered
+                ? outBackend.allocateTiered(gRef->data.size(), Compute::MemoryTier::PinnedHostZeroCopy, true)
+                : outBackend.allocate(gRef->data.size());
+            auto uId = usePinnedTiered
+                ? outBackend.allocateTiered(uRef->data.size(), Compute::MemoryTier::PinnedHostZeroCopy, true)
+                : outBackend.allocate(uRef->data.size());
+            auto dId = usePinnedTiered
+                ? outBackend.allocateTiered(dRef->data.size(), Compute::MemoryTier::PinnedHostZeroCopy, true)
+                : outBackend.allocate(dRef->data.size());
+            std::vector<std::int32_t> remapHost;
+            std::expected<Compute::BufferId, Compute::ErrorCode> rmId = Compute::invalidBufferId;
+            if (usePinnedTiered) {
+                remapHost.resize(c.expertCount, 0);
+                for (std::uint32_t e = 0; e < c.expertCount; ++e)
+                    remapHost[e] = -static_cast<std::int32_t>(e) - 1;
+                rmId = outBackend.allocate(remapHost.size() * sizeof(std::int32_t));
+            }
+            if (gId && uId && dId && (!usePinnedTiered || rmId)
                 && outBackend.upload(*gId, gRef->data)
                 && outBackend.upload(*uId, uRef->data)
                 && outBackend.upload(*dId, dRef->data)
+                && (!usePinnedTiered || outBackend.upload(*rmId, std::as_bytes(std::span(remapHost))))
                 && uploadF32VecOn(outBackend, l.routerWeight, l.routerWeightDev.id)
                 && uploadF32VecOn(outBackend, l.sharedGateWeight, l.sharedGateWeightDev.id)) {
                 l.gateExpsDev = *gId;
                 l.upExpsDev = *uId;
                 l.downExpsDev = *dId;
+                if (usePinnedTiered) {
+                    l.gateExpsHost = *gId;
+                    l.upExpsHost = *uId;
+                    l.downExpsHost = *dId;
+                    l.expertRemapDev = *rmId;
+                    l.vramExpertCount = 0;
+                    l.coldExpertCount = c.expertCount;
+                } else {
+                    l.vramExpertCount = c.expertCount;
+                    l.coldExpertCount = 0;
+                }
                 l.routerWeightDev = DeviceWeight { .id = l.routerWeightDev.id, .type = Gguf::TensorType::F32, .rows = c.expertCount, .cols = c.hiddenDim };
                 l.sharedGateWeightDev = DeviceWeight { .id = l.sharedGateWeightDev.id, .type = Gguf::TensorType::F32, .rows = 1, .cols = c.hiddenDim };
                 l.moeOnDevice = true;
@@ -2340,6 +2430,8 @@ std::expected<std::unique_ptr<Qwen4ExpModelRunner>, APIError> Qwen4ExpModelRunne
                     (void)outBackend.free(*uId);
                 if (dId)
                     (void)outBackend.free(*dId);
+                if (usePinnedTiered && rmId)
+                    (void)outBackend.free(*rmId);
                 if (l.routerWeightDev.id != Compute::invalidBufferId) {
                     (void)outBackend.free(l.routerWeightDev.id);
                     l.routerWeightDev.id = Compute::invalidBufferId;
@@ -2977,20 +3069,38 @@ std::expected<void, APIError> Qwen4ExpModelRunner::runMoeFfn(
             && (layer.gateExps.type == Gguf::TensorType::Q4_K
                 || layer.gateExps.type == Gguf::TensorType::Q5_K
                 || layer.gateExps.type == Gguf::TensorType::IQ4_XS);
+        const bool useTiered = (layer.expertRemapDev != Compute::invalidBufferId);
         if (canFuseSwiGlu) {
             // Single fused Wave32 gate+up+SwiGLU dispatch reusing activation loads (REQ-008, REQ-019).
-            if (auto ok = dev.backend->moeFusedSwiGlu(dev.bufMoeGate, layer.gateExpsDev, layer.upExpsDev, layer.gateExps.type, dev.bufMixed, dev.bufExpIds, ff, hidden, topK); !ok)
-                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            if (useTiered) {
+                if (auto ok = dev.backend->moeFusedSwiGluTiered(dev.bufMoeGate, layer.gateExpsDev, layer.gateExpsHost, layer.upExpsDev, layer.upExpsHost, layer.expertRemapDev, layer.gateExps.type, dev.bufMixed, dev.bufExpIds, ff, hidden, topK); !ok)
+                    return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            } else {
+                if (auto ok = dev.backend->moeFusedSwiGlu(dev.bufMoeGate, layer.gateExpsDev, layer.upExpsDev, layer.gateExps.type, dev.bufMixed, dev.bufExpIds, ff, hidden, topK); !ok)
+                    return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            }
         } else {
-            if (auto ok = dev.backend->moeMatVec(dev.bufMoeGate, layer.gateExpsDev, layer.gateExps.type, dev.bufMixed, dev.bufExpIds, ff, hidden, topK, false); !ok)
-                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
-            if (auto ok = dev.backend->moeMatVec(dev.bufMoeUp, layer.upExpsDev, layer.upExps.type, dev.bufMixed, dev.bufExpIds, ff, hidden, topK, false); !ok)
-                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            if (useTiered) {
+                if (auto ok = dev.backend->moeMatVecTiered(dev.bufMoeGate, layer.gateExpsDev, layer.gateExpsHost, layer.expertRemapDev, layer.gateExps.type, dev.bufMixed, dev.bufExpIds, ff, hidden, topK, false); !ok)
+                    return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+                if (auto ok = dev.backend->moeMatVecTiered(dev.bufMoeUp, layer.upExpsDev, layer.upExpsHost, layer.expertRemapDev, layer.upExps.type, dev.bufMixed, dev.bufExpIds, ff, hidden, topK, false); !ok)
+                    return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            } else {
+                if (auto ok = dev.backend->moeMatVec(dev.bufMoeGate, layer.gateExpsDev, layer.gateExps.type, dev.bufMixed, dev.bufExpIds, ff, hidden, topK, false); !ok)
+                    return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+                if (auto ok = dev.backend->moeMatVec(dev.bufMoeUp, layer.upExpsDev, layer.upExps.type, dev.bufMixed, dev.bufExpIds, ff, hidden, topK, false); !ok)
+                    return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            }
             if (auto ok = dev.backend->siluMul(dev.bufMoeGate, dev.bufMoeGate, dev.bufMoeUp, topK * ff); !ok)
                 return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
         }
-        if (auto ok = dev.backend->moeMatVec(dev.bufMoeOut, layer.downExpsDev, layer.downExps.type, dev.bufMoeGate, dev.bufExpIds, hidden, ff, topK, true); !ok)
-            return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+        if (useTiered) {
+            if (auto ok = dev.backend->moeMatVecTiered(dev.bufMoeOut, layer.downExpsDev, layer.downExpsHost, layer.expertRemapDev, layer.downExps.type, dev.bufMoeGate, dev.bufExpIds, hidden, ff, topK, true); !ok)
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+        } else {
+            if (auto ok = dev.backend->moeMatVec(dev.bufMoeOut, layer.downExpsDev, layer.downExps.type, dev.bufMoeGate, dev.bufExpIds, hidden, ff, topK, true); !ok)
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+        }
         if (auto ok = matVec(dev, dev.bufShGate, layer.gateShexp, dev.bufMixed); !ok)
             return std::unexpected(ok.error());
         if (auto ok = matVec(dev, dev.bufShUp, layer.upShexp, dev.bufMixed); !ok)
@@ -3672,7 +3782,8 @@ std::expected<void, APIError> Qwen4ExpModelRunner::runMoeFfnBatch(
             && (layer.gateExps.type == Gguf::TensorType::Q4_K
                 || layer.gateExps.type == Gguf::TensorType::Q5_K
                 || layer.gateExps.type == Gguf::TensorType::IQ4_XS);
-        if (batch >= 2) {
+        const bool useTiered = (layer.expertRemapDev != Compute::invalidBufferId);
+        if (batch >= 2 && !useTiered) {
             // Build CSR expert schedule once per layer and run tiled RDNA 4 WMMA grouped GEMMs (REQ-008, REQ-019).
             if (auto ok = dev.backend->moeBuildExpertSchedule(dev.bufBatchExpOffsets, dev.bufBatchSortedSlots, dev.bufBatchExpIds, active, nExp); !ok)
                 return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
@@ -3688,6 +3799,20 @@ std::expected<void, APIError> Qwen4ExpModelRunner::runMoeFfnBatch(
                     return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
             }
             if (auto ok = dev.backend->moeGroupedMatMul(dev.bufBatchMoeOut, layer.downExpsDev, layer.downExps.type, dev.bufBatchMoeGate, dev.bufBatchExpIds, dev.bufBatchExpOffsets, dev.bufBatchSortedSlots, hidden, ff, nExp, active, 1); !ok)
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+        } else if (useTiered) {
+            if (canFuseSwiGlu) {
+                if (auto ok = dev.backend->moeFusedSwiGluTiered(dev.bufBatchMoeGate, layer.gateExpsDev, layer.gateExpsHost, layer.upExpsDev, layer.upExpsHost, layer.expertRemapDev, layer.gateExps.type, dev.bufBatchMixed, dev.bufBatchExpIds, ff, hidden, active, topK); !ok)
+                    return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            } else {
+                if (auto ok = dev.backend->moeMatVecTiered(dev.bufBatchMoeGate, layer.gateExpsDev, layer.gateExpsHost, layer.expertRemapDev, layer.gateExps.type, dev.bufBatchMixed, dev.bufBatchExpIds, ff, hidden, active, false, topK); !ok)
+                    return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+                if (auto ok = dev.backend->moeMatVecTiered(dev.bufBatchMoeUp, layer.upExpsDev, layer.upExpsHost, layer.expertRemapDev, layer.upExps.type, dev.bufBatchMixed, dev.bufBatchExpIds, ff, hidden, active, false, topK); !ok)
+                    return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+                if (auto ok = dev.backend->siluMul(dev.bufBatchMoeGate, dev.bufBatchMoeGate, dev.bufBatchMoeUp, active * ff); !ok)
+                    return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            }
+            if (auto ok = dev.backend->moeMatVecTiered(dev.bufBatchMoeOut, layer.downExpsDev, layer.downExpsHost, layer.expertRemapDev, layer.downExps.type, dev.bufBatchMoeGate, dev.bufBatchExpIds, hidden, ff, active, true, 1); !ok)
                 return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
         } else {
             if (canFuseSwiGlu) {

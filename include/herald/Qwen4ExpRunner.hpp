@@ -76,7 +76,10 @@ struct Qwen4ExpRunnerOptions {
     std::size_t prefixCacheSlots { 4 }; ///< Maximum cached prefix snapshots (`0` disables prefix caching, `REQ-019`).
     PrefixCachePrecision prefixCachePrecision { PrefixCachePrecision::F16 }; ///< Storage precision for cached recurrent state (`REQ-019`).
     std::optional<std::size_t> gpuMoeLayers { std::nullopt }; ///< MoE layers offloaded to GPU (`std::nullopt` = auto-size from VRAM, `0` = all CPU, `REQ-008`, `REQ-019`).
-    std::size_t maxPrefillBatch { 512 }; ///< Maximum prompt chunk size for batched prefill (`[1, 512]`, `REQ-008`, `REQ-019`).
+    std::string moeProfilePath { }; ///< Optional path to `(numLayers x numExperts)` activation profile for tiered hot/cold placement (`REQ-019`).
+    std::string moeProfileOutPath { }; ///< Optional output path to save collected expert activation histograms (`REQ-019`).
+    double pcieFrac { -1.0 }; ///< Optional cold-miss GPU PCIe fraction (`< 0` = auto, `[0, 1]` = explicit, `REQ-019`).
+    std::size_t maxPrefillBatch { 512 }; ///< Maximum prompt chunk size for batched prefill (`[1, 2048]`, `REQ-008`, `REQ-019`).
     bool tensorParallel { false }; ///< Enables multi-GPU tensor parallelism when `backends.size() >= 2` (`REQ-008`, `REQ-019`).
     std::size_t moeThreads { 0 }; ///< Worker threads for parallel top-K CPU MoE (`0` = auto up to 16).
     std::optional<std::uint64_t> seed { std::nullopt }; ///< Optional deterministic PRNG seed for sampling.
@@ -355,9 +358,15 @@ private:
         HostTensor gateExps; ///< Zero-copy `[hiddenDim, expertFfnDim, expertCount]`.
         HostTensor upExps; ///< Zero-copy `[hiddenDim, expertFfnDim, expertCount]`.
         HostTensor downExps; ///< Zero-copy `[expertFfnDim, hiddenDim, expertCount]`.
-        Compute::BufferId gateExpsDev { Compute::invalidBufferId }; ///< Device 3D gate experts when `moeOnDevice`.
-        Compute::BufferId upExpsDev { Compute::invalidBufferId }; ///< Device 3D up experts when `moeOnDevice`.
-        Compute::BufferId downExpsDev { Compute::invalidBufferId }; ///< Device 3D down experts when `moeOnDevice`.
+        Compute::BufferId gateExpsDev { Compute::invalidBufferId }; ///< Device 3D hot gate experts when `moeOnDevice`.
+        Compute::BufferId upExpsDev { Compute::invalidBufferId }; ///< Device 3D hot up experts when `moeOnDevice`.
+        Compute::BufferId downExpsDev { Compute::invalidBufferId }; ///< Device 3D hot down experts when `moeOnDevice`.
+        Compute::BufferId gateExpsHost { Compute::invalidBufferId }; ///< Pinned-host zero-copy cold gate experts (`REQ-008`, `REQ-019`).
+        Compute::BufferId upExpsHost { Compute::invalidBufferId }; ///< Pinned-host zero-copy cold up experts (`REQ-008`, `REQ-019`).
+        Compute::BufferId downExpsHost { Compute::invalidBufferId }; ///< Pinned-host zero-copy cold down experts (`REQ-008`, `REQ-019`).
+        Compute::BufferId expertRemapDev { Compute::invalidBufferId }; ///< Device `int32_t[expertCount]` hot/cold remap (`invalidBufferId` when all in VRAM).
+        std::size_t vramExpertCount { 0 }; ///< Number of experts resident in `DeviceLocal` VRAM.
+        std::size_t coldExpertCount { 0 }; ///< Number of experts resident in `PinnedHostZeroCopy` RAM.
         DeviceWeight gateShexp; ///< Device shared expert gate `[expertFfnDim, hiddenDim]`.
         DeviceWeight upShexp; ///< Device shared expert up `[expertFfnDim, hiddenDim]`.
         DeviceWeight downShexp; ///< Device shared expert down `[hiddenDim, expertFfnDim]`.
