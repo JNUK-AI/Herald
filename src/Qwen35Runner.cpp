@@ -1,4 +1,4 @@
-// REQ-005, REQ-006, REQ-007, REQ-008, REQ-009.
+// REQ-005, REQ-006, REQ-007, REQ-008, REQ-009, REQ-018.
 #include "herald/Qwen35Runner.hpp"
 #include "herald/ToolCalling.hpp"
 
@@ -6,6 +6,7 @@
 #include "json/Parser.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstring>
@@ -2009,6 +2010,9 @@ std::expected<TokenUsage, APIError> Qwen35ModelRunner::generateStreaming(
     std::size_t mtpPos = 0;
     std::size_t offset = 0;
 
+    // REQ-018: measure runner prefill duration separately from streaming parser buffering.
+    const auto prefillStart = std::chrono::steady_clock::now();
+
     // Look up longest matching cached prefix snapshot strictly shorter than promptIds.
     PrefixSnapshot* bestSnap = nullptr;
     if (m_options.prefixCacheSlots > 0) {
@@ -2102,6 +2106,9 @@ std::expected<TokenUsage, APIError> Qwen35ModelRunner::generateStreaming(
             ++cpIdx;
         }
     }
+    const auto prefillEnd = std::chrono::steady_clock::now();
+    const auto rawPrefillUs = std::chrono::duration_cast<std::chrono::microseconds>(prefillEnd - prefillStart).count();
+    const std::uint64_t prefillUs = rawPrefillUs > 0 ? static_cast<std::uint64_t>(rawPrefillUs) : 0ULL;
 
     const std::uint64_t remainingCtx = (m_options.maxContextTokens > promptIds.size())
         ? static_cast<std::uint64_t>(m_options.maxContextTokens - promptIds.size())
@@ -2280,6 +2287,7 @@ std::expected<TokenUsage, APIError> Qwen35ModelRunner::generateStreaming(
     const bool useDraftless = !useMtp && m_options.specConfig.enabled()
         && Speculative::supportsDraftless(sampling.temperature, jsonConstraint.has_value())
         && maxGen > 1;
+    std::optional<std::chrono::steady_clock::time_point> decodeStart { };
     if (useDraftless) {
         // Draftless SAM/PLD or n-gram greedy speculative decoding with zero-refeed rollback (REQ-020).
         const Speculative::NgramConfig specCfg = m_options.specConfig.validated();
@@ -2317,6 +2325,8 @@ std::expected<TokenUsage, APIError> Qwen35ModelRunner::generateStreaming(
                 if (auto ok = emitToken(t0); !ok)
                     return std::unexpected(ok.error());
                 if (!stopLoop && completionTokens < maxGen && pos < m_options.maxContextTokens) {
+                    if (!decodeStart)
+                        decodeStart = std::chrono::steady_clock::now();
                     if (auto ok = forwardToken(t0, pos++, true); !ok)
                         return std::unexpected(ok.error());
                 }
@@ -2329,6 +2339,8 @@ std::expected<TokenUsage, APIError> Qwen35ModelRunner::generateStreaming(
                 verifyIds[i + 1] = proposal[i];
                 proposedDrafts[i] = proposal[i];
             }
+            if (!decodeStart)
+                decodeStart = std::chrono::steady_clock::now();
             if (auto ok = forwardBatchVerify(std::span<const std::uint32_t>(verifyIds.data(), kVer + 1), pos); !ok)
                 return std::unexpected(ok.error());
 
@@ -2384,6 +2396,8 @@ std::expected<TokenUsage, APIError> Qwen35ModelRunner::generateStreaming(
             if (stopLoop)
                 break;
             if (step + 1 < maxGen && pos < m_options.maxContextTokens) {
+                if (!decodeStart)
+                    decodeStart = std::chrono::steady_clock::now();
                 if (auto ok = forwardToken(nextId, pos++, true); !ok)
                     return std::unexpected(ok.error());
             }
@@ -2408,6 +2422,9 @@ std::expected<TokenUsage, APIError> Qwen35ModelRunner::generateStreaming(
         std::vector<std::pair<std::uint32_t, double>> targetDist;
 
         while (!stopLoop && completionTokens < maxGen && pos < m_options.maxContextTokens) {
+            // REQ-018: start decode clock immediately before the first decode step after firstTok from prefill.
+            if (!decodeStart)
+                decodeStart = std::chrono::steady_clock::now();
             const std::uint64_t remainingGen = maxGen - completionTokens;
             const std::size_t remainingCtx = (m_options.maxContextTokens - pos > 1) ? (m_options.maxContextTokens - pos - 1) : 0;
             const std::size_t draftCount = std::min<std::size_t>(
@@ -2555,6 +2572,14 @@ std::expected<TokenUsage, APIError> Qwen35ModelRunner::generateStreaming(
         }
     }
 
+    std::uint64_t decodeUs = 0ULL;
+    if (decodeStart) {
+        const auto rawDecodeUs = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - *decodeStart)
+                                     .count();
+        decodeUs = rawDecodeUs > 0 ? static_cast<std::uint64_t>(rawDecodeUs) : 0ULL;
+    }
+
     if (!cancelled && onToken) {
         for (auto& tev : thinkingParser.flush()) {
             if (!tev.isReasoning && toolParser) {
@@ -2592,7 +2617,9 @@ std::expected<TokenUsage, APIError> Qwen35ModelRunner::generateStreaming(
     const auto usage = makeTokenUsage(
         static_cast<std::uint64_t>(promptIds.size()),
         completionTokens,
-        cachedPromptTokens);
+        cachedPromptTokens,
+        prefillUs,
+        decodeUs);
     if (!usage)
         return std::unexpected(runnerError("Token usage accounting overflow", "usage_overflow"));
     return *usage;

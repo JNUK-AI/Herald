@@ -16,14 +16,12 @@ configure_file(
     @ONLY
 )
 
-add_subdirectory(lib/sse)
-add_subdirectory(lib/json)
-add_subdirectory(lib/http)
-add_subdirectory(lib/gguf)
-add_subdirectory(lib/tokenizer)
-add_subdirectory(lib/speculative)
-add_subdirectory(lib/compute)
-add_subdirectory(lib/opencl)
+set(VICTORIOS_LIBS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../victorios/userspace/libs" CACHE PATH "Path to VictoriOS external userspace libraries")
+if(NOT EXISTS "${VICTORIOS_LIBS_DIR}/CMakeLists.txt")
+    message(FATAL_ERROR "VictoriOS libraries not found at VICTORIOS_LIBS_DIR='${VICTORIOS_LIBS_DIR}'")
+endif()
+set(VICTORIOS_LIBS_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+add_subdirectory("${VICTORIOS_LIBS_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/victorios_libs")
 
 add_library(herald_core STATIC
     src/Types.cpp

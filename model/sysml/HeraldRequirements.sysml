@@ -258,7 +258,7 @@ package HeraldRequirements {
         }
         subject libs : LibraryIsolationProfile;
         require constraint {
-            libs.library_root == "lib/" and not libs.allows_herald_back_dependencies
+            libs.library_root == "../victorios/userspace/libs/" and not libs.allows_herald_back_dependencies
         }
     }
 
@@ -467,7 +467,7 @@ package HeraldRequirements {
     }
 
     requirement def <'REQ-018'> OperationalTelemetryRequirement {
-        doc /* The server shall expose unauthenticated GET /metrics in Prometheus text exposition format (0.0.4) with lock-free request, status, token, latency, admission, prefix-cache, and MTP counters, and optionally emit structured compact RFC 8259 JSON access logs including split prefill_tokens_per_sec and decode_tokens_per_sec fields. */
+        doc /* The server shall expose unauthenticated GET /metrics in Prometheus text exposition format (0.0.4) with lock-free request, status, token, latency, admission, prefix-cache, and MTP counters, and optionally emit structured compact RFC 8259 JSON access logs reporting runner-measured prefill_ms and decode_ms, computing prefill_tokens_per_sec over uncached prompt tokens (prompt_tokens - cached_tokens), and computing decode_tokens_per_sec over runner-measured decode duration unaffected by streaming tool_call or think parser buffering. */
         @NormativeRef {
             spec_name = "RFC 9110";
             clause = "§9.3.1 GET, §15.3.1 200 OK, §15.5.6 405 Method Not Allowed";
@@ -485,6 +485,8 @@ package HeraldRequirements {
             and telemetry.reports_token_and_latency_counters
             and telemetry.emits_structured_json_access_logs
             and telemetry.reports_split_prefill_decode_tps
+            and telemetry.prefill_tps_excludes_cached_tokens
+            and telemetry.decode_tps_excludes_parser_buffering
         }
     }
 

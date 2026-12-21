@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -6130,6 +6131,9 @@ std::expected<TokenUsage, APIError> Qwen4ExpModelRunner::generateStreaming(
         ? std::min<std::uint64_t>(*request.maxTokens, remainingCtx)
         : remainingCtx;
 
+    // REQ-018: measure runner prefill duration separately from streaming parser buffering.
+    const auto prefillStart = std::chrono::steady_clock::now();
+
     // Prefix state cache lookup: reuse longest strict prefix snapshot across turns (REQ-018, REQ-019).
     std::size_t startPos = 0;
     if (m_options.prefixCacheSlots > 0 && promptIds.size() > 1) {
@@ -6204,6 +6208,9 @@ std::expected<TokenUsage, APIError> Qwen4ExpModelRunner::generateStreaming(
         if (auto ok = capturePrefixSnapshot(promptIds); !ok)
             return std::unexpected(ok.error());
     }
+    const auto prefillEnd = std::chrono::steady_clock::now();
+    const auto rawPrefillUs = std::chrono::duration_cast<std::chrono::microseconds>(prefillEnd - prefillStart).count();
+    const std::uint64_t prefillUs = rawPrefillUs > 0 ? static_cast<std::uint64_t>(rawPrefillUs) : 0ULL;
 
     std::vector<std::uint32_t> generated;
     generated.reserve(static_cast<std::size_t>(maxNew));
@@ -6289,6 +6296,7 @@ std::expected<TokenUsage, APIError> Qwen4ExpModelRunner::generateStreaming(
         && Speculative::supportsDraftless(reqTemp, false)
         && maxNew > 1;
     const bool useMtp = m_mtpActive && m_mtp && !useDraftless && maxNew > 1;
+    std::optional<std::chrono::steady_clock::time_point> decodeStart { };
 
     if (useMtp) {
         // Native Qwen4 blk.40 MTP speculative decoding (greedy + Leviathan stochastic resampling, REQ-019).
@@ -6361,6 +6369,9 @@ std::expected<TokenUsage, APIError> Qwen4ExpModelRunner::generateStreaming(
         std::vector<std::uint32_t> evalSeen;
 
         while (!cancelled && !hitStop && generated.size() < maxNew && pos < m_options.maxContextTokens) {
+            // REQ-018: start decode clock immediately before the first decode step after t0 from prefill.
+            if (!decodeStart)
+                decodeStart = std::chrono::steady_clock::now();
             const std::uint64_t remainingGen = maxNew - generated.size();
             const std::size_t remainingCtx = m_options.maxContextTokens - pos;
             if (remainingGen <= 1 || remainingCtx <= 1) {
@@ -6590,6 +6601,8 @@ std::expected<TokenUsage, APIError> Qwen4ExpModelRunner::generateStreaming(
                 if (auto ok = emitDecodedToken(t0); !ok)
                     return std::unexpected(ok.error());
                 if (!cancelled && !hitStop && generated.size() < maxNew && pos < m_options.maxContextTokens) {
+                    if (!decodeStart)
+                        decodeStart = std::chrono::steady_clock::now();
                     if (auto ok = forwardToken(t0, pos++, true); !ok) {
                         m_liveTokens.clear();
                         return std::unexpected(ok.error());
@@ -6604,6 +6617,8 @@ std::expected<TokenUsage, APIError> Qwen4ExpModelRunner::generateStreaming(
             for (std::size_t i = 0; i < kVer; ++i)
                 verifyIds[i + 1] = proposal[i];
 
+            if (!decodeStart)
+                decodeStart = std::chrono::steady_clock::now();
             if (auto ok = forwardBatchVerify(std::span<const std::uint32_t>(verifyIds.data(), kVer + 1), pos); !ok) {
                 m_liveTokens.clear();
                 return std::unexpected(ok.error());
@@ -6699,6 +6714,8 @@ std::expected<TokenUsage, APIError> Qwen4ExpModelRunner::generateStreaming(
                 break;
 
             if (step + 1 < maxNew && pos < m_options.maxContextTokens) {
+                if (!decodeStart)
+                    decodeStart = std::chrono::steady_clock::now();
                 if (auto ok = forwardToken(*nextId, pos++, true); !ok) {
                     m_liveTokens.clear();
                     return std::unexpected(ok.error());
@@ -6707,6 +6724,14 @@ std::expected<TokenUsage, APIError> Qwen4ExpModelRunner::generateStreaming(
                 m_liveTokens.push_back(*nextId);
             }
         }
+    }
+
+    std::uint64_t decodeUs = 0ULL;
+    if (decodeStart) {
+        const auto rawDecodeUs = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - *decodeStart)
+                                     .count();
+        decodeUs = rawDecodeUs > 0 ? static_cast<std::uint64_t>(rawDecodeUs) : 0ULL;
     }
 
     if (!cancelled) {
@@ -6741,7 +6766,9 @@ std::expected<TokenUsage, APIError> Qwen4ExpModelRunner::generateStreaming(
     const auto usage = makeTokenUsage(
         promptIds.size(),
         generated.size(),
-        static_cast<std::uint64_t>(startPos));
+        static_cast<std::uint64_t>(startPos),
+        prefillUs,
+        decodeUs);
     if (!usage)
         return std::unexpected(runnerError("Token usage overflow", "usage_overflow"));
     return *usage;

@@ -309,6 +309,8 @@ HandledResponse InferenceServer::handleRawRequestWithSink(
     bool keepAliveResp = false;
     std::string_view matchedRouteLabel { "unknown" };
     std::optional<std::uint64_t> ttftUs { };
+    std::optional<std::uint64_t> logPrefillUs { };
+    std::optional<std::uint64_t> logDecodeUs { };
     std::uint64_t logPromptTokens = 0;
     std::uint64_t logCachedTokens = 0;
     std::uint64_t logCompletionTokens = 0;
@@ -498,6 +500,8 @@ HandledResponse InferenceServer::handleRawRequestWithSink(
                     logPromptTokens = genOut.usage.promptTokens;
                     logCachedTokens = genOut.usage.cachedTokens;
                     logCompletionTokens = genOut.usage.completionTokens;
+                    logPrefillUs = genOut.usage.prefillUs;
+                    logDecodeUs = genOut.usage.decodeUs;
                     state = RequestState::Serialize;
                 }
                 break;
@@ -582,6 +586,8 @@ HandledResponse InferenceServer::handleRawRequestWithSink(
                 logPromptTokens = res->promptTokens;
                 logCachedTokens = res->cachedTokens;
                 logCompletionTokens = res->completionTokens;
+                logPrefillUs = res->prefillUs;
+                logDecodeUs = res->decodeUs;
             }
 
             if (!headersSent) {
@@ -869,12 +875,25 @@ HandledResponse InferenceServer::handleRawRequestWithSink(
     if (m_config.logRequests || m_config.accessLogSink || (m_config.logErrors && isError)) {
         const double durationMs = static_cast<double>(durationUs) / 1000.0;
         const double durationSec = static_cast<double>(durationUs) / 1e6;
-        // REQ-018: separate prefill (TTFT) and decode throughput so long prompts do not mask decode speed.
-        const double prefillTokPerSec = (ttftUs && *ttftUs > 0 && logPromptTokens > 0)
-            ? (static_cast<double>(logPromptTokens) / (static_cast<double>(*ttftUs) / 1e6))
-            : 0.0;
+        // REQ-018: compute prefill TPS over uncached prompt tokens using runner prefill duration when reported.
+        const std::uint64_t uncachedPromptTokens = (logPromptTokens > logCachedTokens)
+            ? (logPromptTokens - logCachedTokens)
+            : 0ULL;
+        double prefillTokPerSec = 0.0;
+        if (logPrefillUs.has_value()) {
+            if (*logPrefillUs > 0 && uncachedPromptTokens > 0)
+                prefillTokPerSec = static_cast<double>(uncachedPromptTokens) / (static_cast<double>(*logPrefillUs) / 1e6);
+        } else if (ttftUs && *ttftUs > 0 && uncachedPromptTokens > 0) {
+            prefillTokPerSec = static_cast<double>(uncachedPromptTokens) / (static_cast<double>(*ttftUs) / 1e6);
+        }
+        // REQ-018: prefer runner-measured decode duration so streaming parser buffering cannot inflate decode TPS.
         double decodeTokPerSec = 0.0;
-        if (ttftUs && durationUs > *ttftUs && logCompletionTokens > 0) {
+        if (logDecodeUs.has_value()) {
+            if (*logDecodeUs > 0 && logCompletionTokens > 0) {
+                const std::uint64_t decodeTokens = (logCompletionTokens > 1) ? (logCompletionTokens - 1) : logCompletionTokens;
+                decodeTokPerSec = static_cast<double>(decodeTokens) / (static_cast<double>(*logDecodeUs) / 1e6);
+            }
+        } else if (ttftUs && durationUs > *ttftUs && logCompletionTokens > 0) {
             const std::uint64_t decodeTokens = (logCompletionTokens > 1) ? (logCompletionTokens - 1) : logCompletionTokens;
             decodeTokPerSec = static_cast<double>(decodeTokens) / (static_cast<double>(durationUs - *ttftUs) / 1e6);
         } else if (logCompletionTokens > 0 && durationSec > 0.0) {
@@ -897,6 +916,14 @@ HandledResponse InferenceServer::handleRawRequestWithSink(
             logObj.emplace_back("ttft_ms", Json::Value(static_cast<double>(*ttftUs) / 1000.0));
         else
             logObj.emplace_back("ttft_ms", Json::Value(nullptr));
+        if (logPrefillUs)
+            logObj.emplace_back("prefill_ms", Json::Value(static_cast<double>(*logPrefillUs) / 1000.0));
+        else
+            logObj.emplace_back("prefill_ms", Json::Value(nullptr));
+        if (logDecodeUs)
+            logObj.emplace_back("decode_ms", Json::Value(static_cast<double>(*logDecodeUs) / 1000.0));
+        else
+            logObj.emplace_back("decode_ms", Json::Value(nullptr));
         logObj.emplace_back("prompt_tokens", Json::Value(static_cast<std::int64_t>(logPromptTokens)));
         logObj.emplace_back("cached_tokens", Json::Value(static_cast<std::int64_t>(logCachedTokens)));
         logObj.emplace_back("completion_tokens", Json::Value(static_cast<std::int64_t>(logCompletionTokens)));

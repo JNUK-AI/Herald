@@ -6,7 +6,6 @@ lock_file = "verification/toolchain.lock"
 
 [sysml]
 roots = ["model/sysml"]
-subcomponent_globs = ["lib/*/model"]
 stdlib_mode = "path"
 stdlib_path = ".tools/sysml.library"
 require_direct_doc = true
@@ -15,40 +14,34 @@ strict_hygiene = true
 enable_lsp = true
 
 [traceability]
-impl_roots = ["lib", "include", "src"]
+impl_roots = ["include", "src"]
 extensions = [".h", ".hpp", ".cpp", ".cc", ".cl"]
-inline_req_roots = ["lib", "include", "src"]
+inline_req_roots = ["include", "src"]
 inline_req_regex = "\\bREQ-\\d{3}\\b"
 satisfies_id_regex = "\\bREQ-\\d{3}\\b"
 strict_symbol_component_match = false
 strict_tcb_paths = true
 tcb_files = ["verification/TCB.md"]
 tcb_path_regex = "TCB_FILE:\\s*`([^`]+)`"
-component_model_globs = ["lib/*"]
 normative_ref_fields = ["spec_name", "clause", "uri"]
 valid_planned_phases = ["Phase 1", "Phase 2", "Phase 3"]
 require_planned_evidence = true
 
 [proofs]
 tla_dirs = ["model/tla"]
-tla_globs = ["lib/*/model/*.tla"]
 
 [hooks]
 module = "tools/vanguard_hooks.py"
 
 [dag.library_isolation]
-lib_dir = "lib"
-forbidden_prefixes = ["herald/", "include/", "src/", "../include/", "../src/", "../../include/", "../../src/"]
-forbidden_substrings = ["/include/", "/src/", "/herald/"]
+lib_dir = "../victorios/userspace/libs"
+forbidden_prefixes = ["herald/", "include/", "src/"]
+forbidden_substrings = ["/include/herald/", "/herald/"]
 extensions = [".h", ".hpp", ".cpp", ".cc", ".cl"]
 
 [format]
 style = "file"
 forbid_using_namespace = true
-
-[[format.targets]]
-dir = "lib"
-extensions = [".h", ".hpp", ".cpp", ".cc", ".cl"]
 
 [[format.targets]]
 dir = "include"
@@ -58,40 +51,28 @@ extensions = [".h", ".hpp"]
 dir = "src"
 extensions = [".h", ".hpp", ".cpp", ".cc"]
 
-[[format.targets]]
-dir = "verification/fuzz"
-extensions = [".cpp"]
-
 [doxygen]
 doxyfile = "Doxyfile"
 doxygen_bin = "/usr/bin/doxygen"
 compiler = "/usr/bin/clang++"
-project_roots = ["include", "lib"]
+project_roots = ["include"]
 
 [[doxygen.ast_profiles]]
 name = "core"
 flags = [
     "-std=c++23",
     "-I{source_root}/include",
-    "-I{source_root}/lib/sse/include",
-    "-I{source_root}/lib/json/include",
-    "-I{source_root}/lib/http/include",
-    "-I{source_root}/lib/gguf/include",
-    "-I{source_root}/lib/tokenizer/include",
-    "-I{source_root}/lib/speculative/include",
-    "-I{source_root}/lib/compute/include",
-    "-I{source_root}/lib/opencl/include",
+    "-I{source_root}/../victorios/userspace/libs/sse/include",
+    "-I{source_root}/../victorios/userspace/libs/json/include",
+    "-I{source_root}/../victorios/userspace/libs/http/include",
+    "-I{source_root}/../victorios/userspace/libs/gguf/include",
+    "-I{source_root}/../victorios/userspace/libs/tokenizer/include",
+    "-I{source_root}/../victorios/userspace/libs/speculative/include",
+    "-I{source_root}/../victorios/userspace/libs/compute/include",
+    "-I{source_root}/../victorios/userspace/libs/opencl/include",
 ]
 umbrella_header_dirs = [
     "include",
-    "lib/sse/include",
-    "lib/json/include",
-    "lib/http/include",
-    "lib/gguf/include",
-    "lib/tokenizer/include",
-    "lib/speculative/include",
-    "lib/compute/include",
-    "lib/opencl/include",
 ]
 
 [ste100]
@@ -102,10 +83,14 @@ project_identifiers = ["Herald", "Vanguard"]
 [coverage]
 compiler = "/usr/bin/g++"
 gcov_bin = "/usr/bin/gcov"
-test_glob = "lib/json/*/*.cpp"
-include_dirs = ["lib/json/include"]
+test_glob = "src/tests/TypesCoverageTest.cpp"
+include_dirs = [
+    "include",
+    "../victorios/userspace/libs/http/include",
+    "../victorios/userspace/libs/json/include",
+]
 libs = []
-scope_dir = "lib/json"
+scope_dir = "src"
 min_line_pct = 80.0
 min_function_pct = 95.0
 
@@ -113,140 +98,45 @@ min_function_pct = 95.0
 compiler = "/usr/bin/clang++"
 include_dirs = [
     "include",
-    "lib/sse/include",
-    "lib/json/include",
-    "lib/http/include",
-    "lib/gguf/include",
-    "lib/tokenizer/include",
-    "lib/speculative/include",
-    "lib/compute/include",
-    "lib/compute/kernels",
-    "lib/opencl/include",
+    "../victorios/userspace/libs/sse/include",
+    "../victorios/userspace/libs/json/include",
+    "../victorios/userspace/libs/http/include",
+    "../victorios/userspace/libs/gguf/include",
+    "../victorios/userspace/libs/tokenizer/include",
+    "../victorios/userspace/libs/speculative/include",
+    "../victorios/userspace/libs/compute/include",
+    "../victorios/userspace/libs/compute/kernels",
+    "../victorios/userspace/libs/opencl/include",
 ]
-
-[[sanitizers.fuzz_targets]]
-name = "fuzz_sse"
-source = "verification/fuzz/fuzz_sse.cpp"
-run_args = ["-runs=5000", "-max_len=512", "-close_fd_mask=3"]
-
-[[sanitizers.fuzz_targets]]
-name = "fuzz_http"
-source = "verification/fuzz/fuzz_http.cpp"
-run_args = ["-runs=5000", "-max_len=1024", "-close_fd_mask=3"]
-
-[[sanitizers.fuzz_targets]]
-name = "fuzz_json"
-source = "verification/fuzz/fuzz_json.cpp"
-run_args = ["-runs=5000", "-max_len=1024", "-close_fd_mask=3"]
-
-[[sanitizers.fuzz_targets]]
-name = "fuzz_gguf"
-source = "verification/fuzz/fuzz_gguf.cpp"
-run_args = ["-runs=5000", "-max_len=1024", "-close_fd_mask=3"]
-
-[[sanitizers.test_suites]]
-name = "sse_asan_tests"
-sources = ["lib/sse/src/SSEEncoder.cpp", "lib/sse/tests/SSEEncoderTest.cpp"]
-libs = []
-
-[[sanitizers.test_suites]]
-name = "json_asan_tests"
-sources = [
-    "lib/json/src/Value.cpp",
-    "lib/json/src/Parser.cpp",
-    "lib/json/src/Serializer.cpp",
-    "lib/json/src/Schema.cpp",
-    "lib/json/src/Constraint.cpp",
-    "lib/json/tests/JsonTest.cpp",
-]
-libs = []
-
-[[sanitizers.test_suites]]
-name = "http_asan_tests"
-sources = [
-    "lib/http/src/Types.cpp",
-    "lib/http/src/Parser.cpp",
-    "lib/http/src/ResponseWriter.cpp",
-    "lib/http/tests/HttpTest.cpp",
-]
-libs = []
-
-[[sanitizers.test_suites]]
-name = "gguf_asan_tests"
-sources = [
-    "lib/gguf/src/Reader.cpp",
-    "lib/gguf/src/MappedFile.cpp",
-    "lib/gguf/src/Quant.cpp",
-    "lib/gguf/src/ShardedFile.cpp",
-    "lib/gguf/tests/GgufTest.cpp",
-]
-libs = []
-
-[[sanitizers.test_suites]]
-name = "tokenizer_asan_tests"
-sources = [
-    "lib/tokenizer/src/BpeTokenizer.cpp",
-    "lib/gguf/src/Reader.cpp",
-    "lib/gguf/src/MappedFile.cpp",
-    "lib/gguf/src/Quant.cpp",
-    "lib/gguf/src/ShardedFile.cpp",
-    "lib/tokenizer/tests/TokenizerTest.cpp",
-]
-libs = []
-
-[[sanitizers.test_suites]]
-name = "speculative_asan_tests"
-sources = [
-    "lib/speculative/src/NgramProposer.cpp",
-    "lib/speculative/tests/SpeculativeTest.cpp",
-]
-libs = []
-
-[[sanitizers.test_suites]]
-name = "compute_asan_tests"
-sources = [
-    "lib/gguf/src/Quant.cpp",
-    "lib/compute/src/CpuBackend.cpp",
-    "lib/compute/kernels/generic/CoreKernels.cpp",
-    "lib/compute/kernels/generic/QuantKernels.cpp",
-    "lib/compute/kernels/generic/qwen/qwen35/Qwen35Kernels.cpp",
-    "lib/compute/kernels/x86_64/generic/ThreadPool.cpp",
-    "lib/compute/kernels/x86_64/generic/X8664Kernels.cpp",
-    "lib/compute/kernels/x86_64/generic/qwen/qwen35/X8664Qwen35Kernels.cpp",
-    "lib/compute/kernels/amd/zen3/Zen3Kernels.cpp",
-    "lib/compute/kernels/amd/zen3/qwen/qwen35/Zen3Qwen35Kernels.cpp",
-    "lib/compute/tests/ComputeTest.cpp",
-]
-libs = ["-lpthread"]
 
 [[sanitizers.test_suites]]
 name = "herald_asan_tests"
 flags = ["-std=c++23", "-O1", "-g", "-fsanitize=address,undefined", "-DHERALD_DISABLE_OPENCL_TEST"]
 sources = [
-    "lib/sse/src/SSEEncoder.cpp",
-    "lib/json/src/Value.cpp",
-    "lib/json/src/Parser.cpp",
-    "lib/json/src/Serializer.cpp",
-    "lib/json/src/Schema.cpp",
-    "lib/json/src/Constraint.cpp",
-    "lib/http/src/Types.cpp",
-    "lib/http/src/Parser.cpp",
-    "lib/http/src/ResponseWriter.cpp",
-    "lib/gguf/src/Reader.cpp",
-    "lib/gguf/src/MappedFile.cpp",
-    "lib/gguf/src/Quant.cpp",
-    "lib/gguf/src/ShardedFile.cpp",
-    "lib/tokenizer/src/BpeTokenizer.cpp",
-    "lib/speculative/src/NgramProposer.cpp",
-    "lib/compute/src/CpuBackend.cpp",
-    "lib/compute/kernels/generic/CoreKernels.cpp",
-    "lib/compute/kernels/generic/QuantKernels.cpp",
-    "lib/compute/kernels/generic/qwen/qwen35/Qwen35Kernels.cpp",
-    "lib/compute/kernels/x86_64/generic/ThreadPool.cpp",
-    "lib/compute/kernels/x86_64/generic/X8664Kernels.cpp",
-    "lib/compute/kernels/x86_64/generic/qwen/qwen35/X8664Qwen35Kernels.cpp",
-    "lib/compute/kernels/amd/zen3/Zen3Kernels.cpp",
-    "lib/compute/kernels/amd/zen3/qwen/qwen35/Zen3Qwen35Kernels.cpp",
+    "../victorios/userspace/libs/sse/src/SSEEncoder.cpp",
+    "../victorios/userspace/libs/json/src/Value.cpp",
+    "../victorios/userspace/libs/json/src/Parser.cpp",
+    "../victorios/userspace/libs/json/src/Serializer.cpp",
+    "../victorios/userspace/libs/json/src/Schema.cpp",
+    "../victorios/userspace/libs/json/src/Constraint.cpp",
+    "../victorios/userspace/libs/http/src/Types.cpp",
+    "../victorios/userspace/libs/http/src/Parser.cpp",
+    "../victorios/userspace/libs/http/src/ResponseWriter.cpp",
+    "../victorios/userspace/libs/gguf/src/Reader.cpp",
+    "../victorios/userspace/libs/gguf/src/MappedFile.cpp",
+    "../victorios/userspace/libs/gguf/src/Quant.cpp",
+    "../victorios/userspace/libs/gguf/src/ShardedFile.cpp",
+    "../victorios/userspace/libs/tokenizer/src/BpeTokenizer.cpp",
+    "../victorios/userspace/libs/speculative/src/NgramProposer.cpp",
+    "../victorios/userspace/libs/compute/src/CpuBackend.cpp",
+    "../victorios/userspace/libs/compute/kernels/generic/CoreKernels.cpp",
+    "../victorios/userspace/libs/compute/kernels/generic/QuantKernels.cpp",
+    "../victorios/userspace/libs/compute/kernels/generic/qwen/qwen35/Qwen35Kernels.cpp",
+    "../victorios/userspace/libs/compute/kernels/x86_64/generic/ThreadPool.cpp",
+    "../victorios/userspace/libs/compute/kernels/x86_64/generic/X8664Kernels.cpp",
+    "../victorios/userspace/libs/compute/kernels/x86_64/generic/qwen/qwen35/X8664Qwen35Kernels.cpp",
+    "../victorios/userspace/libs/compute/kernels/amd/zen3/Zen3Kernels.cpp",
+    "../victorios/userspace/libs/compute/kernels/amd/zen3/qwen/qwen35/Zen3Qwen35Kernels.cpp",
     "src/Types.cpp",
     "src/Schemas.cpp",
     "src/RequestHandler.cpp",

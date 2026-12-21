@@ -1,5 +1,7 @@
 # Herald: Formal SysML v2 & TLA+ Model for a GGUF Inference Server
 
+> **Note:** The 8 standalone reusable libraries (`sse`, `json`, `http`, `gguf`, `tokenizer`, `speculative`, `compute`, `opencl`) and their 4 fuzz targets now live in `../victorios/userspace/libs/`. CMake consumes them via `VICTORIOS_LIBS_DIR`.
+
 Model-driven design and formal verification suite for an OpenAI-compatible `POST /v1/chat/completions` inference server over GGUF models, intended to drive a C++23 implementation.
 
 ## Repository Layout

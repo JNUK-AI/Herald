@@ -541,6 +541,16 @@ void testSyntheticQwen35MtpEquivalence()
     };
     const auto refOut = (*refRunner)->generate(req);
     expect(refOut.has_value(), "baseline greedy generation succeeds");
+    expect(refOut->usage.prefillUs.has_value() && refOut->usage.decodeUs.has_value(),
+        "Qwen35ModelRunner reports prefillUs and decodeUs");
+    {
+        Herald::ChatCompletionRequest singleTokReq = req;
+        singleTokReq.maxTokens = 1;
+        const auto singleOut = (*refRunner)->generate(singleTokReq);
+        expect(singleOut.has_value() && singleOut->usage.prefillUs.has_value()
+                && singleOut->usage.decodeUs.has_value() && *singleOut->usage.decodeUs == 0,
+            "Qwen35ModelRunner reports zero decodeUs for max_tokens=1");
+    }
     std::string refText;
     for (const auto& ev : refOut->events)
         refText.append(ev.text);
@@ -2076,6 +2086,57 @@ void testHttpTransportErgonomics()
     }
 }
 
+/// @brief Test `ModelRunner` returning scripted `TokenUsage` timings and optional streaming delay (`REQ-018`).
+class TimedTelemetryTestRunner final : public Herald::ModelRunner {
+public:
+    /// @brief Constructs a `TimedTelemetryTestRunner` with fixed `usage` and optional pre-token delay.
+    /// @param[in] usage Scripted `TokenUsage` returned by `generate` and `generateStreaming`.
+    /// @param[in] firstTokenDelayMs Delay in milliseconds before invoking `onToken` (simulates `<tool_call>` buffering).
+    /// @throws None (noexcept).
+    TimedTelemetryTestRunner(Herald::TokenUsage usage, std::uint64_t firstTokenDelayMs = 0) noexcept
+        : m_usage(usage)
+        , m_firstTokenDelayMs(firstTokenDelayMs)
+    {
+    }
+
+    /// @copydoc Herald::ModelRunner::tryAcquireSlot
+    [[nodiscard]] bool tryAcquireSlot() noexcept override { return true; }
+
+    /// @copydoc Herald::ModelRunner::releaseSlot
+    void releaseSlot() noexcept override { }
+
+    /// @copydoc Herald::ModelRunner::generate
+    [[nodiscard]] std::expected<GenerationOutput, Herald::APIError> generate(
+        const Herald::ChatCompletionRequest& request) override
+    {
+        (void)request;
+        GenerationOutput out;
+        out.events.push_back(Herald::TokenEvent { .text = "ok", .isFinal = false });
+        out.events.push_back(Herald::TokenEvent { .text = "", .isFinal = true, .finishReason = Herald::FinishReason::Stop });
+        out.usage = m_usage;
+        return out;
+    }
+
+    /// @copydoc Herald::ModelRunner::generateStreaming
+    [[nodiscard]] std::expected<Herald::TokenUsage, Herald::APIError> generateStreaming(
+        const Herald::ChatCompletionRequest& request,
+        const TokenCallback& onToken) override
+    {
+        (void)request;
+        if (m_firstTokenDelayMs > 0)
+            std::this_thread::sleep_for(std::chrono::milliseconds(m_firstTokenDelayMs));
+        if (onToken) {
+            (void)onToken(Herald::TokenEvent { .text = "ok", .isFinal = false });
+            (void)onToken(Herald::TokenEvent { .text = "", .isFinal = true, .finishReason = Herald::FinishReason::Stop });
+        }
+        return m_usage;
+    }
+
+private:
+    Herald::TokenUsage m_usage; ///< Scripted token counts and phase timings.
+    std::uint64_t m_firstTokenDelayMs { 0 }; ///< Simulated buffering delay before first event.
+};
+
 /// @brief Verifies unauthenticated `GET /metrics` Prometheus exposition and structured JSON access logging (`REQ-018`).
 /// @throws None (aborts via `expect` on assertion failure).
 void testOperationalTelemetry()
@@ -2140,7 +2201,9 @@ void testOperationalTelemetry()
         const auto parsed = Json::parse(line);
         expect(parsed.has_value() && parsed->isObject(), "access log parses as RFC 8259 JSON object");
         expect(parsed->find("method") && parsed->find("path") && parsed->find("status")
-                && parsed->find("duration_ms") && parsed->find("prefill_tokens_per_sec")
+                && parsed->find("duration_ms") && parsed->find("ttft_ms")
+                && parsed->find("prefill_ms") && parsed->find("decode_ms")
+                && parsed->find("prefill_tokens_per_sec")
                 && parsed->find("decode_tokens_per_sec") && parsed->find("tokens_per_sec"),
             "access log contains required telemetry fields");
     }
@@ -2161,6 +2224,141 @@ void testOperationalTelemetry()
             && badLog->find("body_bytes")->asNumber() > 0.0
             && badLog->find("request_keys") && badLog->find("request_keys")->isArray(),
         "400 access log includes stage, code, schema detail, body size, and request keys");
+
+    // 5. Verify split prefill/decode throughput excludes cached tokens and parser buffering (REQ-018).
+    auto near = [](double actual, double expected) noexcept {
+        return std::abs(actual - expected) < 1e-4;
+    };
+
+    auto runTimedCase = [&](Herald::TokenUsage usage, bool stream, std::uint64_t delayMs) -> Json::Value {
+        std::vector<std::string> caseLogs;
+        TimedTelemetryTestRunner timedRunner(usage, delayMs);
+        Herald::ServerConfig caseCfg;
+        caseCfg.accessLogSink = [&caseLogs](std::string_view line) { caseLogs.emplace_back(line); };
+        Herald::InferenceServer caseServer(timedRunner, caseCfg);
+        const std::string body = stream
+            ? R"({"model":"m","messages":[{"role":"user","content":"hi"}],"stream":true})"
+            : R"({"model":"m","messages":[{"role":"user","content":"hi"}],"stream":false})";
+        const auto resp = caseServer.handleRawRequest(makePostRequest(body));
+        expect(resp.status == Http::StatusCode::Ok, "timed telemetry request returns 200");
+        if (!stream) {
+            const auto wireJson = Json::parse(extractBody(resp.wireBytes));
+            expect(wireJson.has_value() && !wireJson->find("usage")->find("prefill_us")
+                    && !wireJson->find("usage")->find("decode_us"),
+                "internal prefillUs/decodeUs fields never leak onto OpenAI JSON wire");
+        }
+        expect(caseLogs.size() == 1, "timed telemetry emits one access log");
+        const auto parsed = Json::parse(caseLogs[0]);
+        expect(parsed.has_value() && parsed->isObject(), "timed telemetry log parses as JSON");
+        return *parsed;
+    };
+
+    // 5a. Prefix-cache hit exclusion (streaming): 1000 uncached / 5s = 200 tok/s, 80 decode / 4s = 20 tok/s.
+    {
+        const auto log = runTimedCase(
+            Herald::TokenUsage {
+                .promptTokens = 10000,
+                .completionTokens = 81,
+                .totalTokens = 10081,
+                .cachedTokens = 9000,
+                .prefillUs = 5000000ULL,
+                .decodeUs = 4000000ULL },
+            true,
+            0);
+        expect(near(log.find("prefill_ms")->asNumber(), 5000.0)
+                && near(log.find("decode_ms")->asNumber(), 4000.0)
+                && near(log.find("prefill_tokens_per_sec")->asNumber(), 200.0)
+                && near(log.find("decode_tokens_per_sec")->asNumber(), 20.0)
+                && near(log.find("tokens_per_sec")->asNumber(), 20.0),
+            "streaming prefill TPS excludes cached_tokens and uses runner phase timings");
+    }
+
+    // 5b. Buffered <tool_call> immunity (streaming): 30ms delay before first event must not inflate decode TPS.
+    {
+        const auto log = runTimedCase(
+            Herald::TokenUsage {
+                .promptTokens = 18105,
+                .completionTokens = 143,
+                .totalTokens = 18248,
+                .cachedTokens = 17712,
+                .prefillUs = 2000000ULL,
+                .decodeUs = 6000000ULL },
+            true,
+            30);
+        expect(near(log.find("prefill_tokens_per_sec")->asNumber(), 393.0 / 2.0)
+                && near(log.find("decode_tokens_per_sec")->asNumber(), 142.0 / 6.0)
+                && near(log.find("tokens_per_sec")->asNumber(), 142.0 / 6.0),
+            "streaming decode TPS is immune to tool_call buffering before first onToken event");
+    }
+
+    // 5c. Non-streaming split throughput using runner timings.
+    {
+        const auto log = runTimedCase(
+            Herald::TokenUsage {
+                .promptTokens = 10000,
+                .completionTokens = 81,
+                .totalTokens = 10081,
+                .cachedTokens = 9000,
+                .prefillUs = 5000000ULL,
+                .decodeUs = 4000000ULL },
+            false,
+            0);
+        expect(near(log.find("prefill_ms")->asNumber(), 5000.0)
+                && near(log.find("decode_ms")->asNumber(), 4000.0)
+                && near(log.find("prefill_tokens_per_sec")->asNumber(), 200.0)
+                && near(log.find("decode_tokens_per_sec")->asNumber(), 20.0),
+            "non-streaming access log reports accurate split prefill/decode TPS");
+    }
+
+    // 5d. Zero decode steps (max_tokens == 1, decodeUs == 0).
+    {
+        const auto log = runTimedCase(
+            Herald::TokenUsage {
+                .promptTokens = 100,
+                .completionTokens = 1,
+                .totalTokens = 101,
+                .cachedTokens = 0,
+                .prefillUs = 500000ULL,
+                .decodeUs = 0ULL },
+            true,
+            0);
+        expect(near(log.find("decode_ms")->asNumber(), 0.0)
+                && near(log.find("decode_tokens_per_sec")->asNumber(), 0.0),
+            "zero decodeUs reports 0.0 decode_tokens_per_sec");
+    }
+
+    // 5e. Full prefix cache hit (cached == prompt).
+    {
+        const auto log = runTimedCase(
+            Herald::TokenUsage {
+                .promptTokens = 500,
+                .completionTokens = 11,
+                .totalTokens = 511,
+                .cachedTokens = 500,
+                .prefillUs = 100000ULL,
+                .decodeUs = 500000ULL },
+            true,
+            0);
+        expect(near(log.find("prefill_tokens_per_sec")->asNumber(), 0.0)
+                && near(log.find("decode_tokens_per_sec")->asNumber(), 20.0),
+            "full cache hit reports 0.0 prefill_tokens_per_sec");
+    }
+
+    // 5f. Fallback path without runner phase timings still excludes cachedTokens from prefill TPS.
+    {
+        const auto log = runTimedCase(
+            Herald::TokenUsage {
+                .promptTokens = 500,
+                .completionTokens = 10,
+                .totalTokens = 510,
+                .cachedTokens = 500 },
+            true,
+            0);
+        expect(log.find("prefill_ms")->isNull()
+                && log.find("decode_ms")->isNull()
+                && near(log.find("prefill_tokens_per_sec")->asNumber(), 0.0),
+            "fallback prefill TPS without runner timings excludes cachedTokens");
+    }
 }
 
 /// @brief Builds a minimal valid synthetic `qwen4exp` GGUF v3 image for unit testing (`REQ-019`).
@@ -2471,6 +2669,27 @@ void testQwen4ExpSyntheticForward()
     expect(resp2.status == Http::StatusCode::Ok, "synthetic qwen4exp follow-up HTTP 200");
     const auto tel = (*runner)->telemetrySnapshot();
     expect(tel.prefixCacheHits >= 1 && tel.prefixCacheTokensReused > 0, "synthetic qwen4exp prefix cache hit");
+    // Verify Qwen4ExpModelRunner populates prefillUs/decodeUs and reports decodeUs == 0 for max_tokens=1 (REQ-018).
+    {
+        const Herald::ChatCompletionRequest q4TimingReq {
+            .model = "qwen4exp-tiny",
+            .messages = { Herald::ChatMessage { .role = Herald::MessageRole::User, .content = "hi", .toolCalls = { } } },
+            .stream = false,
+            .maxTokens = 3,
+            .temperature = 0.0,
+            .topP = 1.0,
+            .stop = { }
+        };
+        const auto multiOut = (*runner)->generate(q4TimingReq);
+        expect(multiOut.has_value() && multiOut->usage.prefillUs.has_value() && multiOut->usage.decodeUs.has_value(),
+            "Qwen4ExpModelRunner reports prefillUs and decodeUs");
+        Herald::ChatCompletionRequest q4OneReq = q4TimingReq;
+        q4OneReq.maxTokens = 1;
+        const auto oneOut = (*runner)->generate(q4OneReq);
+        expect(oneOut.has_value() && oneOut->usage.prefillUs.has_value()
+                && oneOut->usage.decodeUs.has_value() && *oneOut->usage.decodeUs == 0,
+            "Qwen4ExpModelRunner reports zero decodeUs for max_tokens=1");
+    }
     {
         auto cpuNoCache = std::make_shared<Compute::CpuBackend>();
         auto noCacheRunner = Herald::Qwen4ExpModelRunner::loadFromBuffer(

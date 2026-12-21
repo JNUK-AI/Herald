@@ -7,7 +7,7 @@ OUTPUT_DIRECTORY       = @CMAKE_BINARY_DIR@/docs/doxygen
 CREATE_SUBDIRS         = NO
 
 # Full documentation scan across reusable libraries (including OpenCL .cl kernels) and Herald core server.
-INPUT                  = @CMAKE_SOURCE_DIR@/README.md @CMAKE_SOURCE_DIR@/ARCHITECTURE.md @CMAKE_SOURCE_DIR@/lib @CMAKE_SOURCE_DIR@/include @CMAKE_SOURCE_DIR@/src
+INPUT                  = @CMAKE_SOURCE_DIR@/README.md @CMAKE_SOURCE_DIR@/ARCHITECTURE.md @CMAKE_SOURCE_DIR@/include @CMAKE_SOURCE_DIR@/src
 FILE_PATTERNS          = *.h *.hpp *.cpp *.cc *.cl *.md
 EXTENSION_MAPPING      = cl=C
 ENABLE_PREPROCESSING   = YES

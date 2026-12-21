@@ -29,9 +29,10 @@ def extra_abi_checks(source_root: pathlib.Path, abi_counts: dict[str, int]) -> N
     """Verify Herald C++ enum and GGUF block layout alignment with SysML v2 and TLA+."""
     errors: list[str] = []
     checks = 0
+    libs_root = source_root.parent / "victorios" / "userspace" / "libs"
 
     # 1. Http::StatusCode vs HeraldServer.tla ValidStatuses
-    http_types = (source_root / "lib" / "http" / "include" / "http" / "Types.hpp").read_text(encoding="utf-8")
+    http_types = (libs_root / "http" / "include" / "http" / "Types.hpp").read_text(encoding="utf-8")
     tla_text = (source_root / "model" / "tla" / "HeraldServer.tla").read_text(encoding="utf-8")
     status_body = _extract_enum_body(http_types, "StatusCode")
     cpp_statuses = {int(v) for v in re.findall(r"=\s*(\d+)", status_body)}
@@ -67,8 +68,8 @@ def extra_abi_checks(source_root: pathlib.Path, abi_counts: dict[str, int]) -> N
     checks += 1
 
     # 4. GGUF block sizeof static_asserts (Q8_0=34, Q4_K=144, Q5_K=176, Q6_K=210)
-    gguf_quant = (source_root / "lib" / "gguf" / "include" / "gguf" / "Quant.hpp").read_text(encoding="utf-8")
-    gguf_types = (source_root / "lib" / "gguf" / "include" / "gguf" / "Types.hpp").read_text(encoding="utf-8")
+    gguf_quant = (libs_root / "gguf" / "include" / "gguf" / "Quant.hpp").read_text(encoding="utf-8")
+    gguf_types = (libs_root / "gguf" / "include" / "gguf" / "Types.hpp").read_text(encoding="utf-8")
     expected_blocks = {
         "BlockQ40": ("q40BlockBytes", 18),
         "BlockQ80": ("q80BlockBytes", 34),
@@ -111,37 +112,27 @@ def post_traceability_audit(
     errors.extend(std_errors)
     sm_errors, _, _ = check_sysml.check_state_machine(packages)
     errors.extend(sm_errors)
-    lib_errors, _ = check_sysml.check_library_isolation(source_root / "lib")
+    lib_dir = source_root.parent / "victorios" / "userspace" / "libs"
+    lib_errors, _ = check_sysml.check_library_isolation(lib_dir)
     errors.extend(lib_errors)
 
-    # Check per-library TLA+/.cfg/REQ-scope and SysML normative grounding without redundantly
-    # spawning syster per library (Vanguard already validates all 13 .sysml files together).
-    lib_dir = source_root / "lib"
-    for sublib in sorted(p for p in lib_dir.iterdir() if p.is_dir()):
-        has_cpp = any(f.is_file() and f.suffix in check_sysml.CPP_EXTENSIONS for f in sublib.rglob("*"))
-        if not has_cpp:
+    # Check that each migrated library in VictoriOS carries its own SysML v2 model and TLA+ specs.
+    expected_libs = ("sse", "json", "http", "gguf", "tokenizer", "speculative", "compute", "opencl")
+    for name in expected_libs:
+        sublib = lib_dir / name
+        if not sublib.is_dir():
+            errors.append(f"{sublib}: REQ-010 violation — missing migrated library directory")
             continue
-        model_dir = sublib / "model"
-        if not model_dir.is_dir():
-            errors.append(f"{sublib}: REQ-011 violation — missing model/ directory")
-            continue
-        tla_files = sorted(model_dir.rglob("*.tla"))
-        sysml_files = sorted(model_dir.rglob("*.sysml"))
-        model_files = tla_files + sysml_files
-        if not model_files:
-            errors.append(f"{model_dir}: REQ-011 violation — no .tla or .sysml model found")
-            continue
+        sysml_dir_lib = sublib / "models" / "sysml"
+        tla_dir_lib = sublib / "verification" / "tla"
+        if not sysml_dir_lib.is_dir() or not any(sysml_dir_lib.glob("*.sysml")):
+            errors.append(f"{sublib}: REQ-011 violation — missing models/sysml/*.sysml")
+        tla_files = sorted(tla_dir_lib.glob("*.tla")) if tla_dir_lib.is_dir() else []
+        if not tla_files:
+            errors.append(f"{sublib}: REQ-011 violation — missing verification/tla/*.tla")
         for tla in tla_files:
             if not tla.with_suffix(".cfg").exists():
                 errors.append(f"{tla}: REQ-011 violation — missing sibling TLC config")
-        for mfile in model_files:
-            cited = set(re.findall(r"\bREQ-\d{3}\b", mfile.read_text(encoding="utf-8")))
-            if not cited:
-                errors.append(f"{mfile}: REQ-011 violation — missing governing REQ-XXX citation")
-            elif cited - declared_reqs:
-                errors.append(f"{mfile}: REQ-011 violation — undeclared REQ(s): {sorted(cited - declared_reqs)}")
-        if sysml_files:
-            errors.extend(check_sysml._check_library_sysml_normative_grounding(model_dir, sysml_files))
 
     if errors:
         for err in errors:

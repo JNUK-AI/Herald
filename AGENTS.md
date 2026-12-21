@@ -1,5 +1,7 @@
 # Herald Agent & Contributor Guidelines
 
+> **Note:** The 8 reusable libraries (`sse`, `json`, `http`, `gguf`, `tokenizer`, `speculative`, `compute`, `opencl`) were migrated to `../victorios/userspace/libs/` and are consumed via `VICTORIOS_LIBS_DIR` (`-DVICTORIOS_LIBS_BUILD_TESTS=OFF`).
+
 This document defines the mandatory engineering, modeling, documentation, style, and Git conventions for AI agents and human contributors working on **Herald**.
 
 ---

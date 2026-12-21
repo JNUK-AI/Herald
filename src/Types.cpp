@@ -1,4 +1,4 @@
-// REQ-001, REQ-002, REQ-003, REQ-004, REQ-005, REQ-006, REQ-007.
+// REQ-001, REQ-002, REQ-003, REQ-004, REQ-005, REQ-006, REQ-007, REQ-018.
 #include "herald/Types.hpp"
 
 #include <limits>
@@ -9,7 +9,9 @@ namespace Herald {
 std::expected<TokenUsage, Http::StatusCode> makeTokenUsage(
     std::uint64_t prompt,
     std::uint64_t completion,
-    std::uint64_t cached) noexcept
+    std::uint64_t cached,
+    std::optional<std::uint64_t> prefillUs,
+    std::optional<std::uint64_t> decodeUs) noexcept
 {
     // REQ-005 / REQ005_UsageAccountingInv: reject unsigned wraparound or cached > prompt.
     if (prompt > std::numeric_limits<std::uint64_t>::max() - completion || cached > prompt)
@@ -19,7 +21,9 @@ std::expected<TokenUsage, Http::StatusCode> makeTokenUsage(
         .promptTokens = prompt,
         .completionTokens = completion,
         .totalTokens = prompt + completion,
-        .cachedTokens = cached
+        .cachedTokens = cached,
+        .prefillUs = prefillUs,
+        .decodeUs = decodeUs
     };
 }
 

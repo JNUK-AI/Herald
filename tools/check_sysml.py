@@ -357,7 +357,7 @@ def check_cpp_feature_traceability(
 
 
 INCLUDE_PATTERN = re.compile(r'^\s*#\s*include\s*[<"]([^>"]+)[>"]', flags=re.MULTILINE)
-FORBIDDEN_LIB_INCLUDE_PREFIXES = ("herald/", "include/", "src/", "../include/", "../src/", "../../include/", "../../src/")
+FORBIDDEN_LIB_INCLUDE_PREFIXES = ("herald/", "include/", "src/")
 
 
 def check_library_isolation(lib_dir: Path | None = None) -> tuple[list[str], int]:
@@ -377,8 +377,7 @@ def check_library_isolation(lib_dir: Path | None = None) -> tuple[list[str], int
             normalized = inc.replace("\\", "/")
             if (
                 normalized.startswith(FORBIDDEN_LIB_INCLUDE_PREFIXES)
-                or "/include/" in normalized
-                or "/src/" in normalized
+                or "/include/herald/" in normalized
                 or "/herald/" in normalized.lower()
                 or Path(normalized).name.startswith("Herald")
             ):

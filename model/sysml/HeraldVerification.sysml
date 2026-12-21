@@ -12,7 +12,7 @@ package HeraldVerification {
             subsystem = "http";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/RequestHandler.hpp, src/RequestHandler.cpp, include/herald/InferenceServer.hpp, src/InferenceServer.cpp, include/herald/TcpServer.hpp, src/TcpServer.cpp, lib/http";
+            component = "include/herald/RequestHandler.hpp, src/RequestHandler.cpp, include/herald/InferenceServer.hpp, src/InferenceServer.cpp, include/herald/TcpServer.hpp, src/TcpServer.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -35,7 +35,7 @@ package HeraldVerification {
             subsystem = "serializer";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/Schemas.hpp, src/Schemas.cpp, include/herald/ResponseSerializer.hpp, src/ResponseSerializer.cpp, lib/json";
+            component = "include/herald/Schemas.hpp, src/Schemas.cpp, include/herald/ResponseSerializer.hpp, src/ResponseSerializer.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -58,11 +58,11 @@ package HeraldVerification {
             subsystem = "sse";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "lib/sse, include/herald/ResponseSerializer.hpp, src/ResponseSerializer.cpp, include/herald/InferenceServer.hpp, src/InferenceServer.cpp, include/herald/TcpServer.hpp, src/TcpServer.cpp";
+            component = "include/herald/ResponseSerializer.hpp, src/ResponseSerializer.cpp, include/herald/InferenceServer.hpp, src/InferenceServer.cpp, include/herald/TcpServer.hpp, src/TcpServer.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
-            runtimeTest = "lib/sse/tests/SSEEncoderTest.cpp";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
         }
         subject server : InferenceServer;
         attribute result : VerificationRecord {
@@ -150,7 +150,7 @@ package HeraldVerification {
             subsystem = "core";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "CMakeLists.txt, src/tests/HeraldServerTest.cpp";
+            component = "CMakeLists.txt, src/tests/HeraldServerTest.cpp, src/tests/TypesCoverageTest.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "";
@@ -173,11 +173,11 @@ package HeraldVerification {
             subsystem = "compute";
             status = "planned";
             targetPhase = "Phase 2";
-            component = "lib/compute, lib/opencl";
+            component = "CMakeLists.txt";
             smtProof = "";
             bmcProof = "";
-            tlaModel = "lib/compute/model/ComputeBackend.tla";
-            runtimeTest = "lib/opencl/tests/OpenCLTest.cpp";
+            tlaModel = "model/tla/HeraldServer.tla";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
         }
         subject server : InferenceServer;
         attribute result : VerificationRecord {
@@ -196,10 +196,10 @@ package HeraldVerification {
             subsystem = "runner";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/Qwen35Runner.hpp, src/Qwen35Runner.cpp, lib/gguf, lib/tokenizer";
+            component = "include/herald/Qwen35Runner.hpp, src/Qwen35Runner.cpp";
             smtProof = "";
             bmcProof = "";
-            tlaModel = "lib/gguf/model/GgufLoader.tla";
+            tlaModel = "model/tla/HeraldServer.tla";
             runtimeTest = "src/tests/HeraldServerTest.cpp";
         }
         subject server : InferenceServer;
@@ -219,7 +219,7 @@ package HeraldVerification {
             subsystem = "architecture";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "lib";
+            component = "CMakeLists.txt";
             smtProof = "";
             bmcProof = "";
             tlaModel = "";
@@ -242,10 +242,10 @@ package HeraldVerification {
             subsystem = "verification";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "lib";
+            component = "CMakeLists.txt";
             smtProof = "";
             bmcProof = "";
-            tlaModel = "lib/sse/model/SSEEncoder.tla";
+            tlaModel = "model/tla/HeraldServer.tla";
             runtimeTest = "tools/tests/test_model_traceability.py";
         }
         subject server : InferenceServer;
@@ -334,10 +334,10 @@ package HeraldVerification {
             subsystem = "runner";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "lib/json/include/json/Constraint.hpp, lib/json/src/Constraint.cpp, include/herald/RequestHandler.hpp, src/RequestHandler.cpp, src/Qwen35Runner.cpp";
+            component = "include/herald/RequestHandler.hpp, src/RequestHandler.cpp, src/Qwen35Runner.cpp";
             smtProof = "";
             bmcProof = "";
-            tlaModel = "lib/json/model/JsonConstraint.tla";
+            tlaModel = "model/tla/HeraldServer.tla";
             runtimeTest = "src/tests/HeraldServerTest.cpp";
         }
         subject server : InferenceServer;
@@ -380,10 +380,10 @@ package HeraldVerification {
             subsystem = "http";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "lib/http/include/http/Parser.hpp, lib/http/src/Parser.cpp, lib/http/include/http/ResponseWriter.hpp, lib/http/src/ResponseWriter.cpp, include/herald/TcpServer.hpp, src/TcpServer.cpp, src/InferenceServer.cpp";
+            component = "include/herald/TcpServer.hpp, src/TcpServer.cpp, src/InferenceServer.cpp";
             smtProof = "";
             bmcProof = "";
-            tlaModel = "lib/http/model/HttpResponseCommit.tla";
+            tlaModel = "model/tla/HeraldServer.tla";
             runtimeTest = "src/tests/HeraldServerTest.cpp";
         }
         subject server : InferenceServer;
@@ -397,13 +397,13 @@ package HeraldVerification {
     }
 
     verification def VerifyREQ018_OperationalTelemetry {
-        doc /* Discharged by herald_tests (testOperationalTelemetry) and live gfx1200 /metrics + --log-requests verification including split prefill_tokens_per_sec and decode_tokens_per_sec access-log fields. */
+        doc /* Discharged by herald_tests (testOperationalTelemetry, runner timing checks) and live gfx1200 /metrics + --log-requests verification including runner-measured prefill_ms/decode_ms, uncached prefill_tokens_per_sec (prompt_tokens - cached_tokens), and parser-buffer-immune decode_tokens_per_sec access-log fields. */
         @VerificationTrace {
             requirementId = "REQ-018";
             subsystem = "http";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/ModelRunner.hpp, include/herald/InferenceServer.hpp, src/InferenceServer.cpp, src/Qwen35Runner.cpp, src/RequestHandler.cpp, src/main.cpp";
+            component = "include/herald/Types.hpp, src/Types.cpp, include/herald/ModelRunner.hpp, include/herald/InferenceServer.hpp, src/InferenceServer.cpp, src/Qwen35Runner.cpp, src/Qwen4ExpRunner.cpp, src/RequestHandler.cpp, src/main.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -412,7 +412,7 @@ package HeraldVerification {
         subject server : InferenceServer;
         attribute result : VerificationRecord {
             :>> verdict = "pass";
-            :>> evidence = "Unauthenticated GET /metrics Prometheus exposition (0.0.4) with lock-free counters and structured compact JSON access logging (--log-requests, incl. prefill_tokens_per_sec and decode_tokens_per_sec) verified";
+            :>> evidence = "Unauthenticated GET /metrics Prometheus exposition (0.0.4) with lock-free counters and structured compact JSON access logging (--log-requests, incl. prefill_ms/decode_ms, uncached prefill_tokens_per_sec, and parser-buffer-immune decode_tokens_per_sec) verified";
         }
         objective {
             verify req018 : OperationalTelemetryRequirement;
@@ -426,7 +426,7 @@ package HeraldVerification {
             subsystem = "runner";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "lib/gguf, lib/tokenizer, include/herald/Qwen4ExpRunner.hpp, src/Qwen4ExpRunner.cpp, src/main.cpp";
+            component = "include/herald/Qwen4ExpRunner.hpp, src/Qwen4ExpRunner.cpp, src/main.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/PrefixCacheSync.tla";
@@ -449,10 +449,10 @@ package HeraldVerification {
             subsystem = "speculative";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "lib/speculative, include/herald/Qwen35Runner.hpp, src/Qwen35Runner.cpp, include/herald/Qwen4ExpRunner.hpp, src/Qwen4ExpRunner.cpp, src/main.cpp";
+            component = "include/herald/Qwen35Runner.hpp, src/Qwen35Runner.cpp, include/herald/Qwen4ExpRunner.hpp, src/Qwen4ExpRunner.cpp, src/main.cpp";
             smtProof = "";
             bmcProof = "";
-            tlaModel = "lib/speculative/model/NgramProposer.tla";
+            tlaModel = "model/tla/HeraldServer.tla";
             runtimeTest = "src/tests/HeraldServerTest.cpp";
         }
         subject server : InferenceServer;

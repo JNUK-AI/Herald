@@ -382,7 +382,7 @@ package EmptyImportPkg {
     top_level_files = sorted(SYSML_DIR.glob("*.sysml"))
     assert check_sysml.check_sysml_hygiene(top_level_files) == []
 
-    sse_files = sorted((ROOT / "lib" / "sse" / "model").glob("*.sysml"))
+    sse_files = sorted((ROOT.parent / "victorios" / "userspace" / "libs" / "sse" / "models" / "sysml").glob("*.sysml"))
     assert sse_files
     assert check_sysml.check_sysml_hygiene(sse_files) == []
 
@@ -412,9 +412,7 @@ package DupPkg {
 
 
 def test_sysml_lsp_reports_zero_problems():
-    all_files = sorted(
-        list(SYSML_DIR.glob("*.sysml")) + list((ROOT / "lib").glob("*/model/*.sysml"))
-    )
+    all_files = sorted(SYSML_DIR.glob("*.sysml"))
     errs, count = check_sysml.check_with_sysml_lsp(all_files)
     if count is None:
         return

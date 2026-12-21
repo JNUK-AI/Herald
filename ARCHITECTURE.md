@@ -1,5 +1,7 @@
 # Herald Architecture
 
+> **Note:** The 8 reusable libraries (`sse`, `json`, `http`, `gguf`, `tokenizer`, `speculative`, `compute`, `opencl`) were migrated to `../victorios/userspace/libs/` and are linked via `VICTORIOS_LIBS_DIR` in `CMakeLists.txt`.
+
 Herald is a model-driven, formally verified OpenAI-compatible `POST /v1/chat/completions` inference server over GGUF models. Its normative contracts live in OMG SysML v2.0, TLA+, and JSON Schema Draft-07 artifacts; the target C++23 server (ISO/IEC 14882:2024) is derived from and verified against those models.
 
 ---

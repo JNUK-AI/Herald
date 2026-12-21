@@ -93,7 +93,7 @@ package HeraldBlocks {
             :>> third_party_dep_count = 0;
         }
         attribute reusable_libraries : LibraryIsolationProfile {
-            :>> library_root = "lib/";
+            :>> library_root = "../victorios/userspace/libs/";
             :>> allows_herald_back_dependencies = false;
         }
         attribute library_verification : LibraryVerificationProfile {
@@ -146,6 +146,8 @@ package HeraldBlocks {
             :>> reports_token_and_latency_counters = true;
             :>> emits_structured_json_access_logs = true;
             :>> reports_split_prefill_decode_tps = true;
+            :>> prefill_tps_excludes_cached_tokens = true;
+            :>> decode_tps_excludes_parser_buffering = true;
         }
         attribute multi_arch_model : MultiArchModelProfile {
             :>> supports_qwen35 = true;

@@ -78,6 +78,8 @@ package HeraldTypes {
         attribute completion_tokens : Natural;
         attribute total_tokens : Natural;
         attribute cached_tokens : Natural = 0;
+        attribute prefill_us : Natural[0..1];
+        attribute decode_us : Natural[0..1];
     }
 
     item def ChatMessage {
@@ -308,6 +310,8 @@ package HeraldTypes {
         attribute reports_token_and_latency_counters : Boolean;
         attribute emits_structured_json_access_logs : Boolean;
         attribute reports_split_prefill_decode_tps : Boolean;
+        attribute prefill_tps_excludes_cached_tokens : Boolean;
+        attribute decode_tps_excludes_parser_buffering : Boolean;
     }
 
     attribute def MultiArchModelProfile {
