@@ -4052,12 +4052,12 @@ std::expected<void, APIError> Qwen4ExpModelRunner::ensureKvCapacity(std::size_t 
         }
         const std::size_t oldBytes = l.kvCapacity * kvRowBytes;
         if (oldBytes > 0) {
-            if (auto ok = devB.copyBuffer(*newK, l.kCache, 0, 0, oldBytes); !ok) {
+            if (auto ok = devB.copyBuffer(*newK, l.kCache, oldBytes, 0, 0); !ok) {
                 (void)devB.free(*newK);
                 (void)devB.free(*newV);
                 return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
             }
-            if (auto ok = devB.copyBuffer(*newV, l.vCache, 0, 0, oldBytes); !ok) {
+            if (auto ok = devB.copyBuffer(*newV, l.vCache, oldBytes, 0, 0); !ok) {
                 (void)devB.free(*newK);
                 (void)devB.free(*newV);
                 return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
