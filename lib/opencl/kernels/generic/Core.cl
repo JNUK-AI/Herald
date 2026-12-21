@@ -1066,15 +1066,21 @@ __kernel void herald_copy_float_slice_batch(
 }
 
 /// @brief Applies in-place Hyper-Connection bottleneck activation across a batch (`REQ-019`, `OCL-002`).
+/// @details When `write_lo_only != 0`, also writes the tightly packed `[batch, lo_dim]` activated
+///          slice directly to `lo_only_dst` to eliminate a separate copy dispatch.
 /// @param[in,out] lo_inject Buffer holding `batch * (lo_dim + hc_count)` floats.
+/// @param[out] lo_only_dst Optional output buffer holding `batch * lo_dim` floats (unused when `write_lo_only == 0`).
 /// @param[in] lo_dim Low-rank bottleneck width.
 /// @param[in] hc_count Number of residual streams.
 /// @param[in] batch Number of tokens.
+/// @param[in] write_lo_only Non-zero to write activated `[0, lo_dim)` slices into `lo_only_dst`.
 __kernel void herald_hc_activate_lo(
     __global float* lo_inject,
+    __global float* lo_only_dst,
     uint lo_dim,
     uint hc_count,
-    uint batch)
+    uint batch,
+    uint write_lo_only)
 {
     uint idx = (uint)get_global_id(0);
     uint stride = lo_dim + hc_count;
@@ -1085,7 +1091,12 @@ __kernel void herald_hc_activate_lo(
     uint local_idx = idx % stride;
     float v = lo_inject[idx] / (float)hc_count;
     if (local_idx < lo_dim) {
-        lo_inject[idx] = v / (1.0f + exp(-v));
+        float act = v / (1.0f + exp(-v));
+        lo_inject[idx] = act;
+        if (write_lo_only != 0u) {
+            uint t = idx / stride;
+            lo_only_dst[(size_t)t * (size_t)lo_dim + local_idx] = act;
+        }
     } else {
         lo_inject[idx] = v;
     }
@@ -1152,6 +1163,100 @@ __kernel void herald_hc_residual_inject(
     uint lo_base = t * (lo_dim + hc_count);
     float w = 2.0f / (1.0f + exp(-lo_inject[lo_base + lo_dim + s]));
     res_hc[gid] = fma(w, block_out[t * hidden_dim + d], res_hc[gid]);
+}
+
+/// @brief Fused Hyper-Connection residual injection and grouped RMSNorm (`REQ-008`, `REQ-019`, `OCL-002`).
+/// @details Must be launched as `global = batch * hc_count * 128, local = 128`.
+///          Uses a register-buffered `float4` fast path for `hidden_dim == 2048` (four `float4` registers
+///          per lane, zero `res_hc` re-read after Pass 1 write) and a general scalar fallback otherwise.
+/// @param[in,out] res_hc Residual streams `[batch, hc_count * hidden_dim]` floats.
+/// @param[out] norm_out Normalized residual streams `[batch, hc_count * hidden_dim]` floats.
+/// @param[in] block_out Sublayer outputs `[batch, hidden_dim]` floats.
+/// @param[in] lo_inject Bottleneck + inject logits `[batch, lo_dim + hc_count]` floats.
+/// @param[in] norm_weight RMSNorm scale weights (`hidden_dim` if `weight_broadcast != 0`, else `weight_groups * hidden_dim`).
+/// @param[in] lo_dim Offset to inject scalars inside each token's `lo_inject` slice.
+/// @param[in] hc_count Number of residual streams.
+/// @param[in] hidden_dim Per-stream width.
+/// @param[in] weight_broadcast Non-zero when all streams share one weight vector.
+/// @param[in] eps Positive numerical stability epsilon.
+/// @param[in] weight_groups Number of repeating weight groups in `norm_weight`.
+/// @param[in] batch Number of tokens.
+__kernel void herald_hc_residual_inject_and_norm(
+    __global float* res_hc,
+    __global float* norm_out,
+    __global const float* block_out,
+    __global const float* lo_inject,
+    __global const float* norm_weight,
+    uint lo_dim,
+    uint hc_count,
+    uint hidden_dim,
+    uint weight_broadcast,
+    float eps,
+    uint weight_groups,
+    uint batch)
+{
+    // OpenCL C 1.2: __local arrays must be declared in the outermost kernel scope.
+    __local float partial[128];
+    uint g = (uint)get_group_id(0);
+    if (g >= batch * hc_count) {
+        return;
+    }
+    uint lid = (uint)get_local_id(0);
+    uint t = g / hc_count;
+    uint s = g - t * hc_count;
+    size_t base = (size_t)g * (size_t)hidden_dim;
+    size_t b_base = (size_t)t * (size_t)hidden_dim;
+    uint w_base = (weight_broadcast != 0u) ? 0u : ((g % weight_groups) * hidden_dim);
+    float w = 2.0f / (1.0f + exp(-lo_inject[(size_t)t * (size_t)(lo_dim + hc_count) + lo_dim + s]));
+
+    if (hidden_dim == 2048u) {
+        __global float* rp = res_hc + base;
+        __global float* np = norm_out + base;
+        __global const float* bp = block_out + b_base;
+        __global const float* wp = norm_weight + w_base;
+        float4 v0 = fma(w, vload4(lid, bp), vload4(lid, rp));
+        float4 v1 = fma(w, vload4(lid + 128u, bp), vload4(lid + 128u, rp));
+        float4 v2 = fma(w, vload4(lid + 256u, bp), vload4(lid + 256u, rp));
+        float4 v3 = fma(w, vload4(lid + 384u, bp), vload4(lid + 384u, rp));
+        vstore4(v0, lid, rp);
+        vstore4(v1, lid + 128u, rp);
+        vstore4(v2, lid + 256u, rp);
+        vstore4(v3, lid + 384u, rp);
+        float sum_sq = dot(v0, v0) + dot(v1, v1) + dot(v2, v2) + dot(v3, v3);
+        partial[lid] = sum_sq;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (uint offset = 64u; offset > 0u; offset >>= 1) {
+            if (lid < offset) {
+                partial[lid] += partial[lid + offset];
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        float inv = rsqrt(partial[0] * (1.0f / 2048.0f) + eps);
+        vstore4(v0 * inv * vload4(lid, wp), lid, np);
+        vstore4(v1 * inv * vload4(lid + 128u, wp), lid + 128u, np);
+        vstore4(v2 * inv * vload4(lid + 256u, wp), lid + 256u, np);
+        vstore4(v3 * inv * vload4(lid + 384u, wp), lid + 384u, np);
+        return;
+    }
+
+    float sum_sq = 0.0f;
+    for (uint i = lid; i < hidden_dim; i += 128u) {
+        float v = fma(w, block_out[b_base + i], res_hc[base + i]);
+        res_hc[base + i] = v;
+        sum_sq = fma(v, v, sum_sq);
+    }
+    partial[lid] = sum_sq;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint offset = 64u; offset > 0u; offset >>= 1) {
+        if (lid < offset) {
+            partial[lid] += partial[lid + offset];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    float inv = rsqrt(partial[0] / (float)hidden_dim + eps);
+    for (uint i = lid; i < hidden_dim; i += 128u) {
+        norm_out[base + i] = res_hc[base + i] * inv * norm_weight[w_base + i];
+    }
 }
 
 /// @brief Softmax + top-K expert selection + renormalization on device (`REQ-019`, `OCL-002`).

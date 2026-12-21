@@ -1230,6 +1230,88 @@ void testGroupedMoeCpuOps()
         (void)cpu.free(id);
 }
 
+/// @brief Verifies fused `hcResidualInjectAndNorm` and `hcActivateLo` `loOnlyDst` extraction (`REQ-008`, `REQ-019`, `COMP-003`).
+/// @throws None (aborts via `expect` on assertion failure).
+void testFusedHyperConnectionOps()
+{
+    Compute::CpuBackend cpu;
+    constexpr std::size_t batch = 3;
+    constexpr std::size_t hc = 4;
+    constexpr std::size_t hidden = 32;
+    constexpr std::size_t loDim = 12;
+    constexpr float eps = 1e-6F;
+
+    std::vector<float> resInit(batch * hc * hidden);
+    std::vector<float> blkOut(batch * hidden);
+    std::vector<float> loInit(batch * (loDim + hc));
+    std::vector<float> normW(hc * hidden);
+    std::vector<float> normWBcast(hidden);
+    for (std::size_t i = 0; i < resInit.size(); ++i)
+        resInit[i] = 0.2F * std::sin(static_cast<float>(i) * 0.11F);
+    for (std::size_t i = 0; i < blkOut.size(); ++i)
+        blkOut[i] = 0.15F * std::cos(static_cast<float>(i) * 0.19F);
+    for (std::size_t i = 0; i < loInit.size(); ++i)
+        loInit[i] = 0.3F * std::sin(static_cast<float>(i) * 0.23F);
+    for (std::size_t i = 0; i < normW.size(); ++i)
+        normW[i] = 0.8F + 0.1F * std::cos(static_cast<float>(i) * 0.07F);
+    for (std::size_t i = 0; i < normWBcast.size(); ++i)
+        normWBcast[i] = 0.9F + 0.05F * std::sin(static_cast<float>(i) * 0.13F);
+
+    // 1. Verify hcActivateLo(..., loOnlyDst) matches separate hcActivateLo + copyFloatSliceBatch.
+    auto loRef = uploadFloats(cpu, loInit);
+    auto loOnlyRef = *cpu.allocate(batch * loDim * sizeof(float));
+    auto loFused = uploadFloats(cpu, loInit);
+    auto loOnlyFused = *cpu.allocate(batch * loDim * sizeof(float));
+    expect(cpu.hcActivateLo(loRef, loDim, hc, batch).has_value()
+            && cpu.copyFloatSliceBatch(loOnlyRef, loRef, loDim + hc, 0, loDim, batch).has_value()
+            && cpu.hcActivateLo(loFused, loDim, hc, batch, loOnlyFused).has_value(),
+        "hcActivateLo loOnlyDst ok");
+    const auto lr = downloadFloats(cpu, loRef, loInit.size());
+    const auto lf = downloadFloats(cpu, loFused, loInit.size());
+    const auto sr = downloadFloats(cpu, loOnlyRef, batch * loDim);
+    const auto sf = downloadFloats(cpu, loOnlyFused, batch * loDim);
+    for (std::size_t i = 0; i < lr.size(); ++i)
+        expect(approx(lf[i], lr[i], 1e-6F), "hcActivateLo lo_inject match");
+    for (std::size_t i = 0; i < sr.size(); ++i)
+        expect(approx(sf[i], sr[i], 1e-6F), "hcActivateLo loOnlyDst match");
+
+    // 2. Verify hcResidualInjectAndNorm matches separate hcResidualInject + groupedRmsNorm.
+    auto blkBuf = uploadFloats(cpu, blkOut);
+    auto wBuf = uploadFloats(cpu, normW);
+    auto wbBuf = uploadFloats(cpu, normWBcast);
+    for (const bool broadcast : { false, true }) {
+        auto rSep = uploadFloats(cpu, resInit);
+        auto nSep = *cpu.allocate(resInit.size() * sizeof(float));
+        auto rFus = uploadFloats(cpu, resInit);
+        auto nFus = *cpu.allocate(resInit.size() * sizeof(float));
+        const auto wId = broadcast ? wbBuf : wBuf;
+        expect(cpu.hcResidualInject(rSep, blkBuf, loFused, loDim, hc, hidden, batch).has_value()
+                && cpu.groupedRmsNorm(nSep, rSep, wId, batch * hc, hidden, broadcast, eps, hc).has_value()
+                && cpu.hcResidualInjectAndNorm(rFus, nFus, blkBuf, loFused, wId, loDim, hc, hidden, broadcast, eps, hc, batch).has_value(),
+            "hcResidualInjectAndNorm ok");
+        const auto rs = downloadFloats(cpu, rSep, resInit.size());
+        const auto rf = downloadFloats(cpu, rFus, resInit.size());
+        const auto ns = downloadFloats(cpu, nSep, resInit.size());
+        const auto nf = downloadFloats(cpu, nFus, resInit.size());
+        for (std::size_t i = 0; i < rs.size(); ++i) {
+            expect(approx(rf[i], rs[i], 1e-6F), "hcResidualInjectAndNorm residual match");
+            expect(approx(nf[i], ns[i], 1e-6F), "hcResidualInjectAndNorm norm match");
+        }
+        for (auto id : { rSep, nSep, rFus, nFus })
+            (void)cpu.free(id);
+    }
+
+    // Reject invalid parameters.
+    auto tmpR = uploadFloats(cpu, resInit);
+    auto tmpN = *cpu.allocate(resInit.size() * sizeof(float));
+    expect(!cpu.hcResidualInjectAndNorm(tmpR, tmpN, blkBuf, loFused, wBuf, loDim, 0, hidden, false, eps, hc, batch).has_value(),
+        "reject zero hcCount");
+    expect(!cpu.hcResidualInjectAndNorm(tmpR, tmpN, blkBuf, loFused, wBuf, loDim, hc, hidden, false, 0.0F, hc, batch).has_value(),
+        "reject zero eps");
+    for (auto id : { loRef, loOnlyRef, loFused, loOnlyFused, blkBuf, wBuf, wbBuf, tmpR, tmpN })
+        (void)cpu.free(id);
+}
+
 } // namespace
 
 /// @brief Entry point for standalone `lib/compute` tests (`REQ-007`..`REQ-011`).
@@ -1250,6 +1332,7 @@ int main()
     testQuantizedKvCacheParity();
     testHostQuantDot();
     testGroupedMoeCpuOps();
+    testFusedHyperConnectionOps();
     std::cout << "compute_tests PASSED\n";
     return EXIT_SUCCESS;
 }

@@ -2600,7 +2600,8 @@ std::expected<void, ErrorCode> CpuBackend::hcActivateLo(
     BufferId loInject,
     std::size_t loDim,
     std::size_t hcCount,
-    std::size_t batch) noexcept
+    std::size_t batch,
+    BufferId loOnlyDst) noexcept
 {
     if (loDim == 0 || hcCount == 0 || batch == 0)
         return std::unexpected(ErrorCode::InvalidShape);
@@ -2611,13 +2612,27 @@ std::expected<void, ErrorCode> CpuBackend::hcActivateLo(
     auto buf = requireMutable(loInject, *bytes);
     if (!buf)
         return std::unexpected(buf.error());
+    float* loOnlyP = nullptr;
+    if (loOnlyDst != invalidBufferId) {
+        const auto loOnlyBytes = floatBytes(batch * loDim);
+        if (!loOnlyBytes)
+            return std::unexpected(ErrorCode::InvalidSize);
+        auto loOnlyBuf = requireMutable(loOnlyDst, *loOnlyBytes);
+        if (!loOnlyBuf)
+            return std::unexpected(loOnlyBuf.error());
+        loOnlyP = reinterpret_cast<float*>((*loOnlyBuf)->data());
+    }
     auto* p = reinterpret_cast<float*>((*buf)->data());
     const float invHc = 1.0F / static_cast<float>(hcCount);
     for (std::size_t t = 0; t < batch; ++t) {
         float* row = p + t * stride;
+        float* loOnlyRow = loOnlyP ? (loOnlyP + t * loDim) : nullptr;
         for (std::size_t i = 0; i < loDim; ++i) {
             const float v = row[i] * invHc;
-            row[i] = v / (1.0F + std::exp(-v));
+            const float act = v / (1.0F + std::exp(-v));
+            row[i] = act;
+            if (loOnlyRow)
+                loOnlyRow[i] = act;
         }
         for (std::size_t s = 0; s < hcCount; ++s)
             row[loDim + s] *= invHc;
@@ -2707,6 +2722,78 @@ std::expected<void, ErrorCode> CpuBackend::hcResidualInject(
             const std::size_t base = s * hiddenDim;
             for (std::size_t d = 0; d < hiddenDim; ++d)
                 rRow[base + d] += w * bRow[d];
+        }
+    }
+    return { };
+}
+
+std::expected<void, ErrorCode> CpuBackend::hcResidualInjectAndNorm(
+    BufferId resHc,
+    BufferId normOut,
+    BufferId blockOut,
+    BufferId loInject,
+    BufferId normWeight,
+    std::size_t loDim,
+    std::size_t hcCount,
+    std::size_t hiddenDim,
+    bool weightBroadcast,
+    float eps,
+    std::size_t weightGroups,
+    std::size_t batch) noexcept
+{
+    if (hcCount == 0 || hiddenDim == 0 || batch == 0)
+        return std::unexpected(ErrorCode::InvalidShape);
+    if (!(eps > 0.0F) || !std::isfinite(eps))
+        return std::unexpected(ErrorCode::InvalidParameter);
+    const std::size_t groups = (weightGroups == 0) ? hcCount : weightGroups;
+    const auto hcElems = checkedMul(hcCount, hiddenDim);
+    const std::size_t loStride = loDim + hcCount;
+    const auto totalElems = hcElems ? checkedMul(batch, *hcElems) : std::nullopt;
+    const auto hcBytes = totalElems ? floatBytes(*totalElems) : std::nullopt;
+    const auto hBytes = floatBytes(batch * hiddenDim);
+    const auto loBytes = floatBytes(batch * loStride);
+    const auto wElems = weightBroadcast ? std::optional<std::size_t>(hiddenDim) : checkedMul(groups, hiddenDim);
+    const auto wBytes = wElems ? floatBytes(*wElems) : std::nullopt;
+    if (!hcBytes || !hBytes || !loBytes || !wBytes)
+        return std::unexpected(ErrorCode::InvalidSize);
+    auto rB = requireMutable(resHc, *hcBytes);
+    auto nB = requireMutable(normOut, *hcBytes);
+    auto bB = requireConst(blockOut, *hBytes);
+    auto lB = requireConst(loInject, *loBytes);
+    auto wB = requireConst(normWeight, *wBytes);
+    if (!rB)
+        return std::unexpected(rB.error());
+    if (!nB)
+        return std::unexpected(nB.error());
+    if (!bB)
+        return std::unexpected(bB.error());
+    if (!lB)
+        return std::unexpected(lB.error());
+    if (!wB)
+        return std::unexpected(wB.error());
+    auto* rP = reinterpret_cast<float*>((*rB)->data());
+    auto* nP = reinterpret_cast<float*>((*nB)->data());
+    const auto* bP = reinterpret_cast<const float*>((*bB)->data());
+    const auto* lP = reinterpret_cast<const float*>((*lB)->data());
+    const auto* wP = reinterpret_cast<const float*>((*wB)->data());
+    const float invDim = 1.0F / static_cast<float>(hiddenDim);
+    for (std::size_t t = 0; t < batch; ++t) {
+        const float* bRow = bP + t * hiddenDim;
+        const float* lRow = lP + t * loStride;
+        for (std::size_t s = 0; s < hcCount; ++s) {
+            const std::size_t g = t * hcCount + s;
+            const std::size_t base = g * hiddenDim;
+            const float injW = 2.0F / (1.0F + std::exp(-lRow[loDim + s]));
+            float sumSq = 0.0F;
+            for (std::size_t d = 0; d < hiddenDim; ++d) {
+                const float v = rP[base + d] + injW * bRow[d];
+                rP[base + d] = v;
+                sumSq += v * v;
+            }
+            const float inv = 1.0F / std::sqrt(sumSq * invDim + eps);
+            const std::size_t wBase = weightBroadcast ? 0 : ((g % groups) * hiddenDim);
+            for (std::size_t d = 0; d < hiddenDim; ++d)
+                nP[base + d] = rP[base + d] * inv * wP[wBase + d];
         }
     }
     return { };

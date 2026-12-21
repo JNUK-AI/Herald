@@ -580,7 +580,8 @@ public:
         Compute::BufferId loInject,
         std::size_t loDim,
         std::size_t hcCount,
-        std::size_t batch = 1) noexcept override;
+        std::size_t batch = 1,
+        Compute::BufferId loOnlyDst = Compute::invalidBufferId) noexcept override;
 
     /// @copydoc Compute::Backend::hcCombineStreams
     [[nodiscard]] std::expected<void, Compute::ErrorCode> hcCombineStreams(
@@ -599,6 +600,21 @@ public:
         std::size_t loDim,
         std::size_t hcCount,
         std::size_t hiddenDim,
+        std::size_t batch = 1) noexcept override;
+
+    /// @copydoc Compute::Backend::hcResidualInjectAndNorm
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> hcResidualInjectAndNorm(
+        Compute::BufferId resHc,
+        Compute::BufferId normOut,
+        Compute::BufferId blockOut,
+        Compute::BufferId loInject,
+        Compute::BufferId normWeight,
+        std::size_t loDim,
+        std::size_t hcCount,
+        std::size_t hiddenDim,
+        bool weightBroadcast,
+        float eps,
+        std::size_t weightGroups = 0,
         std::size_t batch = 1) noexcept override;
 
     /// @copydoc Compute::Backend::moeTopKRouter
@@ -813,6 +829,7 @@ private:
     ClKernel m_kHcActivateLo { nullptr }; ///< `herald_hc_activate_lo` kernel (`REQ-019`).
     ClKernel m_kHcCombineStreams { nullptr }; ///< `herald_hc_combine_streams` kernel (`REQ-019`).
     ClKernel m_kHcResidualInject { nullptr }; ///< `herald_hc_residual_inject` kernel (`REQ-019`).
+    ClKernel m_kHcResidualInjectAndNorm { nullptr }; ///< `herald_hc_residual_inject_and_norm` kernel (`REQ-008`, `REQ-019`).
     ClKernel m_kMoeTopKRouter { nullptr }; ///< `herald_moe_topk_router` kernel (`REQ-019`).
     ClKernel m_kMoeWeightedCombine { nullptr }; ///< `herald_moe_weighted_combine` kernel (`REQ-019`).
     ClKernel m_kMoeMatVecF32 { nullptr }; ///< `herald_moe_matvec_f32` kernel (`REQ-019`).

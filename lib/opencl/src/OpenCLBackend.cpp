@@ -256,6 +256,7 @@ std::expected<std::unique_ptr<OpenCLBackend>, Compute::ErrorCode> OpenCLBackend:
         || !makeKernel("herald_hc_activate_lo", backend->m_kHcActivateLo)
         || !makeKernel("herald_hc_combine_streams", backend->m_kHcCombineStreams)
         || !makeKernel("herald_hc_residual_inject", backend->m_kHcResidualInject)
+        || !makeKernel("herald_hc_residual_inject_and_norm", backend->m_kHcResidualInjectAndNorm)
         || !makeKernel("herald_moe_topk_router", backend->m_kMoeTopKRouter)
         || !makeKernel("herald_moe_weighted_combine", backend->m_kMoeWeightedCombine)
         || !makeKernel("herald_moe_matvec_f32", backend->m_kMoeMatVecF32)
@@ -425,6 +426,7 @@ OpenCLBackend::~OpenCLBackend() noexcept
     relKernel(m_kHcActivateLo);
     relKernel(m_kHcCombineStreams);
     relKernel(m_kHcResidualInject);
+    relKernel(m_kHcResidualInjectAndNorm);
     relKernel(m_kMoeTopKRouter);
     relKernel(m_kMoeWeightedCombine);
     relKernel(m_kMoeMatVecF32);
@@ -2940,7 +2942,8 @@ std::expected<void, Compute::ErrorCode> OpenCLBackend::hcActivateLo(
     Compute::BufferId loInject,
     std::size_t loDim,
     std::size_t hcCount,
-    std::size_t batch) noexcept
+    std::size_t batch,
+    Compute::BufferId loOnlyDst) noexcept
 {
     if (loDim == 0 || hcCount == 0 || batch == 0)
         return std::unexpected(Compute::ErrorCode::InvalidShape);
@@ -2948,14 +2951,25 @@ std::expected<void, Compute::ErrorCode> OpenCLBackend::hcActivateLo(
     auto buf = requireBuffer(loInject, total * sizeof(float));
     if (!buf)
         return std::unexpected(buf.error());
+    ClMem loOnlyMem = *buf;
+    ClUInt writeLoOnly = 0U;
+    if (loOnlyDst != Compute::invalidBufferId) {
+        auto loOnlyBuf = requireBuffer(loOnlyDst, batch * loDim * sizeof(float));
+        if (!loOnlyBuf)
+            return std::unexpected(loOnlyBuf.error());
+        loOnlyMem = *loOnlyBuf;
+        writeLoOnly = 1U;
+    }
     const auto& api = m_lib.api();
     const auto ld = static_cast<ClUInt>(loDim);
     const auto hc = static_cast<ClUInt>(hcCount);
     const auto bU = static_cast<ClUInt>(batch);
     if (!setArg(api, m_kHcActivateLo, 0, *buf)
-        || !setArg(api, m_kHcActivateLo, 1, ld)
-        || !setArg(api, m_kHcActivateLo, 2, hc)
-        || !setArg(api, m_kHcActivateLo, 3, bU)) {
+        || !setArg(api, m_kHcActivateLo, 1, loOnlyMem)
+        || !setArg(api, m_kHcActivateLo, 2, ld)
+        || !setArg(api, m_kHcActivateLo, 3, hc)
+        || !setArg(api, m_kHcActivateLo, 4, bU)
+        || !setArg(api, m_kHcActivateLo, 5, writeLoOnly)) {
         return std::unexpected(Compute::ErrorCode::BackendFailure);
     }
     return launch1D(m_kHcActivateLo, total);
@@ -3033,6 +3047,66 @@ std::expected<void, Compute::ErrorCode> OpenCLBackend::hcResidualInject(
         return std::unexpected(Compute::ErrorCode::BackendFailure);
     }
     return launch1D(m_kHcResidualInject, total);
+}
+
+std::expected<void, Compute::ErrorCode> OpenCLBackend::hcResidualInjectAndNorm(
+    Compute::BufferId resHc,
+    Compute::BufferId normOut,
+    Compute::BufferId blockOut,
+    Compute::BufferId loInject,
+    Compute::BufferId normWeight,
+    std::size_t loDim,
+    std::size_t hcCount,
+    std::size_t hiddenDim,
+    bool weightBroadcast,
+    float eps,
+    std::size_t weightGroups,
+    std::size_t batch) noexcept
+{
+    if (hcCount == 0 || hiddenDim == 0 || batch == 0)
+        return std::unexpected(Compute::ErrorCode::InvalidShape);
+    if (!(eps > 0.0F) || !std::isfinite(eps))
+        return std::unexpected(Compute::ErrorCode::InvalidParameter);
+    const std::size_t groups = (weightGroups == 0) ? hcCount : weightGroups;
+    const std::size_t total = batch * hcCount * hiddenDim;
+    const std::size_t wElems = weightBroadcast ? hiddenDim : (groups * hiddenDim);
+    auto rB = requireBuffer(resHc, total * sizeof(float));
+    auto nB = requireBuffer(normOut, total * sizeof(float));
+    auto bB = requireBuffer(blockOut, batch * hiddenDim * sizeof(float));
+    auto lB = requireBuffer(loInject, batch * (loDim + hcCount) * sizeof(float));
+    auto wB = requireBuffer(normWeight, wElems * sizeof(float));
+    if (!rB)
+        return std::unexpected(rB.error());
+    if (!nB)
+        return std::unexpected(nB.error());
+    if (!bB)
+        return std::unexpected(bB.error());
+    if (!lB)
+        return std::unexpected(lB.error());
+    if (!wB)
+        return std::unexpected(wB.error());
+    const auto& api = m_lib.api();
+    const auto ld = static_cast<ClUInt>(loDim);
+    const auto hc = static_cast<ClUInt>(hcCount);
+    const auto hd = static_cast<ClUInt>(hiddenDim);
+    const ClUInt wb = weightBroadcast ? 1U : 0U;
+    const auto wg = static_cast<ClUInt>(groups);
+    const auto bU = static_cast<ClUInt>(batch);
+    if (!setArg(api, m_kHcResidualInjectAndNorm, 0, *rB)
+        || !setArg(api, m_kHcResidualInjectAndNorm, 1, *nB)
+        || !setArg(api, m_kHcResidualInjectAndNorm, 2, *bB)
+        || !setArg(api, m_kHcResidualInjectAndNorm, 3, *lB)
+        || !setArg(api, m_kHcResidualInjectAndNorm, 4, *wB)
+        || !setArg(api, m_kHcResidualInjectAndNorm, 5, ld)
+        || !setArg(api, m_kHcResidualInjectAndNorm, 6, hc)
+        || !setArg(api, m_kHcResidualInjectAndNorm, 7, hd)
+        || !setArg(api, m_kHcResidualInjectAndNorm, 8, wb)
+        || !setArg(api, m_kHcResidualInjectAndNorm, 9, eps)
+        || !setArg(api, m_kHcResidualInjectAndNorm, 10, wg)
+        || !setArg(api, m_kHcResidualInjectAndNorm, 11, bU)) {
+        return std::unexpected(Compute::ErrorCode::BackendFailure);
+    }
+    return launch1DWithLocal(m_kHcResidualInjectAndNorm, batch * hcCount * 128, 128);
 }
 
 std::expected<void, Compute::ErrorCode> OpenCLBackend::moeTopKRouter(

@@ -1377,20 +1377,15 @@ std::expected<void, APIError> Qwen4ExpModelRunner::matVec(
     return { };
 }
 
-std::expected<void, APIError> Qwen4ExpModelRunner::runHcMixDevice(
+std::expected<void, APIError> Qwen4ExpModelRunner::runHcMixPostNormDevice(
     DeviceSlot& dev,
-    Compute::BufferId normWeightDev,
-    std::size_t normElems,
     const DeviceWeight& downInject,
     const DeviceWeight& up) noexcept
 {
     const std::size_t hc = m_config.hcCount;
     const std::size_t h = m_config.hiddenDim;
     const std::size_t loDim = m_config.hcLowRank;
-    const bool broadcast = (normElems == h);
 
-    if (auto ok = dev.backend->groupedRmsNorm(dev.bufHcIn, dev.bufResHc, normWeightDev, hc, h, broadcast, m_config.rmsEps); !ok)
-        return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
     if (auto ok = matVec(dev, dev.bufHcLo, downInject, dev.bufHcIn); !ok)
         return std::unexpected(ok.error());
     if (auto ok = dev.backend->hcActivateLo(dev.bufHcLo, loDim, hc); !ok)
@@ -1400,6 +1395,22 @@ std::expected<void, APIError> Qwen4ExpModelRunner::runHcMixDevice(
     if (auto ok = dev.backend->hcCombineStreams(dev.bufMixed, dev.bufHcIn, dev.bufHcGate, hc, h); !ok)
         return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
     return { };
+}
+
+std::expected<void, APIError> Qwen4ExpModelRunner::runHcMixDevice(
+    DeviceSlot& dev,
+    Compute::BufferId normWeightDev,
+    std::size_t normElems,
+    const DeviceWeight& downInject,
+    const DeviceWeight& up) noexcept
+{
+    const std::size_t hc = m_config.hcCount;
+    const std::size_t h = m_config.hiddenDim;
+    const bool broadcast = (normElems == h);
+
+    if (auto ok = dev.backend->groupedRmsNorm(dev.bufHcIn, dev.bufResHc, normWeightDev, hc, h, broadcast, m_config.rmsEps); !ok)
+        return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+    return runHcMixPostNormDevice(dev, downInject, up);
 }
 
 std::expected<void, APIError> Qwen4ExpModelRunner::runPleLayer(
@@ -1670,6 +1681,7 @@ std::expected<void, APIError> Qwen4ExpModelRunner::forwardToken(
     if (auto ok = m_devices[curDev].backend->upload(m_devices[curDev].bufResHc, std::as_bytes(std::span(m_hResHc))); !ok)
         return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
 
+    bool normReady = false;
     for (std::size_t il = 0; il < m_layers.size(); ++il) {
         LayerWeights& l = m_layers[il];
         if (l.deviceIdx != curDev) {
@@ -1679,6 +1691,7 @@ std::expected<void, APIError> Qwen4ExpModelRunner::forwardToken(
             curDev = l.deviceIdx;
             if (auto ok = m_devices[curDev].backend->upload(m_devices[curDev].bufResHc, std::as_bytes(std::span(m_hResHc))); !ok)
                 return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            normReady = false;
         }
         DeviceSlot& dev = m_devices[curDev];
 
@@ -1689,10 +1702,16 @@ std::expected<void, APIError> Qwen4ExpModelRunner::forwardToken(
                 return std::unexpected(ok.error());
             if (auto ok = dev.backend->upload(dev.bufResHc, std::as_bytes(std::span(m_hResHc))); !ok)
                 return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            normReady = false;
         }
 
-        if (auto ok = runHcMixDevice(dev, l.hcAttnNormDev, l.hcAttnNormElems, l.hcAttnDownInject, l.hcAttnUp); !ok)
-            return std::unexpected(ok.error());
+        if (normReady) {
+            if (auto ok = runHcMixPostNormDevice(dev, l.hcAttnDownInject, l.hcAttnUp); !ok)
+                return std::unexpected(ok.error());
+        } else {
+            if (auto ok = runHcMixDevice(dev, l.hcAttnNormDev, l.hcAttnNormElems, l.hcAttnDownInject, l.hcAttnUp); !ok)
+                return std::unexpected(ok.error());
+        }
 
         if (l.isRecurrent) {
             if (auto ok = matVec(dev, dev.bufQkvGate, l.attnQkvGate, dev.bufMixed); !ok)
@@ -1760,30 +1779,61 @@ std::expected<void, APIError> Qwen4ExpModelRunner::forwardToken(
                 return std::unexpected(ok.error());
         }
 
-        if (auto ok = dev.backend->hcResidualInject(dev.bufResHc, dev.bufBlockOut, dev.bufHcLo, m_config.hcLowRank, hc, hidden); !ok)
+        // Fuse residual inject with the next FFN Hyper-Connection grouped RMSNorm (REQ-008, REQ-019).
+        if (auto ok = dev.backend->hcResidualInjectAndNorm(
+                dev.bufResHc, dev.bufHcIn, dev.bufBlockOut, dev.bufHcLo, l.hcFfnNormDev,
+                m_config.hcLowRank, hc, hidden, l.hcFfnNormElems == hidden, eps, hc);
+            !ok) {
             return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
-
-        if (auto ok = runHcMixDevice(dev, l.hcFfnNormDev, l.hcFfnNormElems, l.hcFfnDownInject, l.hcFfnUp); !ok)
+        }
+        if (auto ok = runHcMixPostNormDevice(dev, l.hcFfnDownInject, l.hcFfnUp); !ok)
             return std::unexpected(ok.error());
         if (auto ok = runMoeFfn(dev, l); !ok)
             return std::unexpected(ok.error());
-        if (auto ok = dev.backend->hcResidualInject(dev.bufResHc, dev.bufBlockOut, dev.bufHcLo, m_config.hcLowRank, hc, hidden); !ok)
-            return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+
+        if (il + 1 < m_layers.size() && m_layers[il + 1].deviceIdx == curDev && !m_layers[il + 1].hasPle) {
+            const LayerWeights& next = m_layers[il + 1];
+            if (auto ok = dev.backend->hcResidualInjectAndNorm(
+                    dev.bufResHc, dev.bufHcIn, dev.bufBlockOut, dev.bufHcLo, next.hcAttnNormDev,
+                    m_config.hcLowRank, hc, hidden, next.hcAttnNormElems == hidden, eps, hc);
+                !ok) {
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            }
+            normReady = true;
+        } else if (il + 1 == m_layers.size() && computeLogits && curDev == m_outputDeviceIdx) {
+            if (auto ok = dev.backend->hcResidualInjectAndNorm(
+                    dev.bufResHc, dev.bufHcIn, dev.bufBlockOut, dev.bufHcLo, m_outputHcNormDev,
+                    m_config.hcLowRank, hc, hidden, m_outputHcNormElems == hidden, eps, hc);
+                !ok) {
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            }
+            normReady = true;
+        } else {
+            if (auto ok = dev.backend->hcResidualInject(dev.bufResHc, dev.bufBlockOut, dev.bufHcLo, m_config.hcLowRank, hc, hidden); !ok)
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            normReady = false;
+        }
     }
 
     m_tokHistory.push_back(tokenId);
     if (!computeLogits)
         return { };
 
+    DeviceSlot& outDev = m_devices[m_outputDeviceIdx];
     if (curDev != m_outputDeviceIdx) {
         if (auto ok = m_devices[curDev].backend->download(m_devices[curDev].bufResHc, std::as_writable_bytes(std::span(m_hResHc))); !ok)
             return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
-        if (auto ok = m_devices[m_outputDeviceIdx].backend->upload(m_devices[m_outputDeviceIdx].bufResHc, std::as_bytes(std::span(m_hResHc))); !ok)
+        if (auto ok = outDev.backend->upload(outDev.bufResHc, std::as_bytes(std::span(m_hResHc))); !ok)
             return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+        normReady = false;
     }
-    DeviceSlot& outDev = m_devices[m_outputDeviceIdx];
-    if (auto ok = runHcMixDevice(outDev, m_outputHcNormDev, m_outputHcNormElems, m_outputHcDown, m_outputHcUp); !ok)
-        return std::unexpected(ok.error());
+    if (normReady) {
+        if (auto ok = runHcMixPostNormDevice(outDev, m_outputHcDown, m_outputHcUp); !ok)
+            return std::unexpected(ok.error());
+    } else {
+        if (auto ok = runHcMixDevice(outDev, m_outputHcNormDev, m_outputHcNormElems, m_outputHcDown, m_outputHcUp); !ok)
+            return std::unexpected(ok.error());
+    }
     return matVec(outDev, outDev.bufLogits, m_lmHead, outDev.bufMixed);
 }
 
@@ -1924,6 +1974,28 @@ std::expected<void, APIError> Qwen4ExpModelRunner::ensureBatchBuffers(
     return { };
 }
 
+std::expected<void, APIError> Qwen4ExpModelRunner::runHcMixPostNormBatch(
+    DeviceSlot& dev,
+    const DeviceWeight& downInject,
+    const DeviceWeight& up,
+    std::size_t batch) noexcept
+{
+    const std::size_t hc = m_config.hcCount;
+    const std::size_t h = m_config.hiddenDim;
+    const std::size_t loDim = m_config.hcLowRank;
+
+    if (auto ok = matMat(dev, dev.bufBatchHcLo, downInject, dev.bufBatchHcIn, batch); !ok)
+        return std::unexpected(ok.error());
+    // Write activated [batch, loDim] slice directly to bufBatchHcLoOnly (eliminates copy dispatch).
+    if (auto ok = dev.backend->hcActivateLo(dev.bufBatchHcLo, loDim, hc, batch, dev.bufBatchHcLoOnly); !ok)
+        return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+    if (auto ok = matMat(dev, dev.bufBatchHcGate, up, dev.bufBatchHcLoOnly, batch); !ok)
+        return std::unexpected(ok.error());
+    if (auto ok = dev.backend->hcCombineStreams(dev.bufBatchMixed, dev.bufBatchHcIn, dev.bufBatchHcGate, hc, h, batch); !ok)
+        return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+    return { };
+}
+
 std::expected<void, APIError> Qwen4ExpModelRunner::runHcMixBatch(
     DeviceSlot& dev,
     Compute::BufferId normWeightDev,
@@ -1934,23 +2006,11 @@ std::expected<void, APIError> Qwen4ExpModelRunner::runHcMixBatch(
 {
     const std::size_t hc = m_config.hcCount;
     const std::size_t h = m_config.hiddenDim;
-    const std::size_t loDim = m_config.hcLowRank;
     const bool broadcast = (normElems == h);
 
     if (auto ok = dev.backend->groupedRmsNorm(dev.bufBatchHcIn, dev.bufBatchResHc, normWeightDev, batch * hc, h, broadcast, m_config.rmsEps, hc); !ok)
         return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
-    if (auto ok = matMat(dev, dev.bufBatchHcLo, downInject, dev.bufBatchHcIn, batch); !ok)
-        return std::unexpected(ok.error());
-    if (auto ok = dev.backend->hcActivateLo(dev.bufBatchHcLo, loDim, hc, batch); !ok)
-        return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
-    // Slice tightly packed [batch, loDim] columns out of [batch, loDim + hc] before hc_*_up matMat.
-    if (auto ok = dev.backend->copyFloatSliceBatch(dev.bufBatchHcLoOnly, dev.bufBatchHcLo, loDim + hc, 0, loDim, batch); !ok)
-        return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
-    if (auto ok = matMat(dev, dev.bufBatchHcGate, up, dev.bufBatchHcLoOnly, batch); !ok)
-        return std::unexpected(ok.error());
-    if (auto ok = dev.backend->hcCombineStreams(dev.bufBatchMixed, dev.bufBatchHcIn, dev.bufBatchHcGate, hc, h, batch); !ok)
-        return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
-    return { };
+    return runHcMixPostNormBatch(dev, downInject, up, batch);
 }
 
 std::expected<void, APIError> Qwen4ExpModelRunner::runPleLayerBatch(
@@ -2278,6 +2338,7 @@ std::expected<void, APIError> Qwen4ExpModelRunner::forwardPrefillBatch(
     if (auto ok = m_devices[curDev].backend->upload(m_devices[curDev].bufBatchResHc, std::as_bytes(std::span(m_hBatchResHc))); !ok)
         return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
 
+    bool normReady = false;
     for (std::size_t il = 0; il < m_layers.size(); ++il) {
         LayerWeights& l = m_layers[il];
         if (l.deviceIdx != curDev) {
@@ -2286,6 +2347,7 @@ std::expected<void, APIError> Qwen4ExpModelRunner::forwardPrefillBatch(
             curDev = l.deviceIdx;
             if (auto ok = m_devices[curDev].backend->upload(m_devices[curDev].bufBatchResHc, std::as_bytes(std::span(m_hBatchResHc))); !ok)
                 return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            normReady = false;
         }
         DeviceSlot& dev = m_devices[curDev];
 
@@ -2296,10 +2358,16 @@ std::expected<void, APIError> Qwen4ExpModelRunner::forwardPrefillBatch(
                 return std::unexpected(ok.error());
             if (auto ok = dev.backend->upload(dev.bufBatchResHc, std::as_bytes(std::span(m_hBatchResHc))); !ok)
                 return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            normReady = false;
         }
 
-        if (auto ok = runHcMixBatch(dev, l.hcAttnNormDev, l.hcAttnNormElems, l.hcAttnDownInject, l.hcAttnUp, batch); !ok)
-            return std::unexpected(ok.error());
+        if (normReady) {
+            if (auto ok = runHcMixPostNormBatch(dev, l.hcAttnDownInject, l.hcAttnUp, batch); !ok)
+                return std::unexpected(ok.error());
+        } else {
+            if (auto ok = runHcMixBatch(dev, l.hcAttnNormDev, l.hcAttnNormElems, l.hcAttnDownInject, l.hcAttnUp, batch); !ok)
+                return std::unexpected(ok.error());
+        }
 
         if (l.isRecurrent) {
             if (auto ok = matMat(dev, dev.bufBatchQkvGate, l.attnQkvGate, dev.bufBatchMixed, batch); !ok)
@@ -2366,15 +2434,32 @@ std::expected<void, APIError> Qwen4ExpModelRunner::forwardPrefillBatch(
                 return std::unexpected(ok.error());
         }
 
-        if (auto ok = dev.backend->hcResidualInject(dev.bufBatchResHc, dev.bufBatchBlockOut, dev.bufBatchHcLo, m_config.hcLowRank, hc, hidden, batch); !ok)
+        // Fuse batched residual inject with the next FFN Hyper-Connection grouped RMSNorm (REQ-008, REQ-019).
+        if (auto ok = dev.backend->hcResidualInjectAndNorm(
+                dev.bufBatchResHc, dev.bufBatchHcIn, dev.bufBatchBlockOut, dev.bufBatchHcLo, l.hcFfnNormDev,
+                m_config.hcLowRank, hc, hidden, l.hcFfnNormElems == hidden, eps, hc, batch);
+            !ok) {
             return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
-
-        if (auto ok = runHcMixBatch(dev, l.hcFfnNormDev, l.hcFfnNormElems, l.hcFfnDownInject, l.hcFfnUp, batch); !ok)
+        }
+        if (auto ok = runHcMixPostNormBatch(dev, l.hcFfnDownInject, l.hcFfnUp, batch); !ok)
             return std::unexpected(ok.error());
         if (auto ok = runMoeFfnBatch(dev, l, batch); !ok)
             return std::unexpected(ok.error());
-        if (auto ok = dev.backend->hcResidualInject(dev.bufBatchResHc, dev.bufBatchBlockOut, dev.bufBatchHcLo, m_config.hcLowRank, hc, hidden, batch); !ok)
-            return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+
+        if (il + 1 < m_layers.size() && m_layers[il + 1].deviceIdx == curDev && !m_layers[il + 1].hasPle) {
+            const LayerWeights& next = m_layers[il + 1];
+            if (auto ok = dev.backend->hcResidualInjectAndNorm(
+                    dev.bufBatchResHc, dev.bufBatchHcIn, dev.bufBatchBlockOut, dev.bufBatchHcLo, next.hcAttnNormDev,
+                    m_config.hcLowRank, hc, hidden, next.hcAttnNormElems == hidden, eps, hc, batch);
+                !ok) {
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            }
+            normReady = true;
+        } else {
+            if (auto ok = dev.backend->hcResidualInject(dev.bufBatchResHc, dev.bufBatchBlockOut, dev.bufBatchHcLo, m_config.hcLowRank, hc, hidden, batch); !ok)
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            normReady = false;
+        }
     }
 
     for (const std::uint32_t tok : tokens)

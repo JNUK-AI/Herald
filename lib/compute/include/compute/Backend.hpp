@@ -1136,17 +1136,21 @@ public:
     /// @brief Applies in-place Hyper-Connection bottleneck activation (`REQ-019`).
     /// @details Computes `loInject[i] = silu(loInject[i] / hcCount)` for `i < loDim` and
     ///          `loInject[loDim + s] /= hcCount` for `s < hcCount` across `batch` tokens.
+    ///          When `loOnlyDst != invalidBufferId`, also writes the tightly packed `[batch, loDim]`
+    ///          activated slice directly to `loOnlyDst` to avoid a separate copy dispatch.
     /// @param[in,out] loInject Buffer holding `batch * (loDim + hcCount)` floats.
     /// @param[in] loDim Low-rank bottleneck width (`> 0`).
     /// @param[in] hcCount Number of residual streams (`> 0`).
     /// @param[in] batch Number of tokens (`> 0`).
+    /// @param[out] loOnlyDst Optional output buffer holding `batch * loDim` floats (`invalidBufferId` to skip).
     /// @return Empty expected on success, or `ErrorCode`.
     /// @throws None (noexcept).
     [[nodiscard]] virtual std::expected<void, ErrorCode> hcActivateLo(
         BufferId loInject,
         std::size_t loDim,
         std::size_t hcCount,
-        std::size_t batch = 1) noexcept = 0;
+        std::size_t batch = 1,
+        BufferId loOnlyDst = invalidBufferId) noexcept = 0;
 
     /// @brief Combines `hcCount` gated Hyper-Connection streams into hidden vectors (`REQ-019`).
     /// @details Computes `mixedOut[t*h + d] = (1/hcCount) * sum_s xn[(t*hc+s)*h + d] * sigmoid(gate[(t*hc+s)*h + d])`.
@@ -1184,6 +1188,37 @@ public:
         std::size_t loDim,
         std::size_t hcCount,
         std::size_t hiddenDim,
+        std::size_t batch = 1) noexcept = 0;
+
+    /// @brief Injects sublayer outputs into `hcCount` residual streams and computes the next grouped RMSNorm (`REQ-008`, `REQ-019`, `COMP-003`).
+    /// @details Fuses `hcResidualInject` and `groupedRmsNorm` into a single dispatch so `resHc` is updated
+    ///          in place and normalized into `normOut` without an extra global memory round-trip.
+    /// @param[in,out] resHc Residual streams buffer (`batch * hcCount * hiddenDim` floats).
+    /// @param[out] normOut Normalized residual streams buffer (`batch * hcCount * hiddenDim` floats).
+    /// @param[in] blockOut Sublayer output vectors (`batch * hiddenDim` floats).
+    /// @param[in] loInject Bottleneck + inject logits buffer (`batch * (loDim + hcCount)` floats).
+    /// @param[in] normWeight RMSNorm scale weights (`hiddenDim` if `weightBroadcast`, else `groups * hiddenDim`).
+    /// @param[in] loDim Offset to the `hcCount` inject scalars inside each token slice.
+    /// @param[in] hcCount Number of residual streams (`> 0`).
+    /// @param[in] hiddenDim Per-stream width (`> 0`).
+    /// @param[in] weightBroadcast If `true`, all streams share one `hiddenDim` weight vector.
+    /// @param[in] eps Positive numerical stability epsilon (`> 0`, finite).
+    /// @param[in] weightGroups Repeating weight group count (`0` defaults to `hcCount`).
+    /// @param[in] batch Number of tokens (`> 0`).
+    /// @return Empty expected on success, or `ErrorCode`.
+    /// @throws None (noexcept).
+    [[nodiscard]] virtual std::expected<void, ErrorCode> hcResidualInjectAndNorm(
+        BufferId resHc,
+        BufferId normOut,
+        BufferId blockOut,
+        BufferId loInject,
+        BufferId normWeight,
+        std::size_t loDim,
+        std::size_t hcCount,
+        std::size_t hiddenDim,
+        bool weightBroadcast,
+        float eps,
+        std::size_t weightGroups = 0,
         std::size_t batch = 1) noexcept = 0;
 
     /// @brief Softmax + top-K expert selection + renormalization for Sparse MoE routing (`REQ-019`).

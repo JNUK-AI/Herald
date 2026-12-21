@@ -565,7 +565,8 @@ public:
         BufferId loInject,
         std::size_t loDim,
         std::size_t hcCount,
-        std::size_t batch = 1) noexcept override;
+        std::size_t batch = 1,
+        BufferId loOnlyDst = invalidBufferId) noexcept override;
 
     /// @copydoc Backend::hcCombineStreams
     [[nodiscard]] std::expected<void, ErrorCode> hcCombineStreams(
@@ -584,6 +585,21 @@ public:
         std::size_t loDim,
         std::size_t hcCount,
         std::size_t hiddenDim,
+        std::size_t batch = 1) noexcept override;
+
+    /// @copydoc Backend::hcResidualInjectAndNorm
+    [[nodiscard]] std::expected<void, ErrorCode> hcResidualInjectAndNorm(
+        BufferId resHc,
+        BufferId normOut,
+        BufferId blockOut,
+        BufferId loInject,
+        BufferId normWeight,
+        std::size_t loDim,
+        std::size_t hcCount,
+        std::size_t hiddenDim,
+        bool weightBroadcast,
+        float eps,
+        std::size_t weightGroups = 0,
         std::size_t batch = 1) noexcept override;
 
     /// @copydoc Backend::moeTopKRouter

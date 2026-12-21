@@ -255,7 +255,7 @@ lib/
 │   └── model/  # Standalone .tla/.cfg + .sysml scoped to REQ-009
 ├── compute/    # Compute::Backend HAL, kernels/{generic,x86_64/generic,amd/zen3} + qwen/qwen35
 │   └── model/  # Standalone .tla/.cfg + .sysml scoped to REQ-008, REQ-009
-├── opencl/     # dlopen OpenCL 1.2/3.0 backend & kernels/{generic,amd/gfx1200} + qwen/qwen35 (97 kernels)
+├── opencl/     # dlopen OpenCL 1.2/3.0 backend & kernels/{generic,amd/gfx1200} + qwen/qwen35 (98 kernels)
 │   └── model/  # Standalone .tla/.cfg + .sysml scoped to REQ-008, REQ-009
 └── tokenizer/  # BPE tokenizer & chat template formatter
     └── model/  # Standalone .tla/.cfg + .sysml scoped to REQ-009
@@ -272,7 +272,7 @@ src/            # Herald server executable and OpenAI route orchestration
 | `lib/sse/` | `REQ-003` | Outbound `data: {json}\n\n` framing, final chunk, and `data: [DONE]\n\n` termination (`WHATWG HTML §9.2`) | Client-side SSE parsing, `Last-Event-ID` reconnection, `event:`/`retry:` fields |
 | `lib/gguf/` | `REQ-009` | GGUF v3 header, KV metadata parsing, `mmap` bounds safety, `Q4_K`/`Q5_K`/`Q6_K`/`Q8_0` blocks required by `Qwen3.5-4B-Q4_K_M.gguf` | GGUF v1/v2, GGUF writing, non-`Q4_K_M` quant formats |
 | `lib/compute/` | `REQ-008`, `REQ-009`, `REQ-019` | `Compute::Backend` lifecycle, buffer handle validity, deterministic cleanup (`ComputeBackend.tla` 116 states), `generic/` scalar oracle + `x86_64/generic` SSE2 baseline + `amd/zen3` AVX2/FMA3/F16C `HostQuant`, Hyper-Connections, Sparse MoE, and batched prefill ops (`COMP-002`, `COMP-003`, `COMP-005`) | Vendor GPU drivers, distributed multi-node scheduling |
-| `lib/opencl/` | `REQ-008`, `REQ-009`, `REQ-019` | Runtime `dlopen` ICD loading, multi-device enumeration & VRAM queries, OpenCL C 1.2 core portability (97 kernels: 67 `generic/` + `qwen/qwen35/` and 30 `amd/gfx1200/` overrides incl. 7 grouped MoE WMMA), deterministic handle release (`OpenCLBackend.tla` 18 states), CPU-oracle parity (`OCL-001`, `OCL-002`, `OCL-005`) | Link-time OpenCL SDKs, OpenCL 2.0/3.0 optional extensions, vendor-specific pragmas |
+| `lib/opencl/` | `REQ-008`, `REQ-009`, `REQ-019` | Runtime `dlopen` ICD loading, multi-device enumeration & VRAM queries, OpenCL C 1.2 core portability (98 kernels: 68 `generic/` + `qwen/qwen35/` and 30 `amd/gfx1200/` overrides incl. 16 Wave32 `ds_bpermute` and 7 grouped MoE WMMA), deterministic handle release (`OpenCLBackend.tla` 18 states), CPU-oracle parity (`OCL-001`, `OCL-002`, `OCL-005`) | Link-time OpenCL SDKs, OpenCL 2.0/3.0 optional extensions, vendor-specific pragmas |
 | `lib/tokenizer/` | `REQ-009` | BPE vocabulary/merge loading, special/stop token handling, chat template rendering (`BpeTokenizer.tla` 16 states) | Tokenizer training, non-GGUF tokenizer formats |
 
 **Strict one-way dependency rule:** `include/herald/` and `src/` may include `lib/*`; sub-libraries under `lib/` may depend only on the C++23 standard library, direct OS/hardware ABIs, or sibling `lib/*` packages — never on Herald-specific headers (`include/`, `src/`). Enforced automatically by `check_library_isolation()` and `check_library_formal_verification()` in `tools/check_sysml.py`.

@@ -489,6 +489,21 @@ private:
         const DeviceWeight& up,
         std::size_t batch) noexcept;
 
+    /// @brief Runs the post-norm portion of batched Hyper-Connection stream mixing (`REQ-008`, `REQ-019`).
+    /// @details Skips `groupedRmsNorm` because `dev.bufBatchHcIn` was already populated by a fused
+    ///          `hcResidualInjectAndNorm` call.
+    /// @param[in,out] dev Target device slot.
+    /// @param[in] downInject Down+inject matrix `[hcLowRank + hcCount, hcDim]` (or down-only).
+    /// @param[in] up Up-projection matrix `[hcDim, hcLowRank]`.
+    /// @param[in] batch Number of tokens.
+    /// @return Empty expected on success, or `500` `APIError`.
+    /// @throws None (noexcept).
+    [[nodiscard]] std::expected<void, APIError> runHcMixPostNormBatch(
+        DeviceSlot& dev,
+        const DeviceWeight& downInject,
+        const DeviceWeight& up,
+        std::size_t batch) noexcept;
+
     /// @brief Executes batched PLE n-gram lookup/projection and sequential dilated conv1d updates (`REQ-019`).
     /// @param[in,out] dev Device slot owning `layer`.
     /// @param[in,out] resHcBatch Multi-stream residuals `[batch, hcCount * hiddenDim]`.
@@ -538,6 +553,19 @@ private:
         DeviceSlot& dev,
         Compute::BufferId normWeightDev,
         std::size_t normElems,
+        const DeviceWeight& downInject,
+        const DeviceWeight& up) noexcept;
+
+    /// @brief Runs the post-norm portion of single-token Hyper-Connection stream mixing (`REQ-008`, `REQ-019`).
+    /// @details Skips `groupedRmsNorm` because `dev.bufHcIn` was already populated by a fused
+    ///          `hcResidualInjectAndNorm` call.
+    /// @param[in,out] dev Target device slot.
+    /// @param[in] downInject Down+inject matrix `[hcLowRank + hcCount, hcDim]` (or down-only).
+    /// @param[in] up Up-projection matrix `[hcDim, hcLowRank]`.
+    /// @return Empty expected on success, or `500` `APIError`.
+    /// @throws None (noexcept).
+    [[nodiscard]] std::expected<void, APIError> runHcMixPostNormDevice(
+        DeviceSlot& dev,
         const DeviceWeight& downInject,
         const DeviceWeight& up) noexcept;
 

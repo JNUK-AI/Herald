@@ -1427,6 +1427,18 @@ void testLiveOracleParityIfAvailable(Compute::KernelProfile profile)
             expect(cpu.hcActivateLo(cBL, loDim, hcCount, bN).has_value() && gpu.hcActivateLo(gBL, loDim, hcCount, bN).has_value(),
                 "batched hcActivateLo ok");
             checkParity(downloadFloats(gpu, gBL, bHcLo.size()), downloadFloats(cpu, cBL, bHcLo.size()), "batched hcActivateLo parity");
+            {
+                auto cBL2 = uploadFloats(cpu, bHcLo), cBLo = *cpu.allocate(bN * loDim * sizeof(float));
+                auto gBL2 = uploadFloats(gpu, bHcLo), gBLo = *gpu.allocate(bN * loDim * sizeof(float));
+                expect(cpu.hcActivateLo(cBL2, loDim, hcCount, bN, cBLo).has_value()
+                        && gpu.hcActivateLo(gBL2, loDim, hcCount, bN, gBLo).has_value(),
+                    "batched hcActivateLo loOnlyDst ok");
+                checkParity(downloadFloats(gpu, gBLo, bN * loDim), downloadFloats(cpu, cBLo, bN * loDim), "batched hcActivateLo loOnlyDst parity");
+                (void)cpu.free(cBL2);
+                (void)cpu.free(cBLo);
+                (void)gpu.free(gBL2);
+                (void)gpu.free(gBLo);
+            }
             expect(cpu.hcCombineStreams(cBM, cBXn, cBG, hcCount, hidden, bN).has_value()
                     && gpu.hcCombineStreams(gBM, gBXn, gBG, hcCount, hidden, bN).has_value(),
                 "batched hcCombineStreams ok");
@@ -1435,6 +1447,22 @@ void testLiveOracleParityIfAvailable(Compute::KernelProfile profile)
                     && gpu.hcResidualInject(gBR, gBB, gBL, loDim, hcCount, hidden, bN).has_value(),
                 "batched hcResidualInject ok");
             checkParity(downloadFloats(gpu, gBR, bHcX.size()), downloadFloats(cpu, cBR, bHcX.size()), "batched hcResidualInject parity");
+            for (const bool broadcast : { false, true }) {
+                std::vector<float> bWUse = broadcast ? std::vector<float>(bHcW.begin(), bHcW.begin() + static_cast<std::ptrdiff_t>(hidden)) : bHcW;
+                auto cBRf = uploadFloats(cpu, bHcX), cBNf = *cpu.allocate(bHcX.size() * sizeof(float)), cBWf = uploadFloats(cpu, bWUse);
+                auto gBRf = uploadFloats(gpu, bHcX), gBNf = *gpu.allocate(bHcX.size() * sizeof(float)), gBWf = uploadFloats(gpu, bWUse);
+                expect(cpu.hcResidualInjectAndNorm(cBRf, cBNf, cBB, cBL, cBWf, loDim, hcCount, hidden, broadcast, 1e-6F, hcCount, bN).has_value()
+                        && gpu.hcResidualInjectAndNorm(gBRf, gBNf, gBB, gBL, gBWf, loDim, hcCount, hidden, broadcast, 1e-6F, hcCount, bN).has_value(),
+                    "batched hcResidualInjectAndNorm ok");
+                checkParity(downloadFloats(gpu, gBRf, bHcX.size()), downloadFloats(cpu, cBRf, bHcX.size()),
+                    broadcast ? "batched hcResidualInjectAndNorm bcast res" : "batched hcResidualInjectAndNorm res");
+                checkParity(downloadFloats(gpu, gBNf, bHcX.size()), downloadFloats(cpu, cBNf, bHcX.size()),
+                    broadcast ? "batched hcResidualInjectAndNorm bcast norm" : "batched hcResidualInjectAndNorm norm");
+                for (auto id : { cBRf, cBNf, cBWf })
+                    (void)cpu.free(id);
+                for (auto id : { gBRf, gBNf, gBWf })
+                    (void)gpu.free(id);
+            }
             for (auto id : { cBX, cBW, cBG, cBXn, cBL, cBM, cBR, cBB })
                 (void)cpu.free(id);
             for (auto id : { gBX, gBW, gBG, gBXn, gBL, gBM, gBR, gBB })
