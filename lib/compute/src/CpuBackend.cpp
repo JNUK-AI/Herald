@@ -1388,6 +1388,122 @@ std::expected<void, ErrorCode> CpuBackend::filterLogitsAbove(
     return { };
 }
 
+std::expected<void, ErrorCode> CpuBackend::applyTokenPenalties(
+    BufferId logits,
+    std::size_t vocabCount,
+    BufferId seenIds,
+    std::size_t seenCount,
+    float repetitionPenalty,
+    float presencePenalty,
+    std::size_t tokenOffset) noexcept
+{
+    if (vocabCount == 0)
+        return std::unexpected(ErrorCode::InvalidShape);
+    if (!std::isfinite(repetitionPenalty) || repetitionPenalty <= 0.0F || !std::isfinite(presencePenalty))
+        return std::unexpected(ErrorCode::InvalidParameter);
+    const auto lBytes = floatBytes(vocabCount);
+    if (!lBytes)
+        return std::unexpected(ErrorCode::InvalidSize);
+    auto lBuf = requireMutable(logits, *lBytes);
+    if (!lBuf)
+        return std::unexpected(lBuf.error());
+    if (seenCount == 0)
+        return { };
+    const auto sBytes = checkedMul(seenCount, sizeof(std::uint32_t));
+    if (!sBytes)
+        return std::unexpected(ErrorCode::InvalidSize);
+    auto sBuf = requireConst(seenIds, *sBytes);
+    if (!sBuf)
+        return std::unexpected(sBuf.error());
+
+    const bool applyRep = std::abs(repetitionPenalty - 1.0F) > 1e-6F;
+    if (!applyRep && presencePenalty == 0.0F)
+        return { };
+
+    for (std::size_t i = 0; i < seenCount; ++i) {
+        const auto tok = static_cast<std::size_t>(readU32(**sBuf, i));
+        if (tok < tokenOffset)
+            continue;
+        const std::size_t localIdx = tok - tokenOffset;
+        if (localIdx >= vocabCount)
+            continue;
+        float v = readFloat(**lBuf, localIdx);
+        if (applyRep)
+            v = (v > 0.0F) ? (v / repetitionPenalty) : (v * repetitionPenalty);
+        if (presencePenalty != 0.0F)
+            v -= presencePenalty;
+        writeFloat(**lBuf, localIdx, v);
+    }
+    return { };
+}
+
+std::expected<void, ErrorCode> CpuBackend::topKSelect(
+    BufferId outVals,
+    BufferId outIds,
+    BufferId x,
+    std::size_t count,
+    std::size_t k) noexcept
+{
+    if (count == 0 || k == 0 || k > 256 || k > count)
+        return std::unexpected(ErrorCode::InvalidShape);
+    const auto xBytes = floatBytes(count);
+    const auto ovBytes = floatBytes(k);
+    const auto oiBytes = checkedMul(k, sizeof(std::uint32_t));
+    if (!xBytes || !ovBytes || !oiBytes)
+        return std::unexpected(ErrorCode::InvalidSize);
+    auto ovBuf = requireMutable(outVals, *ovBytes);
+    auto oiBuf = requireMutable(outIds, *oiBytes);
+    auto xBuf = requireConst(x, *xBytes);
+    if (!ovBuf)
+        return std::unexpected(ovBuf.error());
+    if (!oiBuf)
+        return std::unexpected(oiBuf.error());
+    if (!xBuf)
+        return std::unexpected(xBuf.error());
+
+    struct Candidate {
+        float val;
+        std::uint32_t id;
+    };
+    const auto better = [](const Candidate& a, const Candidate& b) noexcept {
+        if (a.val != b.val) {
+            const bool an = std::isnan(a.val);
+            const bool bn = std::isnan(b.val);
+            if (an || bn)
+                return !an && bn;
+            return a.val > b.val;
+        }
+        return a.id < b.id;
+    };
+
+    std::array<Candidate, 256> top { };
+    std::size_t filled = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        const Candidate cand { .val = readFloat(**xBuf, i), .id = static_cast<std::uint32_t>(i) };
+        if (filled < k) {
+            std::size_t pos = filled++;
+            while (pos > 0 && better(cand, top[pos - 1])) {
+                top[pos] = top[pos - 1];
+                --pos;
+            }
+            top[pos] = cand;
+        } else if (better(cand, top[k - 1])) {
+            std::size_t pos = k - 1;
+            while (pos > 0 && better(cand, top[pos - 1])) {
+                top[pos] = top[pos - 1];
+                --pos;
+            }
+            top[pos] = cand;
+        }
+    }
+
+    for (std::size_t i = 0; i < k; ++i) {
+        writeFloat(**ovBuf, i, top[i].val);
+        writeU32(**oiBuf, i, top[i].id);
+    }
+    return { };
+}
+
 std::expected<void, ErrorCode> CpuBackend::copyFloatSlice(
     BufferId dst,
     BufferId src,

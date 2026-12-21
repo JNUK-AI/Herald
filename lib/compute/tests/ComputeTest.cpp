@@ -1327,6 +1327,55 @@ void testFusedHyperConnectionOps()
         "reject zero count in f32/f16 conversions");
     for (auto id : { srcB, f16B, outB })
         (void)cpu.free(id);
+
+    // 4. Verify applyTokenPenalties() and topKSelect() behavior and validation (REQ-009, REQ-019, COMP-003).
+    {
+        const std::vector<float> logits { 2.4F, -1.5F, 5.0F, 5.0F, 0.0F, std::numeric_limits<float>::quiet_NaN(), 3.2F, 1.0F };
+        const std::vector<std::uint32_t> seen { 0U, 1U, 6U, 99U };
+        auto lBuf = uploadFloats(cpu, logits);
+        auto sBuf = *cpu.allocate(seen.size() * sizeof(std::uint32_t));
+        expect(cpu.upload(sBuf, std::as_bytes(std::span(seen))).has_value(), "upload seen IDs");
+        // No-op when seenCount == 0.
+        expect(cpu.applyTokenPenalties(lBuf, logits.size(), sBuf, 0, 1.2F, 0.5F, 0).has_value(), "applyTokenPenalties seenCount=0 no-op");
+        // Apply with tokenOffset=0.
+        expect(cpu.applyTokenPenalties(lBuf, logits.size(), sBuf, seen.size(), 1.2F, 0.5F, 0).has_value(), "applyTokenPenalties exec");
+        const auto penOut = downloadFloats(cpu, lBuf, logits.size());
+        expect(approx(penOut[0], (2.4F / 1.2F) - 0.5F, 1e-5F), "positive logit rep+presence penalty");
+        expect(approx(penOut[1], (-1.5F * 1.2F) - 0.5F, 1e-5F), "negative logit rep+presence penalty");
+        expect(approx(penOut[2], 5.0F, 1e-5F), "unseen logit unchanged");
+        expect(approx(penOut[6], (3.2F / 1.2F) - 0.5F, 1e-5F), "token 6 rep+presence penalty");
+
+        // Non-zero tokenOffset updates only owned shard slice.
+        auto shardBuf = uploadFloats(cpu, std::vector<float> { 4.0F, 6.0F });
+        expect(cpu.applyTokenPenalties(shardBuf, 2, sBuf, seen.size(), 2.0F, 0.25F, 5).has_value(), "applyTokenPenalties shard offset=5");
+        const auto shardOut = downloadFloats(cpu, shardBuf, 2);
+        expect(approx(shardOut[0], 4.0F, 1e-5F) && approx(shardOut[1], (6.0F / 2.0F) - 0.25F, 1e-5F),
+            "shard tokenOffset updates global token 6 only");
+
+        // Invalid parameters/shapes.
+        expect(!cpu.applyTokenPenalties(lBuf, 0, sBuf, 1, 1.1F, 0.0F).has_value(), "reject vocabCount=0");
+        expect(!cpu.applyTokenPenalties(lBuf, logits.size(), sBuf, 1, 0.0F, 0.0F).has_value(), "reject repPenalty=0");
+        expect(!cpu.applyTokenPenalties(lBuf, logits.size(), sBuf, 1, 1.0F, std::numeric_limits<float>::quiet_NaN()).has_value(), "reject NaN presencePenalty");
+
+        // topKSelect tie-breaking (smallest index wins) and NaN handling (non-NaN beats NaN).
+        auto xBuf = uploadFloats(cpu, logits);
+        auto tvBuf = *cpu.allocate(8 * sizeof(float));
+        auto tiBuf = *cpu.allocate(8 * sizeof(std::uint32_t));
+        expect(cpu.topKSelect(tvBuf, tiBuf, xBuf, logits.size(), 8).has_value(), "topKSelect k==count");
+        const auto tv = downloadFloats(cpu, tvBuf, 8);
+        std::vector<std::uint32_t> ti(8);
+        expect(cpu.download(tiBuf, std::as_writable_bytes(std::span(ti))).has_value(), "download topK ids");
+        expect(ti[0] == 2U && ti[1] == 3U && ti[2] == 6U && ti[3] == 0U && ti[4] == 7U && ti[5] == 4U && ti[6] == 1U && ti[7] == 5U,
+            "topKSelect deterministic ordering with tie-break and NaN last");
+        expect(approx(tv[0], 5.0F) && approx(tv[1], 5.0F) && std::isnan(tv[7]), "topKSelect values match");
+
+        expect(!cpu.topKSelect(tvBuf, tiBuf, xBuf, logits.size(), 0).has_value(), "reject topK k=0");
+        expect(!cpu.topKSelect(tvBuf, tiBuf, xBuf, logits.size(), 9).has_value(), "reject topK k>count");
+        expect(!cpu.topKSelect(tvBuf, tiBuf, xBuf, logits.size(), 257).has_value(), "reject topK k>256");
+
+        for (auto id : { lBuf, sBuf, shardBuf, xBuf, tvBuf, tiBuf })
+            (void)cpu.free(id);
+    }
 }
 
 } // namespace

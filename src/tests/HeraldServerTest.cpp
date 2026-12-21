@@ -2535,6 +2535,18 @@ void testQwen4ExpSyntheticForward()
         // Verify TP=2 prefix cache hit path as well.
         const auto tpResp2 = tpServer.handleRawRequest(makePostRequest(body2));
         expect(tpResp2.status == Http::StatusCode::Ok, "TP=2 qwen4exp warm prefix cache 200");
+        // Verify seeded stochastic sampling with on-device penalties + topKSelect matches between PP and TP=2.
+        const std::string stochBody = R"({"model":"qwen4exp-tiny","messages":[{"role":"user","content":"hi"}],"temperature":0.7,"top_k":20,"top_p":0.95,"min_p":0.05,"repetition_penalty":1.1,"presence_penalty":0.2,"seed":42,"max_tokens":6})";
+        const auto refStoch = refServer.handleRawRequest(makePostRequest(stochBody));
+        const auto tpStoch = tpServer.handleRawRequest(makePostRequest(stochBody));
+        expect(refStoch.status == Http::StatusCode::Ok && tpStoch.status == Http::StatusCode::Ok,
+            "TP=2 and PP stochastic penalty sampling HTTP 200");
+        const auto refStochJ = Json::parse(extractBody(refStoch.wireBytes));
+        const auto tpStochJ = Json::parse(extractBody(tpStoch.wireBytes));
+        expect(refStochJ.has_value() && tpStochJ.has_value()
+                && refStochJ->find("choices")->asArray()[0].find("message")->find("content")->asString()
+                    == tpStochJ->find("choices")->asArray()[0].find("message")->find("content")->asString(),
+            "TP=2 on-device applyTokenPenalties+topKSelect matches single-device PP");
         refRunner->reset();
         tpRunner->reset();
         expect(refCpu->liveBufferCount() == 0 && tp0->liveBufferCount() == 0 && tp1->liveBufferCount() == 0,

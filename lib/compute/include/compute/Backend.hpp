@@ -662,6 +662,45 @@ public:
         float margin,
         std::size_t maxOut) noexcept = 0;
 
+    /// @brief Applies repetition and presence penalties in-place to logits for `seenIds` (`REQ-009`, `REQ-019`, `COMP-003`).
+    /// @details For each token ID `tok` in `seenIds[0..seenCount)` where `tokenOffset <= tok < tokenOffset + vocabCount`,
+    ///          computes `v = (v > 0) ? (v / repetitionPenalty) : (v * repetitionPenalty)` (when `|repetitionPenalty - 1| > 1e-6`)
+    ///          followed by `v -= presencePenalty` at index `tok - tokenOffset`.
+    /// @param[in,out] logits Float buffer of length `vocabCount` modified in-place.
+    /// @param[in] vocabCount Number of logits in this buffer (`> 0`).
+    /// @param[in] seenIds Buffer of unique `std::uint32_t` global token IDs (must hold `seenCount` entries when `seenCount > 0`).
+    /// @param[in] seenCount Number of token IDs in `seenIds` (`0` is a no-op).
+    /// @param[in] repetitionPenalty Positive finite multiplicative repetition penalty (`1.0` disables).
+    /// @param[in] presencePenalty Finite additive presence penalty (`0.0` disables).
+    /// @param[in] tokenOffset Starting global token ID corresponding to `logits[0]` (for tensor-parallel vocabulary shards).
+    /// @return Empty expected on success, or `ErrorCode`.
+    /// @throws None (noexcept).
+    [[nodiscard]] virtual std::expected<void, ErrorCode> applyTokenPenalties(
+        BufferId logits,
+        std::size_t vocabCount,
+        BufferId seenIds,
+        std::size_t seenCount,
+        float repetitionPenalty,
+        float presencePenalty,
+        std::size_t tokenOffset = 0) noexcept = 0;
+
+    /// @brief Selects the exact top-`k` `(value, index)` pairs in descending order (`REQ-009`, `REQ-019`, `COMP-003`).
+    /// @details Uses deterministic ordering: non-NaN beats NaN, larger value wins, and equal values
+    ///          prefer the smaller token index. Supports `1 <= k <= 256` and `k <= count`.
+    /// @param[out] outVals Output float buffer holding at least `k` elements.
+    /// @param[out] outIds Output `std::uint32_t` buffer holding at least `k` elements.
+    /// @param[in] x Input float buffer of length `count`.
+    /// @param[in] count Number of elements in `x` (`> 0`).
+    /// @param[in] k Number of top candidates to extract (`1 <= k <= 256`, `k <= count`).
+    /// @return Empty expected on success, or `ErrorCode`.
+    /// @throws None (noexcept).
+    [[nodiscard]] virtual std::expected<void, ErrorCode> topKSelect(
+        BufferId outVals,
+        BufferId outIds,
+        BufferId x,
+        std::size_t count,
+        std::size_t k) noexcept = 0;
+
     /// @brief Copies `count` floats from `src[srcOffsetElems..)` to `dst[0..count)` (`REQ-009`, `COMP-001`).
     /// @param[in] dst Destination float buffer (`count` floats).
     /// @param[in] src Source float buffer (`srcOffsetElems + count` floats).

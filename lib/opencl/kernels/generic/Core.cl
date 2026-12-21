@@ -628,6 +628,201 @@ __kernel void herald_filter_logits_above(
     }
 }
 
+/// @brief Deterministic descending comparison for `(value, index)` top-K selection (`REQ-009`, `REQ-019`, `OCL-002`).
+/// @details Non-NaN values always outrank NaN; larger values win; equal values prefer the smaller index.
+/// @param[in] av First candidate value.
+/// @param[in] ai First candidate token index.
+/// @param[in] bv Second candidate value.
+/// @param[in] bi Second candidate token index.
+/// @return `true` when `(av, ai)` ranks strictly ahead of `(bv, bi)`.
+static inline bool herald_topk_better(float av, uint ai, float bv, uint bi)
+{
+    if (ai == 0xFFFFFFFFu || bi == 0xFFFFFFFFu) {
+        return ai != 0xFFFFFFFFu;
+    }
+    if (av != bv) {
+        bool an = isnan(av);
+        bool bn = isnan(bv);
+        if (an || bn) {
+            return !an && bn;
+        }
+        return av > bv;
+    }
+    return ai < bi;
+}
+
+/// @brief Sorts 512 `(value, index)` pairs in local memory in descending order (`REQ-009`, `REQ-019`, `OCL-002`).
+/// @details Executed collaboratively by a 256-work-item workgroup using a bitonic sorting network
+///          ported from `smolServe` (`bitonic_sort_512_desc`). Requires OpenCL C 1.2 local barriers only.
+/// @param[in,out] s_val Local float array of length 512.
+/// @param[in,out] s_idx Local uint array of length 512.
+static inline void herald_bitonic_sort_512_desc(__local float* s_val, __local uint* s_idx)
+{
+    uint lid = (uint)get_local_id(0);
+    for (uint size = 2u; size <= 512u; size <<= 1) {
+        for (uint stride = size >> 1; stride > 0u; stride >>= 1) {
+            barrier(CLK_LOCAL_MEM_FENCE);
+            uint mask = stride - 1u;
+            uint i0 = ((lid & ~mask) << 1) | (lid & mask);
+            uint i1 = i0 | stride;
+            bool dir_desc = ((i0 & size) == 0u);
+            float v0 = s_val[i0];
+            uint idx0 = s_idx[i0];
+            float v1 = s_val[i1];
+            uint idx1 = s_idx[i1];
+            if (!(v0 == v1 && idx0 == idx1)) {
+                bool first_better = herald_topk_better(v0, idx0, v1, idx1);
+                if (dir_desc ? !first_better : first_better) {
+                    s_val[i0] = v1;
+                    s_idx[i0] = idx1;
+                    s_val[i1] = v0;
+                    s_idx[i1] = idx0;
+                }
+            }
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+}
+
+/// @brief Applies repetition and presence penalties in-place to logits for unique `seen_ids` (`REQ-009`, `REQ-019`, `OCL-002`).
+/// @details Dispatched as 1D NDRange covering `seen_count` unique global token IDs. Skips IDs outside
+///          `[token_offset, token_offset + vocab_count)` so tensor-parallel shards update only owned rows.
+/// @param[in,out] logits Logit vector of length `vocab_count` modified in-place.
+/// @param[in] vocab_count Number of logits in this buffer/shard.
+/// @param[in] seen_ids Unique global token IDs already generated.
+/// @param[in] seen_count Number of entries in `seen_ids`.
+/// @param[in] rep_penalty Positive multiplicative repetition penalty (`1.0` disables).
+/// @param[in] presence_penalty Additive presence penalty (`0.0` disables).
+/// @param[in] apply_rep Non-zero when `|rep_penalty - 1.0| > 1e-6`.
+/// @param[in] token_offset Global token index corresponding to `logits[0]`.
+__kernel void herald_apply_token_penalties(
+    __global float* logits,
+    uint vocab_count,
+    __global const uint* seen_ids,
+    uint seen_count,
+    float rep_penalty,
+    float presence_penalty,
+    uint apply_rep,
+    uint token_offset)
+{
+    uint idx = (uint)get_global_id(0);
+    if (idx >= seen_count) {
+        return;
+    }
+    uint tok = seen_ids[idx];
+    if (tok < token_offset) {
+        return;
+    }
+    uint local_idx = tok - token_offset;
+    if (local_idx >= vocab_count) {
+        return;
+    }
+    float v = logits[local_idx];
+    if (apply_rep != 0u) {
+        v = (v > 0.0f) ? (v / rep_penalty) : (v * rep_penalty);
+    }
+    if (presence_penalty != 0.0f) {
+        v -= presence_penalty;
+    }
+    logits[local_idx] = v;
+}
+
+/// @brief Stage 1 multi-workgroup bitonic top-K selection over a logit vector (`REQ-009`, `REQ-019`, `OCL-002`).
+/// @details Must be launched with `local = 256` and `global = num_groups * 256` (`1 <= k <= 256`).
+///          Each workgroup maintains the running top `k` candidates in `sv[0..k)` while streaming
+///          256-element tiles into `sv[256..512)`, writing descending `(val, id)` pairs to
+///          `out_vals[gid * k + tid]` and `out_ids[gid * k + tid]`.
+/// @param[out] out_vals Per-workgroup top-K values (`num_groups * k` floats).
+/// @param[out] out_ids Per-workgroup top-K indices (`num_groups * k` uints).
+/// @param[in] x Input logit vector (`count` floats).
+/// @param[in] count Number of elements in `x`.
+/// @param[in] k Number of top elements to retain per group (`1 <= k <= 256`).
+__kernel void herald_topk_stage1(
+    __global float* out_vals,
+    __global uint* out_ids,
+    __global const float* x,
+    uint count,
+    uint k)
+{
+    __local float sv[512];
+    __local uint si[512];
+    uint gid = (uint)get_group_id(0);
+    uint lid = (uint)get_local_id(0);
+    uint num_groups = (uint)get_num_groups(0);
+    uint tile_step = num_groups * 256u;
+
+    uint i0 = gid * 256u + lid;
+    uint i1 = tile_step + i0;
+    sv[lid] = (i0 < count) ? x[i0] : -INFINITY;
+    si[lid] = (i0 < count) ? i0 : 0xFFFFFFFFu;
+    sv[256u + lid] = (i1 < count) ? x[i1] : -INFINITY;
+    si[256u + lid] = (i1 < count) ? i1 : 0xFFFFFFFFu;
+    herald_bitonic_sort_512_desc(sv, si);
+
+    for (uint base = 2u * tile_step + gid * 256u; base < count; base += tile_step) {
+        if (lid >= k) {
+            sv[lid] = -INFINITY;
+            si[lid] = 0xFFFFFFFFu;
+        }
+        uint idx = base + lid;
+        sv[256u + lid] = (idx < count) ? x[idx] : -INFINITY;
+        si[256u + lid] = (idx < count) ? idx : 0xFFFFFFFFu;
+        herald_bitonic_sort_512_desc(sv, si);
+    }
+
+    if (lid < k) {
+        uint out_off = gid * k + lid;
+        out_vals[out_off] = sv[lid];
+        out_ids[out_off] = si[lid];
+    }
+}
+
+/// @brief Stage 2 single-workgroup bitonic top-K reduction (`REQ-009`, `REQ-019`, `OCL-002`).
+/// @details Must be launched as `global = 256, local = 256` with `1 <= k <= 256`. Reduces
+///          `stage1_count` candidate pairs from `herald_topk_stage1` into the exact global
+///          descending top `k`.
+/// @param[out] out_vals Output top-K logit values (`k` floats).
+/// @param[out] out_ids Output top-K token indices (`k` uints).
+/// @param[in] stage1_vals Stage-1 candidate values (`stage1_count` floats).
+/// @param[in] stage1_ids Stage-1 candidate indices (`stage1_count` uints).
+/// @param[in] stage1_count Number of stage-1 candidates (`num_groups * k`).
+/// @param[in] k Number of final top elements to emit (`1 <= k <= 256`).
+__kernel void herald_topk_stage2(
+    __global float* out_vals,
+    __global uint* out_ids,
+    __global const float* stage1_vals,
+    __global const uint* stage1_ids,
+    uint stage1_count,
+    uint k)
+{
+    __local float sv[512];
+    __local uint si[512];
+    uint lid = (uint)get_local_id(0);
+
+    sv[lid] = (lid < stage1_count) ? stage1_vals[lid] : -INFINITY;
+    si[lid] = (lid < stage1_count) ? stage1_ids[lid] : 0xFFFFFFFFu;
+    uint i1 = 256u + lid;
+    sv[i1] = (i1 < stage1_count) ? stage1_vals[i1] : -INFINITY;
+    si[i1] = (i1 < stage1_count) ? stage1_ids[i1] : 0xFFFFFFFFu;
+    herald_bitonic_sort_512_desc(sv, si);
+
+    for (uint base = 512u; base < stage1_count; base += 256u) {
+        if (lid >= k) {
+            sv[lid] = -INFINITY;
+            si[lid] = 0xFFFFFFFFu;
+        }
+        uint idx = base + lid;
+        sv[256u + lid] = (idx < stage1_count) ? stage1_vals[idx] : -INFINITY;
+        si[256u + lid] = (idx < stage1_count) ? stage1_ids[idx] : 0xFFFFFFFFu;
+        herald_bitonic_sort_512_desc(sv, si);
+    }
+
+    if (lid < k) {
+        out_vals[lid] = sv[lid];
+        out_ids[lid] = si[lid];
+    }
+}
+
 /// @brief Copies a contiguous float slice from `src[src_offset..src_offset+count)` into `dst` (`REQ-009`, `OCL-002`).
 /// @details Used to extract the final token's hidden state from a batched prefill tensor without
 ///          host synchronization. Dispatched as a 1D NDRange of `count` work-items.

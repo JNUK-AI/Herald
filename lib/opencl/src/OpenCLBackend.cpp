@@ -3,6 +3,7 @@
 
 #include "opencl/Kernels.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -230,6 +231,9 @@ std::expected<std::unique_ptr<OpenCLBackend>, Compute::ErrorCode> OpenCLBackend:
         || !makeKernel("herald_argmax_stage1", backend->m_kArgmaxStage1)
         || !makeKernel("herald_argmax_stage2", backend->m_kArgmaxStage2)
         || !makeKernel("herald_filter_logits_above", backend->m_kFilterLogits)
+        || !makeKernel("herald_apply_token_penalties", backend->m_kApplyTokenPenalties)
+        || !makeKernel("herald_topk_stage1", backend->m_kTopKStage1)
+        || !makeKernel("herald_topk_stage2", backend->m_kTopKStage2)
         || !makeKernel("herald_copy_float_slice", backend->m_kCopyFloatSlice)
         || !makeKernel("herald_matmat_f32", backend->m_kMatMatF32)
         || !makeKernel("herald_matmat_q4_k", backend->m_kMatMatQ4K)
@@ -327,6 +331,12 @@ std::expected<std::unique_ptr<OpenCLBackend>, Compute::ErrorCode> OpenCLBackend:
     backend->m_argmaxIds = bApi.createBuffer(backend->m_context, clMemReadWrite, 64 * sizeof(ClUInt), nullptr, &err);
     if (err != clSuccess || !backend->m_argmaxIds)
         return std::unexpected(Compute::ErrorCode::BackendFailure);
+    backend->m_topKStage1Vals = bApi.createBuffer(backend->m_context, clMemReadWrite, 64 * 256 * sizeof(float), nullptr, &err);
+    if (err != clSuccess || !backend->m_topKStage1Vals)
+        return std::unexpected(Compute::ErrorCode::BackendFailure);
+    backend->m_topKStage1Ids = bApi.createBuffer(backend->m_context, clMemReadWrite, 64 * 256 * sizeof(ClUInt), nullptr, &err);
+    if (err != clSuccess || !backend->m_topKStage1Ids)
+        return std::unexpected(Compute::ErrorCode::BackendFailure);
     backend->m_gqaPartialOut = bApi.createBuffer(backend->m_context, clMemReadWrite, 64 * 16 * 256 * sizeof(float), nullptr, &err);
     if (err != clSuccess || !backend->m_gqaPartialOut)
         return std::unexpected(Compute::ErrorCode::BackendFailure);
@@ -393,6 +403,9 @@ OpenCLBackend::~OpenCLBackend() noexcept
     relKernel(m_kArgmaxStage1);
     relKernel(m_kArgmaxStage2);
     relKernel(m_kFilterLogits);
+    relKernel(m_kApplyTokenPenalties);
+    relKernel(m_kTopKStage1);
+    relKernel(m_kTopKStage2);
     relKernel(m_kCopyFloatSlice);
     relKernel(m_kMatMatF32);
     relKernel(m_kMatMatQ4K);
@@ -457,6 +470,10 @@ OpenCLBackend::~OpenCLBackend() noexcept
         (void)api.releaseMemObject(m_argmaxVals);
     if (m_argmaxIds && api.releaseMemObject)
         (void)api.releaseMemObject(m_argmaxIds);
+    if (m_topKStage1Vals && api.releaseMemObject)
+        (void)api.releaseMemObject(m_topKStage1Vals);
+    if (m_topKStage1Ids && api.releaseMemObject)
+        (void)api.releaseMemObject(m_topKStage1Ids);
     if (m_gqaPartialOut && api.releaseMemObject)
         (void)api.releaseMemObject(m_gqaPartialOut);
     if (m_gqaPartialMax && api.releaseMemObject)
@@ -1714,6 +1731,117 @@ std::expected<void, Compute::ErrorCode> OpenCLBackend::filterLogitsAbove(
         return std::unexpected(Compute::ErrorCode::BackendFailure);
     }
     return launch1D(m_kFilterLogits, count);
+}
+
+std::expected<void, Compute::ErrorCode> OpenCLBackend::applyTokenPenalties(
+    Compute::BufferId logits,
+    std::size_t vocabCount,
+    Compute::BufferId seenIds,
+    std::size_t seenCount,
+    float repetitionPenalty,
+    float presencePenalty,
+    std::size_t tokenOffset) noexcept
+{
+    if (vocabCount == 0)
+        return std::unexpected(Compute::ErrorCode::InvalidShape);
+    if (!std::isfinite(repetitionPenalty) || repetitionPenalty <= 0.0F || !std::isfinite(presencePenalty))
+        return std::unexpected(Compute::ErrorCode::InvalidParameter);
+    const auto lBytes = floatBytes(vocabCount);
+    if (!lBytes)
+        return std::unexpected(Compute::ErrorCode::InvalidSize);
+    auto lBuf = requireBuffer(logits, *lBytes);
+    if (!lBuf)
+        return std::unexpected(lBuf.error());
+    if (seenCount == 0)
+        return { };
+    const auto sBytes = checkedMul(seenCount, sizeof(ClUInt));
+    if (!sBytes)
+        return std::unexpected(Compute::ErrorCode::InvalidSize);
+    auto sBuf = requireBuffer(seenIds, *sBytes);
+    if (!sBuf)
+        return std::unexpected(sBuf.error());
+
+    const bool applyRep = std::abs(repetitionPenalty - 1.0F) > 1e-6F;
+    if (!applyRep && presencePenalty == 0.0F)
+        return { };
+
+    const auto& api = m_lib.api();
+    const auto v = static_cast<ClUInt>(vocabCount);
+    const auto sc = static_cast<ClUInt>(seenCount);
+    const ClUInt applyRepU = applyRep ? 1U : 0U;
+    const auto tokOff = static_cast<ClUInt>(tokenOffset);
+    if (!setArg(api, m_kApplyTokenPenalties, 0, *lBuf)
+        || !setArg(api, m_kApplyTokenPenalties, 1, v)
+        || !setArg(api, m_kApplyTokenPenalties, 2, *sBuf)
+        || !setArg(api, m_kApplyTokenPenalties, 3, sc)
+        || !setArg(api, m_kApplyTokenPenalties, 4, repetitionPenalty)
+        || !setArg(api, m_kApplyTokenPenalties, 5, presencePenalty)
+        || !setArg(api, m_kApplyTokenPenalties, 6, applyRepU)
+        || !setArg(api, m_kApplyTokenPenalties, 7, tokOff)) {
+        return std::unexpected(Compute::ErrorCode::BackendFailure);
+    }
+    return launch1D(m_kApplyTokenPenalties, seenCount);
+}
+
+std::expected<void, Compute::ErrorCode> OpenCLBackend::topKSelect(
+    Compute::BufferId outVals,
+    Compute::BufferId outIds,
+    Compute::BufferId x,
+    std::size_t count,
+    std::size_t k) noexcept
+{
+    if (count == 0 || k == 0 || k > 256 || k > count)
+        return std::unexpected(Compute::ErrorCode::InvalidShape);
+    const auto xBytes = floatBytes(count);
+    const auto ovBytes = floatBytes(k);
+    const auto oiBytes = checkedMul(k, sizeof(ClUInt));
+    if (!xBytes || !ovBytes || !oiBytes)
+        return std::unexpected(Compute::ErrorCode::InvalidSize);
+    auto ovBuf = requireBuffer(outVals, *ovBytes);
+    auto oiBuf = requireBuffer(outIds, *oiBytes);
+    auto xBuf = requireBuffer(x, *xBytes);
+    if (!ovBuf)
+        return std::unexpected(ovBuf.error());
+    if (!oiBuf)
+        return std::unexpected(oiBuf.error());
+    if (!xBuf)
+        return std::unexpected(xBuf.error());
+
+    const auto& api = m_lib.api();
+    const auto c = static_cast<ClUInt>(count);
+    const auto ku = static_cast<ClUInt>(k);
+    const ClUInt numGroups = std::clamp<ClUInt>(static_cast<ClUInt>((count + 511U) / 512U), 1U, 64U);
+    if (numGroups == 1U) {
+        if (!setArg(api, m_kTopKStage1, 0, *ovBuf)
+            || !setArg(api, m_kTopKStage1, 1, *oiBuf)
+            || !setArg(api, m_kTopKStage1, 2, *xBuf)
+            || !setArg(api, m_kTopKStage1, 3, c)
+            || !setArg(api, m_kTopKStage1, 4, ku)) {
+            return std::unexpected(Compute::ErrorCode::BackendFailure);
+        }
+        return launch1DWithLocal(m_kTopKStage1, 256, 256);
+    }
+
+    if (!setArg(api, m_kTopKStage1, 0, m_topKStage1Vals)
+        || !setArg(api, m_kTopKStage1, 1, m_topKStage1Ids)
+        || !setArg(api, m_kTopKStage1, 2, *xBuf)
+        || !setArg(api, m_kTopKStage1, 3, c)
+        || !setArg(api, m_kTopKStage1, 4, ku)) {
+        return std::unexpected(Compute::ErrorCode::BackendFailure);
+    }
+    if (auto ok = launch1DWithLocal(m_kTopKStage1, static_cast<std::size_t>(numGroups) * 256U, 256); !ok)
+        return ok;
+
+    const ClUInt stage1Count = numGroups * ku;
+    if (!setArg(api, m_kTopKStage2, 0, *ovBuf)
+        || !setArg(api, m_kTopKStage2, 1, *oiBuf)
+        || !setArg(api, m_kTopKStage2, 2, m_topKStage1Vals)
+        || !setArg(api, m_kTopKStage2, 3, m_topKStage1Ids)
+        || !setArg(api, m_kTopKStage2, 4, stage1Count)
+        || !setArg(api, m_kTopKStage2, 5, ku)) {
+        return std::unexpected(Compute::ErrorCode::BackendFailure);
+    }
+    return launch1DWithLocal(m_kTopKStage2, 256, 256);
 }
 
 std::expected<void, Compute::ErrorCode> OpenCLBackend::copyFloatSlice(

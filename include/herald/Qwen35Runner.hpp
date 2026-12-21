@@ -508,6 +508,8 @@ private:
     Compute::BufferId m_bufTopVals { Compute::invalidBufferId }; ///< Filtered candidate logits `[512]`.
     Compute::BufferId m_bufTopIds { Compute::invalidBufferId }; ///< Filtered candidate IDs `[512]`.
     Compute::BufferId m_bufTopCount { Compute::invalidBufferId }; ///< Filtered match count `[1]`.
+    Compute::BufferId m_bufSeenTokens { Compute::invalidBufferId }; ///< Unique generated token IDs for on-device penalties (`REQ-009`).
+    std::size_t m_seenTokensCap { 0 }; ///< Capacity of `m_bufSeenTokens` in `std::uint32_t` entries.
 
     // Reusable batched prefill scratch buffers (`maxPrefillBatch = 128`).
     static constexpr std::size_t maxPrefillBatch { 128 }; ///< Maximum prompt chunk size for GEMM prefill.

@@ -129,7 +129,7 @@ package OpenCLRequirements {
     }
 
     requirement def <'OCL-002'> OpenCL12KernelPortabilityRequirement {
-        doc /* All 70 portable kernels under generic/ (Core.cl: 28, Quant.cl: 28) and generic/qwen/qwen35/ (Qwen35.cl: 14) shall use strictly OpenCL 1.2 C99 core features (portable across gfx1200, Polaris, Kepler, and Maxwell), cover core, FP16 All-Reduce conversion (herald_f32_to_f16, herald_f16_to_f32), quantized matvec/matmat, Hyper-Connections (including fused herald_hc_residual_inject_and_norm and optional fused loOnlyDst extraction in herald_hc_activate_lo), Sparse MoE (router, CSR expert scheduler, expert GEMV, fused SwiGLU, weighted combine), and batched prefill slice ops, and match the Compute::CpuBackend oracle. */
+        doc /* All 73 portable kernels under generic/ (Core.cl: 31, Quant.cl: 28) and generic/qwen/qwen35/ (Qwen35.cl: 14) shall use strictly OpenCL 1.2 C99 core features (portable across gfx1200, Polaris, Kepler, and Maxwell), cover core, FP16 All-Reduce conversion (herald_f32_to_f16, herald_f16_to_f32), on-device sampling (herald_apply_token_penalties, herald_topk_stage1, herald_topk_stage2), quantized matvec/matmat, Hyper-Connections (including fused herald_hc_residual_inject_and_norm and optional fused loOnlyDst extraction in herald_hc_activate_lo), Sparse MoE (router, CSR expert scheduler, expert GEMV, fused SwiGLU, weighted combine), and batched prefill slice ops, and match the Compute::CpuBackend oracle. */
         @NormativeRef {
             spec_name = "OpenCL 1.2 / 3.0";
             clause = "OpenCL C 1.2 kernel language";
@@ -242,7 +242,7 @@ package OpenCLVerification {
     }
 
     verification def VerifyOCL002_OpenCL12KernelPortability {
-        doc /* Discharged by opencl_tests verifying lib/opencl/kernels/ (100 embedded kernels: 70 portable OpenCL C 1.2 generic/ [Core.cl: 28, Quant.cl: 28] + qwen/qwen35/ [Qwen35.cl: 14], and 30 hardware-specialized amd/gfx1200/ overrides, Doxygen and WebKit clang-format gated) and live AMD gfx1200 CPU-oracle parity against Compute::CpuBackend. */
+        doc /* Discharged by opencl_tests verifying lib/opencl/kernels/ (103 embedded kernels: 73 portable OpenCL C 1.2 generic/ [Core.cl: 31, Quant.cl: 28] + qwen/qwen35/ [Qwen35.cl: 14], and 30 hardware-specialized amd/gfx1200/ overrides, Doxygen and WebKit clang-format gated) and live AMD gfx1200 CPU-oracle parity against Compute::CpuBackend. */
         @VerificationTrace {
             requirementId = "OCL-002";
             subsystem = "opencl";

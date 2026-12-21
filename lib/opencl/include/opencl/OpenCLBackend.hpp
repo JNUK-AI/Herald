@@ -330,6 +330,24 @@ public:
         float margin,
         std::size_t maxOut) noexcept override;
 
+    /// @copydoc Compute::Backend::applyTokenPenalties
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> applyTokenPenalties(
+        Compute::BufferId logits,
+        std::size_t vocabCount,
+        Compute::BufferId seenIds,
+        std::size_t seenCount,
+        float repetitionPenalty,
+        float presencePenalty,
+        std::size_t tokenOffset = 0) noexcept override;
+
+    /// @copydoc Compute::Backend::topKSelect
+    [[nodiscard]] std::expected<void, Compute::ErrorCode> topKSelect(
+        Compute::BufferId outVals,
+        Compute::BufferId outIds,
+        Compute::BufferId x,
+        std::size_t count,
+        std::size_t k) noexcept override;
+
     /// @copydoc Compute::Backend::copyFloatSlice
     [[nodiscard]] std::expected<void, Compute::ErrorCode> copyFloatSlice(
         Compute::BufferId dst,
@@ -809,6 +827,9 @@ private:
     ClKernel m_kArgmaxStage1 { nullptr }; ///< `herald_argmax_stage1` kernel.
     ClKernel m_kArgmaxStage2 { nullptr }; ///< `herald_argmax_stage2` kernel.
     ClKernel m_kFilterLogits { nullptr }; ///< `herald_filter_logits_above` kernel.
+    ClKernel m_kApplyTokenPenalties { nullptr }; ///< `herald_apply_token_penalties` kernel (`REQ-009`, `REQ-019`).
+    ClKernel m_kTopKStage1 { nullptr }; ///< `herald_topk_stage1` kernel (`REQ-009`, `REQ-019`).
+    ClKernel m_kTopKStage2 { nullptr }; ///< `herald_topk_stage2` kernel (`REQ-009`, `REQ-019`).
     ClKernel m_kCopyFloatSlice { nullptr }; ///< `herald_copy_float_slice` kernel.
     ClKernel m_kMatMatF32 { nullptr }; ///< `herald_matmat_f32` kernel.
     ClKernel m_kMatMatQ4K { nullptr }; ///< `herald_matmat_q4_k` kernel.
@@ -871,6 +892,8 @@ private:
     std::size_t m_globalMemBytes { 0 }; ///< Queried `CL_DEVICE_GLOBAL_MEM_SIZE` in bytes.
     ClMem m_argmaxVals { nullptr }; ///< Internal 64-float argmax stage-1 scratch (not in `m_buffers`).
     ClMem m_argmaxIds { nullptr }; ///< Internal 64-uint32 argmax stage-1 scratch (not in `m_buffers`).
+    ClMem m_topKStage1Vals { nullptr }; ///< Internal `64 * 256`-float top-K stage-1 scratch (not in `m_buffers`).
+    ClMem m_topKStage1Ids { nullptr }; ///< Internal `64 * 256`-uint32 top-K stage-1 scratch (not in `m_buffers`).
     ClMem m_gqaPartialOut { nullptr }; ///< Internal Split-K GQA partial numerator scratch (`64*16*256` floats).
     ClMem m_gqaPartialMax { nullptr }; ///< Internal Split-K GQA partial max scratch (`64*16` floats).
     ClMem m_gqaPartialDenom { nullptr }; ///< Internal Split-K GQA partial denom scratch (`64*16` floats).

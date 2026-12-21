@@ -315,6 +315,24 @@ public:
         float margin,
         std::size_t maxOut) noexcept override;
 
+    /// @copydoc Backend::applyTokenPenalties
+    [[nodiscard]] std::expected<void, ErrorCode> applyTokenPenalties(
+        BufferId logits,
+        std::size_t vocabCount,
+        BufferId seenIds,
+        std::size_t seenCount,
+        float repetitionPenalty,
+        float presencePenalty,
+        std::size_t tokenOffset = 0) noexcept override;
+
+    /// @copydoc Backend::topKSelect
+    [[nodiscard]] std::expected<void, ErrorCode> topKSelect(
+        BufferId outVals,
+        BufferId outIds,
+        BufferId x,
+        std::size_t count,
+        std::size_t k) noexcept override;
+
     /// @copydoc Backend::copyFloatSlice
     [[nodiscard]] std::expected<void, ErrorCode> copyFloatSlice(
         BufferId dst,

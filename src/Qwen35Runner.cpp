@@ -253,6 +253,8 @@ Qwen35ModelRunner::~Qwen35ModelRunner() noexcept
     m_admission.shutdown();
     if (!m_backend)
         return;
+    if (m_bufSeenTokens != Compute::invalidBufferId)
+        (void)m_backend->free(m_bufSeenTokens);
     for (const auto id : m_ownedBuffers)
         (void)m_backend->free(id);
     m_ownedBuffers.clear();
@@ -1616,21 +1618,78 @@ std::expected<void, APIError> Qwen35ModelRunner::extractPenalizedCandidates(
     if (vocab == 0)
         return std::unexpected(runnerError("Vocabulary size is zero", "invalid_vocab"));
 
-    if (auto ok = m_backend->argmax(m_bufArgmaxVal, m_bufArgmaxIdx, m_bufLogits, vocab); !ok)
-        return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
-
     const bool hasPenalty = std::abs(params.presencePenalty) > 1e-6 && (!seenTokens.empty() || !extraSeen.empty());
     const bool hasRepPenalty = std::abs(params.repetitionPenalty - 1.0) > 1e-6 && (!seenTokens.empty() || !extraSeen.empty());
     const bool isGreedy = (params.temperature <= 1e-6);
+    const std::size_t targetCap = isGreedy
+        ? 1U
+        : std::min<std::size_t>(vocab, params.topK ? static_cast<std::size_t>(*params.topK) : 256U);
 
-    // Fast path: unconstrained, unpenalized greedy decoding downloads only 4 bytes from device memory.
-    if (!constraint && isGreedy && !hasPenalty && !hasRepPenalty) {
-        std::uint32_t bestId = 0;
-        if (!m_backend->download(m_bufArgmaxIdx, std::as_writable_bytes(std::span(&bestId, 1))))
-            return std::unexpected(runnerError("Failed to download argmax token ID"));
-        outCandidates.push_back(SampleCandidate { .logit = 0.0F, .id = bestId });
-        return { };
+    // Unconstrained fast path: apply penalties on-device, then argmax (4 B) or 2-stage bitonic topK (<= 256).
+    bool penaltiesAppliedOnDevice = false;
+    if (!constraint) {
+        if (hasPenalty || hasRepPenalty) {
+            std::vector<std::uint32_t> uniqueIds;
+            uniqueIds.reserve(seenTokens.size() + extraSeen.size());
+            for (const std::uint32_t id : seenTokens)
+                uniqueIds.push_back(id);
+            for (const std::uint32_t id : extraSeen) {
+                if (!seenTokens.contains(id) && std::find(uniqueIds.begin() + static_cast<std::ptrdiff_t>(seenTokens.size()), uniqueIds.end(), id) == uniqueIds.end())
+                    uniqueIds.push_back(id);
+            }
+            if (!uniqueIds.empty()) {
+                if (uniqueIds.size() > m_seenTokensCap) {
+                    const std::size_t newCap = std::max<std::size_t>(1024, std::max(uniqueIds.size(), m_seenTokensCap * 2));
+                    auto newBuf = m_backend->allocate(newCap * sizeof(std::uint32_t));
+                    if (!newBuf)
+                        return std::unexpected(runnerError("Failed to allocate seen-token buffer", "alloc_failed"));
+                    if (m_bufSeenTokens != Compute::invalidBufferId)
+                        (void)m_backend->free(m_bufSeenTokens);
+                    m_bufSeenTokens = *newBuf;
+                    m_seenTokensCap = newCap;
+                }
+                if (auto ok = m_backend->upload(m_bufSeenTokens, std::as_bytes(std::span(uniqueIds))); !ok)
+                    return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+                if (auto ok = m_backend->applyTokenPenalties(
+                        m_bufLogits,
+                        vocab,
+                        m_bufSeenTokens,
+                        uniqueIds.size(),
+                        static_cast<float>(params.repetitionPenalty),
+                        static_cast<float>(params.presencePenalty));
+                    !ok) {
+                    return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+                }
+                penaltiesAppliedOnDevice = true;
+            }
+        }
+        if (isGreedy) {
+            if (auto ok = m_backend->argmax(m_bufArgmaxVal, m_bufArgmaxIdx, m_bufLogits, vocab); !ok)
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            std::uint32_t bestId = 0;
+            if (!m_backend->download(m_bufArgmaxIdx, std::as_writable_bytes(std::span(&bestId, 1))))
+                return std::unexpected(runnerError("Failed to download argmax token ID"));
+            outCandidates.push_back(SampleCandidate { .logit = 0.0F, .id = bestId });
+            return { };
+        }
+        if (targetCap <= 256U) {
+            std::array<float, 256> topVals { };
+            std::array<std::uint32_t, 256> topIds { };
+            if (auto ok = m_backend->topKSelect(m_bufTopVals, m_bufTopIds, m_bufLogits, vocab, targetCap); !ok)
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            if (!m_backend->download(m_bufTopVals, std::as_writable_bytes(std::span(topVals.data(), targetCap)))
+                || !m_backend->download(m_bufTopIds, std::as_writable_bytes(std::span(topIds.data(), targetCap)))) {
+                return std::unexpected(runnerError("Failed to download top-K logit candidates"));
+            }
+            outCandidates.reserve(targetCap);
+            for (std::size_t i = 0; i < targetCap; ++i)
+                outCandidates.push_back(SampleCandidate { .logit = topVals[i], .id = topIds[i] });
+            return { };
+        }
     }
+
+    if (auto ok = m_backend->argmax(m_bufArgmaxVal, m_bufArgmaxIdx, m_bufLogits, vocab); !ok)
+        return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
 
     auto isTokenAllowed = [&](std::uint32_t id) -> bool {
         if (!constraint)
@@ -1647,7 +1706,7 @@ std::expected<void, APIError> Qwen35ModelRunner::extractPenalizedCandidates(
     constexpr std::size_t maxFiltered = 512;
     const float margin = (isGreedy ? 0.0F : 16.0F * static_cast<float>(params.temperature))
         + (hasPenalty ? (static_cast<float>(std::abs(params.presencePenalty)) + 1e-3F) : 0.0F);
-    bool useFallback = hasRepPenalty || (params.topK.has_value() && *params.topK > maxFiltered);
+    bool useFallback = (hasRepPenalty && !penaltiesAppliedOnDevice) || (params.topK.has_value() && *params.topK > maxFiltered);
     std::uint32_t count = 0;
 
     if (!useFallback) {
@@ -1666,9 +1725,6 @@ std::expected<void, APIError> Qwen35ModelRunner::extractPenalizedCandidates(
     const auto better = [](const SampleCandidate& a, const SampleCandidate& b) noexcept {
         return a.logit > b.logit || (a.logit == b.logit && a.id < b.id);
     };
-    const std::size_t targetCap = isGreedy
-        ? 1U
-        : std::min<std::size_t>(vocab, params.topK ? static_cast<std::size_t>(*params.topK) : 256U);
 
     if (!useFallback) {
         std::array<float, maxFiltered> vals { };
@@ -1717,7 +1773,7 @@ std::expected<void, APIError> Qwen35ModelRunner::extractPenalizedCandidates(
     const float pen = static_cast<float>(params.presencePenalty);
     const float repPen = static_cast<float>(params.repetitionPenalty);
     const auto applyPenalties = [&](float val, std::uint32_t id) noexcept -> float {
-        if ((hasRepPenalty || hasPenalty) && isSeenToken(id, seenTokens, extraSeen)) {
+        if (!penaltiesAppliedOnDevice && (hasRepPenalty || hasPenalty) && isSeenToken(id, seenTokens, extraSeen)) {
             if (hasRepPenalty)
                 val = (val > 0.0F) ? (val / repPen) : (val * repPen);
             if (hasPenalty)

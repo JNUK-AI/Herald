@@ -390,6 +390,11 @@ private:
         Compute::BufferId bufLogits { Compute::invalidBufferId }; ///< LM head output logits `[vocabSize]` (output device only).
         Compute::BufferId bufArgmaxVal { Compute::invalidBufferId }; ///< On-device argmax value `[1]` (output device only).
         Compute::BufferId bufArgmaxIdx { Compute::invalidBufferId }; ///< On-device argmax index `[1]` (output device only).
+        Compute::BufferId bufTopKVals { Compute::invalidBufferId }; ///< On-device top-K candidate values `[256]` (output/TP devices).
+        Compute::BufferId bufTopKIds { Compute::invalidBufferId }; ///< On-device top-K candidate IDs `[256]` (output/TP devices).
+        Compute::BufferId bufSeenTokens { Compute::invalidBufferId }; ///< Unique generated token IDs for on-device penalties.
+        std::size_t seenTokensCap { 0 }; ///< Capacity of `bufSeenTokens` in `std::uint32_t` entries.
+        std::size_t uploadedSeenCount { 0 }; ///< Number of unique seen IDs already uploaded for the active request.
 
         // Lazily allocated batched prefill scratch buffers (`kMaxPrefillBatch = 512`, REQ-008, REQ-019).
         bool batchAllocated { false }; ///< `true` once batched prefill buffers are allocated on this device.
@@ -700,13 +705,18 @@ private:
         std::size_t batch) noexcept;
 
     /// @brief Samples the next token ID from `m_devices[m_outputDeviceIdx].bufLogits` using request sampling controls.
+    /// @details Applies repetition and presence penalties on-device (`applyTokenPenalties`) and uses
+    ///          on-device `argmax` or 2-stage bitonic `topKSelect` (`1 <= top_k <= 256`) to avoid
+    ///          downloading full-vocabulary logits over PCIe (`REQ-008`, `REQ-009`, `REQ-019`).
     /// @param[in] request Active request parameters.
-    /// @param[in] generatedTokens Tokens emitted so far (for `presence_penalty`).
+    /// @param[in] uniqueSeenIds Unique token IDs generated so far (for `repetition_penalty` / `presence_penalty`).
+    /// @param[in] stepIndex Decode step index used to advance the per-request seeded PRNG.
     /// @return Sampled token ID on success, or `500` `APIError`.
     /// @throws std::bad_alloc if candidate buffer growth fails.
     [[nodiscard]] std::expected<std::uint32_t, APIError> sampleNextToken(
         const ChatCompletionRequest& request,
-        std::span<const std::uint32_t> generatedTokens);
+        std::span<const std::uint32_t> uniqueSeenIds,
+        std::size_t stepIndex);
 
     std::unique_ptr<Gguf::ShardedModel> m_model; ///< Owned multi-shard GGUF v3 mappings.
     Tokenizer::BpeTokenizer m_tokenizer; ///< Loaded GPT-2 BPE tokenizer.

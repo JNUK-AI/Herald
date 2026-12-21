@@ -1,0 +1,310 @@
+{
+  "timestamp_utc": "2026-12-21T08:58:53+00:00",
+  "environment": {
+    "git_commit": "89c6cfd-dirty",
+    "model_path": "/models/unsloth/Qwen4-35B-A3B-GGUF/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+    "model_id": "Qwen4-35B-A3B-UD-Q4_K_M",
+    "binary_path": "/home/jon/Documents/Code/JNUKAi/Herald/build/herald",
+    "cpu_model": "AMD Ryzen 7 5800X 8-Core Processor",
+    "backend": "opencl",
+    "kernel_profile": "auto",
+    "max_context": 131074,
+    "kv_cache_type": "q4_0",
+    "suite": "qwen4",
+    "startup_lines": [
+      "listening on http://127.0.0.1:18080/v1/chat/completions"
+    ]
+  },
+  "memory": {
+    "cold_load_ms": 92834.31,
+    "proc_after_load": {
+      "VmRSS": 22006.6,
+      "VmHWM": 22006.6
+    },
+    "proc_peak": {
+      "VmRSS": 23074.27,
+      "VmHWM": 23139.11
+    },
+    "vram_before": [
+      {
+        "card": "card0",
+        "used_mib": 67.2,
+        "total_mib": 16304.0
+      },
+      {
+        "card": "card1",
+        "used_mib": 2709.0,
+        "total_mib": 16304.0
+      }
+    ],
+    "vram_after_load": [
+      {
+        "card": "card0",
+        "used_mib": 14840.1,
+        "total_mib": 16304.0
+      },
+      {
+        "card": "card1",
+        "used_mib": 11347.3,
+        "total_mib": 16304.0
+      }
+    ],
+    "vram_after_bench": [
+      {
+        "card": "card0",
+        "used_mib": 15110.7,
+        "total_mib": 16304.0
+      },
+      {
+        "card": "card1",
+        "used_mib": 11585.1,
+        "total_mib": 16304.0
+      }
+    ]
+  },
+  "suite_a_context": {
+    "ctx_512_gen64": {
+      "status": 200,
+      "total_ms": 5059.94,
+      "first_chunk_ms": 2154.05,
+      "stream": true,
+      "saw_done": true,
+      "sse_chunks": 66,
+      "finish_reason": "length",
+      "content": "The passage is a single, repetitive sentence that is repeated multiple times without variation, describing a quick brown fox jumping over a lazy dog near a quiet river bank while scientists simultaneously measure optical diffraction patterns across crystal lattices. The text contains no new information, narrative progression, or thematic development beyond this one repeated statement, functioning",
+      "reasoning_content": "",
+      "prompt_tokens": 393,
+      "cached_tokens": 0,
+      "completion_tokens": 64,
+      "total_tokens": 457,
+      "prefill_tok_per_s": 182.45,
+      "decode_tok_per_s": 21.68
+    },
+    "ctx_2048_gen64": {
+      "status": 200,
+      "total_ms": 4043.82,
+      "first_chunk_ms": 2170.07,
+      "stream": true,
+      "saw_done": true,
+      "sse_chunks": 66,
+      "finish_reason": "length",
+      "content": "The passage is a single, repetitive sentence that is repeated dozens of times without variation, reading: \"The quick brown fox jumps over the lazy dog near the quiet river bank while scientists measure optical diffraction patterns across crystal lattices.\" It combines the classic English pangram with a scientific observation about optics and crystallography",
+      "reasoning_content": "",
+      "prompt_tokens": 1467,
+      "cached_tokens": 13,
+      "completion_tokens": 64,
+      "total_tokens": 1531,
+      "prefill_tok_per_s": 676.01,
+      "decode_tok_per_s": 33.62
+    },
+    "ctx_8192_gen64": {
+      "status": 200,
+      "total_ms": 9809.5,
+      "first_chunk_ms": 7572.42,
+      "stream": true,
+      "saw_done": true,
+      "sse_chunks": 66,
+      "finish_reason": "length",
+      "content": "Based on the text provided, here is the summary in two detailed sentences:\n\n1. The passage consists of a highly repetitive narrative sentence describing a quick brown fox jumping over a lazy dog near a quiet river bank.\n2. Simultaneously, this recurring scene serves as a backdrop for scientists who are described as measuring",
+      "reasoning_content": "",
+      "prompt_tokens": 5755,
+      "cached_tokens": 13,
+      "completion_tokens": 64,
+      "total_tokens": 5819,
+      "prefill_tok_per_s": 759.99,
+      "decode_tok_per_s": 28.16
+    },
+    "ctx_16384_gen64": {
+      "status": 200,
+      "total_ms": 21418.01,
+      "first_chunk_ms": 18924.74,
+      "stream": true,
+      "saw_done": true,
+      "sse_chunks": 66,
+      "finish_reason": "length",
+      "content": "Based on the text provided, here is the summary in two detailed sentences:\n\n1. The passage repeatedly describes a quick brown fox jumping over a lazy dog situated near the bank of a quiet river.\n2. Simultaneously, this recurring scene takes place while scientists are occupied with measuring optical diffraction patterns across crystal",
+      "reasoning_content": "",
+      "prompt_tokens": 11472,
+      "cached_tokens": 13,
+      "completion_tokens": 64,
+      "total_tokens": 11536,
+      "prefill_tok_per_s": 606.19,
+      "decode_tok_per_s": 25.27
+    },
+    "ctx_32768_gen64": {
+      "status": 200,
+      "total_ms": 65167.34,
+      "first_chunk_ms": 62187.71,
+      "stream": true,
+      "saw_done": true,
+      "sse_chunks": 66,
+      "finish_reason": "length",
+      "content": "The passage is a single, highly repetitive sentence repeated hundreds of times, combining two recurring elements: a classic English pangram \u2014 \"The quick brown fox jumps over the lazy dog near the quiet river bank\" \u2014 and a scientific clause \u2014 \"while scientists measure optical diffraction patterns across crystal lattices.\" There is no narrative",
+      "reasoning_content": "",
+      "prompt_tokens": 22909,
+      "cached_tokens": 13,
+      "completion_tokens": 64,
+      "total_tokens": 22973,
+      "prefill_tok_per_s": 368.38,
+      "decode_tok_per_s": 21.14
+    }
+  },
+  "suite_b_prefix_cache": {
+    "turn1_cold": {
+      "status": 200,
+      "total_ms": 4044.54,
+      "first_chunk_ms": 1963.63,
+      "stream": true,
+      "saw_done": true,
+      "sse_chunks": 66,
+      "finish_reason": "length",
+      "content": "Based on the text provided, which consists of a single repetitive sentence, the three most important themes are:\n\n1.  **Repetition:** The text is structurally defined by the continuous duplication of the same sentence.\n2.  **Scientific Measurement:** The passage repeatedly describes scientists measuring optical diffraction patterns across",
+      "reasoning_content": "",
+      "prompt_tokens": 1475,
+      "cached_tokens": 13,
+      "completion_tokens": 64,
+      "total_tokens": 1539,
+      "prefill_tok_per_s": 751.16,
+      "decode_tok_per_s": 30.28
+    },
+    "turn2_warm": {
+      "status": 200,
+      "total_ms": 2716.75,
+      "first_chunk_ms": 882.04,
+      "stream": true,
+      "saw_done": true,
+      "sse_chunks": 64,
+      "finish_reason": "stop",
+      "content": "Based on the text provided, here is a two-sentence summary:\n\nThe passage describes a quick brown fox jumping over a lazy dog near a quiet river bank. Simultaneously, scientists are measuring optical diffraction patterns across crystal lattices. The text consists of a single sentence that is repeated multiple times.",
+      "reasoning_content": "",
+      "prompt_tokens": 1647,
+      "cached_tokens": 1475,
+      "completion_tokens": 62,
+      "total_tokens": 1709,
+      "prefill_tok_per_s": 1867.27,
+      "decode_tok_per_s": 33.25
+    },
+    "turn3_warm": {
+      "status": 200,
+      "total_ms": 2276.31,
+      "first_chunk_ms": 735.44,
+      "stream": true,
+      "saw_done": true,
+      "sse_chunks": 55,
+      "finish_reason": "stop",
+      "content": "The passage describes a quick brown fox jumping over a lazy dog near a quiet river bank. Simultaneously, scientists are measuring optical diffraction patterns across crystal lattices. The text repeats this combined scene multiple times, with the final instance cutting off mid-sentence.",
+      "reasoning_content": "",
+      "prompt_tokens": 1817,
+      "cached_tokens": 1647,
+      "completion_tokens": 53,
+      "total_tokens": 1870,
+      "prefill_tok_per_s": 2470.64,
+      "decode_tok_per_s": 33.75
+    }
+  },
+  "suite_c_sampling": {
+    "qwen4_instruct_nonstream": {
+      "status": 200,
+      "total_ms": 2919.23,
+      "first_chunk_ms": 2919.15,
+      "prompt_tokens": 393,
+      "cached_tokens": 0,
+      "completion_tokens": 64,
+      "total_tokens": 457,
+      "finish_reason": "length",
+      "content": "Here is a two-sentence summary of the passage:\n\nThe passage repeatedly describes a quick brown fox jumping over a lazy dog near a quiet river bank, a sentence that is repeated over a dozen times throughout the text. Simultaneously, each repetition includes a reference to scientists measuring optical diffraction patterns across crystal lattices"
+    },
+    "qwen4_instruct_stream": {
+      "status": 200,
+      "total_ms": 2675.2,
+      "first_chunk_ms": 793.74,
+      "stream": true,
+      "saw_done": true,
+      "sse_chunks": 66,
+      "finish_reason": "length",
+      "content": "The passage repeatedly describes a quick brown fox jumping over a lazy dog near the quiet river bank, a scene that is restated numerous times without any variation or progression in its content. Simultaneously, scientists are described as measuring optical diffraction patterns across crystal lattices, an activity that is also repeated verbatim alongside the",
+      "reasoning_content": "",
+      "prompt_tokens": 392,
+      "cached_tokens": 13,
+      "completion_tokens": 64,
+      "total_tokens": 456,
+      "prefill_tok_per_s": 493.86,
+      "decode_tok_per_s": 33.48
+    },
+    "qwen4_reasoning_stream": {
+      "status": 200,
+      "total_ms": 2956.28,
+      "first_chunk_ms": 985.72,
+      "stream": true,
+      "saw_done": true,
+      "sse_chunks": 66,
+      "finish_reason": "length",
+      "content": "",
+      "reasoning_content": "The user wants a two-sentence summary of a passage that's just a repeated sentence. I should summarize accurately: the passage consists of a single sentence repeated many times, combining a pangram-like description of a fox jumping over a dog near a river with scientists measuring optical diffraction patterns across crystal lattices.\n\nLet",
+      "prompt_tokens": 391,
+      "cached_tokens": 0,
+      "completion_tokens": 64,
+      "total_tokens": 455,
+      "prefill_tok_per_s": 396.66,
+      "decode_tok_per_s": 31.97
+    },
+    "qwen4_greedy_stream": {
+      "status": 200,
+      "total_ms": 2804.5,
+      "first_chunk_ms": 968.82,
+      "stream": true,
+      "saw_done": true,
+      "sse_chunks": 66,
+      "finish_reason": "length",
+      "content": "The passage repeatedly describes a quick brown fox jumping over a lazy dog near a quiet river bank, a classic English pangram used to display all letters of the alphabet. Simultaneously, it interweaves references to scientists measuring optical diffraction patterns across crystal lattices, a technique commonly used in physics and materials science to",
+      "reasoning_content": "",
+      "prompt_tokens": 392,
+      "cached_tokens": 0,
+      "completion_tokens": 64,
+      "total_tokens": 456,
+      "prefill_tok_per_s": 404.62,
+      "decode_tok_per_s": 34.32
+    }
+  },
+  "suite_d_concurrency": [
+    {
+      "batch_size": 1,
+      "status_200": 1,
+      "status_429": 0,
+      "status_other": 0,
+      "wall_ms": 1699.8,
+      "agg_prompt_tok_per_s": 227.67,
+      "agg_comp_tok_per_s": 18.83,
+      "latency_min_ms": 1696.42,
+      "latency_p50_ms": 1696.42,
+      "latency_p95_ms": 1696.42,
+      "latency_max_ms": 1696.42
+    },
+    {
+      "batch_size": 2,
+      "status_200": 2,
+      "status_429": 0,
+      "status_other": 0,
+      "wall_ms": 3180.25,
+      "agg_prompt_tok_per_s": 243.38,
+      "agg_comp_tok_per_s": 20.12,
+      "latency_min_ms": 1586.28,
+      "latency_p50_ms": 1586.28,
+      "latency_p95_ms": 3179.66,
+      "latency_max_ms": 3179.66
+    },
+    {
+      "batch_size": 4,
+      "status_200": 4,
+      "status_429": 0,
+      "status_other": 0,
+      "wall_ms": 6424.19,
+      "agg_prompt_tok_per_s": 240.96,
+      "agg_comp_tok_per_s": 19.92,
+      "latency_min_ms": 1635.05,
+      "latency_p50_ms": 4856.28,
+      "latency_p95_ms": 6423.21,
+      "latency_max_ms": 6423.21
+    }
+  ]
+}

@@ -544,6 +544,11 @@ void Qwen4ExpModelRunner::releaseBuffers() noexcept
         freeBuf(b, d.bufLogits);
         freeBuf(b, d.bufArgmaxVal);
         freeBuf(b, d.bufArgmaxIdx);
+        freeBuf(b, d.bufTopKVals);
+        freeBuf(b, d.bufTopKIds);
+        freeBuf(b, d.bufSeenTokens);
+        d.seenTokensCap = 0;
+        d.uploadedSeenCount = 0;
         freeBuf(b, d.bufBatchResHc);
         freeBuf(b, d.bufBatchHcIn);
         freeBuf(b, d.bufBatchHcLo);
@@ -1409,15 +1414,18 @@ std::expected<std::unique_ptr<Qwen4ExpModelRunner>, APIError> Qwen4ExpModelRunne
                 || !allocF32On(devB, localShFfn, slot.bufShGate)
                 || !allocF32On(devB, localShFfn, slot.bufShUp)
                 || !allocF32On(devB, vCount, slot.bufLogits)
-                || !allocF32On(devB, 1, slot.bufArgmaxVal)) {
+                || !allocF32On(devB, 1, slot.bufArgmaxVal)
+                || !allocF32On(devB, 256, slot.bufTopKVals)) {
                 return std::unexpected(runnerError("Failed to allocate TP device scratch buffers", "alloc_failed"));
             }
             auto expIdsBuf = devB.allocate(static_cast<std::size_t>(c.expertUsedCount) * sizeof(std::uint32_t));
             auto idxBuf = devB.allocate(sizeof(std::uint32_t));
-            if (!expIdsBuf || !idxBuf)
+            auto topKIdsBuf = devB.allocate(256 * sizeof(std::uint32_t));
+            if (!expIdsBuf || !idxBuf || !topKIdsBuf)
                 return std::unexpected(runnerError("Failed to allocate TP index buffers", "alloc_failed"));
             slot.bufExpIds = *expIdsBuf;
             slot.bufArgmaxIdx = *idxBuf;
+            slot.bufTopKIds = *topKIdsBuf;
             if (r == 0 && hasAnyPle && pleTotalDim > 0) {
                 if (!allocF32On(devB, pleTotalDim, slot.bufPleEmb)
                     || !allocF32On(devB, hcDim, slot.bufPleKey)
@@ -1814,13 +1822,16 @@ std::expected<std::unique_ptr<Qwen4ExpModelRunner>, APIError> Qwen4ExpModelRunne
         }
         if (isOut) {
             if (!allocF32On(devB, c.vocabSize, slot.bufLogits)
-                || !allocF32On(devB, 1, slot.bufArgmaxVal)) {
+                || !allocF32On(devB, 1, slot.bufArgmaxVal)
+                || !allocF32On(devB, 256, slot.bufTopKVals)) {
                 return std::unexpected(runnerError("Failed to allocate output logit buffers", "alloc_failed"));
             }
             auto idxBuf = devB.allocate(sizeof(std::uint32_t));
-            if (!idxBuf)
-                return std::unexpected(runnerError("Failed to allocate argmax index buffer", "alloc_failed"));
+            auto topKIdsBuf = devB.allocate(256 * sizeof(std::uint32_t));
+            if (!idxBuf || !topKIdsBuf)
+                return std::unexpected(runnerError("Failed to allocate sampling index buffers", "alloc_failed"));
             slot.bufArgmaxIdx = *idxBuf;
+            slot.bufTopKIds = *topKIdsBuf;
         }
     }
 
@@ -3893,7 +3904,8 @@ std::expected<void, APIError> Qwen4ExpModelRunner::forwardPrefillBatchTp(
 
 std::expected<std::uint32_t, APIError> Qwen4ExpModelRunner::sampleNextToken(
     const ChatCompletionRequest& request,
-    std::span<const std::uint32_t> generatedTokens)
+    std::span<const std::uint32_t> uniqueSeenIds,
+    std::size_t stepIndex)
 {
     const float temperature = static_cast<float>(request.temperature.value_or(0.7));
     const double topP = request.topP.value_or(0.95);
@@ -3902,10 +3914,44 @@ std::expected<std::uint32_t, APIError> Qwen4ExpModelRunner::sampleNextToken(
     const float presencePenalty = static_cast<float>(request.presencePenalty.value_or(0.0));
     const float repPenalty = static_cast<float>(request.repetitionPenalty.value_or(1.0));
     const bool hasRepPenalty = std::abs(repPenalty - 1.0F) > 1e-6F;
+    const bool hasPenalties = (presencePenalty != 0.0F || hasRepPenalty) && !uniqueSeenIds.empty();
     DeviceSlot& outDev = m_devices[m_outputDeviceIdx];
 
+    auto applyDevicePenalties = [&](DeviceSlot& dev, std::size_t shardRows, std::size_t tokenOffset) -> std::expected<void, APIError> {
+        if (!hasPenalties)
+            return { };
+        if (uniqueSeenIds.size() > dev.seenTokensCap) {
+            const std::size_t newCap = std::max<std::size_t>(1024, std::max(uniqueSeenIds.size(), dev.seenTokensCap * 2));
+            auto newBuf = dev.backend->allocate(newCap * sizeof(std::uint32_t));
+            if (!newBuf)
+                return std::unexpected(runnerError("Failed to allocate seen-token buffer", "alloc_failed"));
+            if (dev.bufSeenTokens != Compute::invalidBufferId)
+                (void)dev.backend->free(dev.bufSeenTokens);
+            dev.bufSeenTokens = *newBuf;
+            dev.seenTokensCap = newCap;
+            dev.uploadedSeenCount = 0;
+        }
+        if (dev.uploadedSeenCount < uniqueSeenIds.size()) {
+            const auto delta = uniqueSeenIds.subspan(dev.uploadedSeenCount);
+            if (auto e = dev.backend->upload(dev.bufSeenTokens, std::as_bytes(delta), dev.uploadedSeenCount * sizeof(std::uint32_t)); !e)
+                return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
+            dev.uploadedSeenCount = uniqueSeenIds.size();
+        }
+        if (auto e = dev.backend->applyTokenPenalties(dev.bufLogits, shardRows, dev.bufSeenTokens, uniqueSeenIds.size(), repPenalty, presencePenalty, tokenOffset); !e)
+            return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
+        return { };
+    };
+
     if (m_tensorParallel) {
-        if (temperature <= 0.0F && presencePenalty == 0.0F && !hasRepPenalty) {
+        if (hasPenalties) {
+            if (auto ok = parallelDevices([&](std::size_t r) -> std::expected<void, APIError> {
+                    return applyDevicePenalties(m_devices[r], m_lmHeadShards[r].rows, m_lmHeadRowOffsets[r]);
+                });
+                !ok) {
+                return std::unexpected(ok.error());
+            }
+        }
+        if (temperature <= 0.0F) {
             std::vector<float> vals(m_tpSize, -std::numeric_limits<float>::infinity());
             std::vector<std::uint32_t> idxs(m_tpSize, 0);
             if (auto ok = parallelDevices([&](std::size_t r) -> std::expected<void, APIError> {
@@ -3932,53 +3978,104 @@ std::expected<std::uint32_t, APIError> Qwen4ExpModelRunner::sampleNextToken(
             }
             return bestId;
         }
-    } else if (temperature <= 0.0F && presencePenalty == 0.0F && !hasRepPenalty) {
-        if (auto ok = outDev.backend->argmax(outDev.bufArgmaxVal, outDev.bufArgmaxIdx, outDev.bufLogits, m_config.vocabSize); !ok)
-            return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
-        std::uint32_t bestId = 0;
-        if (auto ok = outDev.backend->download(outDev.bufArgmaxIdx, std::as_writable_bytes(std::span(&bestId, 1))); !ok)
-            return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
-        return bestId;
-    }
-
-    std::vector<float> logits(m_config.vocabSize);
-    if (m_tensorParallel) {
-        if (auto ok = parallelDevices([&](std::size_t r) -> std::expected<void, APIError> {
-                DeviceSlot& dev = m_devices[r];
-                const auto slice = std::span<float>(logits.data() + m_lmHeadRowOffsets[r], m_lmHeadShards[r].rows);
-                if (auto e = dev.backend->download(dev.bufLogits, std::as_writable_bytes(slice)); !e)
-                    return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
-                return { };
-            });
-            !ok) {
+    } else {
+        if (auto ok = applyDevicePenalties(outDev, m_config.vocabSize, 0); !ok)
             return std::unexpected(ok.error());
+        if (temperature <= 0.0F) {
+            if (auto ok = outDev.backend->argmax(outDev.bufArgmaxVal, outDev.bufArgmaxIdx, outDev.bufLogits, m_config.vocabSize); !ok)
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            std::uint32_t bestId = 0;
+            if (auto ok = outDev.backend->download(outDev.bufArgmaxIdx, std::as_writable_bytes(std::span(&bestId, 1))); !ok)
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            return bestId;
         }
-    } else if (auto ok = outDev.backend->download(outDev.bufLogits, std::as_writable_bytes(std::span(logits))); !ok) {
-        return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
-    }
-    if ((presencePenalty != 0.0F || hasRepPenalty) && !generatedTokens.empty()) {
-        std::unordered_set<std::uint32_t> seen(generatedTokens.begin(), generatedTokens.end());
-        for (const std::uint32_t id : seen) {
-            if (id < logits.size()) {
-                if (hasRepPenalty)
-                    logits[id] = (logits[id] > 0.0F) ? (logits[id] / repPenalty) : (logits[id] * repPenalty);
-                if (presencePenalty != 0.0F)
-                    logits[id] -= presencePenalty;
-            }
-        }
-    }
-    if (temperature <= 0.0F) {
-        return static_cast<std::uint32_t>(std::distance(logits.begin(), std::max_element(logits.begin(), logits.end())));
     }
 
+    // Fast path: on-device 2-stage bitonic top-K avoids downloading the full vocab over PCIe (REQ-008, REQ-019).
     std::vector<std::pair<float, std::uint32_t>> cand;
-    cand.reserve(logits.size());
-    for (std::uint32_t i = 0; i < static_cast<std::uint32_t>(logits.size()); ++i)
-        cand.emplace_back(logits[i] / temperature, i);
-    const std::size_t keep = std::min<std::size_t>(topK > 0 ? topK : cand.size(), cand.size());
-    std::partial_sort(cand.begin(), cand.begin() + static_cast<std::ptrdiff_t>(keep), cand.end(),
-        [](const auto& a, const auto& b) { return a.first > b.first; });
-    cand.resize(keep);
+    if (topK >= 1 && topK <= 256) {
+        const std::size_t k = std::min<std::size_t>(topK, m_config.vocabSize);
+        if (m_tensorParallel) {
+            std::vector<std::vector<float>> shardVals(m_tpSize);
+            std::vector<std::vector<std::uint32_t>> shardIds(m_tpSize);
+            for (std::size_t r = 0; r < m_tpSize; ++r) {
+                const std::size_t localK = std::min<std::size_t>(k, m_lmHeadShards[r].rows);
+                shardVals[r].resize(localK);
+                shardIds[r].resize(localK);
+            }
+            if (auto ok = parallelDevices([&](std::size_t r) -> std::expected<void, APIError> {
+                    DeviceSlot& dev = m_devices[r];
+                    const std::size_t localK = shardVals[r].size();
+                    if (auto e = dev.backend->topKSelect(dev.bufTopKVals, dev.bufTopKIds, dev.bufLogits, m_lmHeadShards[r].rows, localK); !e)
+                        return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
+                    if (auto e = dev.backend->download(dev.bufTopKVals, std::as_writable_bytes(std::span(shardVals[r]))); !e)
+                        return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
+                    if (auto e = dev.backend->download(dev.bufTopKIds, std::as_writable_bytes(std::span(shardIds[r]))); !e)
+                        return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
+                    return { };
+                });
+                !ok) {
+                return std::unexpected(ok.error());
+            }
+            cand.reserve(m_tpSize * k);
+            for (std::size_t r = 0; r < m_tpSize; ++r) {
+                const auto rowOff = static_cast<std::uint32_t>(m_lmHeadRowOffsets[r]);
+                for (std::size_t i = 0; i < shardVals[r].size(); ++i)
+                    cand.emplace_back(shardVals[r][i], rowOff + shardIds[r][i]);
+            }
+            std::partial_sort(cand.begin(), cand.begin() + static_cast<std::ptrdiff_t>(k), cand.end(),
+                [](const auto& a, const auto& b) {
+                    if (a.first != b.first) {
+                        const bool an = std::isnan(a.first);
+                        const bool bn = std::isnan(b.first);
+                        if (an || bn)
+                            return !an && bn;
+                        return a.first > b.first;
+                    }
+                    return a.second < b.second;
+                });
+            cand.resize(k);
+            for (auto& [s, id] : cand)
+                s /= temperature;
+        } else {
+            std::array<float, 256> topVals { };
+            std::array<std::uint32_t, 256> topIds { };
+            if (auto ok = outDev.backend->topKSelect(outDev.bufTopKVals, outDev.bufTopKIds, outDev.bufLogits, m_config.vocabSize, k); !ok)
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            if (auto ok = outDev.backend->download(outDev.bufTopKVals, std::as_writable_bytes(std::span(topVals.data(), k))); !ok)
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            if (auto ok = outDev.backend->download(outDev.bufTopKIds, std::as_writable_bytes(std::span(topIds.data(), k))); !ok)
+                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+            cand.reserve(k);
+            for (std::size_t i = 0; i < k; ++i)
+                cand.emplace_back(topVals[i] / temperature, topIds[i]);
+        }
+    } else {
+        // Fallback for top_k == 0 or top_k > 256: penalties were already applied on-device above.
+        std::vector<float> logits(m_config.vocabSize);
+        if (m_tensorParallel) {
+            if (auto ok = parallelDevices([&](std::size_t r) -> std::expected<void, APIError> {
+                    DeviceSlot& dev = m_devices[r];
+                    const auto slice = std::span<float>(logits.data() + m_lmHeadRowOffsets[r], m_lmHeadShards[r].rows);
+                    if (auto e = dev.backend->download(dev.bufLogits, std::as_writable_bytes(slice)); !e)
+                        return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
+                    return { };
+                });
+                !ok) {
+                return std::unexpected(ok.error());
+            }
+        } else if (auto ok = outDev.backend->download(outDev.bufLogits, std::as_writable_bytes(std::span(logits))); !ok) {
+            return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+        }
+
+        cand.reserve(logits.size());
+        for (std::uint32_t i = 0; i < static_cast<std::uint32_t>(logits.size()); ++i)
+            cand.emplace_back(logits[i] / temperature, i);
+        const std::size_t keep = std::min<std::size_t>(topK > 0 ? topK : cand.size(), cand.size());
+        std::partial_sort(cand.begin(), cand.begin() + static_cast<std::ptrdiff_t>(keep), cand.end(),
+            [](const auto& a, const auto& b) { return a.first > b.first; });
+        cand.resize(keep);
+    }
 
     const float maxS = cand.front().first;
     std::vector<double> probs(cand.size());
@@ -4019,7 +4116,7 @@ std::expected<std::uint32_t, APIError> Qwen4ExpModelRunner::sampleNextToken(
     probs.resize(cut);
     const double renorm = std::accumulate(probs.begin(), probs.end(), 0.0);
     std::mt19937_64 localRng;
-    std::mt19937_64& rng = request.seed ? (localRng.seed(static_cast<std::uint64_t>(*request.seed) + generatedTokens.size()), localRng) : m_rng;
+    std::mt19937_64& rng = request.seed ? (localRng.seed(static_cast<std::uint64_t>(*request.seed) + stepIndex), localRng) : m_rng;
     std::uniform_real_distribution<double> dist(0.0, renorm);
     const double target = dist(rng);
     double run = 0.0;
@@ -4141,6 +4238,10 @@ std::expected<TokenUsage, APIError> Qwen4ExpModelRunner::generateStreaming(
 
     std::vector<std::uint32_t> generated;
     generated.reserve(static_cast<std::size_t>(maxNew));
+    std::unordered_set<std::uint32_t> uniqueSeenSet;
+    std::vector<std::uint32_t> uniqueSeenIds;
+    for (auto& dev : m_devices)
+        dev.uploadedSeenCount = 0;
     FinishReason reason = FinishReason::Length;
     std::size_t pos = promptIds.size();
     const bool toolsActive = !request.tools.empty() && request.toolChoiceMode != ToolChoiceMode::None;
@@ -4157,7 +4258,7 @@ std::expected<TokenUsage, APIError> Qwen4ExpModelRunner::generateStreaming(
     bool hitStop = false;
 
     for (std::uint64_t step = 0; step < maxNew && !cancelled && !hitStop; ++step) {
-        auto nextId = sampleNextToken(request, generated);
+        auto nextId = sampleNextToken(request, uniqueSeenIds, generated.size());
         if (!nextId)
             return std::unexpected(nextId.error());
         if (m_tokenizer.isStopToken(*nextId)) {
@@ -4176,6 +4277,8 @@ std::expected<TokenUsage, APIError> Qwen4ExpModelRunner::generateStreaming(
             }
         }
         generated.push_back(*nextId);
+        if (uniqueSeenSet.insert(*nextId).second)
+            uniqueSeenIds.push_back(*nextId);
 
         std::string emit = *piece;
         fullText.append(emit);

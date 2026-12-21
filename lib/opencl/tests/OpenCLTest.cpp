@@ -1491,6 +1491,90 @@ void testLiveOracleParityIfAvailable(Compute::KernelProfile profile)
             (void)gpu.free(id);
     }
 
+    // On-device applyTokenPenalties() and 2-stage bitonic topKSelect() parity vs CPU (REQ-009, REQ-019, OCL-002).
+    {
+        // 1. applyTokenPenalties parity with non-zero tokenOffset.
+        constexpr std::size_t shardN = 1024;
+        constexpr std::size_t tokOffset = 500;
+        std::vector<float> initLogits(shardN);
+        for (std::size_t i = 0; i < shardN; ++i)
+            initLogits[i] = std::sin(static_cast<float>(i) * 0.07F) * 6.0F;
+        const std::vector<std::uint32_t> seenIds { 12U, 500U, 513U, 777U, 1523U, 1524U, 9999U };
+
+        auto cLogits = uploadFloats(cpu, initLogits);
+        auto gLogits = uploadFloats(gpu, initLogits);
+        auto cSeen = *cpu.allocate(seenIds.size() * sizeof(std::uint32_t));
+        auto gSeen = *gpu.allocate(seenIds.size() * sizeof(std::uint32_t));
+        expect(cpu.upload(cSeen, std::as_bytes(std::span(seenIds))).has_value()
+                && gpu.upload(gSeen, std::as_bytes(std::span(seenIds))).has_value(),
+            "seenIds upload");
+        expect(cpu.applyTokenPenalties(cLogits, shardN, cSeen, seenIds.size(), 1.15F, 0.35F, tokOffset).has_value()
+                && gpu.applyTokenPenalties(gLogits, shardN, gSeen, seenIds.size(), 1.15F, 0.35F, tokOffset).has_value(),
+            "applyTokenPenalties parity exec");
+        const auto cPen = downloadFloats(cpu, cLogits, shardN);
+        const auto gPen = downloadFloats(gpu, gLogits, shardN);
+        for (std::size_t i = 0; i < shardN; ++i)
+            expect(approx(gPen[i], cPen[i], 1e-5F), "applyTokenPenalties GPU-vs-CPU parity");
+
+        // 2. Single-group topKSelect (count=32, tie-break + NaN).
+        std::vector<float> smallX(32);
+        for (std::size_t i = 0; i < 32; ++i)
+            smallX[i] = static_cast<float>(i % 7) - 3.0F;
+        smallX[11] = std::numeric_limits<float>::quiet_NaN();
+        auto cSmall = uploadFloats(cpu, smallX);
+        auto gSmall = uploadFloats(gpu, smallX);
+        auto cTv = *cpu.allocate(256 * sizeof(float));
+        auto cTi = *cpu.allocate(256 * sizeof(std::uint32_t));
+        auto gTv = *gpu.allocate(256 * sizeof(float));
+        auto gTi = *gpu.allocate(256 * sizeof(std::uint32_t));
+        expect(cpu.topKSelect(cTv, cTi, cSmall, 32, 32).has_value()
+                && gpu.topKSelect(gTv, gTi, gSmall, 32, 32).has_value(),
+            "topKSelect single-group exec");
+        const auto cSmallV = downloadFloats(cpu, cTv, 32);
+        const auto gSmallV = downloadFloats(gpu, gTv, 32);
+        std::vector<std::uint32_t> cSmallI(32), gSmallI(32);
+        expect(cpu.download(cTi, std::as_writable_bytes(std::span(cSmallI))).has_value()
+                && gpu.download(gTi, std::as_writable_bytes(std::span(gSmallI))).has_value(),
+            "topKSelect single-group id download");
+        for (std::size_t i = 0; i < 32; ++i) {
+            expect(gSmallI[i] == cSmallI[i], "topKSelect single-group exact id parity");
+            if (std::isnan(cSmallV[i]))
+                expect(std::isnan(gSmallV[i]), "topKSelect single-group NaN parity");
+            else
+                expect(approx(gSmallV[i], cSmallV[i], 0.0F), "topKSelect single-group exact val parity");
+        }
+
+        // 3. Multi-group 2-stage topKSelect (count=4096, k in {20, 64, 256}).
+        constexpr std::size_t bigN = 4096;
+        std::vector<float> bigX(bigN);
+        for (std::size_t i = 0; i < bigN; ++i)
+            bigX[i] = std::sin(static_cast<float>(i) * 0.13F) * 4.0F + std::cos(static_cast<float>(i) * 0.031F) * 3.0F;
+        bigX[123] = 9.5F;
+        bigX[2345] = 9.5F;
+        bigX[4095] = std::numeric_limits<float>::quiet_NaN();
+        auto cBig = uploadFloats(cpu, bigX);
+        auto gBig = uploadFloats(gpu, bigX);
+        for (const std::size_t k : { std::size_t { 20 }, std::size_t { 64 }, std::size_t { 256 } }) {
+            expect(cpu.topKSelect(cTv, cTi, cBig, bigN, k).has_value()
+                    && gpu.topKSelect(gTv, gTi, gBig, bigN, k).has_value(),
+                "topKSelect 2-stage exec");
+            const auto cv = downloadFloats(cpu, cTv, k);
+            const auto gv = downloadFloats(gpu, gTv, k);
+            std::vector<std::uint32_t> ci(k), gi(k);
+            expect(cpu.download(cTi, std::as_writable_bytes(std::span(ci))).has_value()
+                    && gpu.download(gTi, std::as_writable_bytes(std::span(gi))).has_value(),
+                "topKSelect 2-stage id download");
+            for (std::size_t i = 0; i < k; ++i) {
+                expect(gi[i] == ci[i] && approx(gv[i], cv[i], 0.0F), "topKSelect 2-stage exact parity");
+            }
+        }
+
+        for (auto id : { cLogits, cSeen, cSmall, cBig, cTv, cTi })
+            (void)cpu.free(id);
+        for (auto id : { gLogits, gSeen, gSmall, gBig, gTv, gTi })
+            (void)gpu.free(id);
+    }
+
     expect(gpu.liveBufferCount() == 0, "no leaked OpenCL buffers");
 }
 
