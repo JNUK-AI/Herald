@@ -300,27 +300,29 @@ FormattedChatPrompt formatQwen4ChatPrompt(
     result.systemPrefixChars = out.size();
 
     for (const auto& msg : request.messages) {
-        const std::string_view content = msg.contentIsNull ? std::string_view { } : trimWs(msg.content);
+        // Match Qwen4's tokenizer.chat_template: preserve system/user/tool content verbatim
+        // (including leading indentation and trailing newlines), trimming only assistant turns.
+        const std::string_view rawContent = msg.contentIsNull ? std::string_view { } : std::string_view(msg.content);
         if (msg.role == MessageRole::System) {
             out.append("<|im_start|>system\n");
-            out.append(content);
+            out.append(rawContent);
             out.append("<|im_end|>\n");
         } else if (msg.role == MessageRole::User) {
             out.append("<|im_start|>user\n");
-            out.append(content);
+            out.append(rawContent);
             out.append("<|im_end|>\n");
         } else if (msg.role == MessageRole::Assistant) {
             out.append("<|im_start|>assistant\n<think>");
             if (msg.reasoningContent)
                 out.append(trimWs(*msg.reasoningContent));
             out.append("</think>");
-            out.append(content);
+            out.append(trimWs(rawContent));
             for (const auto& tc : msg.toolCalls)
                 appendToolCallXml(tc, out);
             out.append("<|im_end|>\n");
         } else if (msg.role == MessageRole::Tool) {
             out.append("<|im_start|>tool\n");
-            out.append(content);
+            out.append(rawContent);
             out.append("\n<|im_end|>\n");
         }
     }

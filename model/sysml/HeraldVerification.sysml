@@ -282,7 +282,7 @@ package HeraldVerification {
     }
 
     verification def VerifyREQ013_ToolCalling {
-        doc /* Discharged by model/tla/ToolCallParser.tla (TLC: NoToolMarkupLeakInv, CompleteToolCallsRecoveredInv, FlushedBufferEmptyInv, EventuallyFlushed), test_schemas.py (test_tool_calling_schemas_req013), herald_tests (testToolCallingEndToEnd incl. truncated/EOF-recovery/restart/consecutive/literal regressions), and live Qwen3.5-4B / Qwen4-35B-A3B gfx1200 multi-turn tool calling verification. */
+        doc /* Discharged by model/tla/ToolCallParser.tla (TLC: NoToolMarkupLeakInv, CompleteToolCallsRecoveredInv, FlushedBufferEmptyInv, EventuallyFlushed), test_schemas.py (test_tool_calling_schemas_req013), herald_tests (testToolCallingEndToEnd incl. truncated/EOF-recovery/restart/consecutive/literal regressions and formatQwen4ChatPrompt verbatim system/user/tool whitespace preservation), and live Qwen3.5-4B / Qwen4-35B-A3B gfx1200 multi-turn edit_file tool calling verification. */
         @VerificationTrace {
             requirementId = "REQ-013";
             subsystem = "runner";
@@ -297,7 +297,7 @@ package HeraldVerification {
         subject server : InferenceServer;
         attribute result : VerificationRecord {
             :>> verdict = "pass";
-            :>> evidence = "ToolCallParser.tla (NoToolMarkupLeakInv, CompleteToolCallsRecoveredInv), OpenAI tools/tool_choice validation, Qwen3.5/Qwen4 XML <tools>/<tool_call>/<tool_response> ChatML formatting, unique per-turn IDs, EOF/restart/consecutive recovery, truncated markup suppression, and streaming/non-streaming tool_calls with finish_reason=tool_calls verified";
+            :>> evidence = "ToolCallParser.tla (NoToolMarkupLeakInv, CompleteToolCallsRecoveredInv), OpenAI tools/tool_choice validation, Qwen3.5/Qwen4 XML <tools>/<tool_call>/<tool_response> ChatML formatting (preserving system/user/tool whitespace verbatim and trimming only assistant turns), unique per-turn IDs, EOF/restart/consecutive recovery, truncated markup suppression, streaming/non-streaming tool_calls with finish_reason=tool_calls, and live 3-trial Qwen4 multi-turn edit_file verification passed";
         }
         objective {
             verify req013 : ToolCallingRequirement;
@@ -420,7 +420,7 @@ package HeraldVerification {
     }
 
     verification def VerifyREQ019_MultiArchitectureGGUF {
-        doc /* Discharged by lib/gguf/model/GgufLoader.tla, model/tla/PrefixCacheSync.tla (TLC: LiveTokensSoundnessInv, NoStaleStateCorruptionInv, EventuallyDone incl. pending_snapshot), gguf_tests (BF16/IQ4_NL/IQ4_XS, typed array getters, ShardedModel), tokenizer_tests (formatQwen4Chat), herald_tests (testPipelineLayerPlacementOverflow, testQwen4ExpDualDevicePipelinedPrefill, testQwen4ExpSyntheticForward, kvGrowStep=4 reallocation regression, Turn-2 prefix-cache parity, TP=2 parity), and live 2-shard Qwen4-35B-A3B-UD-Q4_K_M verification on dual gfx1200 + Zen 3. */
+        doc /* Discharged by lib/gguf/model/GgufLoader.tla, model/tla/PrefixCacheSync.tla (TLC: LiveTokensSoundnessInv, NoStaleStateCorruptionInv, EventuallyDone incl. pending_snapshot), gguf_tests (BF16/IQ4_NL/IQ4_XS, typed array getters, ShardedModel), tokenizer_tests (formatQwen4Chat, QwenPreTokenizationAndIgnoreMerges, Qwen4VocabularyIfPresent), herald_tests (testPipelineLayerPlacementOverflow, testQwen4ExpDualDevicePipelinedPrefill, testQwen4ExpSyntheticForward, kvGrowStep=4 reallocation regression, Turn-2 prefix-cache parity, TP=2 parity), and live 2-shard Qwen4-35B-A3B-UD-Q4_K_M verification on dual gfx1200 + Zen 3. */
         @VerificationTrace {
             requirementId = "REQ-019";
             subsystem = "runner";
@@ -435,7 +435,7 @@ package HeraldVerification {
         subject server : InferenceServer;
         attribute result : VerificationRecord {
             :>> verdict = "pass";
-            :>> evidence = "GgufLoader.tla and PrefixCacheSync.tla (incl. pending_snapshot, LiveTokensSoundnessInv, NoStaleStateCorruptionInv), Release default CMake build, topology-aware --gpus auto ordering and exact free-VRAM ledger with overflow-safe proportional multi-GPU layer placement (testPipelineLayerPlacementOverflow), on-device Layer-1 PLE, dispatch pruning (headRmsNormSigmoidMul, fusedSwiGluQ4K/Q5K/Q6K), dual-GPU chunk-pipelined prefill (testQwen4ExpDualDevicePipelinedPrefill), --kv-grow/--no-kv-grow (verified with kvGrowStep=4 regression test in herald_tests) and --kv-streaming (PinnedHostZeroCopy above 32K), on-GPU f32ToF16 ssmState prefix snapshots, --ubatch <64..2048> (default 512) with 2-slot VRAM cold-expert staging ring, native device F16 2D projection storage, blk.40 MTP (DeviceLocal preferred with PinnedHostZeroCopy fallback), --moe-profile/--moe-profile-out/--pcie-frac/--mtp-p-min/--pipeline-windows CLI options, QSA sparse FlashAttention, and dual-GPU PP/TP verified";
+            :>> evidence = "GgufLoader.tla, PrefixCacheSync.tla (incl. pending_snapshot, LiveTokensSoundnessInv, NoStaleStateCorruptionInv), tokenizer_tests (Qwen3.5/Qwen4 regex pre-tokenization and qwen4 ignore_merges), Release default CMake build, topology-aware --gpus auto ordering and exact free-VRAM ledger with overflow-safe proportional multi-GPU layer placement (testPipelineLayerPlacementOverflow), on-device Layer-1 PLE, dispatch pruning (headRmsNormSigmoidMul, fusedSwiGluQ4K/Q5K/Q6K), dual-GPU chunk-pipelined prefill (testQwen4ExpDualDevicePipelinedPrefill), --kv-grow/--no-kv-grow (verified with kvGrowStep=4 regression test in herald_tests) and --kv-streaming (PinnedHostZeroCopy above 32K), on-GPU f32ToF16 ssmState prefix snapshots, --ubatch <64..2048> (default 512) with 2-slot VRAM cold-expert staging ring, native device F16 2D projection storage, blk.40 MTP (DeviceLocal preferred with PinnedHostZeroCopy fallback), --moe-profile/--moe-profile-out/--pcie-frac/--mtp-p-min/--pipeline-windows CLI options, QSA sparse FlashAttention, and dual-GPU PP/TP verified";
         }
         objective {
             verify req019 : MultiArchitectureGGUFRequirement;

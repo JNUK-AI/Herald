@@ -1592,6 +1592,23 @@ void testToolCallingEndToEnd()
             effortReq.reasoningEffort = "high";
             expect(Herald::formatQwen4ChatPrompt(effortReq, false).startsInThinking,
                 "formatQwen4ChatPrompt sets startsInThinking=true when reasoning_effort=high");
+
+            // 2d. formatQwen4ChatPrompt preserves whitespace verbatim on system/user/tool and trims only assistant (REQ-013, REQ-019).
+            Herald::ChatCompletionRequest wsReq;
+            wsReq.model = "qwen4";
+            wsReq.messages.push_back(Herald::ChatMessage { .role = Herald::MessageRole::System, .content = "  sys indent\n" });
+            wsReq.messages.push_back(Herald::ChatMessage { .role = Herald::MessageRole::User, .content = "  user indent\n" });
+            wsReq.messages.push_back(Herald::ChatMessage {
+                .role = Herald::MessageRole::Assistant,
+                .content = "  trimmed reply  \n",
+                .reasoningContent = "  trimmed thought  \n" });
+            wsReq.messages.push_back(Herald::ChatMessage { .role = Herald::MessageRole::Tool, .content = "    line1\n    line2\n" });
+            const std::string wsPrompt = Herald::formatQwen4ChatPrompt(wsReq, false).fullPrompt;
+            expect(wsPrompt.find("<|im_start|>system\n  sys indent\n<|im_end|>\n") != std::string::npos
+                    && wsPrompt.find("<|im_start|>user\n  user indent\n<|im_end|>\n") != std::string::npos
+                    && wsPrompt.find("<|im_start|>assistant\n<think>trimmed thought</think>trimmed reply<|im_end|>\n") != std::string::npos
+                    && wsPrompt.find("<|im_start|>tool\n    line1\n    line2\n\n<|im_end|>\n") != std::string::npos,
+                "formatQwen4ChatPrompt preserves system/user/tool whitespace and trims assistant content/reasoning");
         }
     }
 
