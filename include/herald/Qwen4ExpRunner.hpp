@@ -774,16 +774,24 @@ private:
     /// @throws None (noexcept).
     [[nodiscard]] std::expected<void, APIError> syncPleRingToDevice(DeviceSlot& dev, LayerWeights& layer) noexcept;
 
+    /// @brief Prepares the n-gram PLE embedding row lookup into `m_hPleEmb` on the host (`REQ-008`, `REQ-019`).
+    /// @param[in] tokenId Current token ID.
+    /// @return Empty expected on success, or `500` `APIError`.
+    /// @throws None (noexcept).
+    [[nodiscard]] std::expected<void, APIError> preparePleEmbeddingHost(std::uint32_t tokenId) noexcept;
+
     /// @brief Executes single-token Layer-1 PLE entirely on-device without downloading `bufResHc` (`REQ-008`, `REQ-019`).
     /// @param[in,out] dev Device slot owning `layer`.
     /// @param[in,out] layer PLE layer weights and circular ring state.
     /// @param[in] tokenId Current token ID.
+    /// @param[in] pleEmbPreUploaded `true` when `dev.bufPleEmb` was already uploaded prior to layer 0.
     /// @return Empty expected on success, or `500` `APIError`.
     /// @throws std::bad_alloc if host n-gram lookup buffer fails.
     [[nodiscard]] std::expected<void, APIError> runPleLayerDevice(
         DeviceSlot& dev,
         LayerWeights& layer,
-        std::uint32_t tokenId);
+        std::uint32_t tokenId,
+        bool pleEmbPreUploaded = false);
 
     /// @brief Executes batched Layer-1 PLE entirely on-device without downloading `bufBatchResHc` (`REQ-008`, `REQ-019`).
     /// @param[in,out] dev Device slot owning `layer`.

@@ -525,10 +525,12 @@ void runDenseSuite(Compute::Backend& backend, std::size_t targetBytes, BenchRepo
     }
 
     // Qwen4-35B-A3B Wave 1 decode shapes: Q8_0 split-K/packed4, fusedSwiGluQ80, and F32 router/gate.
-    const std::array<Shape, 5> q8DecodeShapes { {
+    const std::array<Shape, 7> q8DecodeShapes { {
         { 260, 8192 },
         { 8192, 256 },
         { 512, 2048 },
+        { 2048, 512 },
+        { 64, 2048 },
         { 2048, 4096 },
         { 12288, 2048 },
     } };
@@ -605,6 +607,135 @@ void runDenseSuite(Compute::Backend& backend, std::size_t targetBytes, BenchRepo
         (void)backend.free(w);
         (void)backend.free(x);
         (void)backend.free(*y);
+    }
+
+    // Wave 2 decode benchmarks: output.weight (248320x2048), hc_up_combine_q8_0, moe_topk_router, hc_residual_inject_and_norm.
+    {
+        constexpr std::size_t outRows = 248320;
+        constexpr std::size_t outCols = 2048;
+        const std::size_t wBytes = outRows * tensorRowBytes(Gguf::TensorType::Q8_0, outCols);
+        auto w = allocFilledWeights(backend, Gguf::TensorType::Q8_0, wBytes);
+        auto x = allocFilledFloats(backend, outCols, 0.1F);
+        auto y = backend.allocate(outRows * sizeof(float));
+        if (w != Compute::invalidBufferId && x != Compute::invalidBufferId && y) {
+            const std::size_t iters = itersFor(wBytes, targetBytes * 2, 3, 20);
+            const double us = timeKernelBurst(backend, *y, 2, iters, [&]() {
+                return backend.matVecQ80(*y, w, x, outRows, outCols).has_value();
+            });
+            if (us > 0.0) {
+                const double sec = us * 1e-6;
+                const double gbps = static_cast<double>(wBytes) / sec / 1e9;
+                const double gflops = (2.0 * static_cast<double>(outRows) * static_cast<double>(outCols)) / sec / 1e9;
+                recordAndPrint(report, BenchRecord { .suite = "dense", .name = "Q8_0_matvec", .shape = "248320x2048", .batch = 1, .usPerIter = us, .gbps = gbps, .gflops = gflops });
+            }
+        }
+        if (w != Compute::invalidBufferId)
+            (void)backend.free(w);
+        if (x != Compute::invalidBufferId)
+            (void)backend.free(x);
+        if (y)
+            (void)backend.free(*y);
+    }
+    {
+        constexpr std::size_t hc = 4;
+        constexpr std::size_t hidden = 2048;
+        constexpr std::size_t loDim = 256;
+        const std::size_t wBytes = hc * hidden * tensorRowBytes(Gguf::TensorType::Q8_0, loDim);
+        auto resHc = allocFilledFloats(backend, hc * hidden, 0.1F);
+        auto loInj = allocFilledFloats(backend, loDim + hc, 0.1F);
+        auto upW = allocFilledWeights(backend, Gguf::TensorType::Q8_0, wBytes);
+        auto dst = backend.allocate(hidden * sizeof(float));
+        if (resHc != Compute::invalidBufferId && loInj != Compute::invalidBufferId && upW != Compute::invalidBufferId && dst) {
+            const std::size_t iters = itersFor(wBytes, targetBytes, 10, 120);
+            const double us = timeKernelBurst(backend, *dst, 4, iters, [&]() {
+                return backend.hcUpCombineQ80(*dst, resHc, upW, loInj, hc, hidden, loDim, 1).has_value();
+            });
+            if (us > 0.0) {
+                const double gbps = static_cast<double>(wBytes) / (us * 1e-6) / 1e9;
+                recordAndPrint(report, BenchRecord { .suite = "dense", .name = "hc_up_combine_q8_0", .shape = "4x2048x256", .batch = 1, .usPerIter = us, .gbps = gbps });
+            }
+        }
+        if (resHc != Compute::invalidBufferId)
+            (void)backend.free(resHc);
+        if (loInj != Compute::invalidBufferId)
+            (void)backend.free(loInj);
+        if (upW != Compute::invalidBufferId)
+            (void)backend.free(upW);
+        if (dst)
+            (void)backend.free(*dst);
+    }
+    {
+        constexpr std::size_t nExp = 256;
+        constexpr std::size_t topK = 8;
+        auto logits = allocFilledFloats(backend, nExp, 1.0F);
+        auto ids = backend.allocate(topK * sizeof(std::uint32_t));
+        auto ws = backend.allocate(topK * sizeof(float));
+        if (logits != Compute::invalidBufferId && ids && ws) {
+            const double us = timeKernelBurst(backend, *ws, 8, 200, [&]() {
+                return backend.moeTopKRouter(*ids, *ws, logits, nExp, topK, 1).has_value();
+            });
+            if (us > 0.0)
+                recordAndPrint(report, BenchRecord { .suite = "dense", .name = "moe_topk_router", .shape = "256->8", .batch = 1, .usPerIter = us });
+        }
+        if (logits != Compute::invalidBufferId)
+            (void)backend.free(logits);
+        if (ids)
+            (void)backend.free(*ids);
+        if (ws)
+            (void)backend.free(*ws);
+    }
+    {
+        constexpr std::size_t hc = 4;
+        constexpr std::size_t hidden = 2048;
+        constexpr std::size_t loDim = 256;
+        auto resHc = allocFilledFloats(backend, hc * hidden, 0.05F);
+        auto normOut = backend.allocate(hc * hidden * sizeof(float));
+        auto blkOut = allocFilledFloats(backend, hidden, 0.05F);
+        auto loInj = allocFilledFloats(backend, loDim + hc, 0.05F);
+        auto nw = allocFilledFloats(backend, hc * hidden, 0.5F);
+        if (resHc != Compute::invalidBufferId && normOut && blkOut != Compute::invalidBufferId && loInj != Compute::invalidBufferId && nw != Compute::invalidBufferId) {
+            const std::size_t bytes = (hc * hidden * 3 + hidden) * sizeof(float);
+            const double us = timeKernelBurst(backend, *normOut, 8, 200, [&]() {
+                return backend.hcResidualInjectAndNorm(*normOut, *normOut, blkOut, loInj, nw, loDim, hc, hidden, false, 1e-6F, hc, 1).has_value();
+            });
+            if (us > 0.0) {
+                const double gbps = static_cast<double>(bytes) / (us * 1e-6) / 1e9;
+                recordAndPrint(report, BenchRecord { .suite = "dense", .name = "hc_inj_and_norm", .shape = "4x2048", .batch = 1, .usPerIter = us, .gbps = gbps });
+            }
+        }
+        if (resHc != Compute::invalidBufferId)
+            (void)backend.free(resHc);
+        if (normOut)
+            (void)backend.free(*normOut);
+        if (blkOut != Compute::invalidBufferId)
+            (void)backend.free(blkOut);
+        if (loInj != Compute::invalidBufferId)
+            (void)backend.free(loInj);
+        if (nw != Compute::invalidBufferId)
+            (void)backend.free(nw);
+    }
+    {
+        constexpr std::size_t vocab = 248320;
+        auto logits = allocFilledFloats(backend, vocab, 0.25F);
+        auto outVal = backend.allocate(sizeof(float));
+        auto outIdx = backend.allocate(sizeof(std::uint32_t));
+        if (logits != Compute::invalidBufferId && outVal && outIdx) {
+            const std::size_t bytes = vocab * sizeof(float);
+            const std::size_t iters = itersFor(bytes, targetBytes, 10, 120);
+            const double us = timeKernelBurst(backend, *outIdx, 4, iters, [&]() {
+                return backend.argmax(*outVal, *outIdx, logits, vocab).has_value();
+            });
+            if (us > 0.0) {
+                const double gbps = static_cast<double>(bytes) / (us * 1e-6) / 1e9;
+                recordAndPrint(report, BenchRecord { .suite = "dense", .name = "argmax", .shape = "248320", .batch = 1, .usPerIter = us, .gbps = gbps });
+            }
+        }
+        if (logits != Compute::invalidBufferId)
+            (void)backend.free(logits);
+        if (outVal)
+            (void)backend.free(*outVal);
+        if (outIdx)
+            (void)backend.free(*outIdx);
     }
 }
 

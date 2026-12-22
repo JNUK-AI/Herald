@@ -3228,6 +3228,14 @@ std::expected<void, APIError> Qwen4ExpModelRunner::runHcMixPostNormDevice(
 
     if (auto ok = matVec(dev, dev.bufHcLo, downInject, dev.bufHcIn); !ok)
         return std::unexpected(ok.error());
+    // Fuse hcActivateLo + Q8_0 hc_*_up + hcCombineStreams into one zero-barrier Wave32 dispatch when supported (REQ-008, REQ-019).
+    if (up.type == Gguf::TensorType::Q8_0 && (loDim % 32) == 0) {
+        auto fr = dev.backend->hcUpCombineQ80(dev.bufMixed, dev.bufHcIn, up.id, dev.bufHcLo, hc, h, loDim, 1);
+        if (fr)
+            return { };
+        if (fr.error() != Compute::ErrorCode::NotSupported)
+            return std::unexpected(runnerError(std::string(Compute::describeError(fr.error()))));
+    }
     if (auto ok = dev.backend->hcActivateLo(dev.bufHcLo, loDim, hc); !ok)
         return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
     if (auto ok = matVec(dev, dev.bufHcGate, up, dev.bufHcLo); !ok)
@@ -3560,7 +3568,27 @@ std::expected<void, APIError> Qwen4ExpModelRunner::forwardToken(
     if (auto ok = m_devices[curDev].backend->upload(m_devices[curDev].bufResHc, std::as_bytes(std::span(m_hResHc))); !ok)
         return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
 
+    // Pre-upload Layer-1 PLE embedding before layer 0 so GPU0 never stalls on a mid-queue CL_TRUE write (REQ-008, REQ-019).
+    std::size_t preUploadedPleLayer = m_layers.size();
+    for (std::size_t il = 0; il < m_layers.size(); ++il) {
+        const LayerWeights& l = m_layers[il];
+        if (l.hasPle && l.pleConvRingDev != Compute::invalidBufferId && l.deviceIdx == curDev) {
+            if (preUploadedPleLayer != m_layers.size()) {
+                preUploadedPleLayer = m_layers.size();
+                break;
+            }
+            preUploadedPleLayer = il;
+        }
+    }
+    if (preUploadedPleLayer < m_layers.size()) {
+        if (auto ok = preparePleEmbeddingHost(tokenId); !ok)
+            return std::unexpected(ok.error());
+        if (auto ok = m_devices[curDev].backend->upload(m_devices[curDev].bufPleEmb, std::as_bytes(std::span(m_hPleEmb))); !ok)
+            return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+    }
+
     bool normReady = false;
+    std::size_t layersOnCurDev = 0;
     for (std::size_t il = 0; il < m_layers.size(); ++il) {
         LayerWeights& l = m_layers[il];
         if (l.deviceIdx != curDev) {
@@ -3571,6 +3599,7 @@ std::expected<void, APIError> Qwen4ExpModelRunner::forwardToken(
             if (auto ok = m_devices[curDev].backend->upload(m_devices[curDev].bufResHc, std::as_bytes(std::span(m_hResHc))); !ok)
                 return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
             normReady = false;
+            layersOnCurDev = 0;
         }
         DeviceSlot& dev = m_devices[curDev];
 
@@ -3581,7 +3610,7 @@ std::expected<void, APIError> Qwen4ExpModelRunner::forwardToken(
 
         if (l.hasPle) {
             if (l.pleConvRingDev != Compute::invalidBufferId) {
-                if (auto ok = runPleLayerDevice(dev, l, tokenId); !ok)
+                if (auto ok = runPleLayerDevice(dev, l, tokenId, il == preUploadedPleLayer); !ok)
                     return std::unexpected(ok.error());
             } else {
                 if (auto ok = dev.backend->download(dev.bufResHc, std::as_writable_bytes(std::span(m_hResHc))); !ok)
@@ -3711,6 +3740,9 @@ std::expected<void, APIError> Qwen4ExpModelRunner::forwardToken(
                 return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
             normReady = false;
         }
+        if (layersOnCurDev == 0 || (layersOnCurDev % 4) == 0)
+            (void)dev.backend->flush();
+        ++layersOnCurDev;
     }
 
     m_tokHistory.push_back(tokenId);
@@ -4006,21 +4038,12 @@ std::expected<void, APIError> Qwen4ExpModelRunner::syncPleRingToDevice(DeviceSlo
     return { };
 }
 
-std::expected<void, APIError> Qwen4ExpModelRunner::runPleLayerDevice(
-    DeviceSlot& dev,
-    LayerWeights& layer,
-    std::uint32_t tokenId)
+std::expected<void, APIError> Qwen4ExpModelRunner::preparePleEmbeddingHost(std::uint32_t tokenId) noexcept
 {
-    const std::size_t hc = m_config.hcCount;
-    const std::size_t h = m_config.hiddenDim;
-    const std::size_t hcDim = hc * h;
     const std::size_t nGram = m_config.pleNgramSize;
     const std::size_t perGram = m_config.pleHeadsPerNgram;
     const std::size_t headDim = m_config.pleEmbedDim;
     const std::uint64_t eos = m_config.pleEosTokenId;
-
-    if (auto ok = syncPleRingToDevice(dev, layer); !ok)
-        return std::unexpected(ok.error());
 
     std::array<std::uint64_t, 8> ctx { };
     ctx[0] = tokenId;
@@ -4054,9 +4077,28 @@ std::expected<void, APIError> Qwen4ExpModelRunner::runPleLayerDevice(
                 return std::unexpected(runnerError("Unsupported PLE table format", "unsupported_type"));
         }
     }
+    return { };
+}
 
-    if (auto ok = dev.backend->upload(dev.bufPleEmb, std::as_bytes(std::span(m_hPleEmb))); !ok)
-        return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+std::expected<void, APIError> Qwen4ExpModelRunner::runPleLayerDevice(
+    DeviceSlot& dev,
+    LayerWeights& layer,
+    std::uint32_t tokenId,
+    bool pleEmbPreUploaded)
+{
+    const std::size_t hc = m_config.hcCount;
+    const std::size_t h = m_config.hiddenDim;
+    const std::size_t hcDim = hc * h;
+
+    if (auto ok = syncPleRingToDevice(dev, layer); !ok)
+        return std::unexpected(ok.error());
+
+    if (!pleEmbPreUploaded) {
+        if (auto ok = preparePleEmbeddingHost(tokenId); !ok)
+            return std::unexpected(ok.error());
+        if (auto ok = dev.backend->upload(dev.bufPleEmb, std::as_bytes(std::span(m_hPleEmb))); !ok)
+            return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
+    }
     if (auto ok = matVec(dev, dev.bufPleKey, layer.pleKey, dev.bufPleEmb); !ok)
         return std::unexpected(ok.error());
     if (auto ok = matVec(dev, dev.bufPleVal, layer.pleValue, dev.bufPleEmb); !ok)
