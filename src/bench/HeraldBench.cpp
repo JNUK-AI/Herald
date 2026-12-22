@@ -523,6 +523,89 @@ void runDenseSuite(Compute::Backend& backend, std::size_t targetBytes, BenchRepo
         (void)backend.free(x);
         (void)backend.free(*y);
     }
+
+    // Qwen4-35B-A3B Wave 1 decode shapes: Q8_0 split-K/packed4, fusedSwiGluQ80, and F32 router/gate.
+    const std::array<Shape, 5> q8DecodeShapes { {
+        { 260, 8192 },
+        { 8192, 256 },
+        { 512, 2048 },
+        { 2048, 4096 },
+        { 12288, 2048 },
+    } };
+    for (const auto& sh : q8DecodeShapes) {
+        const std::string shapeStr = std::to_string(sh.rows) + "x" + std::to_string(sh.cols);
+        const std::size_t wBytes = sh.rows * tensorRowBytes(Gguf::TensorType::Q8_0, sh.cols);
+        auto w = allocFilledWeights(backend, Gguf::TensorType::Q8_0, wBytes);
+        auto x = allocFilledFloats(backend, sh.cols, 0.1F);
+        auto y = backend.allocate(sh.rows * sizeof(float));
+        if (w == Compute::invalidBufferId || x == Compute::invalidBufferId || !y)
+            continue;
+        const std::size_t iters = itersFor(wBytes, targetBytes, 10, 120);
+        const double us = timeKernelBurst(backend, *y, 4, iters, [&]() {
+            return backend.matVecQ80(*y, w, x, sh.rows, sh.cols).has_value();
+        });
+        if (us > 0.0) {
+            const double sec = us * 1e-6;
+            const double gbps = static_cast<double>(wBytes) / sec / 1e9;
+            const double gflops = (2.0 * static_cast<double>(sh.rows) * static_cast<double>(sh.cols)) / sec / 1e9;
+            recordAndPrint(report, BenchRecord { .suite = "dense", .name = "Q8_0_matvec", .shape = shapeStr, .batch = 1, .usPerIter = us, .gbps = gbps, .gflops = gflops });
+        }
+        (void)backend.free(w);
+        (void)backend.free(x);
+        (void)backend.free(*y);
+    }
+    {
+        const std::size_t rows = 512;
+        const std::size_t cols = 2048;
+        const std::size_t wBytes = rows * tensorRowBytes(Gguf::TensorType::Q8_0, cols);
+        auto wg = allocFilledWeights(backend, Gguf::TensorType::Q8_0, wBytes);
+        auto wu = allocFilledWeights(backend, Gguf::TensorType::Q8_0, wBytes);
+        auto x = allocFilledFloats(backend, cols, 0.1F);
+        auto y = backend.allocate(rows * sizeof(float));
+        if (wg != Compute::invalidBufferId && wu != Compute::invalidBufferId && x != Compute::invalidBufferId && y) {
+            const std::size_t iters = itersFor(wBytes * 2, targetBytes, 10, 120);
+            const double us = timeKernelBurst(backend, *y, 4, iters, [&]() {
+                return backend.fusedSwiGluQ80(*y, wg, wu, x, rows, cols).has_value();
+            });
+            if (us > 0.0) {
+                const double sec = us * 1e-6;
+                const double gbps = static_cast<double>(wBytes * 2) / sec / 1e9;
+                const double gflops = (4.0 * static_cast<double>(rows) * static_cast<double>(cols)) / sec / 1e9;
+                recordAndPrint(report, BenchRecord { .suite = "dense", .name = "Q8_0_fused_swiglu", .shape = "512x2048", .batch = 1, .usPerIter = us, .gbps = gbps, .gflops = gflops });
+            }
+        }
+        if (wg != Compute::invalidBufferId)
+            (void)backend.free(wg);
+        if (wu != Compute::invalidBufferId)
+            (void)backend.free(wu);
+        if (x != Compute::invalidBufferId)
+            (void)backend.free(x);
+        if (y)
+            (void)backend.free(*y);
+    }
+    const std::array<Shape, 2> f32DecodeShapes { { { 256, 2048 }, { 1, 2048 } } };
+    for (const auto& sh : f32DecodeShapes) {
+        const std::string shapeStr = std::to_string(sh.rows) + "x" + std::to_string(sh.cols);
+        const std::size_t wBytes = sh.rows * sh.cols * sizeof(float);
+        auto w = allocFilledWeights(backend, Gguf::TensorType::F32, wBytes);
+        auto x = allocFilledFloats(backend, sh.cols, 0.1F);
+        auto y = backend.allocate(sh.rows * sizeof(float));
+        if (w == Compute::invalidBufferId || x == Compute::invalidBufferId || !y)
+            continue;
+        const std::size_t iters = itersFor(wBytes, targetBytes, 10, 120);
+        const double us = timeKernelBurst(backend, *y, 4, iters, [&]() {
+            return backend.matVecF32(*y, w, x, sh.rows, sh.cols).has_value();
+        });
+        if (us > 0.0) {
+            const double sec = us * 1e-6;
+            const double gbps = static_cast<double>(wBytes) / sec / 1e9;
+            const double gflops = (2.0 * static_cast<double>(sh.rows) * static_cast<double>(sh.cols)) / sec / 1e9;
+            recordAndPrint(report, BenchRecord { .suite = "dense", .name = "F32_matvec", .shape = shapeStr, .batch = 1, .usPerIter = us, .gbps = gbps, .gflops = gflops });
+        }
+        (void)backend.free(w);
+        (void)backend.free(x);
+        (void)backend.free(*y);
+    }
 }
 
 /// @brief Sweeps Sparse MoE decode and CSR-grouped small-batch/prefill kernels.

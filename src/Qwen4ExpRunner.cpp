@@ -3409,13 +3409,15 @@ std::expected<void, APIError> Qwen4ExpModelRunner::runMoeFfn(
                 return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
         }
         bool shFused = false;
-        if (layer.gateShexp.type == layer.upShexp.type && layer.gateShexp.cols == hidden && (hidden % 256) == 0) {
+        if (layer.gateShexp.type == layer.upShexp.type && layer.gateShexp.cols == hidden) {
             std::expected<void, Compute::ErrorCode> fr = std::unexpected(Compute::ErrorCode::NotSupported);
-            if (layer.gateShexp.type == Gguf::TensorType::Q4_K)
+            if (layer.gateShexp.type == Gguf::TensorType::Q8_0 && (hidden % 32) == 0)
+                fr = dev.backend->fusedSwiGluQ80(dev.bufShGate, layer.gateShexp.id, layer.upShexp.id, dev.bufMixed, m_config.sharedExpertFfnDim, hidden);
+            else if ((hidden % 256) == 0 && layer.gateShexp.type == Gguf::TensorType::Q4_K)
                 fr = dev.backend->fusedSwiGluQ4K(dev.bufShGate, layer.gateShexp.id, layer.upShexp.id, dev.bufMixed, m_config.sharedExpertFfnDim, hidden);
-            else if (layer.gateShexp.type == Gguf::TensorType::Q5_K)
+            else if ((hidden % 256) == 0 && layer.gateShexp.type == Gguf::TensorType::Q5_K)
                 fr = dev.backend->fusedSwiGluQ5K(dev.bufShGate, layer.gateShexp.id, layer.upShexp.id, dev.bufMixed, m_config.sharedExpertFfnDim, hidden);
-            else if (layer.gateShexp.type == Gguf::TensorType::Q6_K)
+            else if ((hidden % 256) == 0 && layer.gateShexp.type == Gguf::TensorType::Q6_K)
                 fr = dev.backend->fusedSwiGluQ6K(dev.bufShGate, layer.gateShexp.id, layer.upShexp.id, dev.bufMixed, m_config.sharedExpertFfnDim, hidden);
             if (fr)
                 shFused = true;
@@ -3603,22 +3605,16 @@ std::expected<void, APIError> Qwen4ExpModelRunner::forwardToken(
         if (l.isRecurrent) {
             if (auto ok = matVec(dev, dev.bufQkvGate, l.attnQkvGate, dev.bufMixed); !ok)
                 return std::unexpected(ok.error());
-            if (auto ok = dev.backend->copyFloatSlice(dev.bufQkv, dev.bufQkvGate, 0, convDim); !ok)
-                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
-            if (auto ok = dev.backend->copyFloatSlice(dev.bufZGate, dev.bufQkvGate, convDim, valDim); !ok)
-                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
             if (auto ok = matVec(dev, dev.bufBetaAlpha, l.ssmBetaAlpha, dev.bufMixed); !ok)
                 return std::unexpected(ok.error());
-            if (auto ok = dev.backend->copyFloatSlice(dev.bufBetaRaw, dev.bufBetaAlpha, 0, m_config.ssmTimeStepRank); !ok)
-                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
-            if (auto ok = dev.backend->copyFloatSlice(dev.bufAlphaRaw, dev.bufBetaAlpha, m_config.ssmTimeStepRank, m_config.ssmTimeStepRank); !ok)
-                return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
-            if (auto ok = dev.backend->causalConv1dSilu(dev.bufConvOut, l.convState, dev.bufQkv, l.ssmConv1d.id, convDim, m_config.ssmConvKernel); !ok)
+            // Zero-copy slice reads directly from bufQkvGate[0..convDim) and bufBetaAlpha[0/ssmTimeStepRank].
+            if (auto ok = dev.backend->causalConv1dSilu(dev.bufConvOut, l.convState, dev.bufQkvGate, l.ssmConv1d.id, convDim, m_config.ssmConvKernel); !ok)
                 return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
             if (auto ok = dev.backend->deltaNetPrepare(
                     dev.bufGdnQ, dev.bufGdnK, dev.bufGdnV, dev.bufDecay, dev.bufBeta,
-                    dev.bufConvOut, dev.bufAlphaRaw, dev.bufBetaRaw, l.ssmDtBias.id, l.ssmA.id,
-                    m_config.ssmGroupCount, m_config.ssmTimeStepRank, m_config.ssmStateSize, eps);
+                    dev.bufConvOut, dev.bufBetaAlpha, dev.bufBetaAlpha, l.ssmDtBias.id, l.ssmA.id,
+                    m_config.ssmGroupCount, m_config.ssmTimeStepRank, m_config.ssmStateSize, eps,
+                    m_config.ssmTimeStepRank);
                 !ok) {
                 return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
             }
@@ -3628,8 +3624,8 @@ std::expected<void, APIError> Qwen4ExpModelRunner::forwardToken(
                 !ok) {
                 return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
             }
-            // qwen4exp uses sigmoid output gating on GDN (unlike Qwen3.5's SiLU output gate).
-            if (auto ok = dev.backend->headRmsNormSigmoidMul(dev.bufGdnOut, dev.bufGdnOut, dev.bufZGate, l.ssmNorm.id, m_config.ssmTimeStepRank, m_config.ssmStateSize, eps); !ok)
+            // qwen4exp uses sigmoid output gating on GDN (unlike Qwen3.5's SiLU output gate); read z-gate at offset convDim.
+            if (auto ok = dev.backend->headRmsNormSigmoidMul(dev.bufGdnOut, dev.bufGdnOut, dev.bufQkvGate, l.ssmNorm.id, m_config.ssmTimeStepRank, m_config.ssmStateSize, eps, convDim); !ok)
                 return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
             if (auto ok = matVec(dev, dev.bufBlockOut, l.ssmOut, dev.bufGdnOut); !ok)
                 return std::unexpected(ok.error());
@@ -5182,13 +5178,15 @@ std::expected<void, APIError> Qwen4ExpModelRunner::runMoeFfnShard(
     if (auto ok = dev.backend->moeMatVec(dev.bufMoeOut, shard.downExpsDev, layer.downExps.type, dev.bufMoeGate, dev.bufExpIds, hidden, localFf, topK, true); !ok)
         return std::unexpected(runnerError(std::string(Compute::describeError(ok.error()))));
     bool shFused = false;
-    if (shard.gateShexp.type == shard.upShexp.type && shard.gateShexp.cols == hidden && (hidden % 256) == 0) {
+    if (shard.gateShexp.type == shard.upShexp.type && shard.gateShexp.cols == hidden) {
         std::expected<void, Compute::ErrorCode> fr = std::unexpected(Compute::ErrorCode::NotSupported);
-        if (shard.gateShexp.type == Gguf::TensorType::Q4_K)
+        if (shard.gateShexp.type == Gguf::TensorType::Q8_0 && (hidden % 32) == 0)
+            fr = dev.backend->fusedSwiGluQ80(dev.bufShGate, shard.gateShexp.id, shard.upShexp.id, dev.bufMixed, localShFfn, hidden);
+        else if ((hidden % 256) == 0 && shard.gateShexp.type == Gguf::TensorType::Q4_K)
             fr = dev.backend->fusedSwiGluQ4K(dev.bufShGate, shard.gateShexp.id, shard.upShexp.id, dev.bufMixed, localShFfn, hidden);
-        else if (shard.gateShexp.type == Gguf::TensorType::Q5_K)
+        else if ((hidden % 256) == 0 && shard.gateShexp.type == Gguf::TensorType::Q5_K)
             fr = dev.backend->fusedSwiGluQ5K(dev.bufShGate, shard.gateShexp.id, shard.upShexp.id, dev.bufMixed, localShFfn, hidden);
-        else if (shard.gateShexp.type == Gguf::TensorType::Q6_K)
+        else if ((hidden % 256) == 0 && shard.gateShexp.type == Gguf::TensorType::Q6_K)
             fr = dev.backend->fusedSwiGluQ6K(dev.bufShGate, shard.gateShexp.id, shard.upShexp.id, dev.bufMixed, localShFfn, hidden);
         if (fr)
             shFused = true;
@@ -5351,22 +5349,16 @@ std::expected<void, APIError> Qwen4ExpModelRunner::forwardTokenTp(
                 if (l.isRecurrent) {
                     if (auto e = matVec(dev, dev.bufQkvGate, sh.attnQkvGate, dev.bufMixed); !e)
                         return e;
-                    if (auto e = dev.backend->copyFloatSlice(dev.bufQkv, dev.bufQkvGate, 0, localConvDim); !e)
-                        return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
-                    if (auto e = dev.backend->copyFloatSlice(dev.bufZGate, dev.bufQkvGate, localConvDim, localValDim); !e)
-                        return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
                     if (auto e = matVec(dev, dev.bufBetaAlpha, sh.ssmBetaAlpha, dev.bufMixed); !e)
                         return e;
-                    if (auto e = dev.backend->copyFloatSlice(dev.bufBetaRaw, dev.bufBetaAlpha, 0, m_tpLocalSsmV); !e)
-                        return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
-                    if (auto e = dev.backend->copyFloatSlice(dev.bufAlphaRaw, dev.bufBetaAlpha, m_tpLocalSsmV, m_tpLocalSsmV); !e)
-                        return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
-                    if (auto e = dev.backend->causalConv1dSilu(dev.bufConvOut, sh.convState, dev.bufQkv, sh.ssmConv1d.id, localConvDim, m_config.ssmConvKernel); !e)
+                    // Zero-copy slice reads directly from bufQkvGate[0..localConvDim) and bufBetaAlpha[0/m_tpLocalSsmV].
+                    if (auto e = dev.backend->causalConv1dSilu(dev.bufConvOut, sh.convState, dev.bufQkvGate, sh.ssmConv1d.id, localConvDim, m_config.ssmConvKernel); !e)
                         return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
                     if (auto e = dev.backend->deltaNetPrepare(
                             dev.bufGdnQ, dev.bufGdnK, dev.bufGdnV, dev.bufDecay, dev.bufBeta,
-                            dev.bufConvOut, dev.bufAlphaRaw, dev.bufBetaRaw, sh.ssmDtBias.id, sh.ssmA.id,
-                            m_tpLocalSsmG, m_tpLocalSsmV, m_config.ssmStateSize, eps);
+                            dev.bufConvOut, dev.bufBetaAlpha, dev.bufBetaAlpha, sh.ssmDtBias.id, sh.ssmA.id,
+                            m_tpLocalSsmG, m_tpLocalSsmV, m_config.ssmStateSize, eps,
+                            m_tpLocalSsmV);
                         !e) {
                         return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
                     }
@@ -5376,7 +5368,7 @@ std::expected<void, APIError> Qwen4ExpModelRunner::forwardTokenTp(
                         !e) {
                         return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
                     }
-                    if (auto e = dev.backend->headRmsNormSigmoidMul(dev.bufGdnOut, dev.bufGdnOut, dev.bufZGate, sh.ssmNorm.id, m_tpLocalSsmV, m_config.ssmStateSize, eps); !e)
+                    if (auto e = dev.backend->headRmsNormSigmoidMul(dev.bufGdnOut, dev.bufGdnOut, dev.bufQkvGate, sh.ssmNorm.id, m_tpLocalSsmV, m_config.ssmStateSize, eps, localConvDim); !e)
                         return std::unexpected(runnerError(std::string(Compute::describeError(e.error()))));
                     if (auto e = matVec(dev, dev.bufBlockOut, sh.ssmOut, dev.bufGdnOut); !e)
                         return e;
