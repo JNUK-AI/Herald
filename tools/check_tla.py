@@ -12,6 +12,7 @@ Runs:
 from __future__ import annotations
 
 import argparse
+import itertools
 import shutil
 import subprocess
 import sys
@@ -52,6 +53,8 @@ SSE_FRAME_KINDS = {"chunk", "final_chunk", "usage_chunk", "done"}
 
 @dataclass(frozen=True)
 class State:
+    """Snapshot of one HeraldServer.tla protocol state."""
+
     pc: str
     http_method: str
     http_path: str
@@ -73,235 +76,244 @@ class State:
     dispatched: bool
 
 
-def replace(s: State, **kwargs) -> State:
-    return State(**{**s.__dict__, **kwargs})
+def replace(state: State, **kwargs: object) -> State:
+    """Return a copy of `state` with updated fields."""
+    return State(**{**state.__dict__, **kwargs})
 
 
 def initial_states() -> list[State]:
+    """Enumerate all valid initial states matching HeraldServer.tla Init."""
+    combos = itertools.product(
+        HTTP_METHODS,
+        HTTP_PATHS,
+        (False, True),
+        (False, True),
+        range(MAX_PROMPT_TOKENS + 1),
+        range(1, MAX_COMPLETION_BOUND + 1),
+    )
     states: list[State] = []
-    for method in HTTP_METHODS:
-        for path in HTTP_PATHS:
-            for stream in (False, True):
-                for include_usage in (False, True):
-                    for prompt in range(MAX_PROMPT_TOKENS + 1):
-                        for cached in range(prompt + 1):
-                            for max_tok in range(1, MAX_COMPLETION_BOUND + 1):
-                                states.append(
-                                    State(
-                                        pc="Init",
-                                        http_method=method,
-                                        http_path=path,
-                                        stream=stream,
-                                        include_usage=include_usage,
-                                        prompt_tokens=prompt,
-                                        cached_tokens=cached,
-                                        max_tokens=max_tok,
-                                        completion_tokens=0,
-                                        total_tokens=0,
-                                        finish_reason="none",
-                                        headers_sent=False,
-                                        sse_frames=(),
-                                        done_emitted=False,
-                                        response_valid=False,
-                                        error_valid=False,
-                                        http_status=0,
-                                        response_closed=False,
-                                        dispatched=False,
-                                    )
-                                )
+    for method, path, stream, include_usage, prompt, max_tok in combos:
+        for cached in range(prompt + 1):
+            states.append(
+                State(
+                    pc="Init",
+                    http_method=method,
+                    http_path=path,
+                    stream=stream,
+                    include_usage=include_usage,
+                    prompt_tokens=prompt,
+                    cached_tokens=cached,
+                    max_tokens=max_tok,
+                    completion_tokens=0,
+                    total_tokens=0,
+                    finish_reason="none",
+                    headers_sent=False,
+                    sse_frames=(),
+                    done_emitted=False,
+                    response_valid=False,
+                    error_valid=False,
+                    http_status=0,
+                    response_closed=False,
+                    dispatched=False,
+                )
+            )
     return states
 
 
-def successors(s: State) -> list[State]:
-    pc = s.pc
-    out: list[State] = []
-    if pc == "Init":
-        out.append(replace(s, pc="ParseHTTP"))
-    elif pc == "ParseHTTP":
-        if (s.http_path == "/v1/chat/completions" and s.http_method == "POST") or (
-            s.http_path == "/v1/models" and s.http_method == "GET"
-        ):
-            out.append(replace(s, pc="ValidateAuth"))
-        if s.http_path == "/health" and s.http_method == "GET":
-            out.append(replace(s, pc="SendResponse", http_status=200, response_valid=True))
-        out.append(replace(s, pc="SendError", http_status=400, error_valid=True))
-        if s.http_path == "/other":
-            out.append(replace(s, pc="SendError", http_status=404, error_valid=True))
-        if (s.http_path == "/v1/chat/completions" and s.http_method != "POST") or (
-            s.http_path in {"/v1/models", "/health"} and s.http_method != "GET"
-        ):
-            out.append(replace(s, pc="SendError", http_status=405, error_valid=True))
-    elif pc == "ValidateAuth":
-        if s.http_path == "/v1/chat/completions":
-            out.append(replace(s, pc="ParseJSON"))
-        if s.http_path == "/v1/models":
-            out.append(replace(s, pc="SendResponse", http_status=200, response_valid=True))
-        out.append(replace(s, pc="SendError", http_status=401, error_valid=True))
-    elif pc == "ParseJSON":
-        out.append(replace(s, pc="ValidateSchema"))
-        out.append(replace(s, pc="SendError", http_status=400, error_valid=True))
-    elif pc == "ValidateSchema":
-        out.append(replace(s, pc="ValidateParams"))
-        out.append(replace(s, pc="SendError", http_status=400, error_valid=True))
-    elif pc == "ValidateParams":
-        out.append(replace(s, pc="Dispatch"))
-        out.append(replace(s, pc="SendError", http_status=400, error_valid=True))
-    elif pc == "Dispatch":
-        out.append(replace(s, pc="Generate", dispatched=True))
-        out.append(replace(s, pc="SendError", http_status=429, error_valid=True))
-    elif pc == "Generate":
-        if not s.headers_sent and s.completion_tokens == 0:
-            out.append(replace(s, pc="SendError", http_status=500, error_valid=True))
-        if not s.stream:
-            if s.completion_tokens < s.max_tokens:
-                out.append(replace(s, completion_tokens=s.completion_tokens + 1, pc="Generate"))
-            for r in FINISH_REASONS:
-                if s.completion_tokens == s.max_tokens and r != "length":
-                    continue
-                out.append(replace(s, finish_reason=r, pc="Serialize"))
-        else:
-            out.append(replace(s, pc="EncodeSSE", headers_sent=True, http_status=200))
-    elif pc == "EncodeSSE":
-        if s.completion_tokens < s.max_tokens:
-            out.append(
-                replace(
-                    s,
-                    completion_tokens=s.completion_tokens + 1,
-                    sse_frames=s.sse_frames + ("chunk",),
-                    pc="Generate",
-                )
-            )
-        for r in FINISH_REASONS:
-            if s.completion_tokens == s.max_tokens and r != "length":
-                continue
-            tail = ("final_chunk", "usage_chunk", "done") if s.include_usage else ("final_chunk", "done")
-            out.append(
-                replace(
-                    s,
-                    finish_reason=r,
-                    sse_frames=s.sse_frames + tail,
-                    done_emitted=True,
-                    total_tokens=s.prompt_tokens + s.completion_tokens,
-                    response_valid=True,
-                    pc="SendResponse",
-                )
-            )
-    elif pc == "Serialize":
-        out.append(
-            replace(
-                s,
-                total_tokens=s.prompt_tokens + s.completion_tokens,
-                response_valid=True,
-                http_status=200,
-                pc="SendResponse",
-            )
-        )
-    elif pc == "SendResponse":
-        out.append(replace(s, response_closed=True, pc="Done"))
-    elif pc == "SendError":
-        out.append(replace(s, response_closed=True, pc="Done"))
-    elif pc == "Done":
-        out.append(s)  # StutterDone
+def _succ_parse_http(s: State) -> list[State]:
+    out = [replace(s, pc="SendError", http_status=400, error_valid=True)]
+    is_chat_post = s.http_path == "/v1/chat/completions" and s.http_method == "POST"
+    is_models_get = s.http_path == "/v1/models" and s.http_method == "GET"
+    if is_chat_post or is_models_get:
+        out.append(replace(s, pc="ValidateAuth"))
+    if s.http_path == "/health" and s.http_method == "GET":
+        out.append(replace(s, pc="SendResponse", http_status=200, response_valid=True))
+    if s.http_path == "/other":
+        out.append(replace(s, pc="SendError", http_status=404, error_valid=True))
+    bad_chat = s.http_path == "/v1/chat/completions" and s.http_method != "POST"
+    bad_get = s.http_path in {"/v1/models", "/health"} and s.http_method != "GET"
+    if bad_chat or bad_get:
+        out.append(replace(s, pc="SendError", http_status=405, error_valid=True))
     return out
 
 
-def check_invariants(s: State) -> list[str]:
-    fails: list[str] = []
-    # TypeOK
-    if not (
-        s.pc in STATES
-        and s.http_method in HTTP_METHODS
-        and s.http_path in HTTP_PATHS
-        and 0 <= s.prompt_tokens <= MAX_PROMPT_TOKENS
-        and 1 <= s.max_tokens <= MAX_COMPLETION_BOUND
-        and 0 <= s.completion_tokens <= s.max_tokens
-        and 0 <= s.total_tokens <= MAX_PROMPT_TOKENS + MAX_COMPLETION_BOUND
-        and s.finish_reason in (set(FINISH_REASONS) | {"none"})
-        and all(f in SSE_FRAME_KINDS for f in s.sse_frames)
-        and s.http_status in ({0} | VALID_STATUSES)
-    ):
-        fails.append("TypeOK")
+def _succ_validate_auth(s: State) -> list[State]:
+    out = [replace(s, pc="SendError", http_status=401, error_valid=True)]
+    if s.http_path == "/v1/chat/completions":
+        out.append(replace(s, pc="ParseJSON"))
+    if s.http_path == "/v1/models":
+        out.append(replace(s, pc="SendResponse", http_status=200, response_valid=True))
+    return out
 
-    # REQ002_ResponseSchemaInv
-    if s.pc in {"SendResponse", "Done"} and s.http_status == 200 and not s.response_valid:
-        fails.append("REQ002_ResponseSchemaInv")
 
-    # REQ003_SSESyntaxInv
-    sse_ok = len(s.sse_frames) <= s.max_tokens + 3
-    for i, frame in enumerate(s.sse_frames):
-        if frame == "done" and i != len(s.sse_frames) - 1:
-            sse_ok = False
-        if frame == "usage_chunk" and not (
-            s.include_usage
-            and i == len(s.sse_frames) - 2
-            and i > 0
-            and s.sse_frames[i - 1] == "final_chunk"
-            and s.sse_frames[i + 1] == "done"
-        ):
-            sse_ok = False
-        if frame == "final_chunk" and not (
-            i + 1 < len(s.sse_frames)
-            and s.sse_frames[i + 1] == ("usage_chunk" if s.include_usage else "done")
-        ):
-            sse_ok = False
-    if s.done_emitted:
-        if s.include_usage:
-            if not (
-                len(s.sse_frames) >= 3
-                and s.sse_frames[-3] == "final_chunk"
-                and s.sse_frames[-2] == "usage_chunk"
-                and s.sse_frames[-1] == "done"
-            ):
-                sse_ok = False
-        elif not (
-            len(s.sse_frames) >= 2
-            and s.sse_frames[-2] == "final_chunk"
-            and s.sse_frames[-1] == "done"
-        ):
-            sse_ok = False
-    if s.pc in {"SendResponse", "Done"} and s.headers_sent and not s.done_emitted:
-        sse_ok = False
-    if not sse_ok:
-        fails.append("REQ003_SSESyntaxInv")
+def _succ_generate(s: State) -> list[State]:
+    out: list[State] = []
+    if not s.headers_sent and s.completion_tokens == 0:
+        out.append(replace(s, pc="SendError", http_status=500, error_valid=True))
+    if s.stream:
+        out.append(replace(s, pc="EncodeSSE", headers_sent=True, http_status=200))
+        return out
+    if s.completion_tokens < s.max_tokens:
+        out.append(replace(s, completion_tokens=s.completion_tokens + 1, pc="Generate"))
+    for reason in FINISH_REASONS:
+        if s.completion_tokens == s.max_tokens and reason != "length":
+            continue
+        out.append(replace(s, finish_reason=reason, pc="Serialize"))
+    return out
 
-    # REQ004_ErrorSchemaInv
-    if (s.pc == "SendError" or (s.pc == "Done" and s.error_valid)) and not (
-        s.error_valid and s.http_status in ERROR_STATUSES
-    ):
-        fails.append("REQ004_ErrorSchemaInv")
 
-    # REQ005_UsageAccountingInv
-    if (
-        s.response_valid
-        and s.http_path == "/v1/chat/completions"
-        and (
-            s.total_tokens != s.prompt_tokens + s.completion_tokens
-            or s.cached_tokens > s.prompt_tokens
+def _succ_encode_sse(s: State) -> list[State]:
+    out: list[State] = []
+    if s.completion_tokens < s.max_tokens:
+        out.append(
+            replace(
+                s,
+                completion_tokens=s.completion_tokens + 1,
+                sse_frames=s.sse_frames + ("chunk",),
+                pc="Generate",
+            )
         )
-    ):
-        fails.append("REQ005_UsageAccountingInv")
-
-    # REQ006_FinishReasonInv
-    if (
-        s.response_valid
-        and s.http_path == "/v1/chat/completions"
-        and s.finish_reason not in FINISH_REASONS
-    ):
-        fails.append("REQ006_FinishReasonInv")
-
-    # NoErrorAfterSSECommitInv
-    if s.headers_sent and s.pc == "SendError":
-        fails.append("NoErrorAfterSSECommitInv")
-
-    # TerminalCleanInv
-    if s.pc == "Done" and not (s.response_closed and (s.response_valid != s.error_valid)):
-        fails.append("TerminalCleanInv")
-
-    return fails
+    tail = ("final_chunk", "usage_chunk", "done") if s.include_usage else ("final_chunk", "done")
+    for reason in FINISH_REASONS:
+        if s.completion_tokens == s.max_tokens and reason != "length":
+            continue
+        out.append(
+            replace(
+                s,
+                finish_reason=reason,
+                sse_frames=s.sse_frames + tail,
+                done_emitted=True,
+                total_tokens=s.prompt_tokens + s.completion_tokens,
+                response_valid=True,
+                pc="SendResponse",
+            )
+        )
+    return out
 
 
-def run_python_checker() -> int:
-    inits = initial_states()
+_SIMPLE_TRANSITIONS = {
+    "Init": lambda s: [replace(s, pc="ParseHTTP")],
+    "ParseJSON": lambda s: [replace(s, pc="ValidateSchema"), replace(s, pc="SendError", http_status=400, error_valid=True)],
+    "ValidateSchema": lambda s: [replace(s, pc="ValidateParams"), replace(s, pc="SendError", http_status=400, error_valid=True)],
+    "ValidateParams": lambda s: [replace(s, pc="Dispatch"), replace(s, pc="SendError", http_status=400, error_valid=True)],
+    "Dispatch": lambda s: [replace(s, pc="Generate", dispatched=True), replace(s, pc="SendError", http_status=429, error_valid=True)],
+    "Serialize": lambda s: [replace(s, total_tokens=s.prompt_tokens + s.completion_tokens, response_valid=True, http_status=200, pc="SendResponse")],
+    "SendResponse": lambda s: [replace(s, response_closed=True, pc="Done")],
+    "SendError": lambda s: [replace(s, response_closed=True, pc="Done")],
+    "Done": lambda s: [s],
+    "ParseHTTP": _succ_parse_http,
+    "ValidateAuth": _succ_validate_auth,
+    "Generate": _succ_generate,
+    "EncodeSSE": _succ_encode_sse,
+}
+
+
+def successors(s: State) -> list[State]:
+    """Compute all next states permitted by HeraldServer.tla."""
+    handler = _SIMPLE_TRANSITIONS.get(s.pc)
+    return handler(s) if handler is not None else []
+
+
+def _type_ok(s: State) -> bool:
+    checks = (
+        s.pc in STATES,
+        s.http_method in HTTP_METHODS,
+        s.http_path in HTTP_PATHS,
+        0 <= s.prompt_tokens <= MAX_PROMPT_TOKENS,
+        1 <= s.max_tokens <= MAX_COMPLETION_BOUND,
+        0 <= s.completion_tokens <= s.max_tokens,
+        0 <= s.total_tokens <= MAX_PROMPT_TOKENS + MAX_COMPLETION_BOUND,
+        s.finish_reason in (set(FINISH_REASONS) | {"none"}),
+        all(f in SSE_FRAME_KINDS for f in s.sse_frames),
+        s.http_status in ({0} | VALID_STATUSES),
+    )
+    return all(checks)
+
+
+def _valid_usage_frame_at(s: State, i: int) -> bool:
+    frames = s.sse_frames
+    if not s.include_usage or i <= 0 or i != len(frames) - 2:
+        return False
+    return frames[i - 1] == "final_chunk" and frames[i + 1] == "done"
+
+
+def _sse_frame_order_ok(s: State) -> bool:
+    frames = s.sse_frames
+    if len(frames) > s.max_tokens + 3:
+        return False
+    expected_after_final = "usage_chunk" if s.include_usage else "done"
+    for i, frame in enumerate(frames):
+        if frame == "done" and i != len(frames) - 1:
+            return False
+        if frame == "usage_chunk" and not _valid_usage_frame_at(s, i):
+            return False
+        if frame == "final_chunk" and (i + 1 >= len(frames) or frames[i + 1] != expected_after_final):
+            return False
+    return True
+
+
+def _sse_syntax_ok(s: State) -> bool:
+    if not _sse_frame_order_ok(s):
+        return False
+    frames = s.sse_frames
+    if s.done_emitted:
+        expected_tail = ("final_chunk", "usage_chunk", "done") if s.include_usage else ("final_chunk", "done")
+        if frames[-len(expected_tail) :] != expected_tail:
+            return False
+    if s.pc in {"SendResponse", "Done"} and s.headers_sent and not s.done_emitted:
+        return False
+    return True
+
+
+def _inv_response_schema(s: State) -> bool:
+    return not (s.pc in {"SendResponse", "Done"} and s.http_status == 200 and not s.response_valid)
+
+
+def _inv_error_schema(s: State) -> bool:
+    needs_err = s.pc == "SendError" or (s.pc == "Done" and s.error_valid)
+    return not needs_err or (s.error_valid and s.http_status in ERROR_STATUSES)
+
+
+def _inv_usage_accounting(s: State) -> bool:
+    if not (s.response_valid and s.http_path == "/v1/chat/completions"):
+        return True
+    return s.total_tokens == s.prompt_tokens + s.completion_tokens and s.cached_tokens <= s.prompt_tokens
+
+
+def _inv_finish_reason(s: State) -> bool:
+    if not (s.response_valid and s.http_path == "/v1/chat/completions"):
+        return True
+    return s.finish_reason in FINISH_REASONS
+
+
+def _inv_no_error_after_commit(s: State) -> bool:
+    return not (s.headers_sent and s.pc == "SendError")
+
+
+def _inv_terminal_clean(s: State) -> bool:
+    return s.pc != "Done" or (s.response_closed and s.response_valid != s.error_valid)
+
+
+_INVARIANTS = (
+    ("TypeOK", _type_ok),
+    ("REQ002_ResponseSchemaInv", _inv_response_schema),
+    ("REQ003_SSESyntaxInv", _sse_syntax_ok),
+    ("REQ004_ErrorSchemaInv", _inv_error_schema),
+    ("REQ005_UsageAccountingInv", _inv_usage_accounting),
+    ("REQ006_FinishReasonInv", _inv_finish_reason),
+    ("NoErrorAfterSSECommitInv", _inv_no_error_after_commit),
+    ("TerminalCleanInv", _inv_terminal_clean),
+)
+
+
+def check_invariants(s: State) -> list[str]:
+    """Evaluate all eight safety invariants on state `s`."""
+    return [name for name, predicate in _INVARIANTS if not predicate(s)]
+
+
+def _explore_state_graph(
+    inits: list[State],
+) -> tuple[set[State], dict[State, list[State]], set[str], set[int], bool, int] | None:
     visited: set[State] = set(inits)
     queue: deque[State] = deque(inits)
     adj: dict[State, list[State]] = {}
@@ -315,129 +327,134 @@ def run_python_checker() -> int:
         invs = check_invariants(s)
         if invs:
             print(f"Python model checker FAILED invariants {invs} at state: {s}")
-            return 1
-
+            return None
         reached_pcs.add(s.pc)
         if s.http_status in VALID_STATUSES:
             reached_statuses.add(s.http_status)
         if s.pc == "Dispatch" and s.http_method == "POST" and s.http_path == "/v1/chat/completions":
             dispatched_from_post = True
-
         succs = successors(s)
         if not succs:
             print(f"Python model checker FAILED: deadlock at state {s}")
-            return 1
+            return None
         adj[s] = succs
         edge_count += len(succs)
         for nxt in succs:
             if nxt not in visited:
                 visited.add(nxt)
                 queue.append(nxt)
+    return visited, adj, reached_pcs, reached_statuses, dispatched_from_post, edge_count
 
-    # Check non-Done cycles (with WF_vars(Next), any reachable cycle or SCC of size > 1
-    # outside Done would allow infinite non-termination).
-    index_counter = 0
+
+def _pop_scc(tarjan_stack: list[State], on_stack: set[State], root: State) -> list[State]:
+    scc: list[State] = []
+    while True:
+        w = tarjan_stack.pop()
+        on_stack.remove(w)
+        scc.append(w)
+        if w == root:
+            return scc
+
+
+def _is_non_done_cycle(scc: list[State], adj: dict[State, list[State]]) -> bool:
+    if len(scc) > 1:
+        return any(st.pc != "Done" for st in scc)
+    return scc[0].pc != "Done" and scc[0] in adj[scc[0]]
+
+
+def _tarjan_step(
+    root: State,
+    adj: dict[State, list[State]],
+    tarjan_state: tuple[dict[State, int], dict[State, int], set[State], list[State], list[int]],
+) -> int:
+    indices, lowlink, on_stack, tarjan_stack, counter_box = tarjan_state
+    indices[root] = lowlink[root] = counter_box[0]
+    counter_box[0] += 1
+    tarjan_stack.append(root)
+    on_stack.add(root)
+    call_stack: list[tuple[State, int]] = [(root, 0)]
+    cycles = 0
+    while call_stack:
+        v, idx = call_stack[-1]
+        nbrs = adj[v]
+        if idx < len(nbrs):
+            call_stack[-1] = (v, idx + 1)
+            w = nbrs[idx]
+            if w not in indices:
+                indices[w] = lowlink[w] = counter_box[0]
+                counter_box[0] += 1
+                tarjan_stack.append(w)
+                on_stack.add(w)
+                call_stack.append((w, 0))
+            elif w in on_stack:
+                lowlink[v] = min(lowlink[v], indices[w])
+            continue
+        call_stack.pop()
+        if call_stack:
+            lowlink[call_stack[-1][0]] = min(lowlink[call_stack[-1][0]], lowlink[v])
+        if lowlink[v] == indices[v] and _is_non_done_cycle(_pop_scc(tarjan_stack, on_stack, v), adj):
+            cycles += 1
+    return cycles
+
+
+def _count_non_done_cycles(visited: set[State], adj: dict[State, list[State]]) -> int:
     indices: dict[State, int] = {}
-    lowlink: dict[State, int] = {}
-    on_stack: set[State] = set()
-    tarjan_stack: list[State] = []
-    call_stack: list[tuple[State, int]] = []
-    non_done_cycles = 0
+    tarjan_state = (indices, {}, set(), [], [0])
+    return sum(_tarjan_step(root, adj, tarjan_state) for root in visited if root not in indices)
 
-    for root in visited:
-        if root in indices:
-            continue
-        indices[root] = lowlink[root] = index_counter
-        index_counter += 1
-        tarjan_stack.append(root)
-        on_stack.add(root)
-        call_stack.append((root, 0))
-        while call_stack:
-            v, idx = call_stack[-1]
-            nbrs = adj[v]
-            if idx < len(nbrs):
-                call_stack[-1] = (v, idx + 1)
-                w = nbrs[idx]
-                if w not in indices:
-                    indices[w] = lowlink[w] = index_counter
-                    index_counter += 1
-                    tarjan_stack.append(w)
-                    on_stack.add(w)
-                    call_stack.append((w, 0))
-                elif w in on_stack:
-                    lowlink[v] = min(lowlink[v], indices[w])
-            else:
-                call_stack.pop()
-                if call_stack:
-                    parent = call_stack[-1][0]
-                    lowlink[parent] = min(lowlink[parent], lowlink[v])
-                if lowlink[v] == indices[v]:
-                    scc: list[State] = []
-                    while True:
-                        w = tarjan_stack.pop()
-                        on_stack.remove(w)
-                        scc.append(w)
-                        if w == v:
-                            break
-                    if len(scc) > 1:
-                        if any(st.pc != "Done" for st in scc):
-                            non_done_cycles += 1
-                    elif scc[0].pc != "Done" and scc[0] in adj[scc[0]]:
-                        non_done_cycles += 1
 
-    if non_done_cycles:
-        print(f"Python model checker FAILED: found {non_done_cycles} non-Done cycle(s)")
-        return 1
-
-    # Check every headers_sent state reaches done_emitted /\ response_closed (REQ003_StreamCommitLiveness)
-    # and every (pc=Generate /\ stream) state reaches (done_emitted \/ error_valid) /\ response_closed.
-    # Since the state graph is finite, acyclic outside Done, and deadlock-free, it suffices to verify
-    # that every terminal Done state reachable from those states satisfies the target predicate.
-    done_ok_stream: dict[State, bool] = {}
+def _postorder_from(root: State, adj: dict[State, list[State]], seen: set[State]) -> list[State]:
     order: list[State] = []
-    seen_dfs: set[State] = set()
-    for root in inits:
-        if root in seen_dfs:
-            continue
-        stack: list[tuple[State, bool]] = [(root, False)]
-        while stack:
-            node, expanded = stack.pop()
-            if expanded:
-                order.append(node)
-                continue
-            if node in seen_dfs:
-                continue
-            seen_dfs.add(node)
+    stack: list[tuple[State, bool]] = [(root, False)]
+    while stack:
+        node, expanded = stack.pop()
+        if expanded:
+            order.append(node)
+        elif node not in seen:
+            seen.add(node)
             stack.append((node, True))
-            for nxt in adj[node]:
-                if nxt != node and nxt not in seen_dfs:
-                    stack.append((nxt, False))
+            stack.extend((nxt, False) for nxt in adj[node] if nxt != node and nxt not in seen)
+    return order
 
+
+def _check_stream_liveness(inits: list[State], visited: set[State], adj: dict[State, list[State]]) -> bool:
+    seen_dfs: set[State] = set()
+    order: list[State] = []
+    for root in inits:
+        if root not in seen_dfs:
+            order.extend(_postorder_from(root, adj, seen_dfs))
+    done_ok_stream: dict[State, bool] = {}
     for node in order:
-        if node.pc == "Done":
-            done_ok_stream[node] = node.done_emitted and node.response_closed
-        else:
-            done_ok_stream[node] = all(done_ok_stream[n] for n in adj[node])
-
+        ok = (node.done_emitted and node.response_closed) if node.pc == "Done" else all(done_ok_stream[n] for n in adj[node])
+        done_ok_stream[node] = ok
     for s in visited:
         if s.headers_sent and not done_ok_stream[s]:
             print(f"Python model checker FAILED REQ003_StreamCommitLiveness at {s}")
-            return 1
+            return False
+    return True
 
+
+def run_python_checker() -> int:
+    """Run exhaustive BFS/SCC verification mirroring HeraldServer.tla."""
+    inits = initial_states()
+    explored = _explore_state_graph(inits)
+    if explored is None:
+        return 1
+    visited, adj, reached_pcs, reached_statuses, dispatched_from_post, edge_count = explored
+    non_done_cycles = _count_non_done_cycles(visited, adj)
+    if non_done_cycles:
+        print(f"Python model checker FAILED: found {non_done_cycles} non-Done cycle(s)")
+        return 1
+    if not _check_stream_liveness(inits, visited, adj):
+        return 1
     if not dispatched_from_post:
         print("Python model checker FAILED REQ-001 reachability: Dispatch not reached from POST /v1/chat/completions")
         return 1
-
     missing_pcs = set(STATES) - reached_pcs
-    if missing_pcs:
-        print(f"Python model checker FAILED: unreachable state(s): {sorted(missing_pcs)}")
-        return 1
-
     missing_statuses = VALID_STATUSES - reached_statuses
-    if missing_statuses:
-        print(f"Python model checker FAILED: unreachable HTTP status(es): {sorted(missing_statuses)}")
+    if missing_pcs or missing_statuses:
+        print(f"Python model checker FAILED: missing states={sorted(missing_pcs)}, statuses={sorted(missing_statuses)}")
         return 1
-
     print(
         f"Python exhaustive model checker PASSED: {len(visited)} distinct states, "
         f"{edge_count} transitions, 8/8 invariants, 3/3 temporal properties, "
@@ -453,6 +470,7 @@ def run_tlc(
     cfg_file: Path = CFG_FILE,
     metadir: Path | None = None,
 ) -> int:
+    """Execute official TLC on one TLA+ specification and configuration."""
     java = shutil.which("java")
     if not java:
         print("WARNING: java not found; skipping TLC execution.")
@@ -499,11 +517,11 @@ def run_tlc(
 
 
 def run_library_tlc(tlc_jar: Path) -> int:
+    """Execute TLC on any local library models under lib/*/model/."""
     lib_dir = ROOT / "lib"
     if not lib_dir.exists():
         return 0
-    tla_files = sorted(lib_dir.glob("*/model/*.tla"))
-    for tla_file in tla_files:
+    for tla_file in sorted(lib_dir.glob("*/model/*.tla")):
         cfg_file = tla_file.with_suffix(".cfg")
         if not cfg_file.exists():
             print(f"TLC model checking FAILED: missing sibling config {cfg_file}")
@@ -517,6 +535,7 @@ def run_library_tlc(tlc_jar: Path) -> int:
 
 
 def main() -> int:
+    """Parse CLI arguments and run Python and optional TLC model checks."""
     parser = argparse.ArgumentParser(description="Verify Herald TLA+ model.")
     parser.add_argument("--tlc-jar", type=Path, default=DEFAULT_TLC_JAR, help="Path to tla2tools.jar")
     parser.add_argument("--skip-tlc", action="store_true", help="Run only the Python exhaustive checker")

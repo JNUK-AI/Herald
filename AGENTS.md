@@ -2,46 +2,46 @@
 
 > **Note:** The 8 reusable libraries (`sse`, `json`, `http`, `gguf`, `tokenizer`, `speculative`, `compute`, `opencl`) were migrated to `../victorios/userspace/libs/` and are consumed via `VICTORIOS_LIBS_DIR` (`-DVICTORIOS_LIBS_BUILD_TESTS=OFF`).
 
-This document defines the mandatory engineering, modeling, documentation, style, and Git conventions for AI agents and human contributors working on **Herald**.
+This document defines the mandatory engineering, modelling, documentation, style, and Git rules for contributors working on **Herald**.
 
 ---
 
 ## 1. Model-First Law
 
-The formal artifacts under `model/` are the **normative source of truth**:
+The formal artefacts under `model/` are the **normative source of truth**:
 
-1. `model/sysml/` — OMG SysML v2.0 types, requirements (`REQ-001`..`REQ-020`, plus any future `REQ-XXX`), standards catalog (`HeraldStandards.sysml`), ports, composition, state machine, and verification objectives.
-2. `model/schemas/` — OpenAI Chat Completions JSON Schemas (Draft-07, `draft-handrews-json-schema-01`).
-3. `model/tla/` — TLA+ formal specification (`HeraldServer.tla`, `HeraldServer.cfg`) verified by both Python BFS/SCC and official TLC.
+1. `model/sysml/` defines OMG SysML v2.0 types, requirements (`REQ-001`..`REQ-021-03`), standards catalogue, composition, state machine, and verification objectives.
+2. `model/schemas/` defines OpenAI Chat Completions JSON Schemas (Draft-07, `draft-handrews-json-schema-01`).
+3. `model/tla/` defines TLA+ formal specifications (`HeraldServer.tla`, `ToolCallParser.tla`, `PrefixCacheSync.tla`) verified with Python BFS/SCC and TLC.
 
-**Workflow rule:** Never change HTTP routing, status codes, payload schemas, SSE framing, token accounting, or state transitions in implementation code without first updating the corresponding SysML v2, JSON Schema, and TLA+ artifacts and passing `python3 tools/verify_all.py`.
+**Workflow rule:** Update SysML v2, JSON Schema, and TLA+ artefacts before editing protocol code. Pass `python3 tools/verify_all.py` after every model change.
 
-**Requirement-Derived Implementation Law (Zero Unallocated Features):** Every feature, subsystem, runtime capability, platform target, and model-support mechanism in `lib/`, `include/`, and `src/` **must** be derived from a declared `requirement def <'REQ-XXX'>` in `model/sysml/HeraldRequirements.sysml`. No unallocated ("gold-plated") feature may be added directly to implementation code. Before writing C++23 code for any new capability:
+**Requirement-Derived Implementation Law (Zero Unallocated Features):** Every feature in `lib/`, `include/`, and `src/` derives from a declared `requirement def <'REQ-XXX'>` in `model/sysml/HeraldRequirements.sysml`. Do not add unallocated features directly to implementation code. Before adding C++23 code for a new capability:
 
-1. Add any governing standard/specification item to `model/sysml/HeraldStandards.sysml`.
+1. Add any governing standard item to `model/sysml/HeraldStandards.sysml`.
 2. Add `requirement def <'REQ-XXX'>` with `@NormativeRef` and `dependency` in `model/sysml/HeraldRequirements.sysml`.
 3. Add matching `satisfy` binding in `model/sysml/HeraldBlocks.sysml` and `verify` objective in `model/sysml/HeraldVerification.sysml`.
 4. Pass `python3 tools/verify_all.py`.
-5. Implement in C++23 (`lib/` if reusable, otherwise `include/` / `src/`) citing `REQ-XXX` in Doxygen `@details` and inline comments.
+5. Implement in C++23 citing the leaf `REQ-XXX-NN` ID in Doxygen `@details` and inline comments.
 
-`tools/check_sysml.py` (`check_cpp_feature_traceability`) automatically rejects any C++ file lacking a `REQ-XXX` citation or citing an undeclared `REQ-XXX`.
+`tools/check_sysml.py` (`check_cpp_feature_traceability`) rejects any C++ file lacking a `REQ-XXX` citation or citing an undeclared ID.
 
-**Normative Grounding Rule:** Every SysML v2 requirement (`requirement def <'REQ-XXX'>`) in `model/sysml/HeraldRequirements.sysml` **must** link to at least one `NormativeSpecification` item in `model/sysml/HeraldStandards.sysml` via **both**:
+**Normative Grounding Rule:** Every `requirement def` in `model/sysml/HeraldRequirements.sysml` links to `NormativeSpecification` items in `model/sysml/HeraldStandards.sysml` via both:
 
-1. At least one `@NormativeRef { spec_name = "..."; clause = "..."; uri = "https://..."; }` annotation inside the requirement body (`spec_name` avoids the SysML v2 reserved keyword `standard`).
-2. A SysML v2 `dependency <name> from <RequirementDef> to <StandardItem>, ...;` statement linking it to the catalog.
+1. At least one `@NormativeRef { spec_name = "..."; clause = "..."; uri = "https://..."; }` annotation inside the requirement body.
+2. A SysML v2 `dependency <name> from <RequirementDef> to <StandardItem>, ...;` statement linking to the catalogue.
 
-`tools/check_sysml.py` and `tools/tests/test_model_traceability.py` enforce this rule automatically and reject unlinked requirements or unreferenced catalog entries.
+`tools/check_sysml.py` and `tools/tests/test_model_traceability.py` reject unlinked requirements and unreferenced catalogue entries.
 
-**Zero SysML v2 Problems Law (Project-Wide Convention):** Every `.sysml` model in the repository (`model/sysml/` and every `lib/<name>/model/`) **must** have **0 parse errors, 0 semantic errors, and 0 warnings**:
+**Zero SysML v2 Problems Law:** Every `.sysml` model in `model/sysml/` and `lib/<name>/model/` must report **0 errors and 0 warnings**:
 
 1. Zero `syster --stdlib-path .tools/sysml.library` diagnostics on any project `.sysml` file.
-2. Strict metaclass typing: `item` usages must be typed by `item def`, and `attribute` usages must be typed by `attribute def`, `enum def`, or scalar types (never mismatched).
-3. No SysML v2 reserved keywords (`state`, `frame`, `standard`, `message`, `done`) used as bare feature, subject, attribute, or item identifiers.
-4. No unused `private import` statements (e.g., `ScalarValues::*` when no scalar type is referenced in the package).
-5. Every `requirement def` linked via both `@NormativeRef` and `dependency` to a `NormativeSpecification` item.
+2. Match metaclass typing strictly: type `item` with `item def`, and `attribute` with `attribute def`, `enum def`, or scalar types.
+3. Avoid bare SysML v2 reserved keywords (`state`, `frame`, `standard`, `message`, `done`) as feature or subject names.
+4. Remove unused `private import` statements (for example, `ScalarValues::*` when unreferenced).
+5. Link every `requirement def` via `@NormativeRef` and `dependency` to a `NormativeSpecification` item.
 
-`tools/check_sysml.py` (`check_sysml_hygiene`) and `tools/tests/test_model_traceability.py` enforce these rules automatically across both top-level and per-library SysML v2 models.
+`tools/check_sysml.py` (`check_sysml_hygiene`) and `tools/tests/test_model_traceability.py` enforce these checks across top-level and library SysML models.
 
 ---
 
@@ -94,12 +94,12 @@ doxygen Doxyfile
 
 ### Vanguard `1705c03` Strict Adherence Rules
 
-- **Requirement Granularity (`[granularity]`):** Keep parent requirements `REQ-001`..`REQ-021` decomposed into atomic leaf requirements (`REQ-XXX-NN`), each one active sentence (`<= 25` words, `<= 2` conjunctions, single `shall`), with leaf-only inline citations in `include/` and `src/`.
-- **Clean Code & MISRA C++:2023 (`[code_standards]`, `tools/vanguard/rules/CODING_STANDARDS.md`):** Keep functions within `<= 50` body lines, `<= 5` parameters, `<= 4` nesting levels, and `<= 12` cyclomatic complexity. Legacy runners (`Qwen4ExpRunner`, `Qwen35Runner`, etc.) and flat `include/herald/` namespaces migrate incrementally into `code_standards` and directory-aligned namespaces.
-- **Full-Spectrum Test Matrix (`[testing]`, `profile = "service"`):** Satisfy all nine service disciplines (`unit`, `smoke`, `integration`, `system`, `coverage`, `fuzz`, `performance`, `security`, `resilience`) bound via `testCategories` and `testTargets` in `model/sysml/HeraldVerification.sysml`.
-- **Sanitiser Completeness & Per-File Coverage (`[sanitisers]`, `[coverage]`):** Include every `src/[A-Z]*.cpp` file in `herald_asan_tests`, keep `verification/fuzz/fuzz_request_handler.cpp` green, and maintain aggregate and per-file `gcov` line, function, and branch floors.
-- **British English & SI Units (`[ste100]`):** Write normative prose, SysML docs, and commit reports in British English with metric SI units, using `verification/acronym-allowlist.json` for domain acronyms.
-- **Commit Engineering Reports (`[commit_report]`):** For every substantive commit, generate and validate `docs/reports/commits/YYYY-MM-DD-<slug>.md` with Executive Summary, diagrams/SVG charts, and LaTeX math (or use a justified `Report-Exempt` trailer).
+- **Requirement Granularity (`[granularity]`):** Decompose `REQ-001`..`REQ-021` into atomic leaves (`REQ-XXX-NN`). Keep each leaf to one active `shall` sentence (`<= 25` words). Use leaf-only inline citations.
+- **Clean Code & MISRA C++:2023 (`[code_standards]`):** Follow `tools/vanguard/rules/CODING_STANDARDS.md`. Limit functions to `<= 50` lines, `<= 5` parameters, `<= 4` nesting levels, and `<= 12` cyclomatic complexity. Migrate legacy runners incrementally.
+- **Full-Spectrum Test Matrix (`[testing]`, `profile = "service"`):** Satisfy all nine service disciplines. Bind `testCategories` and `testTargets` inside `model/sysml/HeraldVerification.sysml`.
+- **Sanitiser Completeness & Per-File Coverage (`[sanitisers]`, `[coverage]`):** List every `src/[A-Z]*.cpp` file in `herald_asan_tests`. Keep `verification/fuzz/fuzz_request_handler.cpp` green and hold per-file `gcov` floors.
+- **British English & SI Units (`[ste100]`):** Write normative prose, SysML docs, and commit reports in British English with SI units. Register domain acronyms in `verification/acronym-allowlist.json`.
+- **Commit Engineering Reports (`[commit_report]`):** Add `docs/reports/commits/YYYY-MM-DD-<slug>.md` for every substantive commit. Include an Executive Summary, diagrams or charts, and LaTeX math. Use `Report-Exempt` only with a rationale.
 
 ---
 
@@ -125,7 +125,7 @@ Herald follows **Conventional Commits 1.0.0** (<https://www.conventionalcommits.
   - `verify` — Changes to model checkers, invariants, or verification gates
   - `docs` — Documentation, `ARCHITECTURE.md`, `AGENTS.md`, `README.md`, Doxygen fixes
   - `refactor` — Behavior-preserving structural change
-  - `style` — Formatting only (e.g., `clang-format` WebKit compliance)
+  - `style` — Formatting only (such as `clang-format` WebKit compliance)
   - `test` — Unit, schema, SSE, or traceability tests
   - `build` — CMake/Ninja/Doxygen/toolchain build configuration
   - `chore` — Repository maintenance, `.gitignore`, dependencies
@@ -133,7 +133,7 @@ Herald follows **Conventional Commits 1.0.0** (<https://www.conventionalcommits.
 - **Allowed scopes:** `sysml`, `tla`, `schema`, `http`, `auth`, `runner`, `gguf`, `serializer`, `sse`, `tools`, `docs`, `repo` (`runner` and `gguf` cover AMD `gfx1200` kernels and `Qwen3.5-4B-Q4_K_M.gguf` support).
 - **Trailers:**
   - `Refs: REQ-00X` is **mandatory** whenever a commit touches requirements, models, schemas, or protocol behavior.
-  - `Verified-By:` is optional (e.g., `Verified-By: tools/verify_all.py`).
+  - `Verified-By:` is optional (for example, `Verified-By: tools/verify_all.py`).
 
 ### Examples
 
@@ -149,9 +149,9 @@ Verified-By: tools/verify_all.py
 
 ### Branching & Repository Hygiene
 
-- Make atomic, single-concern commits. Do not mix formatting-only sweeps with behavioral changes.
+- Make atomic, single-concern commits. Do not mix formatting-only sweeps with behavioural changes.
 - Never force-push or rewrite history on `main`.
-- Never commit generated or downloaded artifacts: `.tools/`, `build/`, `states/`, `__pycache__/`, `.pytest_cache/`, `*.pyc`, `*.out`.
+- Never commit generated or downloaded artefacts: `.tools/`, `build/`, `states/`, `__pycache__/`, `.pytest_cache/`, `*.pyc`, `*.out`.
 
 ---
 
@@ -159,13 +159,13 @@ Verified-By: tools/verify_all.py
 
 ### Implementation & Platform Constraints
 
-- **C++23 & Standard Library Exclusively (`ISO/IEC 14882:2024`):** Zero third-party C/C++ libraries are permitted (no `llama.cpp`, `nlohmann/json`, `Boost`, `cpp-httplib`, `fmt`, `Eigen`, etc.). All HTTP/1.1 handling, JSON parsing (RFC 8259), Draft-07 validation, SSE framing, GGUF v3 loading, tokenization, `Q4_K_M` dequantization, and inference execution must be implemented in-tree using only C++23, the C++ standard library, and direct OS/hardware interfaces (`POSIX.1-2024` sockets/`mmap`/`dlopen`, CPU reference, OpenCL 1.2/3.0, Apple Metal, and optional AMD `gfx1200` Wave32/WMMA).
-- **Target Platform (`REQ-008`):** General-purpose **POSIX.1-2024** hosts via a pluggable compute-backend HAL: (1) portable C++23 CPU reference backend, (2) `dlopen` **OpenCL 1.2/3.0** backend covering **AMD `gfx1200`** (primary host), **Polaris**, **NVIDIA Kepler**, and **NVIDIA Maxwell**, (3) **Apple Metal** backend for **Apple M1**, and (4) optional native AMD `gfx1200` Wave32 / 16×16×16 WMMA acceleration.
-- **Reference / Pioneer Model:** `/models/unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-Q4_K_M.gguf` (GGUF v3, `Q4_K_M` quantization, Qwen3.5-4B hybrid Gated DeltaNet + full GQA attention + MTP auxiliary heads).
-- **Reusable Library Isolation (`lib/`, `REQ-010`):** Any code that could be reused in other projects (e.g., `lib/json/`, `lib/http/`, `lib/sse/`, `lib/gguf/`) **must** live in a self-contained sub-library under `lib/<name>/`. Dependencies are strictly one-way: `include/` and `src/` may depend on `lib/*`; `lib/*` may depend only on the C++23 standard library, direct OS/hardware ABIs, or other `lib/*` sub-libraries — **never** on Herald-specific headers or sources (`include/`, `src/`). Enforced automatically by `check_library_isolation()` in `tools/check_sysml.py`.
-- **Scoped Per-Library Formal Verification (`lib/<name>/model/`, `REQ-011`):** Every sub-library under `lib/<name>/` **must** be individually formally verified via its own formal model (`lib/<name>/model/*.tla` + sibling `.cfg` and/or `*.sysml`) and standalone tests — **scoped strictly to the subset required by Herald's declared `REQ-XXX` requirements** (no unrequired spec surface or gold-plated verification). Each library formal model must cite its governing Herald `REQ-XXX` IDs. Enforced automatically by `check_library_formal_verification()` in `tools/check_sysml.py`.
+- **C++23 & Standard Library Exclusively (`ISO/IEC 14882:2024`):** Use zero third-party C/C++ libraries. Implement HTTP, JSON, Draft-07 validation, SSE, GGUF loading, tokenisation, dequantisation, and inference in-tree using C++23 and direct OS/hardware interfaces.
+- **Target Platform (`REQ-008`):** Target POSIX.1-2024 hosts through a pluggable compute HAL. Backends cover C++23 CPU, `dlopen` OpenCL (`gfx1200`, Polaris, Kepler, Maxwell), and Apple Metal (M1).
+- **Reference / Pioneer Model:** `/models/unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-Q4_K_M.gguf` (GGUF v3, `Q4_K_M`, hybrid Gated DeltaNet + full GQA attention + MTP).
+- **Reusable Library Isolation (`lib/`, `REQ-010`):** Put shared libraries (`lib/json/`, `lib/http/`, `lib/sse/`, `lib/gguf/`) under `lib/<name>/`. Keep dependencies one-way: `include/` and `src/` include `lib/*`, never the reverse. `tools/check_sysml.py` enforces this rule.
+- **Scoped Per-Library Formal Verification (`lib/<name>/model/`, `REQ-011`):** Verify each library with its own formal model and test suite. Scope each model strictly to Herald's declared `REQ-XXX` IDs. `tools/check_sysml.py` enforces this rule.
 
-All C++ code targets **ISO/IEC 14882:2024 (C++23)** — and OpenCL C 1.2 kernel files (`*.cl`) are held to the same formatting, Doxygen, and requirement-traceability standards — following the **WebKit Code Style Guidelines** (<https://webkit.org/code-style-guidelines/>), enforced by [.clang-format](file:///home/jon/Documents/Code/JNUKAi/Herald/.clang-format).
+Target **ISO/IEC 14882:2024 (C++23)** for C++ code and OpenCL C 1.2 for `*.cl` kernels. Format both with **WebKit Code Style** via [.clang-format](file:///home/jon/Documents/Code/JNUKAi/Herald/.clang-format).
 
 | Rule | Herald / WebKit Standard |
 |---|---|
@@ -187,7 +187,7 @@ All C++ code targets **ISO/IEC 14882:2024 (C++23)** — and OpenCL C 1.2 kernel 
 
 ## 5. Mandatory Doxygen Documentation Standard
 
-Every C++ header, C++ source file, and OpenCL C 1.2 kernel file (`*.cl`, parsed by `Doxyfile` via `EXTENSION_MAPPING = cl=C`) **must** provide Doxygen comments conforming to `Doxyfile` (`WARN_IF_UNDOCUMENTED = YES`, `WARN_NO_PARAMDOC = YES`, `WARN_AS_ERROR = FAIL_ON_WARNINGS`) on **all**:
+Add strict Doxygen comments to every C++ header, source file, and OpenCL `*.cl` kernel. `Doxyfile` fails on any warning (`WARN_AS_ERROR = FAIL_ON_WARNINGS`). Document all:
 
 1. **Data types:** `class`, `struct`, `enum class`, `using` type aliases, and `concept` definitions (plus each enumerator and field).
 2. **Public constants:** `inline constexpr`, `static constexpr`, and `extern const` constants (including units and normative source).
@@ -197,7 +197,7 @@ Every C++ header, C++ source file, and OpenCL C 1.2 kernel file (`*.cl`, parsed 
    - `@tparam` — Every template parameter and its concept/semantic requirement.
    - `@param[in]`, `@param[out]`, `@param[in,out]` — Every function parameter with directionality.
    - `@return` — Return value semantics (omit only for `void` functions).
-   - `@throws` — Every exception that may propagate, or explicitly `@throws None (noexcept).`.
+   - `@throws` — Every exception that propagates, or `@throws None (noexcept).`.
 
 ### Reference C++23 Example (WebKit Style + Doxygen + Inline Citations)
 
@@ -309,9 +309,9 @@ Cite exact specifications, clauses, and model identifiers inline wherever a rule
 
 Before concluding any task or creating a commit:
 
-1. Model changes (if any) are reflected across `model/sysml/`, `model/schemas/`, and `model/tla/`, and every requirement links to `model/sysml/HeraldStandards.sysml` via `@NormativeRef` and `dependency`.
-2. Every implemented feature in `lib/`, `include/`, and `src/` traces to a declared `REQ-XXX` in `model/sysml/HeraldRequirements.sysml` (zero unallocated features); reusable sub-libraries under `lib/<name>/` have zero back-dependencies on Herald-specific headers (`REQ-010`) and carry their own formal model under `lib/<name>/model/` scoped strictly to Herald's requirements (`REQ-011`).
-3. `python3 tools/verify_all.py` passes (SysML v2 + `syster --stdlib-path .tools/sysml.library` + `check_sysml_hygiene` with 0 parse/semantic/hygiene errors / 0 warnings across **all** `.sysml` models in `model/sysml/` and `lib/*/model/`, Python BFS/SCC, TLC on top-level and per-library models, `pytest`), and the installed `.git/hooks/pre-commit` hook runs cleanly on commit.
-4. Any C++ code uses **exclusively C++23 + the C++ standard library** (plus direct OS/hardware ABIs for `x86-64` and AMD `gfx1200`; zero third-party C/C++ libraries), passes `clang-format --dry-run --Werror` (WebKit style), and passes `doxygen Doxyfile` with zero warnings.
-5. Public types, constants, and method implementations have complete Doxygen blocks (`@brief`, `@details`, `@param`, `@tparam`, `@return`, `@throws`) and high-value inline spec citations.
-6. Git commit follows Conventional Commits 1.0.0 with `Refs: REQ-00X` trailers where applicable, and `git status` shows no untracked build/tool artifacts.
+1. Update `model/sysml/`, `model/schemas/`, and `model/tla/`. Link every requirement to `HeraldStandards.sysml`.
+2. Trace every feature in `include/` and `src/` to a leaf `REQ-XXX-NN` ID. Keep `lib/<name>/` isolated (`REQ-010`, `REQ-011`).
+3. Pass `python3 tools/verify_all.py` with zero SysML, TLC, BFS, pytest, test-matrix, or `code-standards` errors.
+4. Use C++23 and the standard library only. Pass `clang-format --dry-run --Werror` and `doxygen Doxyfile` with zero warnings.
+5. Add complete Doxygen tags and inline spec citations to all public APIs.
+6. Follow Conventional Commits 1.0.0 with `Refs:` trailers. Leave `git status` clean of stray artefacts.

@@ -22,22 +22,164 @@ namespace {
         std::string word;
         bool first = true;
         while (stream >> word) {
-            if (!first)
+            if (!first) {
                 tokens.push_back(" " + word);
-            else
+            } else {
                 tokens.push_back(std::move(word));
+            }
             first = false;
         }
         return tokens;
     }
 
+    /// @brief Trims the earliest matching stop sequence from `piece` (`REQ-006-02`).
+    /// @param[in] accumulated Full text generated so far including `piece`.
+    /// @param[in] stopSequences Configured stop strings.
+    /// @param[in,out] piece Current token piece truncated when a stop sequence matches.
+    /// @return `true` if a stop sequence matched.
+    /// @throws None (noexcept).
+    [[nodiscard]] bool trimAtStopSequence(
+        std::string_view accumulated,
+        const std::vector<std::string>& stopSequences,
+        std::string& piece) noexcept
+    {
+        for (const std::string& stopSeq : stopSequences) {
+            if (stopSeq.empty()) {
+                continue;
+            }
+            const std::size_t pos = accumulated.find(stopSeq);
+            if (pos == std::string_view::npos) {
+                continue;
+            }
+            const std::size_t keep = accumulated.size() - pos;
+            if (keep <= piece.size()) {
+                piece.resize(piece.size() - keep);
+            }
+            return true;
+        }
+        return false;
+    }
+
+    /// @brief Routes parsed thinking events through `toolParser` when active (`REQ-013-01`, `REQ-016-01`).
+    /// @param[in] events Thinking-parser output events.
+    /// @param[in,out] toolParser Optional streaming XML tool-call parser.
+    /// @param[in,out] out Destination event vector.
+    /// @throws std::bad_alloc if appending events allocates.
+    void forwardThinkingEvents(
+        std::vector<TokenEvent> events,
+        std::optional<StreamingToolCallParser>& toolParser,
+        std::vector<TokenEvent>& out)
+    {
+        for (TokenEvent& thinkEv : events) {
+            if (!thinkEv.isReasoning && toolParser) {
+                for (TokenEvent& tcEv : toolParser->feed(thinkEv.text)) {
+                    out.push_back(std::move(tcEv));
+                }
+            } else {
+                out.push_back(std::move(thinkEv));
+            }
+        }
+    }
+
+    /// @brief Runs the deterministic pseudo-token loop and flushes streaming parsers (`REQ-006-02`).
+    /// @param[in] fullTokens Token sequence to emit.
+    /// @param[in] request Original validated request (stop sequences, tools, limits).
+    /// @param[in,out] output Destination generation output event buffer.
+    /// @return Pair of `{completionTokens, finishReason}`.
+    /// @throws std::bad_alloc if appending strings or events allocates.
+    [[nodiscard]] std::pair<std::uint64_t, FinishReason> emitDeterministicTokens(
+        const std::vector<std::string>& fullTokens,
+        const ChatCompletionRequest& request,
+        ModelRunner::GenerationOutput& output)
+    {
+        const std::uint64_t limit = request.maxTokens.value_or(static_cast<std::uint64_t>(fullTokens.size()));
+        const bool toolsActive = !request.tools.empty() && request.toolChoiceMode != ToolChoiceMode::None;
+        StreamingThinkingParser thinkingParser(false);
+        std::optional<StreamingToolCallParser> toolParser;
+        if (toolsActive) {
+            toolParser.emplace(request.tools, "det");
+        }
+        std::string accumulated;
+        FinishReason reason = FinishReason::Stop;
+        std::uint64_t completionTokens = 0;
+        for (const std::string& tok : fullTokens) {
+            if (completionTokens >= limit) {
+                reason = FinishReason::Length;
+                break;
+            }
+            std::string piece = tok;
+            accumulated.append(piece);
+            const bool hitStop = trimAtStopSequence(accumulated, request.stop, piece);
+            ++completionTokens;
+            if (!piece.empty()) {
+                forwardThinkingEvents(thinkingParser.feed(piece), toolParser, output.events);
+            }
+            if (hitStop) {
+                reason = FinishReason::Stop;
+                break;
+            }
+        }
+        forwardThinkingEvents(thinkingParser.flush(), toolParser, output.events);
+        if (toolParser) {
+            for (TokenEvent& ev : toolParser->flush()) {
+                output.events.push_back(std::move(ev));
+            }
+            if (toolParser->emittedToolCalls() > 0 && reason == FinishReason::Stop) {
+                reason = FinishReason::ToolCalls;
+            }
+        }
+        return std::pair<std::uint64_t, FinishReason> { completionTokens, reason };
+    }
+
+    /// @brief Removes a queued ticket and records shutdown or timeout rejection statistics.
+    /// @param[in,out] waitQueue FIFO ticket queue.
+    /// @param[in] ticket Ticket identifier to remove.
+    /// @param[in] shuttingDown Whether shutdown triggered the wake-up.
+    /// @param[in,out] stats Admission statistics updated in place.
+    /// @throws None (noexcept).
+    void recordQueueExit(
+        std::vector<std::uint64_t>& waitQueue,
+        std::uint64_t ticket,
+        bool shuttingDown,
+        AdmissionStats& stats) noexcept
+    {
+        const std::vector<std::uint64_t>::iterator it = std::find(waitQueue.begin(), waitQueue.end(), ticket);
+        if (it != waitQueue.end()) {
+            waitQueue.erase(it);
+        }
+        if (shuttingDown) {
+            ++stats.rejectedShutdown;
+        } else {
+            ++stats.rejectedTimeout;
+        }
+    }
+
+    /// @brief Reports whether an incoming waiter must be rejected without entering the queue (`REQ-014-01`).
+    /// @param[in] maxQueued Maximum permitted queued waiters (`0` disables queueing).
+    /// @param[in] queueTimeoutMs Wait timeout in milliseconds (`0` disables waiting).
+    /// @param[in] queuedCount Current queued waiter count.
+    /// @return `true` when queueing is disabled or full.
+    /// @throws None (noexcept).
+    [[nodiscard]] bool shouldRejectQueueFull(
+        std::size_t maxQueued,
+        std::uint64_t queueTimeoutMs,
+        std::size_t queuedCount) noexcept
+    {
+        return maxQueued == 0 || queueTimeoutMs == 0 || queuedCount >= maxQueued;
+    }
+
 } // namespace
 
 AdmissionQueue::AdmissionQueue(std::size_t maxConcurrent, std::size_t maxQueued, std::uint64_t queueTimeoutMs)
-    : m_maxConcurrent(std::max<std::size_t>(1, maxConcurrent))
-    , m_maxQueued(maxQueued)
-    , m_queueTimeoutMs(queueTimeoutMs)
 {
+    configure(maxConcurrent, maxQueued, queueTimeoutMs);
+}
+
+void AdmissionQueue::configure(std::size_t maxConcurrent, std::size_t maxQueued, std::uint64_t queueTimeoutMs)
+{
+    m_maxConcurrent = std::max<std::size_t>(1, maxConcurrent);
+    m_maxQueued = maxQueued;
+    m_queueTimeoutMs = queueTimeoutMs;
     m_waitQueue.reserve(m_maxQueued);
 }
 
@@ -48,43 +190,33 @@ bool AdmissionQueue::acquire() noexcept
         ++m_stats.rejectedShutdown;
         return false;
     }
-
     // Fast path: admit immediately only when no earlier ticket is already waiting (strict FIFO).
     if (m_inFlight < m_maxConcurrent && m_waitQueue.empty()) {
         ++m_inFlight;
         ++m_stats.admittedImmediate;
         return true;
     }
-
-    if (m_maxQueued == 0 || m_queueTimeoutMs == 0 || m_waitQueue.size() >= m_maxQueued) {
+    if (shouldRejectQueueFull(m_maxQueued, m_queueTimeoutMs, m_waitQueue.size())) {
         ++m_stats.rejectedQueueFull;
         return false;
     }
-
     const std::uint64_t ticket = m_nextTicket++;
     m_waitQueue.push_back(ticket);
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(m_queueTimeoutMs);
-
+    const std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(m_queueTimeoutMs);
+    const auto canAdmit = [&]() noexcept {
+        return !m_shuttingDown && m_inFlight < m_maxConcurrent && !m_waitQueue.empty() && m_waitQueue.front() == ticket;
+    };
     const bool ready = m_cv.wait_until(lock, deadline, [&]() noexcept {
-        return m_shuttingDown
-            || (m_inFlight < m_maxConcurrent && !m_waitQueue.empty() && m_waitQueue.front() == ticket);
+        return m_shuttingDown || canAdmit();
     });
-
-    if (ready && !m_shuttingDown && m_inFlight < m_maxConcurrent
-        && !m_waitQueue.empty() && m_waitQueue.front() == ticket) {
+    if (ready && canAdmit()) {
         m_waitQueue.erase(m_waitQueue.begin());
         ++m_inFlight;
         ++m_stats.admittedQueued;
         m_cv.notify_all();
         return true;
     }
-
-    if (const auto it = std::find(m_waitQueue.begin(), m_waitQueue.end(), ticket); it != m_waitQueue.end())
-        m_waitQueue.erase(it);
-    if (m_shuttingDown)
-        ++m_stats.rejectedShutdown;
-    else
-        ++m_stats.rejectedTimeout;
+    recordQueueExit(m_waitQueue, ticket, m_shuttingDown, m_stats);
     m_cv.notify_all();
     return false;
 }
@@ -93,8 +225,9 @@ void AdmissionQueue::release() noexcept
 {
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        if (m_inFlight > 0)
+        if (m_inFlight > 0) {
             --m_inFlight;
+        }
     }
     m_cv.notify_all();
 }
@@ -122,9 +255,9 @@ DeterministicModelRunner::DeterministicModelRunner(
     std::string replyText,
     std::size_t maxQueued,
     std::uint64_t queueTimeoutMs)
-    : m_admission(maxConcurrent, maxQueued, queueTimeoutMs)
-    , m_replyText(std::move(replyText))
 {
+    m_admission.configure(maxConcurrent, maxQueued, queueTimeoutMs);
+    m_replyText = std::move(replyText);
 }
 
 DeterministicModelRunner::~DeterministicModelRunner() noexcept
@@ -134,7 +267,7 @@ DeterministicModelRunner::~DeterministicModelRunner() noexcept
 
 std::expected<void, APIError> DeterministicModelRunner::loadGgufMetadata(std::string_view path)
 {
-    auto mapped = Gguf::MappedFile::openReadOnly(path);
+    std::expected<Gguf::MappedFile, Gguf::ErrorCode> mapped = Gguf::MappedFile::openReadOnly(path);
     if (!mapped) {
         return std::unexpected(makeApiError(
             Http::StatusCode::InternalServerError,
@@ -143,7 +276,7 @@ std::expected<void, APIError> DeterministicModelRunner::loadGgufMetadata(std::st
             "model_load_failed"));
     }
 
-    auto view = Gguf::FileView::parse(mapped->bytes());
+    std::expected<Gguf::FileView, Gguf::ErrorCode> view = Gguf::FileView::parse(mapped->bytes());
     if (!view) {
         return std::unexpected(makeApiError(
             Http::StatusCode::InternalServerError,
@@ -152,22 +285,24 @@ std::expected<void, APIError> DeterministicModelRunner::loadGgufMetadata(std::st
             "model_parse_failed"));
     }
 
-    m_mappedFile = std::move(*mapped);
-    m_ggufView = std::move(*view);
+    this->m_mappedFile.emplace(std::move(*mapped));
+    this->m_ggufView.emplace(std::move(*view));
     return { };
 }
 
 std::optional<std::string_view> DeterministicModelRunner::loadedArchitecture() const noexcept
 {
-    if (!m_ggufView)
+    if (!m_ggufView) {
         return std::nullopt;
+    }
     return m_ggufView->getString("general.architecture");
 }
 
 std::size_t DeterministicModelRunner::loadedTensorCount() const noexcept
 {
-    if (!m_ggufView)
+    if (!m_ggufView) {
         return 0;
+    }
     return m_ggufView->tensors().size();
 }
 
@@ -208,92 +343,23 @@ std::expected<ModelRunner::GenerationOutput, APIError> DeterministicModelRunner:
     }
 
     std::uint64_t promptTokens = 0;
-    for (const auto& msg : request.messages)
+    for (const ChatMessage& msg : request.messages) {
         promptTokens += splitPseudoTokens(msg.content).size();
-
+    }
     const bool jsonMode = (request.responseFormat.type == ResponseFormatType::JsonObject
         || request.responseFormat.type == ResponseFormatType::JsonSchema);
-    const auto fullTokens = jsonMode
+    const std::vector<std::string> fullTokens = jsonMode
         ? std::vector<std::string> { R"({"ok":true})" }
         : splitPseudoTokens(m_replyText);
-    const std::uint64_t limit = request.maxTokens.value_or(static_cast<std::uint64_t>(fullTokens.size()));
 
     GenerationOutput output;
-    std::string accumulated;
-    FinishReason reason = FinishReason::Stop;
-    std::uint64_t completionTokens = 0;
-
-    const bool toolsActive = !request.tools.empty() && request.toolChoiceMode != ToolChoiceMode::None;
-    StreamingThinkingParser thinkingParser(false);
-    std::optional<StreamingToolCallParser> toolParser;
-    if (toolsActive)
-        toolParser.emplace(request.tools, "det");
-
-    for (const auto& tok : fullTokens) {
-        if (completionTokens >= limit) {
-            reason = FinishReason::Length;
-            break;
-        }
-
-        std::string piece = tok;
-        accumulated.append(piece);
-
-        bool hitStop = false;
-        for (const auto& stopSeq : request.stop) {
-            if (!stopSeq.empty()) {
-                if (const std::size_t pos = accumulated.find(stopSeq); pos != std::string::npos) {
-                    const std::size_t keep = accumulated.size() - pos;
-                    if (keep <= piece.size())
-                        piece.resize(piece.size() - keep);
-                    hitStop = true;
-                    break;
-                }
-            }
-        }
-
-        ++completionTokens;
-        if (!piece.empty()) {
-            for (auto& thinkEv : thinkingParser.feed(piece)) {
-                if (!thinkEv.isReasoning && toolParser) {
-                    for (auto& tcEv : toolParser->feed(thinkEv.text))
-                        output.events.push_back(std::move(tcEv));
-                } else {
-                    output.events.push_back(std::move(thinkEv));
-                }
-            }
-        }
-        if (hitStop) {
-            reason = FinishReason::Stop;
-            break;
-        }
-    }
-
-    for (auto& thinkEv : thinkingParser.flush()) {
-        if (!thinkEv.isReasoning && toolParser) {
-            for (auto& tcEv : toolParser->feed(thinkEv.text))
-                output.events.push_back(std::move(tcEv));
-        } else {
-            output.events.push_back(std::move(thinkEv));
-        }
-    }
-
-    if (toolParser) {
-        for (auto& ev : toolParser->flush())
-            output.events.push_back(std::move(ev));
-        if (toolParser->emittedToolCalls() > 0 && reason == FinishReason::Stop)
-            reason = FinishReason::ToolCalls;
-    }
-
-    output.events.push_back(TokenEvent { .text = "", .isFinal = true, .finishReason = reason });
+    const std::pair<std::uint64_t, FinishReason> emitted = emitDeterministicTokens(fullTokens, request, output);
+    output.events.push_back(TokenEvent { .text = "", .isFinal = true, .finishReason = emitted.second });
 
     // REQ-005-01: always construct TokenUsage through checked makeTokenUsage().
-    const auto usage = makeTokenUsage(promptTokens, completionTokens);
+    const std::expected<TokenUsage, Http::StatusCode> usage = makeTokenUsage(promptTokens, emitted.first);
     if (!usage) {
-        return std::unexpected(makeApiError(
-            usage.error(),
-            "Token usage overflow",
-            "server_error",
-            "usage_overflow"));
+        return std::unexpected(makeApiError(usage.error(), "Token usage overflow", "server_error", "usage_overflow"));
     }
     output.usage = *usage;
     return output;

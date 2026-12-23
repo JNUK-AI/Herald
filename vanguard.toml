@@ -95,7 +95,7 @@ umbrella_header_dirs = [
 
 [ste100]
 mode = "markdown_comments"
-markdown_files = ["verification/TCB.md"]
+markdown_files = ["verification/TCB.md", "README.md", "AGENTS.md", "ARCHITECTURE.md"]
 acronym_allowlist = "verification/acronym-allowlist.json"
 project_identifiers = [
     "Herald",
@@ -142,6 +142,7 @@ python_roots = [
     "tools/install_hooks.py",
     "tools/provision_vanguard_tools.py",
     "tools/vanguard_hooks.py",
+    "tools/check_tla.py",
 ]
 
 [coverage]
@@ -233,13 +234,21 @@ python_roots = [
     "tools/install_hooks.py",
     "tools/provision_vanguard_tools.py",
     "tools/vanguard_hooks.py",
+    "tools/check_tla.py",
 ]
 cpp_roots = [
     "include/herald/Types.hpp",
     "src/Types.cpp",
     "include/herald/Schemas.hpp",
+    "src/Schemas.cpp",
     "include/herald/ResponseSerializer.hpp",
     "src/ResponseSerializer.cpp",
+    "include/herald/RequestHandler.hpp",
+    "src/RequestHandler.cpp",
+    "include/herald/TcpServer.hpp",
+    "src/TcpServer.cpp",
+    "include/herald/ModelRunner.hpp",
+    "src/ModelRunner.cpp",
 ]
 include_dirs = [
     "include",

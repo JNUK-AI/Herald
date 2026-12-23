@@ -2,7 +2,7 @@
 
 > **Note:** The 8 reusable libraries (`sse`, `json`, `http`, `gguf`, `tokenizer`, `speculative`, `compute`, `opencl`) were migrated to `../victorios/userspace/libs/` and are linked via `VICTORIOS_LIBS_DIR` in `CMakeLists.txt`.
 
-Herald is a model-driven, formally verified OpenAI-compatible `POST /v1/chat/completions` inference server over GGUF models. Its normative contracts live in OMG SysML v2.0, TLA+, and JSON Schema Draft-07 artifacts; the target C++23 server (ISO/IEC 14882:2024) is derived from and verified against those models.
+Herald is a model-driven, formally verified OpenAI-compatible `POST /v1/chat/completions` inference server over GGUF models. Normative contracts live in OMG SysML v2.0, TLA+, and JSON Schema Draft-07 artefacts. The C++23 server (`ISO/IEC 14882:2024`) conforms to those models.
 
 ---
 
@@ -28,12 +28,12 @@ flowchart LR
     TLA -. "invariants & transitions" .-> Cpp
 ```
 
-The model artifacts are the **single source of truth**:
+The model artefacts are the **single source of truth**:
 
-- **Requirements, Standards & Structural Contracts**: `model/sysml/` defines types, 22 normative standard catalog items (`HeraldStandards.sysml`), requirements (`REQ-001`..`REQ-020`) linked to those standards via `@NormativeRef` and `dependency`, ports, part composition, internal flows, `satisfy` bindings, the `HandleChatCompletion` state machine, and verification objectives. **Every feature in the C++23 implementation must derive from a declared `REQ-XXX` requirement** (zero unallocated features; enforced by `tools/check_sysml.py`).
+- **Requirements, Standards & Structural Contracts**: `model/sysml/` defines types, `23` normative catalogue items (`HeraldStandards.sysml`), and `76` parent/leaf requirements (`REQ-001`..`REQ-021-03`). It also defines ports, composition, `satisfy` bindings, `HandleChatCompletion`, and verification objectives. **Every C++23 feature derives from a declared `REQ-XXX-NN` leaf** (zero unallocated features).
 - **Wire-Level Payload Contracts**: `model/schemas/` encodes the exact OpenAI JSON shapes using JSON Schema Draft-07 (`draft-handrews-json-schema-01`), compatible with `fastjsonschema` 2.21.2.
-- **Behavioral Proofs**: `model/tla/` (`HeraldServer.tla`, `ToolCallParser.tla`, `PrefixCacheSync.tla`) exhaustively checks safety invariants, deadlock freedom, and temporal liveness properties under both the Python BFS/SCC checker and official TLA+ TLC (`tla2tools.jar`).
-- **Implementation**: C++23 code in `lib/`, `include/herald/`, and `src/` uses **exclusively C++23 + the C++ standard library** (zero third-party C/C++ libraries), targeting portable **POSIX.1-2024** hosts via a pluggable compute-backend HAL (`lib/compute` CPU reference, `lib/opencl` 127-kernel `dlopen` OpenCL 1.2 [`82 generic + 45 amd/gfx1200` Wave32/WMMA] verified on **AMD `gfx1200`**, with Apple Metal M1 remaining pending) supporting pioneer `/models/unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-Q4_K_M.gguf` (`REQ-009`) and multi-architecture `Qwen4-35B-A3B` (`REQ-019`) with native `blk.40` MTP speculative decoding and QSA sparse FlashAttention (`--no-qsa`). It derives its types, exhaustive state transitions, and boundary checks directly from the verified model, formatted with `.clang-format` (WebKit) and documented with `Doxyfile` (including `*.cl` via `EXTENSION_MAPPING = cl=C`).
+- **Behavioural Proofs**: `model/tla/` (`HeraldServer.tla`, `ToolCallParser.tla`, `PrefixCacheSync.tla`) checks invariants, deadlock freedom, and liveness. Python BFS/SCC and official TLA+ TLC execute every proof.
+- **Implementation**: C++23 code in `lib/`, `include/herald/`, and `src/` uses **exclusively C++23 and the standard library** (zero third-party deps). It targets POSIX.1-2024 hosts via pluggable CPU and `dlopen` OpenCL backends (`gfx1200` verified; Apple Metal M1 pending). Supported models include `Qwen3.5-4B` (`REQ-009`) and sharded `Qwen4-35B-A3B` (`REQ-019-01`). Code follows `.clang-format` (WebKit) and `Doxyfile` (zero warnings).
 
 ---
 
@@ -130,7 +130,7 @@ flowchart LR
 
 ---
 
-## 4. Behavioral Architecture (`HandleChatCompletion`)
+## 4. Behavioural Architecture (`HandleChatCompletion`)
 
 The request lifecycle state machine in `model/sysml/HeraldBehavior.sysml` and `model/tla/HeraldServer.tla` comprises exactly **13 states** and **24 transitions** (verified for 1:1 state-set equality by `tools/tests/test_model_traceability.py`).
 
@@ -181,7 +181,7 @@ stateDiagram-v2
 #### Safety Invariants (8)
 1. `TypeOK`: Every state variable remains within its declared finite domain.
 2. `REQ002_ResponseSchemaInv`: Any state in `{SendResponse, Done}` with `http_status = 200` has `response_valid = TRUE`.
-3. `REQ003_SSESyntaxInv`: `done` only appears as the final frame, `final_chunk` immediately precedes `done`, `done_emitted` implies `[..., final_chunk, done]`, and no committed SSE stream reaches `{SendResponse, Done}` without `done_emitted = TRUE`.
+3. `REQ003_SSESyntaxInv`: `done` appears only as the final frame, right after `final_chunk`. Committed SSE streams require `done_emitted = TRUE` before closing.
 4. `REQ004_ErrorSchemaInv`: Reaching `SendError` (or `Done` via error) guarantees `error_valid = TRUE` and `http_status ∈ {400, 401, 404, 405, 429, 500}`.
 5. `REQ005_UsageAccountingInv`: `response_valid => total_tokens = prompt_tokens + completion_tokens`.
 6. `REQ006_FinishReasonInv`: `response_valid => finish_reason ∈ {"stop", "length", "content_filter", "tool_calls", "function_call"}`.
@@ -221,25 +221,25 @@ stateDiagram-v2
 
 When deriving the C++23 server from the formal model:
 
-1. **`part def` → Cohesive Classes**: Each SysML `part def` maps to a WebKit-styled class in namespace `Herald` with explicit constructor injection for its ports.
-2. **`port def` → Concepts / Typed Interfaces**: Model ports become `concept` constraints or pure abstract interfaces returning `std::expected<T, APIError>` (ISO/IEC 14882:2024) for recoverable protocol/validation errors.
-3. **`state def HandleChatCompletion` → Exhaustive State Machine**: Encode all 13 states as `enum class RequestState` and handle every transition in an exhaustive `switch` with no catch-all `default:` so compilers flag missing states under `-Werror=switch`.
+1. **`part def` → Cohesive Classes**: Map each SysML `part def` to a WebKit-styled class in namespace `Herald`.
+2. **`port def` → Concepts / Typed Interfaces**: Map model ports to concepts or abstract interfaces returning `std::expected<T, APIError>`.
+3. **`state def HandleChatCompletion` → Exhaustive State Machine**: Encode all 13 states in `enum class RequestState`. Handle every state explicitly under `-Werror=switch`.
 4. **Invariants → Checked Boundaries**:
    - `REQ-005` (`total_tokens == prompt_tokens + completion_tokens`) is computed inside a single factory helper returning `TokenUsage`, never assembled ad-hoc by callers.
    - `NoErrorAfterSSECommitInv` is enforced structurally by transitioning ownership from a pre-commit response builder to a post-commit `SSEStreamWriter` that exposes no error-status API.
-5. **GGUF & Syscall Isolation**: `ModelRunner` isolates GGUF v3 loading, hybrid state/KV-cache management, and micro-kernel syscalls behind a narrow boundary so HTTP/JSON/SSE logic remains unit-testable without model weights.
+5. **GGUF & Syscall Isolation**: `ModelRunner` isolates GGUF loading, KV-cache state, and kernel calls. HTTP and JSON code stays testable without weights.
 
 ### 6.1 Exclusive C++23 & Standard Library Policy
 
-The implementation uses **C++23 (`ISO/IEC 14882:2024`) and the C++ standard library exclusively**—no third-party C/C++ libraries (`llama.cpp`, `nlohmann/json`, `Boost`, `cpp-httplib`, `fmt`, `Eigen`, etc.). All HTTP/1.1 framing, JSON parsing/serialization (RFC 8259), Draft-07 schema checks, SSE encoding, GGUF v3 parsing, tokenization, `Q4_K_M` dequantization, and tensor execution are implemented in-tree over standard C++23 plus direct OS/hardware ABIs.
+The implementation uses **C++23 (`ISO/IEC 14882:2024`) and the C++ standard library exclusively** with zero third-party C/C++ libraries. All HTTP/1.1 framing, JSON coding, schema validation, SSE encoding, GGUF loading, tokenisation, dequantisation, and inference run in-tree over direct OS/hardware ABIs.
 
 ### 6.2 Target Hardware Platform (`POSIX.1-2024` + Pluggable Compute HAL)
 
 - **Host (`POSIX.1-2024`, System V AMD64 ABI on primary host):** Network I/O, request lifecycle orchestration, JSON/SSE handling, `mmap`-backed GGUF weight ingestion, and `dlopen` compute runtime loading.
 - **Verified Backends (`--backend auto|opencl|cpu`, `--kernel-profile auto|generic|x86_64/generic|amd/zen3|amd/gfx1200`):**
-  1. `lib/compute/` — 3-tier CPU kernel hierarchy under `kernels/`: `generic/` (portable C++23 scalar oracle) + `generic/qwen/qwen35/`, `x86_64/generic/` (baseline x86-64 using fused SSE2 + 4-token register tiling + hybrid spin/sleep `ThreadPool`, `6.33 tok/s` ctx-32 decode vs `4.49 tok/s` unfused `BASELINE_X86_64.md`), and `amd/zen3/` (runtime CPUID+XGETBV-dispatched AVX2+FMA3+F16C compiled per-file with `-mavx2 -mfma -mf16c`, `10.08 tok/s` ctx-32 decode, `21.24 tok/s` prefill slope `32→64`, `benchmarks/OPT10_CPU_ZEN3.md`).
-  2. `lib/opencl/` — `dlopen` **OpenCL 1.2/3.0** backend embedding 148 modular OpenCL C 1.2 kernels (`94` under `kernels/generic/` + `kernels/generic/qwen/qwen35/` [`Core.cl`: 42, `Quant.cl`: 35, `Qwen35.cl`: 17] incl. native `F16` `matVecF16`/`matMatF16`, on-device PLE `pleNormGate`/`pleCircularConv1dAdd`, fused `hcUpCombine`, 7 tiered VRAM+`PinnedHostZeroCopy` MoE remap kernels, fused `headRmsNormRope` / `kNormRopeKvStore`, Qwen4 MTP `mtpConcatHc`, QSA pooling/scoring/radix top-K/sparse GQA, and on-device `applyTokenPenalties` / 2-stage bitonic `topKSelect`, and `54` under `kernels/amd/gfx1200/RDNA4.cl` incl. Wave32 `ds_bpermute` GEMV/SwiGLU/`matvec_f16`/tiered-MoE overrides, VGPR-resident 13-arg `gated_deltanet_batch_snap`, half-warp small-K `Q5_K` MoE GEMV, 7 4-wave multi-row CSR dedup small-batch MoE kernels, QSA WMMA prefill & Wave32 decode scorers, `matmat_small_q8_0` & `64 KiB` pinned PCIe staging, Wave32 GQA-grouped Split-K decode [dense & QSA sparse], Wave32 batched sparse GQA, dense & grouped MoE 16×16×16 WMMA prefill, chunkwise WY `BC=16` WMMA DeltaNet, and tiled `BQ=32, BK=16` WMMA FlashAttention-2). Supports `CL_DEVICE_TOPOLOGY_AMD` + Linux `sysfs` free-VRAM and upstream root-port PCIe link discovery, `O(1)` generation-tagged buffer and fence slot tables, `MemoryTier::PinnedHostZeroCopy`, and dual-queue `m_transferQueue` + `FenceId` async transfers. Verified live on dual **AMD `gfx1200`**.
-- **HAL Roofline Microbenchmark:** `herald_bench` (`src/bench/HeraldBench.cpp`) links only `lib/compute`, `lib/opencl`, and `lib/gguf` with zero `herald_core` dependency to isolate `Compute::Backend` bandwidth and kernel efficiency (`benchmarks/ROOFLINE_GFX1200.md`: `gfx1200` `bw_max = 300.4 GB/s`, ranking `amd/gfx1200` vs `generic` bottlenecks).
+  1. `lib/compute/` provides a 3-tier CPU kernel hierarchy: `generic/`, `x86_64/generic/` (SSE2 + spin/sleep `ThreadPool`), and `amd/zen3/` (AVX2+FMA3+F16C).
+  2. `lib/opencl/` embeds `148` modular OpenCL C 1.2 kernels (`94` generic, `54` `amd/gfx1200` Wave32/WMMA). It supports topology-aware VRAM/PCIe discovery, `O(1)` buffer/fence slot tables, `PinnedHostZeroCopy`, and dual-queue async transfers on **AMD `gfx1200`**.
+- **HAL Roofline Microbenchmark:** `herald_bench` (`src/bench/HeraldBench.cpp`) links only `compute`, `opencl`, and `gguf`. It measures raw backend bandwidth (`gfx1200`: `300.4 GB/s`).
 - **Pending Backends (`REQ-008`):** Only the **Apple Metal** backend for **Apple M1** remains pending (native AMD `gfx1200` Wave32 & 16×16×16 WMMA acceleration is implemented).
 
 ### 6.3 Reference / Pioneer Model (`Qwen3.5-4B-Q4_K_M.gguf`)
@@ -249,11 +249,11 @@ The implementation uses **C++23 (`ISO/IEC 14882:2024`) and the C++ standard libr
 - **Architecture Implications for `ModelRunner`:** Qwen3.5-4B uses a **hybrid 3:1 Gated DeltaNet + full GQA attention** architecture alongside **MTP (Multi-Token Prediction)** auxiliary heads (`blk.32.*`). Consequently, `ModelRunner` manages:
   1. Fixed-size recurrent state matrices for Gated DeltaNet linear-attention layers, with zero-copy snapshot kernels (`herald_causal_conv1d_silu_batch_snap`, `herald_gated_deltanet_batch_snap`) for speculative rollback.
   2. Standard KV caches for interleaved full-attention layers.
-  3. Implemented native MTP speculative draft/verify (`--no-mtp`, `--mtp-drafts <1..3>` default `2`) for both `Qwen3.5-4B` (`blk.32.*`, `benchmarks/OPT9_MTP.md`) and `Qwen4-35B-A3B` (`blk.40.*`, `benchmarks/QWEN4_OPT7_MTP_QSA_RDNA4.md`) using exact greedy and Leviathan et al. stochastic rejection sampling.
+  3. Native MTP speculative decoding (`--no-mtp`, `--mtp-drafts`) runs for `Qwen3.5-4B` (`blk.32.*`) and `Qwen4-35B-A3B` (`blk.40.*`) with exact rejection sampling.
 
 ### 6.4 Reusable Library Layout & Herald-Scoped Formal Verification (`lib/`, `REQ-010`, `REQ-011`)
 
-Project-agnostic components that could be reused in other projects must be placed in self-contained sub-libraries under `lib/`, each with its own standalone formal model under `lib/<name>/model/` scoped strictly to what Herald requires:
+Place reusable, project-agnostic components in self-contained libraries under `lib/`. Each library carries scoped formal models under `lib/<name>/model/`.
 
 ```text
 lib/
@@ -290,7 +290,7 @@ src/            # Herald server executable, bench/HeraldBench.cpp (herald_bench)
 | `lib/tokenizer/` | `REQ-009`, `REQ-019` | BPE vocabulary/merge loading, Qwen3.5/Qwen4 regex pre-tokenization, `qwen4` `ignore_merges` direct whole-piece lookup, special/stop token handling, chat template rendering (`BpeTokenizer.tla` incl. `DirectVocabHit`) | Tokenizer training, non-GGUF tokenizer formats |
 | `lib/speculative/` | `REQ-007`, `REQ-010`, `REQ-011`, `REQ-020` | Bounded SAM/PLD online Suffix Automaton, `ngram-simple`, `ngram-map-k`, follower-guaranteed indexing, exact greedy verify/rollback (`NgramProposer.tla` 35 states) | Learned draft models, stochastic n-gram rejection sampling |
 
-**Strict one-way dependency rule:** `include/herald/` and `src/` may include `lib/*`; sub-libraries under `lib/` may depend only on the C++23 standard library, direct OS/hardware ABIs, or sibling `lib/*` packages — never on Herald-specific headers (`include/`, `src/`). Enforced automatically by `check_library_isolation()` and `check_library_formal_verification()` in `tools/check_sysml.py`.
+**Strict one-way dependency rule:** `include/herald/` and `src/` include `lib/*`. Libraries under `lib/` depend only on C++23 stdlib, OS/hardware ABIs, or sibling `lib/*` packages. `tools/check_sysml.py` enforces this rule automatically.
 
 ---
 

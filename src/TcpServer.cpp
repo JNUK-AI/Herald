@@ -22,7 +22,7 @@ namespace Herald {
 namespace {
 
     /// @brief RAII wrapper closing a POSIX file descriptor on scope exit (`REQ-008`).
-    class UniqueFd {
+    class UniqueFd final {
     public:
         /// @brief Takes ownership of `fd`.
         /// @param[in] fd POSIX file descriptor, or `-1` for empty.
@@ -36,12 +36,15 @@ namespace {
         /// @throws None (noexcept).
         ~UniqueFd() noexcept
         {
-            if (m_fd >= 0)
+            if (m_fd >= 0) {
                 ::close(m_fd);
+            }
         }
 
         UniqueFd(const UniqueFd&) = delete;
         UniqueFd& operator=(const UniqueFd&) = delete;
+        UniqueFd(UniqueFd&&) = delete;
+        UniqueFd& operator=(UniqueFd&&) = delete;
 
         /// @brief Returns the underlying descriptor without releasing ownership.
         /// @return Raw file descriptor or `-1`.
@@ -69,11 +72,13 @@ namespace {
     [[nodiscard]] bool setNonBlockCloExec(int fd) noexcept
     {
         const int flags = ::fcntl(fd, F_GETFL, 0);
-        if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0)
+        if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
             return false;
+        }
         const int fdFlags = ::fcntl(fd, F_GETFD, 0);
-        if (fdFlags < 0 || ::fcntl(fd, F_SETFD, fdFlags | FD_CLOEXEC) < 0)
+        if (fdFlags < 0 || ::fcntl(fd, F_SETFD, fdFlags | FD_CLOEXEC) < 0) {
             return false;
+        }
         return true;
     }
 
@@ -106,12 +111,14 @@ namespace {
         while (sent < data.size()) {
             const ssize_t n = ::send(fd, data.data() + sent, data.size() - sent, sendFlags);
             if (n < 0) {
-                if (errno == EINTR)
+                if (errno == EINTR) {
                     continue;
+                }
                 return false;
             }
-            if (n == 0)
+            if (n == 0) {
                 return false;
+            }
             sent += static_cast<std::size_t>(n);
         }
         return true;
@@ -125,11 +132,65 @@ namespace {
         try {
             Http::ResponseWriter writer;
             constexpr std::string_view body = R"({"error":{"message":"Server connection queue full; retry later","type":"rate_limit_error","code":"rate_limit_exceeded"}})";
-            if (auto wire = writer.writeResponse(Http::StatusCode::TooManyRequests, "application/json", body))
+            const std::expected<std::string, Http::WriteErrorCode> wire = writer.writeResponse(Http::StatusCode::TooManyRequests, "application/json", body);
+            if (wire) {
                 (void)sendAll(clientFd, *wire);
+            }
         } catch (...) {
             // Best-effort overload rejection; never abort the accept loop.
         }
+    }
+
+    /// @brief Creates and binds a listening IPv4 TCP socket, returning the fd and bound port (`REQ-001-03`).
+    /// @param[in] config Listener host, port, and backlog configuration.
+    /// @return Pair of owned listening fd and host-byte-order bound port, or diagnostic error string.
+    /// @throws std::bad_alloc if formatting error diagnostics fails.
+    [[nodiscard]] std::expected<std::pair<int, std::uint16_t>, std::string> createListenSocket(const TcpServerConfig& config)
+    {
+        UniqueFd listenFd(::socket(AF_INET, SOCK_STREAM, 0));
+        if (listenFd.get() < 0) {
+            return std::unexpected("Failed to create TCP socket");
+        }
+        const int reuse = 1;
+        (void)::setsockopt(listenFd.get(), SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+
+        sockaddr_in addr { };
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(config.port);
+        if (::inet_pton(AF_INET, config.host.c_str(), &addr.sin_addr) != 1) {
+            return std::unexpected("Invalid bind address: " + config.host);
+        }
+        const sockaddr* const bindAddr = static_cast<const sockaddr*>(static_cast<const void*>(&addr));
+        if (::bind(listenFd.get(), bindAddr, sizeof(addr)) != 0) {
+            return std::unexpected("Failed to bind " + config.host + ':' + std::to_string(config.port));
+        }
+        if (::listen(listenFd.get(), config.listenBacklog) != 0) {
+            return std::unexpected("Failed to listen on TCP socket");
+        }
+        sockaddr_in actual { };
+        socklen_t actualLen = sizeof(actual);
+        sockaddr* const actualAddr = static_cast<sockaddr*>(static_cast<void*>(&actual));
+        if (::getsockname(listenFd.get(), actualAddr, &actualLen) != 0) {
+            return std::unexpected("Failed to query bound TCP port");
+        }
+        return std::pair<int, std::uint16_t> { listenFd.release(), ntohs(actual.sin_port) };
+    }
+
+    /// @brief Creates a non-blocking, close-on-exec shutdown self-pipe (`POSIX.1-2024`).
+    /// @return Pair of `{readFd, writeFd}`, or diagnostic error string.
+    /// @throws std::bad_alloc if constructing an error string fails.
+    [[nodiscard]] std::expected<std::pair<int, int>, std::string> createWakePipe()
+    {
+        int pipeFds[2] { -1, -1 };
+        if (::pipe(pipeFds) != 0) {
+            return std::unexpected("Failed to create shutdown self-pipe");
+        }
+        UniqueFd wakeRead(pipeFds[0]);
+        UniqueFd wakeWrite(pipeFds[1]);
+        if (!setNonBlockCloExec(wakeRead.get()) || !setNonBlockCloExec(wakeWrite.get())) {
+            return std::unexpected("Failed to configure shutdown self-pipe");
+        }
+        return std::pair<int, int> { wakeRead.release(), wakeWrite.release() };
     }
 
     /// @brief Reads bytes from `fd` into `raw` until one HTTP/1.1 request is complete or invalid (`REQ-001-03`, `REQ-017-01`).
@@ -149,8 +210,9 @@ namespace {
     {
         if (!raw.empty()) {
             const Http::RequestFraming existing = Http::inspectRequestFraming(raw, maxHeaders, maxBody);
-            if (existing.status == Http::FramingStatus::Complete || existing.status == Http::FramingStatus::Invalid)
+            if (existing.status == Http::FramingStatus::Complete || existing.status == Http::FramingStatus::Invalid) {
                 return existing;
+            }
         }
 
         std::array<char, 16384> chunk { };
@@ -158,19 +220,12 @@ namespace {
 
         while (!stopRequested.load(std::memory_order_acquire)) {
             const ssize_t n = ::recv(fd, chunk.data(), chunk.size(), 0);
-            if (n < 0) {
-                if (errno == EINTR)
-                    continue;
-                if (raw.empty())
-                    return std::nullopt;
-                return Http::inspectRequestFraming(raw, maxHeaders, maxBody);
+            if (n < 0 && errno == EINTR) {
+                continue;
             }
-            if (n == 0) {
-                if (raw.empty())
-                    return std::nullopt;
-                return Http::inspectRequestFraming(raw, maxHeaders, maxBody);
+            if (n <= 0) {
+                return raw.empty() ? std::nullopt : std::optional<Http::RequestFraming>(Http::inspectRequestFraming(raw, maxHeaders, maxBody));
             }
-
             raw.append(chunk.data(), static_cast<std::size_t>(n));
             const Http::RequestFraming framing = Http::inspectRequestFraming(raw, maxHeaders, maxBody);
             switch (framing.status) {
@@ -178,20 +233,18 @@ namespace {
                 break;
             case Http::FramingStatus::NeedMoreBody:
                 if (!reservedForBody && framing.expectedTotalBytes > 0) {
-                    const std::size_t cap = maxHeaders + 4 + maxBody;
-                    raw.reserve(std::min(framing.expectedTotalBytes, cap));
+                    raw.reserve(std::min(framing.expectedTotalBytes, maxHeaders + 4 + maxBody));
                     reservedForBody = true;
                 }
                 break;
             case Http::FramingStatus::Complete:
             case Http::FramingStatus::Invalid:
                 return framing;
+            default:
+                return framing;
             }
         }
-
-        if (raw.empty())
-            return std::nullopt;
-        return Http::inspectRequestFraming(raw, maxHeaders, maxBody);
+        return raw.empty() ? std::nullopt : std::optional<Http::RequestFraming>(Http::inspectRequestFraming(raw, maxHeaders, maxBody));
     }
 
     /// @brief Waits up to `timeoutMs` for `fd` to become readable, waking promptly on `stopRequested` (`REQ-017-01`).
@@ -210,11 +263,13 @@ namespace {
             const int slice = std::min(remaining, 50);
             pollfd pfd { .fd = fd, .events = POLLIN, .revents = 0 };
             const int rc = ::poll(&pfd, 1, slice);
-            if (rc > 0)
+            if (rc > 0) {
                 return (pfd.revents & (POLLIN | POLLHUP | POLLERR)) != 0;
+            }
             if (rc < 0) {
-                if (errno == EINTR)
+                if (errno == EINTR) {
                     continue;
+                }
                 return false;
             }
             remaining -= slice;
@@ -225,35 +280,23 @@ namespace {
 } // namespace
 
 TcpServer::TcpServer(
+    PassKey,
     InferenceServer& server,
     TcpServerConfig config,
-    int listenFd,
-    std::uint16_t boundPort,
-    int wakeReadFd,
-    int wakeWriteFd) noexcept
+    SocketHandles handles) noexcept
     : m_server(server)
     , m_config(std::move(config))
-    , m_listenFd(listenFd)
-    , m_boundPort(boundPort)
-    , m_wakeReadFd(wakeReadFd)
-    , m_wakeWriteFd(wakeWriteFd)
 {
+    m_listenFd = handles.listenFd;
+    m_boundPort = handles.boundPort;
+    m_wakeReadFd = handles.wakeReadFd;
+    m_wakeWriteFd = handles.wakeWriteFd;
 }
 
 TcpServer::~TcpServer() noexcept
 {
     requestStop();
-    {
-        std::lock_guard<std::mutex> lock(m_queueMutex);
-        m_shuttingDown = true;
-    }
-    m_queueCv.notify_all();
-    // REQ-014-03: wake any worker threads blocked in ModelRunner's FIFO admission queue before join().
-    m_server.cancelPendingRequests();
-    for (auto& w : m_workers) {
-        if (w.joinable())
-            w.join();
-    }
+    stopWorkers();
     {
         std::lock_guard<std::mutex> lock(m_queueMutex);
         while (!m_pendingFds.empty()) {
@@ -275,57 +318,57 @@ TcpServer::~TcpServer() noexcept
     }
 }
 
+void TcpServer::stopWorkers() noexcept
+{
+    {
+        std::lock_guard<std::mutex> lock(m_queueMutex);
+        m_shuttingDown = true;
+    }
+    m_queueCv.notify_all();
+    // REQ-014-03: wake any worker threads blocked in ModelRunner's FIFO admission queue before join().
+    m_server.cancelPendingRequests();
+    for (std::thread& worker : m_workers) {
+        if (worker.joinable()) {
+            worker.join();
+        }
+    }
+    m_workers.clear();
+}
+
 std::expected<std::unique_ptr<TcpServer>, std::string> TcpServer::bind(
     InferenceServer& server,
     TcpServerConfig config)
 {
-    if (config.maxConnections == 0)
+    if (config.maxConnections == 0) {
         config.maxConnections = 1;
-    if (config.maxQueuedConnections == 0)
+    }
+    if (config.maxQueuedConnections == 0) {
         config.maxQueuedConnections = 1;
-    if (config.listenBacklog <= 0)
+    }
+    if (config.listenBacklog <= 0) {
         config.listenBacklog = 16;
+    }
 
-    UniqueFd listenFd(::socket(AF_INET, SOCK_STREAM, 0));
-    if (listenFd.get() < 0)
-        return std::unexpected("Failed to create TCP socket");
+    const std::expected<std::pair<int, std::uint16_t>, std::string> listenRes = createListenSocket(config);
+    if (!listenRes) {
+        return std::unexpected(listenRes.error());
+    }
+    UniqueFd listenGuard(listenRes->first);
 
-    const int reuse = 1;
-    (void)::setsockopt(listenFd.get(), SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+    const std::expected<std::pair<int, int>, std::string> pipeRes = createWakePipe();
+    if (!pipeRes) {
+        return std::unexpected(pipeRes.error());
+    }
+    UniqueFd readGuard(pipeRes->first);
+    UniqueFd writeGuard(pipeRes->second);
 
-    sockaddr_in addr { };
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(config.port);
-    if (::inet_pton(AF_INET, config.host.c_str(), &addr.sin_addr) != 1)
-        return std::unexpected("Invalid bind address: " + config.host);
-
-    if (::bind(listenFd.get(), reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0)
-        return std::unexpected("Failed to bind " + config.host + ':' + std::to_string(config.port));
-
-    if (::listen(listenFd.get(), config.listenBacklog) != 0)
-        return std::unexpected("Failed to listen on TCP socket");
-
-    sockaddr_in actual { };
-    socklen_t actualLen = sizeof(actual);
-    if (::getsockname(listenFd.get(), reinterpret_cast<sockaddr*>(&actual), &actualLen) != 0)
-        return std::unexpected("Failed to query bound TCP port");
-    const std::uint16_t boundPort = ntohs(actual.sin_port);
-
-    int pipeFds[2] { -1, -1 };
-    if (::pipe(pipeFds) != 0)
-        return std::unexpected("Failed to create shutdown self-pipe");
-    UniqueFd wakeRead(pipeFds[0]);
-    UniqueFd wakeWrite(pipeFds[1]);
-    if (!setNonBlockCloExec(wakeRead.get()) || !setNonBlockCloExec(wakeWrite.get()))
-        return std::unexpected("Failed to configure shutdown self-pipe");
-
-    return std::unique_ptr<TcpServer>(new TcpServer(
-        server,
-        std::move(config),
-        listenFd.release(),
-        boundPort,
-        wakeRead.release(),
-        wakeWrite.release()));
+    const SocketHandles handles {
+        .listenFd = listenGuard.release(),
+        .boundPort = listenRes->second,
+        .wakeReadFd = readGuard.release(),
+        .wakeWriteFd = writeGuard.release()
+    };
+    return std::make_unique<TcpServer>(PassKey { }, server, std::move(config), handles);
 }
 
 void TcpServer::requestStop() noexcept
@@ -338,77 +381,71 @@ void TcpServer::requestStop() noexcept
     }
 }
 
+bool TcpServer::processPollEvents(short listenRevents, short wakeRevents) noexcept
+{
+    if ((wakeRevents & POLLIN) != 0) {
+        std::array<char, 64> drain { };
+        while (::read(m_wakeReadFd, drain.data(), drain.size()) > 0) { }
+        if (m_stopRequested.load(std::memory_order_acquire)) {
+            return true;
+        }
+    }
+    if ((listenRevents & POLLIN) == 0) {
+        return false;
+    }
+    const int clientFd = ::accept(m_listenFd, nullptr, nullptr);
+    if (clientFd < 0) {
+        return false;
+    }
+    bool queued = false;
+    {
+        std::lock_guard<std::mutex> lock(m_queueMutex);
+        if (!m_shuttingDown && m_pendingFds.size() < m_config.maxQueuedConnections) {
+            m_pendingFds.push_back(clientFd);
+            queued = true;
+        }
+    }
+    if (queued) {
+        m_queueCv.notify_one();
+    } else {
+        // RFC 6585 §4: reject immediately when connection queue is saturated.
+        setSocketTimeouts(clientFd, m_config.readTimeoutMs);
+        sendQueueFull429(clientFd);
+        ::close(clientFd);
+    }
+    return false;
+}
+
 void TcpServer::serve()
 {
     {
         std::lock_guard<std::mutex> lock(m_queueMutex);
         m_shuttingDown = false;
     }
-
     m_workers.reserve(m_config.maxConnections);
-    for (std::size_t i = 0; i < m_config.maxConnections; ++i)
+    for (std::size_t i = 0; i < m_config.maxConnections; ++i) {
         m_workers.emplace_back([this]() noexcept { workerLoop(); });
+    }
 
     std::array<pollfd, 2> fds {
         pollfd { .fd = m_listenFd, .events = POLLIN, .revents = 0 },
         pollfd { .fd = m_wakeReadFd, .events = POLLIN, .revents = 0 }
     };
-
     while (!m_stopRequested.load(std::memory_order_acquire)) {
         fds[0].revents = 0;
         fds[1].revents = 0;
         const int ready = ::poll(fds.data(), fds.size(), -1);
         if (ready < 0) {
-            if (errno == EINTR)
+            if (errno == EINTR) {
                 continue;
+            }
             break;
         }
-
-        if ((fds[1].revents & POLLIN) != 0) {
-            // Drain self-pipe wake bytes.
-            std::array<char, 64> drain { };
-            while (::read(m_wakeReadFd, drain.data(), drain.size()) > 0) { }
-            if (m_stopRequested.load(std::memory_order_acquire))
-                break;
-        }
-
-        if ((fds[0].revents & POLLIN) == 0)
-            continue;
-
-        const int clientFd = ::accept(m_listenFd, nullptr, nullptr);
-        if (clientFd < 0)
-            continue;
-
-        bool queued = false;
-        {
-            std::lock_guard<std::mutex> lock(m_queueMutex);
-            if (!m_shuttingDown && m_pendingFds.size() < m_config.maxQueuedConnections) {
-                m_pendingFds.push_back(clientFd);
-                queued = true;
-            }
-        }
-        if (queued) {
-            m_queueCv.notify_one();
-        } else {
-            // RFC 6585 §4: reject immediately when connection queue is saturated.
-            setSocketTimeouts(clientFd, m_config.readTimeoutMs);
-            sendQueueFull429(clientFd);
-            ::close(clientFd);
+        if (processPollEvents(fds[0].revents, fds[1].revents)) {
+            break;
         }
     }
-
-    {
-        std::lock_guard<std::mutex> lock(m_queueMutex);
-        m_shuttingDown = true;
-    }
-    m_queueCv.notify_all();
-    // REQ-014-03: wake any worker threads blocked in ModelRunner's FIFO admission queue before join().
-    m_server.cancelPendingRequests();
-    for (auto& w : m_workers) {
-        if (w.joinable())
-            w.join();
-    }
-    m_workers.clear();
+    stopWorkers();
 }
 
 void TcpServer::workerLoop() noexcept
@@ -421,8 +458,9 @@ void TcpServer::workerLoop() noexcept
                 return m_shuttingDown || !m_pendingFds.empty();
             });
             if (m_pendingFds.empty()) {
-                if (m_shuttingDown)
+                if (m_shuttingDown) {
                     return;
+                }
                 continue;
             }
             clientFd = m_pendingFds.front();
@@ -440,40 +478,29 @@ void TcpServer::handleClient(int clientFd) noexcept
         setSocketTimeouts(fd, m_config.readTimeoutMs);
         const std::size_t maxReqs = std::max<std::size_t>(1, m_config.maxKeepAliveRequests);
         std::string rxBuffer;
-
         for (std::size_t reqIdx = 0; reqIdx < maxReqs; ++reqIdx) {
-            if (reqIdx > 0 && rxBuffer.empty()) {
-                if (!waitReadableInterruptible(fd, m_config.keepAliveTimeoutMs, m_stopRequested))
-                    break;
-            }
-
-            const auto framing = readNextHttpRequest(
-                fd,
-                rxBuffer,
-                m_config.maxHeaderBytes,
-                m_config.maxBodyBytes,
-                m_stopRequested);
-            if (!framing)
+            if (reqIdx > 0 && rxBuffer.empty() && !waitReadableInterruptible(fd, m_config.keepAliveTimeoutMs, m_stopRequested)) {
                 break;
-
+            }
+            const std::optional<Http::RequestFraming> framing = readNextHttpRequest(
+                fd, rxBuffer, m_config.maxHeaderBytes, m_config.maxBodyBytes, m_stopRequested);
+            if (!framing) {
+                break;
+            }
             bool writeOk = true;
             const auto sink = [fd, &writeOk](std::string_view chunk) noexcept {
-                if (!sendAll(fd, chunk)) {
-                    writeOk = false;
-                    return false;
-                }
-                return true;
+                writeOk = sendAll(fd, chunk) && writeOk;
+                return writeOk;
             };
-
-            if (framing->status == Http::FramingStatus::Complete) {
-                const bool allowKeepAlive = (reqIdx + 1 < maxReqs) && !m_stopRequested.load(std::memory_order_acquire);
-                const std::string_view oneReq(rxBuffer.data(), framing->expectedTotalBytes);
-                const auto handled = m_server.handleRawRequestWithSink(oneReq, sink, allowKeepAlive);
-                rxBuffer.erase(0, framing->expectedTotalBytes);
-                if (!writeOk || !handled.keepAlive)
-                    break;
-            } else {
+            if (framing->status != Http::FramingStatus::Complete) {
                 (void)m_server.handleRawRequestWithSink(rxBuffer, sink, false);
+                break;
+            }
+            const bool keepAlive = (reqIdx + 1 < maxReqs) && !m_stopRequested.load(std::memory_order_acquire);
+            const HandledResponse handled = m_server.handleRawRequestWithSink(
+                std::string_view(rxBuffer.data(), framing->expectedTotalBytes), sink, keepAlive);
+            rxBuffer.erase(0, framing->expectedTotalBytes);
+            if (!writeOk || !handled.keepAlive) {
                 break;
             }
         }

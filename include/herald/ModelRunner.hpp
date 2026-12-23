@@ -56,12 +56,23 @@ struct MtpStats {
 ///          (`ISO/IEC 14882:2024 [thread.condition]`, `RFC 6585 §4`, `POSIX.1-2024`).
 class AdmissionQueue {
 public:
+    /// @brief Default-constructs an unconfigured admission queue (`configure()` must be called before use).
+    /// @throws None (noexcept).
+    AdmissionQueue() noexcept = default;
+
     /// @brief Constructs a bounded FIFO admission queue.
     /// @param[in] maxConcurrent Maximum simultaneous active slots (clamped to `>= 1`).
     /// @param[in] maxQueued Maximum queued waiters before immediate `429` (`0` disables queueing).
     /// @param[in] queueTimeoutMs Maximum wait time in milliseconds (`0` disables waiting).
     /// @throws std::bad_alloc if pre-reserving `m_waitQueue` fails.
     AdmissionQueue(std::size_t maxConcurrent, std::size_t maxQueued, std::uint64_t queueTimeoutMs);
+
+    /// @brief Configures queue concurrency, depth, and wait timeout before serving traffic (`REQ-014-01`).
+    /// @param[in] maxConcurrent Maximum simultaneous active slots (clamped to `>= 1`).
+    /// @param[in] maxQueued Maximum queued waiters before immediate `429` (`0` disables queueing).
+    /// @param[in] queueTimeoutMs Maximum wait time in milliseconds (`0` disables waiting).
+    /// @throws std::bad_alloc if pre-reserving `m_waitQueue` fails.
+    void configure(std::size_t maxConcurrent, std::size_t maxQueued, std::uint64_t queueTimeoutMs);
 
     /// @brief Attempts to acquire an execution slot, waiting in FIFO order if queued (`REQ-014-01`).
     /// @return `true` when a slot is acquired, or `false` on full queue, timeout, or shutdown.

@@ -30,6 +30,8 @@
     "IQ4",
     "NL",
     "XS",
+    "A3B",
+    "HC",
     "NextN",
     "TTFT",
     "TPS"
@@ -62,6 +64,7 @@
     "HAL",
     "ISA",
     "WMMA",
+    "RDNA",
     "RDNA4",
     "AVX2",
     "FMA3",
@@ -70,6 +73,13 @@
     "CPUID",
     "XGETBV",
     "VGPR",
+    "GEMV",
+    "CSR",
+    "WY",
+    "ICD",
+    "TLS",
+    "JSON5",
+    "GB",
     "AMD64",
     "NVIDIA",
     "AMD",
@@ -98,6 +108,8 @@
     "API",
     "CLI",
     "ABI",
-    "ISO"
+    "ISO",
+    "PARTIAL",
+    "HMS"
   ]
 }

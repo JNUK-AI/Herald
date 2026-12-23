@@ -39,6 +39,18 @@ struct TcpServerConfig {
 ///          `MSG_NOSIGNAL` so mid-stream SSE disconnects cannot crash the process, and exposes an
 ///          async-signal-safe `requestStop()` backed by a non-blocking self-pipe.
 class TcpServer {
+private:
+    /// @brief Private pass-key restricting `std::make_unique<TcpServer>` to `TcpServer::bind`.
+    struct PassKey { };
+
+    /// @brief Bound listener socket and shutdown self-pipe descriptor bundle.
+    struct SocketHandles {
+        int listenFd { -1 }; ///< Bound and listening TCP socket descriptor.
+        std::uint16_t boundPort { 0 }; ///< Actual bound host-byte-order port.
+        int wakeReadFd { -1 }; ///< Non-blocking read end of the shutdown self-pipe.
+        int wakeWriteFd { -1 }; ///< Non-blocking write end of the shutdown self-pipe.
+    };
+
 public:
     /// @brief Creates, binds, and begins listening on a TCP socket (`REQ-001-03`, `REQ-008`).
     /// @param[in,out] server Non-owning reference to the `InferenceServer` handling HTTP requests.
@@ -48,6 +60,18 @@ public:
     [[nodiscard]] static std::expected<std::unique_ptr<TcpServer>, std::string> bind(
         InferenceServer& server,
         TcpServerConfig config = { });
+
+    /// @brief Pass-key constructor invoked exclusively by `TcpServer::bind` via `std::make_unique`.
+    /// @param[in] key Private construction token.
+    /// @param[in,out] server Non-owning `InferenceServer` reference.
+    /// @param[in] config Validated server configuration.
+    /// @param[in] handles Bound listener and self-pipe descriptors.
+    /// @throws None (noexcept).
+    TcpServer(
+        PassKey key,
+        InferenceServer& server,
+        TcpServerConfig config,
+        SocketHandles handles) noexcept;
 
     /// @brief Requests shutdown, joins worker threads, and closes listener/pipe descriptors.
     /// @throws None (noexcept).
@@ -78,21 +102,16 @@ public:
     void requestStop() noexcept;
 
 private:
-    /// @brief Private constructor populated by `TcpServer::bind`.
-    /// @param[in,out] server Non-owning `InferenceServer` reference.
-    /// @param[in] config Validated server configuration.
-    /// @param[in] listenFd Bound and listening TCP socket descriptor.
-    /// @param[in] boundPort Actual bound host-byte-order port.
-    /// @param[in] wakeReadFd Non-blocking read end of the shutdown self-pipe.
-    /// @param[in] wakeWriteFd Non-blocking write end of the shutdown self-pipe.
+    /// @brief Accepts one pending socket or returns immediately if shutdown/unrelated event fired.
+    /// @param[in] listenRevents `pollfd::revents` reported for the listening socket.
+    /// @param[in] wakeRevents `pollfd::revents` reported for the shutdown self-pipe.
+    /// @return `true` when the accept loop should terminate.
     /// @throws None (noexcept).
-    TcpServer(
-        InferenceServer& server,
-        TcpServerConfig config,
-        int listenFd,
-        std::uint16_t boundPort,
-        int wakeReadFd,
-        int wakeWriteFd) noexcept;
+    [[nodiscard]] bool processPollEvents(short listenRevents, short wakeRevents) noexcept;
+
+    /// @brief Joins all worker threads after waking pending admission waiters.
+    /// @throws None (noexcept).
+    void stopWorkers() noexcept;
 
     /// @brief Worker thread loop popping accepted client descriptors from the bounded queue.
     /// @throws None (noexcept).

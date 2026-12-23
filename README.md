@@ -62,15 +62,15 @@ Herald/
 
 ## Documentation & Conventions
 
-- **[ARCHITECTURE.md](file:///home/jon/Documents/Code/JNUKAi/Herald/ARCHITECTURE.md)**, Structural/behavioral diagrams, normative standards table (RFC 9110/9112/6750/6585/8259, WHATWG HTML §9.2, OpenAI API, OMG SysML v2.0, GGUF v3, AMD RDNA 4 ISA, ISO/IEC 14882:2024), formal invariants, and C++23 derivation rules.
-- **[AGENTS.md](file:///home/jon/Documents/Code/JNUKAi/Herald/AGENTS.md)**, Model-first & **Requirement-Derived Implementation** laws (every feature traces to a declared `REQ-XXX`), Conventional Commits 1.0.0 rules, WebKit C++23 style, mandatory Doxygen tag rules (`@brief`, `@details`, `@param`, `@tparam`, `@return`, `@throws`), and inline specification citation standards.
+- **[ARCHITECTURE.md](file:///home/jon/Documents/Code/JNUKAi/Herald/ARCHITECTURE.md)** documents structural and behavioural diagrams, standards, formal invariants, and C++23 derivation rules.
+- **[AGENTS.md](file:///home/jon/Documents/Code/JNUKAi/Herald/AGENTS.md)** defines model-first rules, requirement traceability, commits, WebKit style, Doxygen tags, and inline citations.
 
 ## Target Implementation & Platform
 
 - **Language & Dependencies:** C++23 (`ISO/IEC 14882:2024`) and the C++ standard library **exclusively**, with zero third-party C/C++ libraries.
-- **Target Hardware (`REQ-008`):** Portable **POSIX.1-2024** hosts via a pluggable compute-backend HAL: C++23 CPU reference backend → `dlopen` **OpenCL 1.2/3.0** (**AMD `gfx1200`** primary host, **Polaris**, **NVIDIA Kepler**, **NVIDIA Maxwell**) → **Apple Metal** (**Apple M1**) and optional native `gfx1200` Wave32 / 16×16×16 WMMA fast path.
+- **Target Hardware (`REQ-008`):** Targets portable **POSIX.1-2024** hosts via a pluggable compute HAL. Backends cover C++23 CPU, `dlopen` OpenCL (`gfx1200`, Polaris, Kepler, Maxwell), and Apple Metal (M1).
 - **Reference / Pioneer Model:** `/models/unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-Q4_K_M.gguf` (GGUF v3, `Q4_K_M`, hybrid Gated DeltaNet + full GQA attention + MTP).
-- **Reusable Libraries (`REQ-010`, `REQ-011`):** Project-agnostic components (e.g., `lib/json/`, `lib/http/`, `lib/sse/`, `lib/gguf/`) live in self-contained sub-libraries under `lib/` with zero back-dependencies on Herald-specific code, and each carries its own formal model under `lib/<name>/model/` scoped strictly to Herald's requirements.
+- **Reusable Libraries (`REQ-010`, `REQ-011`):** Shared libraries (`lib/json/`, `lib/http/`, `lib/sse/`, `lib/gguf/`) isolate zero back-dependencies on Herald. Each library includes scoped formal models under `lib/<name>/model/`.
 
 ## Requirements Traceability
 
@@ -99,13 +99,13 @@ Herald/
 
 ## Key Refinements Over the Initial Sketch
 
-- **Spec-compliant SysML v2.0**: Replaces sketch pseudocode (`struct`, `block`, `state machine`) with OMG SysML v2.0 constructs (`enum def`, `attribute def`, `item def`, `port def`, `part def`, `flow of`, `requirement def <'REQ-xxx'>`, `require constraint`, `satisfy`, `state def`, `verification def`).
+- **Spec-compliant SysML v2.0**: Uses OMG SysML v2.0 definitions (`enum def`, `attribute def`, `item def`, `port def`, `part def`, `requirement def`, `state def`, `verification def`).
 - **Closed `TokenUsage` dataflow**: Adds `ModelRunner.usage_out : TokenUsagePort` connected to `ResponseSerializer.usage_in`.
 - **Typed SSE streaming**: Adds `ChoiceDelta`, `ChatCompletionChunk`, `TokenEvent`, and `SSEFrame` types.
 - **Refined `HandleChatCompletion` semantics** (preserving all 13 states):
   - `ParseHTTP` separates `400` (malformed HTTP), `404` (wrong path), and `405` (wrong method).
   - `Dispatch` models `429` rate-limiting/capacity rejection.
-  - `Generate` distinguishes pre-commit failures (`~headers_sent -> SendError` with `500`) from post-commit SSE streaming: once `headers_sent = TRUE`, `SendError` is unreachable (`NoErrorAfterSSECommitInv`) and the stream is guaranteed to terminate with `data: [DONE]\n\n` and close (`REQ003_StreamCommitLiveness`).
+  - `Generate` separates pre-commit `500` errors from post-commit SSE streaming. Once `headers_sent = TRUE`, `SendError` stays unreachable and streams close with `data: [DONE]\n\n`.
 
 ## Running Verification
 
@@ -137,7 +137,7 @@ python3 tools/vanguard/vanguard.py coverage . build
 python3 tools/vanguard/vanguard.py sanitizers . build
 ```
 
-To also run the official TLA+ TLC model checker, place `tla2tools.jar` at `.tools/tla2tools.jar` (or pass `--tlc-jar <path>`), and place the SysML v2 standard library at `.tools/sysml.library` (or set `SYSTER_STDLIB_PATH`):
+Run TLC with `tla2tools.jar` at `.tools/tla2tools.jar` (or `--tlc-jar <path>`). Set `SYSTER_STDLIB_PATH` or use `.tools/sysml.library`.
 
 ```bash
 mkdir -p .tools
@@ -150,4 +150,4 @@ python3 tools/verify_all.py
 
 ## Why Herald?
 
-The name continues the Royal Navy ship naming theme across the other projects and refers to HMS *Herald*, a name carried by five Royal Navy ships. ([HMS Herald](https://en.wikipedia.org/wiki/HMS_Herald)) It also fits the server's role: a herald brings back news, while Herald accepts a conversation and returns the model's answer.
+The name continues the Royal Navy ship theme and honours HMS *Herald* ([HMS Herald](https://en.wikipedia.org/wiki/HMS_Herald)). A herald delivers news, and Herald returns the model reply.

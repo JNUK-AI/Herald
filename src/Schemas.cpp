@@ -17,18 +17,15 @@ namespace {
     /// @throws std::runtime_error if the embedded literal fails to parse (programmer error).
     [[nodiscard]] Json::Value parseStaticSchema(std::string_view source, const char* label)
     {
-        auto parsed = Json::parse(source);
-        if (!parsed)
+        std::expected<Json::Value, Json::ParseError> parsed = Json::parse(source);
+        if (!parsed) {
             throw std::runtime_error(std::string("Failed to parse embedded schema: ") + label);
+        }
         return std::move(*parsed);
     }
 
-} // namespace
-
-const Json::Value& chatCompletionRequestSchema()
-{
-    static const Json::Value schema = parseStaticSchema(
-        R"({
+    /// @brief Embedded Draft-07 schema text for `POST /v1/chat/completions` requests (`REQ-001-01`).
+    inline constexpr std::string_view chatCompletionRequestSchemaJson = R"({
             "type": "object",
             "additionalProperties": false,
             "required": ["model", "messages"],
@@ -319,15 +316,10 @@ const Json::Value& chatCompletionRequestSchema()
                     ]
                 }
             }
-        })",
-        "chat_completion_request.schema.json");
-    return schema;
-}
+        })";
 
-const Json::Value& chatCompletionResponseSchema()
-{
-    static const Json::Value schema = parseStaticSchema(
-        R"({
+    /// @brief Embedded Draft-07 schema text for non-streaming `200` responses (`REQ-002-01`).
+    inline constexpr std::string_view chatCompletionResponseSchemaJson = R"({
             "type": "object",
             "additionalProperties": false,
             "required": ["id", "object", "created", "model", "choices", "usage"],
@@ -413,15 +405,10 @@ const Json::Value& chatCompletionResponseSchema()
                     }
                 }
             }
-        })",
-        "chat_completion_response.schema.json");
-    return schema;
-}
+        })";
 
-const Json::Value& chatCompletionChunkSchema()
-{
-    static const Json::Value schema = parseStaticSchema(
-        R"({
+    /// @brief Embedded Draft-07 schema text for SSE streaming chunk payloads (`REQ-003-01`).
+    inline constexpr std::string_view chatCompletionChunkSchemaJson = R"({
             "type": "object",
             "additionalProperties": false,
             "required": ["id", "object", "created", "model", "choices"],
@@ -506,7 +493,30 @@ const Json::Value& chatCompletionChunkSchema()
                     ]
                 }
             }
-        })",
+        })";
+
+} // namespace
+
+const Json::Value& chatCompletionRequestSchema()
+{
+    static const Json::Value schema = parseStaticSchema(
+        chatCompletionRequestSchemaJson,
+        "chat_completion_request.schema.json");
+    return schema;
+}
+
+const Json::Value& chatCompletionResponseSchema()
+{
+    static const Json::Value schema = parseStaticSchema(
+        chatCompletionResponseSchemaJson,
+        "chat_completion_response.schema.json");
+    return schema;
+}
+
+const Json::Value& chatCompletionChunkSchema()
+{
+    static const Json::Value schema = parseStaticSchema(
+        chatCompletionChunkSchemaJson,
         "chat_completion_chunk.schema.json");
     return schema;
 }
