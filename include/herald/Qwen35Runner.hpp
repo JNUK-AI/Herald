@@ -46,16 +46,16 @@ struct Qwen35Config {
     std::uint32_t contextLength { 0 }; ///< Native training context length from GGUF metadata (`0` if unspecified).
 };
 
-/// @brief Runtime options configuring `Qwen35ModelRunner` (`REQ-005`, `REQ-006`, `REQ-008`, `REQ-009`).
+/// @brief Runtime options configuring `Qwen35ModelRunner` (`REQ-005-03`, `REQ-006-01`, `REQ-008`, `REQ-009`).
 struct Qwen35RunnerOptions {
     std::size_t maxConcurrent { 1 }; ///< Maximum simultaneous requests (`429` bound).
-    std::size_t maxQueued { 8 }; ///< Maximum queued waiters before immediate `429` (`REQ-014`).
-    std::uint64_t queueTimeoutMs { 30000 }; ///< Maximum FIFO queue wait time in milliseconds (`REQ-014`).
+    std::size_t maxQueued { 8 }; ///< Maximum queued waiters before immediate `429` (`REQ-014-02`).
+    std::uint64_t queueTimeoutMs { 30000 }; ///< Maximum FIFO queue wait time in milliseconds (`REQ-014-02`).
     std::size_t maxContextTokens { 2048 }; ///< Maximum KV cache sequence length allocated per full-attn layer.
     bool enableThinking { false }; ///< Leaves `<think>\n` open when `true`; closes empty block when `false`.
     bool enableMtp { true }; ///< Enables Multi-Token Prediction speculative decoding when weights exist (`REQ-009`).
     std::size_t mtpDraftTokens { 2 }; ///< Speculative tokens drafted per verification step (`[1, 3]`).
-    Speculative::NgramConfig specConfig { }; ///< Optional draftless SAM/PLD or n-gram speculative decoding (`REQ-020`).
+    Speculative::NgramConfig specConfig { }; ///< Optional draftless SAM/PLD or n-gram speculative decoding (`REQ-020-01`).
     std::size_t prefixCacheSlots { 4 }; ///< Maximum cached prefix snapshots (`0` disables prefix caching).
     PrefixCachePrecision prefixCachePrecision { PrefixCachePrecision::F16 }; ///< Quantization format for cached prefix snapshots.
     Compute::KvCacheType kvCacheType { Compute::KvCacheType::F16 }; ///< Active on-device KV cache storage format (`F16`, `Q8_0`, `Q4_0`, `F32`).
@@ -71,7 +71,7 @@ struct PrefixCacheStats {
     std::size_t cachedBytes { 0 }; ///< Total packed byte footprint of resident snapshots.
 };
 
-/// @brief Production Qwen3.5 hybrid Gated DeltaNet + full GQA `ModelRunner` over `Compute::Backend` (`REQ-005`..`REQ-009`).
+/// @brief Production Qwen3.5 hybrid Gated DeltaNet + full GQA `ModelRunner` over `Compute::Backend` (`REQ-005-03`..`REQ-009`).
 /// @details Loads GGUF v3 weights (`F32`, `Q4_K`, `Q5_K`, `Q6_K`), embeds the standalone `lib/tokenizer`
 ///          BPE encoder/decoder, executes every trunk layer on the supplied `Compute::Backend`
 ///          (CPU reference or live OpenCL `gfx1200`), and releases all backend buffers deterministically.
@@ -134,7 +134,7 @@ public:
     /// @throws None (noexcept).
     [[nodiscard]] MtpStats lastMtpStats() const noexcept { return m_lastMtpStats; }
 
-    /// @brief Returns draftless speculative counters from the most recent `generate`/`generateStreaming` call (`REQ-020`).
+    /// @brief Returns draftless speculative counters from the most recent `generate`/`generateStreaming` call (`REQ-020-01`).
     /// @return `Speculative::ProposerStats` record.
     /// @throws None (noexcept).
     [[nodiscard]] Speculative::ProposerStats lastSpecStats() const noexcept { return m_lastSpecStats; }
@@ -157,7 +157,7 @@ public:
     /// @copydoc ModelRunner::cancelQueuedSlots
     void cancelQueuedSlots() noexcept override;
 
-    /// @brief Returns current admission queue statistics (`REQ-014`).
+    /// @brief Returns current admission queue statistics (`REQ-014-02`).
     /// @return `AdmissionStats` snapshot.
     /// @throws None (noexcept).
     [[nodiscard]] AdmissionStats admissionStats() const noexcept;
@@ -391,7 +391,7 @@ private:
     /// @throws None (noexcept).
     [[nodiscard]] std::expected<void, APIError> restoreRecurrentSnapshot(std::size_t snapSlot) noexcept;
 
-    /// @brief Per-request sampling hyperparameters derived from `ChatCompletionRequest` (`REQ-004`, `REQ-009`).
+    /// @brief Per-request sampling hyperparameters derived from `ChatCompletionRequest` (`REQ-004-01`, `REQ-009`).
     struct SamplingParams {
         double temperature { 0.0 }; ///< Sampling temperature (`0.0` = greedy argmax).
         double topP { 1.0 }; ///< Nucleus probability threshold in `[0.0, 1.0]`.
@@ -407,7 +407,7 @@ private:
         std::uint32_t id { 0 }; ///< Vocabulary token index.
     };
 
-    /// @brief Extracts top penalized candidates from on-device `m_bufLogits`, optionally filtered by `constraint` (`REQ-009`, `REQ-015`).
+    /// @brief Extracts top penalized candidates from on-device `m_bufLogits`, optionally filtered by `constraint` (`REQ-009`, `REQ-015-02`).
     /// @details Downloads only 4 bytes for unconstrained unpenalized greedy decoding; falls back to
     ///          full host logits when `topK > 512`, filtered GPU candidates overflow `512`, or no
     ///          top-512 token satisfies `constraint`.
@@ -425,7 +425,7 @@ private:
         std::vector<SampleCandidate>& outCandidates,
         const Json::JsonConstraint* constraint = nullptr);
 
-    /// @brief Builds a normalized `top_p` / `top_k` / `presence_penalty` distribution from `m_bufLogits` (`REQ-009`, `REQ-015`).
+    /// @brief Builds a normalized `top_p` / `top_k` / `presence_penalty` distribution from `m_bufLogits` (`REQ-009`, `REQ-015-02`).
     /// @param[in] params Active sampling hyperparameters.
     /// @param[in] seenTokens Distinct tokens already emitted in the current completion.
     /// @param[in] extraSeen Additional speculative draft tokens preceding the current position.
@@ -440,7 +440,7 @@ private:
         std::vector<std::pair<std::uint32_t, double>>& distOut,
         const Json::JsonConstraint* constraint = nullptr);
 
-    /// @brief Samples the next token directly from on-device `m_bufLogits` (`REQ-009`, `REQ-015`).
+    /// @brief Samples the next token directly from on-device `m_bufLogits` (`REQ-009`, `REQ-015-02`).
     /// @details Applies `presence_penalty`, `top_k`, `temperature`, `top_p`, and optional
     ///          `Json::JsonConstraint` masking consistently across greedy and sampled decoding.
     /// @param[in] params Active sampling hyperparameters.
@@ -457,13 +457,13 @@ private:
         std::mt19937_64& rng,
         const Json::JsonConstraint* constraint = nullptr);
 
-    /// @brief Lazily caches decoded token byte strings and stop/special flags for constrained decoding (`REQ-015`).
+    /// @brief Lazily caches decoded token byte strings and stop/special flags for constrained decoding (`REQ-015-02`).
     /// @throws std::bad_alloc if cache allocation fails.
     void ensureVocabPiecesCached();
 
     std::shared_ptr<Compute::Backend> m_backend; ///< Active compute backend (CPU or OpenCL).
     Qwen35RunnerOptions m_options; ///< Runtime limits and formatting flags.
-    AdmissionQueue m_admission; ///< Bounded FIFO request admission queue (`REQ-014`).
+    AdmissionQueue m_admission; ///< Bounded FIFO request admission queue (`REQ-014-02`).
     std::mutex m_execMutex; ///< Serializes access to mutable layer states and scratch buffers.
     std::optional<Gguf::MappedFile> m_mappedFile { }; ///< Optional mmap backing storage.
     std::optional<Gguf::FileView> m_ggufView { }; ///< Parsed GGUF v3 view.
@@ -574,22 +574,22 @@ private:
     std::uint64_t m_prefixCacheTick { 0 }; ///< Monotonic LRU counter.
     PrefixCacheStats m_prefixCacheStats { }; ///< Cumulative cache hit/miss and footprint stats.
 
-    std::atomic<std::uint64_t> m_prefixCacheHitsAtomic { 0 }; ///< Lock-free prefix hit counter (`REQ-018`).
-    std::atomic<std::uint64_t> m_prefixCacheMissesAtomic { 0 }; ///< Lock-free prefix miss counter (`REQ-018`).
-    std::atomic<std::uint64_t> m_prefixCacheTokensReusedAtomic { 0 }; ///< Lock-free reused token counter (`REQ-018`).
-    std::atomic<std::size_t> m_prefixCacheEntriesAtomic { 0 }; ///< Lock-free cache entry gauge (`REQ-018`).
-    std::atomic<std::size_t> m_prefixCacheBytesAtomic { 0 }; ///< Lock-free cache byte gauge (`REQ-018`).
-    std::atomic<std::uint64_t> m_mtpDraftsProposedTotal { 0 }; ///< Lock-free cumulative MTP proposed drafts (`REQ-018`).
-    std::atomic<std::uint64_t> m_mtpDraftsAcceptedTotal { 0 }; ///< Lock-free cumulative MTP accepted drafts (`REQ-018`).
-    Speculative::ProposerStats m_lastSpecStats { }; ///< Draftless speculative counters from the last request (`REQ-020`).
-    std::atomic<std::uint64_t> m_specDraftsProposedTotal { 0 }; ///< Lock-free cumulative draftless proposed drafts (`REQ-018`, `REQ-020`).
-    std::atomic<std::uint64_t> m_specDraftsAcceptedTotal { 0 }; ///< Lock-free cumulative draftless accepted drafts (`REQ-018`, `REQ-020`).
-    std::atomic<std::uint64_t> m_specDraftsExaminedTotal { 0 }; ///< Lock-free cumulative draftless examined drafts (`REQ-018`, `REQ-020`).
-    std::atomic<std::uint64_t> m_nextToolCallBatchId { 0 }; ///< Monotonic counter ensuring unique multi-turn tool call IDs (`REQ-013`).
+    std::atomic<std::uint64_t> m_prefixCacheHitsAtomic { 0 }; ///< Lock-free prefix hit counter (`REQ-018-04`).
+    std::atomic<std::uint64_t> m_prefixCacheMissesAtomic { 0 }; ///< Lock-free prefix miss counter (`REQ-018-04`).
+    std::atomic<std::uint64_t> m_prefixCacheTokensReusedAtomic { 0 }; ///< Lock-free reused token counter (`REQ-018-04`).
+    std::atomic<std::size_t> m_prefixCacheEntriesAtomic { 0 }; ///< Lock-free cache entry gauge (`REQ-018-04`).
+    std::atomic<std::size_t> m_prefixCacheBytesAtomic { 0 }; ///< Lock-free cache byte gauge (`REQ-018-04`).
+    std::atomic<std::uint64_t> m_mtpDraftsProposedTotal { 0 }; ///< Lock-free cumulative MTP proposed drafts (`REQ-018-04`).
+    std::atomic<std::uint64_t> m_mtpDraftsAcceptedTotal { 0 }; ///< Lock-free cumulative MTP accepted drafts (`REQ-018-04`).
+    Speculative::ProposerStats m_lastSpecStats { }; ///< Draftless speculative counters from the last request (`REQ-020-01`).
+    std::atomic<std::uint64_t> m_specDraftsProposedTotal { 0 }; ///< Lock-free cumulative draftless proposed drafts (`REQ-018-04`, `REQ-020-01`).
+    std::atomic<std::uint64_t> m_specDraftsAcceptedTotal { 0 }; ///< Lock-free cumulative draftless accepted drafts (`REQ-018-04`, `REQ-020-01`).
+    std::atomic<std::uint64_t> m_specDraftsExaminedTotal { 0 }; ///< Lock-free cumulative draftless examined drafts (`REQ-018-04`, `REQ-020-01`).
+    std::atomic<std::uint64_t> m_nextToolCallBatchId { 0 }; ///< Monotonic counter ensuring unique multi-turn tool call IDs (`REQ-013-04`).
 
-    std::vector<std::string> m_vocabPieces; ///< Lazily decoded raw byte strings per token ID (`REQ-015`).
-    std::vector<std::uint8_t> m_vocabFlags; ///< Per-token flags: bit 0 = stop token, bit 1 = special/control (`REQ-015`).
-    std::optional<std::uint32_t> m_thinkCloseTokenId { }; ///< Cached token ID for `</think>` (`REQ-015`).
+    std::vector<std::string> m_vocabPieces; ///< Lazily decoded raw byte strings per token ID (`REQ-015-02`).
+    std::vector<std::uint8_t> m_vocabFlags; ///< Per-token flags: bit 0 = stop token, bit 1 = special/control (`REQ-015-02`).
+    std::optional<std::uint32_t> m_thinkCloseTokenId { }; ///< Cached token ID for `</think>` (`REQ-015-02`).
 
     // Optional MTP speculative decoding scratch buffers (`m_mtp.loaded == true`).
     Compute::BufferId m_bufMtpLastHidden { Compute::invalidBufferId }; ///< Saved last trunk hidden state across prefill chunks `[hiddenDim]`.

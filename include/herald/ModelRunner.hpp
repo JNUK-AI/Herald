@@ -18,7 +18,7 @@
 
 namespace Herald {
 
-/// @brief Diagnostics snapshot summarizing bounded FIFO admission queue behavior (`REQ-014`).
+/// @brief Diagnostics snapshot summarizing bounded FIFO admission queue behavior (`REQ-014-01`).
 struct AdmissionStats {
     std::uint64_t admittedImmediate { 0 }; ///< Requests admitted without waiting in the FIFO queue.
     std::uint64_t admittedQueued { 0 }; ///< Requests admitted after waiting in the FIFO queue.
@@ -29,9 +29,9 @@ struct AdmissionStats {
     std::size_t queued { 0 }; ///< Current number of callers waiting in the FIFO queue.
 };
 
-/// @brief Lock-free snapshot of runner operational telemetry for `GET /metrics` (`REQ-018`).
+/// @brief Lock-free snapshot of runner operational telemetry for `GET /metrics` (`REQ-018-02`).
 struct RunnerTelemetry {
-    AdmissionStats admission { }; ///< Bounded FIFO admission queue counters (`REQ-014`).
+    AdmissionStats admission { }; ///< Bounded FIFO admission queue counters (`REQ-014-01`).
     std::uint64_t prefixCacheHits { 0 }; ///< Cumulative prefix cache hits (`REQ-009`).
     std::uint64_t prefixCacheMisses { 0 }; ///< Cumulative prefix cache misses (`REQ-009`).
     std::uint64_t prefixCacheTokensReused { 0 }; ///< Cumulative prompt tokens skipped via prefix cache (`REQ-009`).
@@ -39,18 +39,18 @@ struct RunnerTelemetry {
     std::size_t prefixCacheBytes { 0 }; ///< Resident packed bytes in prefix cache.
     std::uint64_t mtpDraftsProposedTotal { 0 }; ///< Cumulative MTP draft tokens proposed (`REQ-009`).
     std::uint64_t mtpDraftsAcceptedTotal { 0 }; ///< Cumulative MTP draft tokens accepted (`REQ-009`).
-    std::uint64_t specDraftsProposedTotal { 0 }; ///< Cumulative draftless speculative tokens proposed (`REQ-020`).
-    std::uint64_t specDraftsAcceptedTotal { 0 }; ///< Cumulative draftless speculative tokens accepted (`REQ-020`).
-    std::uint64_t specDraftsExaminedTotal { 0 }; ///< Cumulative draftless speculative tokens compared (`REQ-020`).
+    std::uint64_t specDraftsProposedTotal { 0 }; ///< Cumulative draftless speculative tokens proposed (`REQ-020-01`).
+    std::uint64_t specDraftsAcceptedTotal { 0 }; ///< Cumulative draftless speculative tokens accepted (`REQ-020-01`).
+    std::uint64_t specDraftsExaminedTotal { 0 }; ///< Cumulative draftless speculative tokens compared (`REQ-020-01`).
 };
 
-/// @brief Diagnostics summarizing MTP speculative draft acceptance for the most recent request (`REQ-009`, `REQ-019`).
+/// @brief Diagnostics summarizing MTP speculative draft acceptance for the most recent request (`REQ-009`, `REQ-019-01`).
 struct MtpStats {
     std::uint64_t draftsProposed { 0 }; ///< Total speculative draft tokens proposed.
     std::uint64_t draftsAccepted { 0 }; ///< Total speculative draft tokens accepted by the trunk verifier.
 };
 
-/// @brief Zero-allocation bounded FIFO slot admission queue (`REQ-004`, `REQ-008`, `REQ-014`).
+/// @brief Zero-allocation bounded FIFO slot admission queue (`REQ-004-01`, `REQ-008`, `REQ-014-01`).
 /// @details Uses a monotonic ticket sequence and pre-reserved backing storage so `acquire()`
 ///          performs zero heap allocations and wakes waiters promptly on `release()` or `shutdown()`
 ///          (`ISO/IEC 14882:2024 [thread.condition]`, `RFC 6585 §4`, `POSIX.1-2024`).
@@ -63,20 +63,20 @@ public:
     /// @throws std::bad_alloc if pre-reserving `m_waitQueue` fails.
     AdmissionQueue(std::size_t maxConcurrent, std::size_t maxQueued, std::uint64_t queueTimeoutMs);
 
-    /// @brief Attempts to acquire an execution slot, waiting in FIFO order if queued (`REQ-014`).
+    /// @brief Attempts to acquire an execution slot, waiting in FIFO order if queued (`REQ-014-01`).
     /// @return `true` when a slot is acquired, or `false` on full queue, timeout, or shutdown.
     /// @throws None (noexcept).
     [[nodiscard]] bool acquire() noexcept;
 
-    /// @brief Releases one active execution slot and wakes queued waiters (`REQ-014`).
+    /// @brief Releases one active execution slot and wakes queued waiters (`REQ-014-01`).
     /// @throws None (noexcept).
     void release() noexcept;
 
-    /// @brief Marks the queue as shutting down and wakes all queued waiters immediately (`REQ-014`).
+    /// @brief Marks the queue as shutting down and wakes all queued waiters immediately (`REQ-014-01`).
     /// @throws None (noexcept).
     void shutdown() noexcept;
 
-    /// @brief Returns a thread-safe snapshot of admission queue counters (`REQ-014`).
+    /// @brief Returns a thread-safe snapshot of admission queue counters (`REQ-014-01`).
     /// @return Current `AdmissionStats`.
     /// @throws None (noexcept).
     [[nodiscard]] AdmissionStats stats() const noexcept;
@@ -94,7 +94,7 @@ private:
     AdmissionStats m_stats { }; ///< Cumulative admission and rejection counters.
 };
 
-/// @brief Abstract inference backend corresponding to `ModelRunner` in `model/sysml/HeraldBlocks.sysml` (`REQ-005`, `REQ-006`, `REQ-008`, `REQ-009`).
+/// @brief Abstract inference backend corresponding to `ModelRunner` in `model/sysml/HeraldBlocks.sysml` (`REQ-005-01`, `REQ-006-02`, `REQ-008`, `REQ-009`).
 /// @details Isolates GGUF v3 loading, KV/recurrent state management, and AMD `gfx1200` execution
 ///          behind a narrow interface so HTTP/JSON/SSE logic remains unit-testable without GPU hardware.
 class ModelRunner {
@@ -102,10 +102,10 @@ public:
     /// @brief Result emitted by `ModelRunner::generate`.
     struct GenerationOutput {
         std::vector<TokenEvent> events; ///< Ordered token events ending with `isFinal == true`.
-        TokenUsage usage; ///< Validated token accounting (`REQ-005`).
+        TokenUsage usage; ///< Validated token accounting (`REQ-005-01`).
     };
 
-    /// @brief Callback invoked for each generated token event during incremental streaming (`REQ-003`).
+    /// @brief Callback invoked for each generated token event during incremental streaming (`REQ-003-01`).
     /// @details Returns `true` to continue generation or `false` to stop early.
     using TokenCallback = std::function<bool(const TokenEvent&)>;
 
@@ -121,23 +121,23 @@ public:
     /// @throws None (noexcept).
     virtual void releaseSlot() noexcept = 0;
 
-    /// @brief Cancels and wakes any callers waiting in the admission queue during shutdown (`REQ-014`).
+    /// @brief Cancels and wakes any callers waiting in the admission queue during shutdown (`REQ-014-01`).
     /// @throws None (noexcept).
     virtual void cancelQueuedSlots() noexcept { }
 
-    /// @brief Returns a lock-free operational telemetry snapshot (`REQ-018`).
+    /// @brief Returns a lock-free operational telemetry snapshot (`REQ-018-02`).
     /// @return `RunnerTelemetry` counters suitable for Prometheus exposition.
     /// @throws None (noexcept).
     [[nodiscard]] virtual RunnerTelemetry telemetrySnapshot() const noexcept { return { }; }
 
-    /// @brief Runs generation for a validated `ChatCompletionRequest` (`Generate`, `REQ-005`, `REQ-006`).
+    /// @brief Runs generation for a validated `ChatCompletionRequest` (`Generate`, `REQ-005-01`, `REQ-006-02`).
     /// @param[in] request Validated chat completion request.
     /// @return `GenerationOutput` on success, or pre-commit `APIError` (`500`).
     /// @throws std::bad_alloc if allocating token events fails.
     [[nodiscard]] virtual std::expected<GenerationOutput, APIError> generate(
         const ChatCompletionRequest& request) = 0;
 
-    /// @brief Runs incremental token-by-token generation invoking `onToken` as each token arrives (`REQ-003`).
+    /// @brief Runs incremental token-by-token generation invoking `onToken` as each token arrives (`REQ-003-01`).
     /// @details Default implementation delegates to `generate()` and replays events to `onToken`.
     ///          Hardware backends override this to stream SSE chunks before generation finishes.
     /// @param[in] request Validated chat completion request.
@@ -161,7 +161,7 @@ public:
     }
 };
 
-/// @brief Deterministic reference `ModelRunner` supporting GGUF v3 metadata inspection (`REQ-005`, `REQ-006`, `REQ-009`).
+/// @brief Deterministic reference `ModelRunner` supporting GGUF v3 metadata inspection (`REQ-005-01`, `REQ-006-02`, `REQ-009`).
 /// @details Provides deterministic token generation for protocol verification tests, configurable
 ///          concurrency limiting (`429`), optional simulated pre-commit failure (`500`), and real
 ///          read-only GGUF v3 file mapping via `lib/gguf`.
@@ -179,7 +179,7 @@ public:
         std::size_t maxQueued = 0,
         std::uint64_t queueTimeoutMs = 0);
 
-    /// @brief Wakes any queued waiters before releasing resources (`REQ-014`).
+    /// @brief Wakes any queued waiters before releasing resources (`REQ-014-01`).
     /// @throws None (noexcept).
     ~DeterministicModelRunner() noexcept override;
 
@@ -213,11 +213,11 @@ public:
     /// @throws None (noexcept).
     void releaseSlot() noexcept override;
 
-    /// @brief Cancels and wakes any callers waiting in the FIFO admission queue (`REQ-014`).
+    /// @brief Cancels and wakes any callers waiting in the FIFO admission queue (`REQ-014-01`).
     /// @throws None (noexcept).
     void cancelQueuedSlots() noexcept override;
 
-    /// @brief Returns current admission queue counters (`REQ-014`).
+    /// @brief Returns current admission queue counters (`REQ-014-01`).
     /// @return `AdmissionStats` snapshot.
     /// @throws None (noexcept).
     [[nodiscard]] AdmissionStats admissionStats() const noexcept;
@@ -225,7 +225,7 @@ public:
     /// @copydoc ModelRunner::telemetrySnapshot
     [[nodiscard]] RunnerTelemetry telemetrySnapshot() const noexcept override;
 
-    /// @brief Deterministically generates token events honoring `maxTokens` and `stop` (`REQ-005`, `REQ-006`).
+    /// @brief Deterministically generates token events honoring `maxTokens` and `stop` (`REQ-005-01`, `REQ-006-02`).
     /// @param[in] request Validated chat completion request.
     /// @return `GenerationOutput` or `500` `APIError` when failure simulation is enabled.
     /// @throws std::bad_alloc if allocating token events fails.
@@ -233,7 +233,7 @@ public:
         const ChatCompletionRequest& request) override;
 
 private:
-    AdmissionQueue m_admission; ///< Bounded FIFO request admission queue (`REQ-014`).
+    AdmissionQueue m_admission; ///< Bounded FIFO request admission queue (`REQ-014-01`).
     std::string m_replyText; ///< Deterministic assistant reply string.
     bool m_simulateFailure { false }; ///< When `true`, forces pre-commit `500`.
     std::optional<Gguf::MappedFile> m_mappedFile { }; ///< Optional mapped GGUF v3 file (`REQ-009`).

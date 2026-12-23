@@ -1,4 +1,4 @@
-// REQ-007, REQ-008.
+// REQ-007-01, REQ-008.
 #include "compute/Backend.hpp"
 #include "compute/CpuBackend.hpp"
 #include "gguf/Quant.hpp"
@@ -24,7 +24,7 @@
 #include <string_view>
 #include <vector>
 
-/// @brief Standalone HAL-level roofline microbenchmark over `Compute::Backend` (`REQ-007`, `REQ-008`).
+/// @brief Standalone HAL-level roofline microbenchmark over `Compute::Backend` (`REQ-007-01`, `REQ-008`).
 namespace {
 
 using SteadyClock = std::chrono::steady_clock;
@@ -1031,7 +1031,7 @@ void runPcieSuite(Compute::Backend& backend, BenchReport& report)
     }
 }
 
-/// @brief Benchmarks native `F16` GEMV/GEMM and fused `hcUpCombine` on Qwen4-35B-A3B shapes (`REQ-008`, `REQ-019`).
+/// @brief Benchmarks native `F16` GEMV/GEMM and fused `hcUpCombine` on Qwen4-35B-A3B shapes (`REQ-008`, `REQ-019-01`).
 /// @param[in,out] backend Active compute backend.
 /// @param[in] targetBytes Target memory traffic per burst in bytes.
 /// @param[in,out] report Benchmark report collecting results.
@@ -1112,7 +1112,7 @@ void runF16HcSuite(Compute::Backend& backend, std::size_t targetBytes, BenchRepo
     }
 }
 
-/// @brief Benchmarks tiered `Q4_K` MoE decode (VRAM vs 50% pinned host) and on-device PLE (`REQ-008`, `REQ-019`).
+/// @brief Benchmarks tiered `Q4_K` MoE decode (VRAM vs 50% pinned host) and on-device PLE (`REQ-008`, `REQ-019-01`).
 /// @param[in,out] backend Active compute backend.
 /// @param[in] targetBytes Target memory traffic per burst in bytes.
 /// @param[in,out] report Benchmark report collecting results.
@@ -1247,7 +1247,7 @@ void runTieredPleSuite(Compute::Backend& backend, std::size_t targetBytes, Bench
 
 } // namespace
 
-/// @brief Entry point for `herald_bench` HAL roofline microbenchmark (`REQ-007`, `REQ-008`).
+/// @brief Entry point for `herald_bench` HAL roofline microbenchmark (`REQ-007-01`, `REQ-008`).
 /// @param[in] argc Argument count.
 /// @param[in] argv Argument vector.
 /// @return `EXIT_SUCCESS` on completion, `EXIT_FAILURE` on invalid args or backend failure.

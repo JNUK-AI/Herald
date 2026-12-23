@@ -1,6 +1,6 @@
 #pragma once
 
-// REQ-001, REQ-003, REQ-004, REQ-007, REQ-008.
+// REQ-001-03, REQ-003-03, REQ-004-01, REQ-007-01, REQ-008.
 #include "herald/InferenceServer.hpp"
 #include "http/Parser.hpp"
 
@@ -18,21 +18,21 @@
 
 namespace Herald {
 
-/// @brief Runtime configuration for the hardened POSIX.1-2024 `TcpServer` (`REQ-001`, `REQ-004`, `REQ-008`).
+/// @brief Runtime configuration for the hardened POSIX.1-2024 `TcpServer` (`REQ-001-03`, `REQ-004-01`, `REQ-008`).
 struct TcpServerConfig {
     std::string host { "127.0.0.1" }; ///< IPv4 bind address.
     std::uint16_t port { 8080 }; ///< TCP listen port (`0` requests an ephemeral OS-assigned port).
     std::size_t maxConnections { 16 }; ///< Fixed worker thread count serving concurrent client sockets.
     std::size_t maxQueuedConnections { 64 }; ///< Maximum pending accepted sockets before immediate `429`.
-    std::size_t maxHeaderBytes { Http::maxHeaderBytes }; ///< Maximum HTTP/1.1 header section bytes (`REQ-001`).
-    std::size_t maxBodyBytes { Http::maxBodyBytes }; ///< Maximum HTTP/1.1 request body bytes (`REQ-001`).
+    std::size_t maxHeaderBytes { Http::maxHeaderBytes }; ///< Maximum HTTP/1.1 header section bytes (`REQ-001-03`).
+    std::size_t maxBodyBytes { Http::maxBodyBytes }; ///< Maximum HTTP/1.1 request body bytes (`REQ-001-03`).
     int readTimeoutMs { 30000 }; ///< Per-socket `SO_RCVTIMEO` and `SO_SNDTIMEO` timeout in milliseconds.
-    std::size_t maxKeepAliveRequests { 64 }; ///< Maximum sequential HTTP/1.1 requests per TCP connection (`REQ-017`).
-    int keepAliveTimeoutMs { 5000 }; ///< Idle wait timeout between keep-alive requests in milliseconds (`REQ-017`).
+    std::size_t maxKeepAliveRequests { 64 }; ///< Maximum sequential HTTP/1.1 requests per TCP connection (`REQ-017-01`).
+    int keepAliveTimeoutMs { 5000 }; ///< Idle wait timeout between keep-alive requests in milliseconds (`REQ-017-01`).
     int listenBacklog { 64 }; ///< Kernel `listen()` backlog depth.
 };
 
-/// @brief Concurrent, disconnect-safe POSIX.1-2024 HTTP/1.1 TCP server (`REQ-001`, `REQ-003`, `REQ-004`, `REQ-007`, `REQ-008`).
+/// @brief Concurrent, disconnect-safe POSIX.1-2024 HTTP/1.1 TCP server (`REQ-001-03`, `REQ-003-03`, `REQ-004-01`, `REQ-007-01`, `REQ-008`).
 /// @details Uses `Http::inspectRequestFraming` to read requests cleanly across arbitrary TCP segment
 ///          boundaries, dispatches sockets to a bounded worker pool so overload yields immediate
 ///          HTTP `429 Too Many Requests` instead of stalling in the listen backlog, writes with
@@ -40,7 +40,7 @@ struct TcpServerConfig {
 ///          async-signal-safe `requestStop()` backed by a non-blocking self-pipe.
 class TcpServer {
 public:
-    /// @brief Creates, binds, and begins listening on a TCP socket (`REQ-001`, `REQ-008`).
+    /// @brief Creates, binds, and begins listening on a TCP socket (`REQ-001-03`, `REQ-008`).
     /// @param[in,out] server Non-owning reference to the `InferenceServer` handling HTTP requests.
     /// @param[in] config Listener, timeout, and concurrency configuration.
     /// @return Owned `TcpServer` ready for `serve()`, or an error diagnostic string.

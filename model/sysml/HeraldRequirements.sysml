@@ -1,11 +1,11 @@
 package HeraldRequirements {
-    doc /* Top-level normative requirements REQ-001..REQ-011 for the Herald inference server. */
+    doc /* Normative parent and atomic leaf requirements REQ-001..REQ-021 for the Herald inference server. */
     private import ScalarValues::*;
     private import HeraldTypes::*;
     private import HeraldStandards::*;
 
     requirement def <'REQ-001'> AcceptPostRequirement {
-        doc /* The server shall accept HTTP POST at /v1/chat/completions with a JSON body. */
+        doc /* The server shall accept HTTP POST requests at /v1/chat/completions with a JSON body. */
         @NormativeRef {
             spec_name = "OpenAI Chat Completions API";
             clause = "POST /v1/chat/completions";
@@ -32,8 +32,38 @@ package HeraldRequirements {
         }
     }
 
+    requirement def <'REQ-001-01'> AcceptPostRequestHandler :> AcceptPostRequirement {
+        doc /* The request handler shall route POST /v1/chat/completions and parse its JSON body. */
+        @NormativeRef {
+            spec_name = "RFC 9110";
+            clause = "§9.3.3 POST";
+            uri = "https://www.rfc-editor.org/rfc/rfc9110#section-9.3.3";
+        }
+        subject req : HttpRequest;
+    }
+
+    requirement def <'REQ-001-02'> AcceptPostServerDispatch :> AcceptPostRequirement {
+        doc /* The inference server shall dispatch validated chat completion requests to the model runner. */
+        @NormativeRef {
+            spec_name = "OpenAI Chat Completions API";
+            clause = "POST /v1/chat/completions";
+            uri = "https://platform.openai.com/docs/api-reference/chat";
+        }
+        subject req : HttpRequest;
+    }
+
+    requirement def <'REQ-001-03'> AcceptPostTcpTransport :> AcceptPostRequirement {
+        doc /* The TCP server shall read HTTP/1.1 POST request frames bounded by configured limits. */
+        @NormativeRef {
+            spec_name = "RFC 9112";
+            clause = "§3 Message Format";
+            uri = "https://www.rfc-editor.org/rfc/rfc9112#section-3";
+        }
+        subject req : HttpRequest;
+    }
+
     requirement def <'REQ-002'> ResponseSchemaRequirement {
-        doc /* Every non-streaming 200 response shall validate against the OpenAI ChatCompletion JSON schema. */
+        doc /* Every non-streaming HTTP 200 response shall validate against the ChatCompletion JSON schema. */
         @NormativeRef {
             spec_name = "OpenAI Chat Completions API";
             clause = "The chat completion object";
@@ -60,8 +90,28 @@ package HeraldRequirements {
         }
     }
 
+    requirement def <'REQ-002-01'> ResponseSchemaDefinition :> ResponseSchemaRequirement {
+        doc /* The schema module shall define the Draft-07 contract for ChatCompletion response objects. */
+        @NormativeRef {
+            spec_name = "JSON Schema Draft-07";
+            clause = "draft-handrews-json-schema-01 (chat_completion_response.schema.json)";
+            uri = "https://json-schema.org/draft-07/json-schema-release-notes";
+        }
+        subject resp : HttpResponse;
+    }
+
+    requirement def <'REQ-002-02'> ResponseSchemaSerialisation :> ResponseSchemaRequirement {
+        doc /* The response serialiser shall validate every non-streaming ChatCompletion payload before emission. */
+        @NormativeRef {
+            spec_name = "OpenAI Chat Completions API";
+            clause = "The chat completion object";
+            uri = "https://platform.openai.com/docs/api-reference/chat/object";
+        }
+        subject resp : HttpResponse;
+    }
+
     requirement def <'REQ-003'> StreamSSERequirement {
-        doc /* When stream=true, the response shall be text/event-stream: each chunk as 'data: {json}\n\n', terminated by 'data: [DONE]\n\n'. */
+        doc /* Streaming requests shall emit text/event-stream data frames terminated by a DONE marker. */
         @NormativeRef {
             spec_name = "WHATWG HTML Living Standard §9.2";
             clause = "§9.2.6 Interpreting an event stream";
@@ -90,8 +140,38 @@ package HeraldRequirements {
         }
     }
 
+    requirement def <'REQ-003-01'> StreamSSEChunkSerialisation :> StreamSSERequirement {
+        doc /* The response serialiser shall validate every streaming chunk against the chunk JSON schema. */
+        @NormativeRef {
+            spec_name = "JSON Schema Draft-07";
+            clause = "draft-handrews-json-schema-01 (chat_completion_chunk.schema.json)";
+            uri = "https://json-schema.org/draft-07/json-schema-release-notes";
+        }
+        subject resp : HttpResponse;
+    }
+
+    requirement def <'REQ-003-02'> StreamSSEWireEmission :> StreamSSERequirement {
+        doc /* The inference server shall emit incremental SSE frames terminated by the DONE marker. */
+        @NormativeRef {
+            spec_name = "WHATWG HTML Living Standard §9.2";
+            clause = "§9.2.6 Interpreting an event stream";
+            uri = "https://html.spec.whatwg.org/multipage/server-sent-events.html#event-stream-interpretation";
+        }
+        subject resp : HttpResponse;
+    }
+
+    requirement def <'REQ-003-03'> StreamSSEHeaderCommitBoundary :> StreamSSERequirement {
+        doc /* The TCP server shall flush committed SSE headers without reverting to HTTP 500. */
+        @NormativeRef {
+            spec_name = "RFC 9112";
+            clause = "§6 Message Body Length (header commit boundary)";
+            uri = "https://www.rfc-editor.org/rfc/rfc9112#section-6";
+        }
+        subject resp : HttpResponse;
+    }
+
     requirement def <'REQ-004'> ErrorSchemaRequirement {
-        doc /* Errors shall return JSON {'error': {'message': string, 'type': string, 'code': string?}} with HTTP status 400/401/404/405/429/500 as appropriate. */
+        doc /* Error responses shall return structured JSON error envelopes with RFC-defined HTTP status codes. */
         @NormativeRef {
             spec_name = "OpenAI Chat Completions API";
             clause = "Error response envelope";
@@ -104,7 +184,7 @@ package HeraldRequirements {
         }
         @NormativeRef {
             spec_name = "RFC 6750";
-            clause = "§2.1 Authorization Request Header Field, §3.1 Error Codes";
+            clause = "§2.1 Authorisation Request Header Field, §3.1 Error Codes";
             uri = "https://www.rfc-editor.org/rfc/rfc6750#section-3.1";
         }
         @NormativeRef {
@@ -128,8 +208,38 @@ package HeraldRequirements {
         }
     }
 
+    requirement def <'REQ-004-01'> ErrorSchemaTypes :> ErrorSchemaRequirement {
+        doc /* The types module shall construct typed APIError records with valid HTTP error statuses. */
+        @NormativeRef {
+            spec_name = "RFC 9110";
+            clause = "§15.5.1, §15.5.2, §15.5.5, §15.5.6, §15.6.1";
+            uri = "https://www.rfc-editor.org/rfc/rfc9110#section-15";
+        }
+        subject err : APIError;
+    }
+
+    requirement def <'REQ-004-02'> ErrorSchemaRequestValidation :> ErrorSchemaRequirement {
+        doc /* The request handler shall return APIError on invalid HTTP, auth, JSON, or parameters. */
+        @NormativeRef {
+            spec_name = "RFC 6750";
+            clause = "§2.1 Authorisation Request Header Field, §3.1 Error Codes";
+            uri = "https://www.rfc-editor.org/rfc/rfc6750#section-3.1";
+        }
+        subject err : APIError;
+    }
+
+    requirement def <'REQ-004-03'> ErrorSchemaContract :> ErrorSchemaRequirement {
+        doc /* The schema module shall define the Draft-07 contract for APIError JSON envelopes. */
+        @NormativeRef {
+            spec_name = "JSON Schema Draft-07";
+            clause = "draft-handrews-json-schema-01 (api_error.schema.json)";
+            uri = "https://json-schema.org/draft-07/json-schema-release-notes";
+        }
+        subject err : APIError;
+    }
+
     requirement def <'REQ-005'> UsageAccountingRequirement {
-        doc /* Non-streaming responses and streaming responses (unless stream_options.include_usage is explicitly false) shall include usage{prompt_tokens, completion_tokens, total_tokens, prompt_tokens_details{cached_tokens}} with total = prompt + completion and cached_tokens <= prompt_tokens. */
+        doc /* Responses shall report usage token counts satisfying total equals prompt plus completion. */
         @NormativeRef {
             spec_name = "OpenAI Chat Completions API";
             clause = "usage (prompt_tokens, completion_tokens, total_tokens, prompt_tokens_details.cached_tokens)";
@@ -147,8 +257,48 @@ package HeraldRequirements {
         }
     }
 
+    requirement def <'REQ-005-01'> UsageAccountingCheckedMath :> UsageAccountingRequirement {
+        doc /* The types module shall reject overflow and cached token counts exceeding prompt tokens. */
+        @NormativeRef {
+            spec_name = "OpenAI Chat Completions API";
+            clause = "usage (prompt_tokens, completion_tokens, total_tokens, prompt_tokens_details.cached_tokens)";
+            uri = "https://platform.openai.com/docs/api-reference/chat/object";
+        }
+        subject usage : TokenUsage;
+    }
+
+    requirement def <'REQ-005-02'> UsageAccountingSerialisation :> UsageAccountingRequirement {
+        doc /* The response serialiser shall check usage invariants before emitting responses or trailing chunks. */
+        @NormativeRef {
+            spec_name = "JSON Schema Draft-07";
+            clause = "draft-handrews-json-schema-01 (chat_completion_response.schema.json, chat_completion_chunk.schema.json)";
+            uri = "https://json-schema.org/draft-07/json-schema-release-notes";
+        }
+        subject usage : TokenUsage;
+    }
+
+    requirement def <'REQ-005-03'> UsageAccountingQwen35Runner :> UsageAccountingRequirement {
+        doc /* The Qwen3.5 runner shall report exact prompt, completion, and cached token counts. */
+        @NormativeRef {
+            spec_name = "OpenAI Chat Completions API";
+            clause = "usage (prompt_tokens, completion_tokens, total_tokens, prompt_tokens_details.cached_tokens)";
+            uri = "https://platform.openai.com/docs/api-reference/chat/object";
+        }
+        subject usage : TokenUsage;
+    }
+
+    requirement def <'REQ-005-04'> UsageAccountingQwen4ExpRunner :> UsageAccountingRequirement {
+        doc /* The Qwen4Exp runner shall report exact prompt, completion, and cached token counts. */
+        @NormativeRef {
+            spec_name = "OpenAI Chat Completions API";
+            clause = "usage (prompt_tokens, completion_tokens, total_tokens, prompt_tokens_details.cached_tokens)";
+            uri = "https://platform.openai.com/docs/api-reference/chat/object";
+        }
+        subject usage : TokenUsage;
+    }
+
     requirement def <'REQ-006'> FinishReasonsRequirement {
-        doc /* choices[].finish_reason shall be one of 'stop', 'length', 'content_filter', 'tool_calls', or 'function_call'. */
+        doc /* Choice finish_reason values shall match the five OpenAI finish reason enumerators. */
         @NormativeRef {
             spec_name = "OpenAI Chat Completions API";
             clause = "choices[].finish_reason enumeration";
@@ -165,8 +315,28 @@ package HeraldRequirements {
         }
     }
 
+    requirement def <'REQ-006-01'> FinishReasonsEnumMapping :> FinishReasonsRequirement {
+        doc /* The types module shall map each FinishReason enumerator to its canonical string. */
+        @NormativeRef {
+            spec_name = "OpenAI Chat Completions API";
+            clause = "choices[].finish_reason enumeration";
+            uri = "https://platform.openai.com/docs/api-reference/chat/object";
+        }
+        subject choice : Choice;
+    }
+
+    requirement def <'REQ-006-02'> FinishReasonsRunnerEmission :> FinishReasonsRequirement {
+        doc /* The model runner interface shall report finish reasons using the FinishReason enum. */
+        @NormativeRef {
+            spec_name = "JSON Schema Draft-07";
+            clause = "draft-handrews-json-schema-01 (chat_completion_response.schema.json, chat_completion_chunk.schema.json)";
+            uri = "https://json-schema.org/draft-07/json-schema-release-notes";
+        }
+        subject choice : Choice;
+    }
+
     requirement def <'REQ-007'> StdlibOnlyCpp23Requirement {
-        doc /* The implementation shall use C++23 (ISO/IEC 14882:2024) and the C++ standard library exclusively, with zero third-party C/C++ libraries. */
+        doc /* The implementation shall use ISO C++23 and standard libraries without third-party dependencies. */
         @NormativeRef {
             spec_name = "ISO/IEC 14882:2024";
             clause = "C++23 language & standard library";
@@ -188,8 +358,38 @@ package HeraldRequirements {
         }
     }
 
+    requirement def <'REQ-007-01'> StdlibOnlyBuildConfig :> StdlibOnlyCpp23Requirement {
+        doc /* The CMake build shall enforce strict ISO C++23 compilation with zero external dependencies. */
+        @NormativeRef {
+            spec_name = "ISO/IEC 14882:2024";
+            clause = "C++23 language & standard library";
+            uri = "https://www.iso.org/standard/83626.html";
+        }
+        subject impl : ImplementationProfile;
+    }
+
+    requirement def <'REQ-007-02'> StdlibOnlyServerTests :> StdlibOnlyCpp23Requirement {
+        doc /* The server test suite shall verify Herald runtime invariants using standard C++23 only. */
+        @NormativeRef {
+            spec_name = "ISO/IEC 14882:2024";
+            clause = "C++23 language & standard library";
+            uri = "https://www.iso.org/standard/83626.html";
+        }
+        subject impl : ImplementationProfile;
+    }
+
+    requirement def <'REQ-007-03'> StdlibOnlyCoverageTests :> StdlibOnlyCpp23Requirement {
+        doc /* The coverage test suite shall exercise core types without third-party test frameworks. */
+        @NormativeRef {
+            spec_name = "ISO/IEC 14882:2024";
+            clause = "C++23 language & standard library";
+            uri = "https://www.iso.org/standard/83626.html";
+        }
+        subject impl : ImplementationProfile;
+    }
+
     requirement def <'REQ-008'> PortableComputePlatformRequirement {
-        doc /* The implementation shall target POSIX.1-2024 systems via a pluggable compute-backend HAL separating portable generic/ kernels from hardware/model-specific optimizations organized under <manufacturer>/<model>/ (including a generic x86_64/generic CPU baseline and amd/gfx1200 OpenCL overrides), covering portable C++23 CPU reference, dlopen OpenCL 1.2/3.0 (AMD gfx1200 primary host, Polaris, NVIDIA Kepler, Maxwell) with free-VRAM/PCIe-topology-aware multi-GPU pipeline-parallel and tensor-parallel offload and exact VRAM budgeting (--gpus, --gpu-moe-layers, --tensor-parallel, --split-mode), Apple Metal (Apple M1), and optional native gfx1200 Wave32/WMMA fast path. */
+        doc /* The runtime shall target POSIX.1-2024 hosts using pluggable CPU, OpenCL, and Metal compute backends. */
         @NormativeRef {
             spec_name = "POSIX.1-2024";
             clause = "Portable system interfaces (sockets, mmap, dlopen)";
@@ -223,7 +423,7 @@ package HeraldRequirements {
     }
 
     requirement def <'REQ-009'> PioneerModelQwen35GGUFRequirement {
-        doc /* The reference/pioneer model shall be /models/unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-Q4_K_M.gguf (GGUF v3, Q4_K_M, hybrid Gated DeltaNet + full GQA + MTP), supporting model-card sampling controls (top_k, presence_penalty, per-request enable_thinking) and configurable context length (--max-context). */
+        doc /* The Qwen3.5 runner shall execute Qwen3.5-4B GGUF v3 Q4_K_M hybrid DeltaNet and MTP models. */
         @NormativeRef {
             spec_name = "GGUF v3";
             clause = "GGUF v3 header, KV metadata, and Q4_K_M super-blocks";
@@ -234,18 +434,18 @@ package HeraldRequirements {
             clause = "Hybrid 3:1 Gated DeltaNet + full GQA attention + MTP heads";
             uri = "https://huggingface.co/unsloth/Qwen3.5-4B-MTP-GGUF";
         }
-        subject artifact : ModelArtifactProfile;
+        subject model_artefact : ModelArtifactProfile;
         require constraint {
-            artifact.gguf_version == 3
-            and artifact.quantization == "Q4_K_M"
-            and artifact.supports_gated_deltanet
-            and artifact.supports_full_gqa
-            and artifact.supports_mtp
+            model_artefact.gguf_version == 3
+            and model_artefact.quantization == "Q4_K_M"
+            and model_artefact.supports_gated_deltanet
+            and model_artefact.supports_full_gqa
+            and model_artefact.supports_mtp
         }
     }
 
     requirement def <'REQ-010'> ReusableLibraryIsolationRequirement {
-        doc /* Reusable, project-agnostic C++23 components (e.g., JSON parser, HTTP/1.1 framing, SSE encoder, GGUF reader) shall reside in self-contained sub-libraries under lib/ with zero dependencies on Herald-specific headers or sources. */
+        doc /* Reusable C++23 sub-libraries shall reside outside Herald with zero back-dependencies on application headers. */
         @NormativeRef {
             spec_name = "ISO/IEC 25010:2023";
             clause = "Maintainability: Modularity & Reusability";
@@ -263,7 +463,7 @@ package HeraldRequirements {
     }
 
     requirement def <'REQ-011'> ScopedLibraryFormalVerificationRequirement {
-        doc /* Every reusable sub-library under lib/<name>/ shall be individually formally verified via its own formal model and test suite, scoped strictly to the properties and protocol subsets required by Herald's declared requirements. */
+        doc /* Each reusable sub-library shall carry formal models scoped strictly to Herald requirements. */
         @NormativeRef {
             spec_name = "IEEE Std 1012-2016";
             clause = "Scoped component verification and validation";
@@ -288,7 +488,7 @@ package HeraldRequirements {
     }
 
     requirement def <'REQ-012'> ClientCompatibilityEndpointsRequirement {
-        doc /* The server shall provide GET /v1/models (authenticated when Bearer auth is configured), unauthenticated GET /health, SSE trailing choices: [] usage chunks by default (honoring explicit stream_options.include_usage true/false), and standard request fields (max_completion_tokens, seed, n=1, user). */
+        doc /* The server shall provide /v1/models, /health, streaming usage options, and standard request fields. */
         @NormativeRef {
             spec_name = "OpenAI Chat Completions API";
             clause = "GET /v1/models, stream_options.include_usage, seed, max_completion_tokens, n, user";
@@ -301,7 +501,7 @@ package HeraldRequirements {
         }
         @NormativeRef {
             spec_name = "RFC 6750";
-            clause = "§2.1 Authorization Request Header Field";
+            clause = "§2.1 Authorisation Request Header Field";
             uri = "https://www.rfc-editor.org/rfc/rfc6750#section-2.1";
         }
         @NormativeRef {
@@ -323,8 +523,38 @@ package HeraldRequirements {
         }
     }
 
+    requirement def <'REQ-012-01'> ClientCompatRouting :> ClientCompatibilityEndpointsRequirement {
+        doc /* The request handler shall route GET /v1/models and unauthenticated GET /health requests. */
+        @NormativeRef {
+            spec_name = "RFC 9110";
+            clause = "§9.3.1 GET, §15.3.1 200 OK, §15.5.6 405 Method Not Allowed";
+            uri = "https://www.rfc-editor.org/rfc/rfc9110#section-9.3.1";
+        }
+        subject compat : ClientCompatibilityProfile;
+    }
+
+    requirement def <'REQ-012-02'> ClientCompatStreamUsage :> ClientCompatibilityEndpointsRequirement {
+        doc /* The inference server shall honour stream_options.include_usage and dispatch compatibility endpoints. */
+        @NormativeRef {
+            spec_name = "OpenAI Chat Completions API";
+            clause = "GET /v1/models, stream_options.include_usage, seed, max_completion_tokens, n, user";
+            uri = "https://platform.openai.com/docs/api-reference/chat";
+        }
+        subject compat : ClientCompatibilityProfile;
+    }
+
+    requirement def <'REQ-012-03'> ClientCompatSerialisation :> ClientCompatibilityEndpointsRequirement {
+        doc /* The response serialiser shall validate and emit models list and health JSON responses. */
+        @NormativeRef {
+            spec_name = "JSON Schema Draft-07";
+            clause = "draft-handrews-json-schema-01 (models_list_response.schema.json, health_response.schema.json)";
+            uri = "https://json-schema.org/draft-07/json-schema-release-notes";
+        }
+        subject compat : ClientCompatibilityProfile;
+    }
+
     requirement def <'REQ-013'> ToolCallingRequirement {
-        doc /* The server shall accept OpenAI tool definitions and tool_choice policies, inject Qwen3.5/Qwen4 XML tool schemas into the ChatML prompt, parse streaming and non-streaming <tool_call> blocks into structured tool_calls with unique per-turn IDs and finish_reason="tool_calls", recover complete unclosed <function=...>...</function> blocks, suppress truncated or restarted <tool_call> markup from content, and support multi-turn role="tool" responses. */
+        doc /* The server shall parse and emit structured OpenAI tool calls across multi-turn prompts. */
         @NormativeRef {
             spec_name = "OpenAI Chat Completions API";
             clause = "tools, tool_choice, choices[].message.tool_calls, finish_reason=tool_calls";
@@ -347,7 +577,7 @@ package HeraldRequirements {
         }
         @NormativeRef {
             spec_name = "RFC 8259";
-            clause = "§4 Objects (tool function arguments JSON serialization)";
+            clause = "§4 Objects (tool function arguments JSON serialisation)";
             uri = "https://www.rfc-editor.org/rfc/rfc8259#section-4";
         }
         subject tc : ToolCallingProfile;
@@ -361,8 +591,58 @@ package HeraldRequirements {
         }
     }
 
+    requirement def <'REQ-013-01'> ToolCallingParserAndTemplates :> ToolCallingRequirement {
+        doc /* The tool module shall format XML prompts and suppress truncated tool markup during streaming. */
+        @NormativeRef {
+            spec_name = "Qwen3.5-4B";
+            clause = "<tools> system injection, <tool_call><function=...><parameter=...> XML format, <tool_response>";
+            uri = "https://huggingface.co/unsloth/Qwen3.5-4B-MTP-GGUF";
+        }
+        subject tc : ToolCallingProfile;
+    }
+
+    requirement def <'REQ-013-02'> ToolCallingRequestValidation :> ToolCallingRequirement {
+        doc /* The request handler shall validate OpenAI tools definitions and tool_choice policies. */
+        @NormativeRef {
+            spec_name = "OpenAI Chat Completions API";
+            clause = "tools, tool_choice, choices[].message.tool_calls, finish_reason=tool_calls";
+            uri = "https://platform.openai.com/docs/api-reference/chat";
+        }
+        subject tc : ToolCallingProfile;
+    }
+
+    requirement def <'REQ-013-03'> ToolCallingSerialisation :> ToolCallingRequirement {
+        doc /* The response serialiser shall emit validated tool_calls objects in responses and SSE deltas. */
+        @NormativeRef {
+            spec_name = "RFC 8259";
+            clause = "§4 Objects (tool function arguments JSON serialisation)";
+            uri = "https://www.rfc-editor.org/rfc/rfc8259#section-4";
+        }
+        subject tc : ToolCallingProfile;
+    }
+
+    requirement def <'REQ-013-04'> ToolCallingQwen35Runner :> ToolCallingRequirement {
+        doc /* The Qwen3.5 runner shall stream parsed XML tool calls with unique identifiers. */
+        @NormativeRef {
+            spec_name = "Qwen3.5-4B";
+            clause = "<tools> system injection, <tool_call><function=...><parameter=...> XML format, <tool_response>";
+            uri = "https://huggingface.co/unsloth/Qwen3.5-4B-MTP-GGUF";
+        }
+        subject tc : ToolCallingProfile;
+    }
+
+    requirement def <'REQ-013-05'> ToolCallingQwen4ExpRunner :> ToolCallingRequirement {
+        doc /* The Qwen4Exp runner shall stream parsed XML tool calls and preserve tool whitespace. */
+        @NormativeRef {
+            spec_name = "Qwen4-35B-A3B";
+            clause = "<|im_start|>tool native tool-result turn and <tool_call> control token handling";
+            uri = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF";
+        }
+        subject tc : ToolCallingProfile;
+    }
+
     requirement def <'REQ-014'> BoundedAdmissionQueueRequirement {
-        doc /* The server shall arbitrate concurrent generation slots through a bounded FIFO admission queue with configurable depth and timeout, returning HTTP 429 on overflow/timeout and waking all queued waiters promptly on shutdown. */
+        doc /* The server shall arbitrate concurrent generation through a bounded FIFO admission queue. */
         @NormativeRef {
             spec_name = "RFC 6585";
             clause = "§4 429 Too Many Requests";
@@ -387,8 +667,38 @@ package HeraldRequirements {
         }
     }
 
+    requirement def <'REQ-014-01'> BoundedAdmissionQueueLogic :> BoundedAdmissionQueueRequirement {
+        doc /* The admission queue shall enforce FIFO ordering, bounded depth, and wait timeouts. */
+        @NormativeRef {
+            spec_name = "RFC 6585";
+            clause = "§4 429 Too Many Requests";
+            uri = "https://www.rfc-editor.org/rfc/rfc6585#section-4";
+        }
+        subject aq : AdmissionQueueProfile;
+    }
+
+    requirement def <'REQ-014-02'> BoundedAdmissionQueueRunner :> BoundedAdmissionQueueRequirement {
+        doc /* The Qwen3.5 runner shall acquire admission slots before generation and release on exit. */
+        @NormativeRef {
+            spec_name = "ISO/IEC 14882:2024";
+            clause = "[thread.condition] std::condition_variable";
+            uri = "https://www.iso.org/standard/83626.html";
+        }
+        subject aq : AdmissionQueueProfile;
+    }
+
+    requirement def <'REQ-014-03'> BoundedAdmissionQueueShutdown :> BoundedAdmissionQueueRequirement {
+        doc /* The TCP server shall wake queued admission waiters promptly during graceful shutdown. */
+        @NormativeRef {
+            spec_name = "POSIX.1-2024";
+            clause = "SIGINT/SIGTERM graceful shutdown";
+            uri = "https://pubs.opengroup.org/onlinepubs/9799919799/";
+        }
+        subject aq : AdmissionQueueProfile;
+    }
+
     requirement def <'REQ-015'> StructuredOutputsRequirement {
-        doc /* The server shall accept OpenAI response_format (text, json_object, json_schema), validate supplied schemas before dispatch, and enforce token-level constrained decoding so generated outputs conform to RFC 8259 and the requested JSON Schema Draft-07 contract. */
+        doc /* The server shall enforce response_format constraints using token-level JSON schema decoding. */
         @NormativeRef {
             spec_name = "OpenAI Chat Completions API";
             clause = "response_format (text, json_object, json_schema)";
@@ -413,8 +723,28 @@ package HeraldRequirements {
         }
     }
 
+    requirement def <'REQ-015-01'> StructuredOutputValidation :> StructuredOutputsRequirement {
+        doc /* The request handler shall validate response_format schemas before model dispatch. */
+        @NormativeRef {
+            spec_name = "JSON Schema Draft-07";
+            clause = "draft-handrews-json-schema-01 (schema-constrained decoding)";
+            uri = "https://json-schema.org/draft-07/json-schema-release-notes";
+        }
+        subject structured : StructuredOutputProfile;
+    }
+
+    requirement def <'REQ-015-02'> StructuredOutputDecoding :> StructuredOutputsRequirement {
+        doc /* The Qwen3.5 runner shall apply token-level constraints matching requested JSON schemas. */
+        @NormativeRef {
+            spec_name = "RFC 8259";
+            clause = "§2 JSON Grammar";
+            uri = "https://www.rfc-editor.org/rfc/rfc8259#section-2";
+        }
+        subject structured : StructuredOutputProfile;
+    }
+
     requirement def <'REQ-016'> ReasoningContentExtractionRequirement {
-        doc /* The server shall parse Qwen3.5/Qwen4 <think>...</think> reasoning blocks into separate reasoning_content fields on non-streaming messages and streaming SSE deltas, synchronize parser phase with resolved reasoning_effort, and keep content clean for plain text, tool calls, and structured JSON outputs. */
+        doc /* The server shall separate model think blocks into dedicated reasoning_content response fields. */
         @NormativeRef {
             spec_name = "OpenAI Chat Completions API";
             clause = "choices[].message.reasoning_content, choices[].delta.reasoning_content";
@@ -427,7 +757,7 @@ package HeraldRequirements {
         }
         @NormativeRef {
             spec_name = "Qwen4-35B-A3B";
-            clause = "reasoning_effort (off/low/high/xhigh) and <think>...</think> prompt synchronization";
+            clause = "reasoning_effort (off/low/high/xhigh) and <think>...</think> prompt synchronisation";
             uri = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF";
         }
         @NormativeRef {
@@ -445,8 +775,58 @@ package HeraldRequirements {
         }
     }
 
+    requirement def <'REQ-016-01'> ReasoningThinkingParser :> ReasoningContentExtractionRequirement {
+        doc /* The thinking parser shall split think tags into separate reasoning and content events. */
+        @NormativeRef {
+            spec_name = "Qwen3.5-4B";
+            clause = "<think>...</think> reasoning section delineation";
+            uri = "https://huggingface.co/unsloth/Qwen3.5-4B-MTP-GGUF";
+        }
+        subject reasoning : ReasoningExtractionProfile;
+    }
+
+    requirement def <'REQ-016-02'> ReasoningSerialisation :> ReasoningContentExtractionRequirement {
+        doc /* The response serialiser shall emit reasoning_content in messages and SSE deltas. */
+        @NormativeRef {
+            spec_name = "OpenAI Chat Completions API";
+            clause = "choices[].message.reasoning_content, choices[].delta.reasoning_content";
+            uri = "https://platform.openai.com/docs/api-reference/chat";
+        }
+        subject reasoning : ReasoningExtractionProfile;
+    }
+
+    requirement def <'REQ-016-03'> ReasoningServerAccumulation :> ReasoningContentExtractionRequirement {
+        doc /* The inference server shall forward reasoning deltas and accumulate final reasoning_content. */
+        @NormativeRef {
+            spec_name = "JSON Schema Draft-07";
+            clause = "draft-handrews-json-schema-01 (request/response/chunk reasoning_content fields)";
+            uri = "https://json-schema.org/draft-07/json-schema-release-notes";
+        }
+        subject reasoning : ReasoningExtractionProfile;
+    }
+
+    requirement def <'REQ-016-04'> ReasoningQwen35Integration :> ReasoningContentExtractionRequirement {
+        doc /* The Qwen3.5 runner shall synchronise thinking parser phase with resolved thinking mode. */
+        @NormativeRef {
+            spec_name = "Qwen3.5-4B";
+            clause = "<think>...</think> reasoning section delineation";
+            uri = "https://huggingface.co/unsloth/Qwen3.5-4B-MTP-GGUF";
+        }
+        subject reasoning : ReasoningExtractionProfile;
+    }
+
+    requirement def <'REQ-016-05'> ReasoningQwen4ExpIntegration :> ReasoningContentExtractionRequirement {
+        doc /* The Qwen4Exp runner shall synchronise thinking parser phase with reasoning_effort settings. */
+        @NormativeRef {
+            spec_name = "Qwen4-35B-A3B";
+            clause = "reasoning_effort (off/low/high/xhigh) and <think>...</think> prompt synchronisation";
+            uri = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF";
+        }
+        subject reasoning : ReasoningExtractionProfile;
+    }
+
     requirement def <'REQ-017'> HttpTransportErgonomicsRequirement {
-        doc /* The server shall support configurable CORS preflight (OPTIONS 204 No Content and Access-Control-Allow-* headers), bounded Transfer-Encoding: chunked request decoding with TE+CL smuggling rejection, and bounded HTTP/1.1 persistent keep-alive connections. */
+        doc /* The server shall support CORS preflight, chunked request decoding, and persistent keep-alive. */
         @NormativeRef {
             spec_name = "RFC 9112";
             clause = "§6.3 Message Body Length, §7.1 Chunked Transfer Coding, §9.3 Persistence";
@@ -457,17 +837,37 @@ package HeraldRequirements {
             clause = "§9.3.7 OPTIONS, §15.3.5 204 No Content";
             uri = "https://www.rfc-editor.org/rfc/rfc9110#section-9.3.7";
         }
-        subject http_erg : HttpTransportErgonomicsProfile;
+        subject http_transport : HttpTransportErgonomicsProfile;
         require constraint {
-            http_erg.supports_cors_preflight
-            and http_erg.supports_chunked_request_decoding
-            and http_erg.supports_http11_keep_alive
-            and http_erg.rejects_te_cl_smuggling
+            http_transport.supports_cors_preflight
+            and http_transport.supports_chunked_request_decoding
+            and http_transport.supports_http11_keep_alive
+            and http_transport.rejects_te_cl_smuggling
         }
     }
 
+    requirement def <'REQ-017-01'> HttpTransportTcpFraming :> HttpTransportErgonomicsRequirement {
+        doc /* The TCP server shall decode chunked bodies, reject TE+CL smuggling, and reuse connections. */
+        @NormativeRef {
+            spec_name = "RFC 9112";
+            clause = "§6.3 Message Body Length, §7.1 Chunked Transfer Coding, §9.3 Persistence";
+            uri = "https://www.rfc-editor.org/rfc/rfc9112#section-7.1";
+        }
+        subject http_transport : HttpTransportErgonomicsProfile;
+    }
+
+    requirement def <'REQ-017-02'> HttpTransportCorsHeaders :> HttpTransportErgonomicsRequirement {
+        doc /* The inference server shall reply to CORS preflight requests with configured allow headers. */
+        @NormativeRef {
+            spec_name = "RFC 9110";
+            clause = "§9.3.7 OPTIONS, §15.3.5 204 No Content";
+            uri = "https://www.rfc-editor.org/rfc/rfc9110#section-9.3.7";
+        }
+        subject http_transport : HttpTransportErgonomicsProfile;
+    }
+
     requirement def <'REQ-018'> OperationalTelemetryRequirement {
-        doc /* The server shall expose unauthenticated GET /metrics in Prometheus text exposition format (0.0.4) with lock-free request, status, token, latency, admission, prefix-cache, and MTP counters, and optionally emit structured compact RFC 8259 JSON access logs reporting runner-measured prefill_ms and decode_ms, computing prefill_tokens_per_sec over uncached prompt tokens (prompt_tokens - cached_tokens), and computing decode_tokens_per_sec over runner-measured decode duration unaffected by streaming tool_call or think parser buffering. */
+        doc /* The server shall expose Prometheus metrics and optional structured JSON access logs. */
         @NormativeRef {
             spec_name = "RFC 9110";
             clause = "§9.3.1 GET, §15.3.1 200 OK, §15.5.6 405 Method Not Allowed";
@@ -490,8 +890,78 @@ package HeraldRequirements {
         }
     }
 
+    requirement def <'REQ-018-01'> TelemetryDataTypes :> OperationalTelemetryRequirement {
+        doc /* The types module shall define optional prefill and decode timing fields in TokenUsage. */
+        @NormativeRef {
+            spec_name = "RFC 8259";
+            clause = "§4 Objects (structured JSON access log records)";
+            uri = "https://www.rfc-editor.org/rfc/rfc8259#section-4";
+        }
+        subject telemetry : OperationalTelemetryProfile;
+    }
+
+    requirement def <'REQ-018-02'> TelemetryRunnerSnapshot :> OperationalTelemetryRequirement {
+        doc /* The model runner interface shall expose lock-free RunnerTelemetry snapshot counters. */
+        @NormativeRef {
+            spec_name = "RFC 9110";
+            clause = "§9.3.1 GET, §15.3.1 200 OK, §15.5.6 405 Method Not Allowed";
+            uri = "https://www.rfc-editor.org/rfc/rfc9110#section-9.3.1";
+        }
+        subject telemetry : OperationalTelemetryProfile;
+    }
+
+    requirement def <'REQ-018-03'> TelemetryMetricsAndLogs :> OperationalTelemetryRequirement {
+        doc /* The inference server shall render Prometheus metrics and compact JSON request access logs. */
+        @NormativeRef {
+            spec_name = "RFC 8259";
+            clause = "§4 Objects (structured JSON access log records)";
+            uri = "https://www.rfc-editor.org/rfc/rfc8259#section-4";
+        }
+        subject telemetry : OperationalTelemetryProfile;
+    }
+
+    requirement def <'REQ-018-04'> TelemetryQwen35Timings :> OperationalTelemetryRequirement {
+        doc /* The Qwen3.5 runner shall record separate prefill and decode durations excluding parser buffering. */
+        @NormativeRef {
+            spec_name = "RFC 8259";
+            clause = "§4 Objects (structured JSON access log records)";
+            uri = "https://www.rfc-editor.org/rfc/rfc8259#section-4";
+        }
+        subject telemetry : OperationalTelemetryProfile;
+    }
+
+    requirement def <'REQ-018-05'> TelemetryQwen4ExpTimings :> OperationalTelemetryRequirement {
+        doc /* The Qwen4Exp runner shall record separate prefill and decode durations excluding parser buffering. */
+        @NormativeRef {
+            spec_name = "RFC 8259";
+            clause = "§4 Objects (structured JSON access log records)";
+            uri = "https://www.rfc-editor.org/rfc/rfc8259#section-4";
+        }
+        subject telemetry : OperationalTelemetryProfile;
+    }
+
+    requirement def <'REQ-018-06'> TelemetryMetricsRouting :> OperationalTelemetryRequirement {
+        doc /* The request handler shall route unauthenticated GET /metrics requests to the telemetry handler. */
+        @NormativeRef {
+            spec_name = "RFC 9110";
+            clause = "§9.3.1 GET, §15.3.1 200 OK, §15.5.6 405 Method Not Allowed";
+            uri = "https://www.rfc-editor.org/rfc/rfc9110#section-9.3.1";
+        }
+        subject telemetry : OperationalTelemetryProfile;
+    }
+
+    requirement def <'REQ-018-07'> TelemetryCliFlags :> OperationalTelemetryRequirement {
+        doc /* The CLI bootstrap shall parse request access logging flags for server configuration. */
+        @NormativeRef {
+            spec_name = "RFC 8259";
+            clause = "§4 Objects (structured JSON access log records)";
+            uri = "https://www.rfc-editor.org/rfc/rfc8259#section-4";
+        }
+        subject telemetry : OperationalTelemetryProfile;
+    }
+
     requirement def <'REQ-019'> MultiArchitectureGGUFRequirement {
-        doc /* The server shall dispatch across multiple GGUF v3 model architectures (qwen35 and qwen4exp) including multi-shard GGUF files, Hyper-Connections (with fused hcUpCombine), Per-Layer Embedding (PLE) n-gram tables (with on-device norm/gate/circular-conv1d), native F16 projection storage/dispatch, hybrid Gated DeltaNet (with RDNA4 VGPR-resident snap) + QSA sparse FlashAttention (--no-qsa, top_k, compress_ratio), native blk.40 NextN/MTP speculative decoding (--no-mtp, --mtp-drafts, --mtp-p-min), Sparse MoE routing with per-expert frequency-tiered VRAM+PinnedHostZeroCopy offload (--moe-profile, --moe-profile-out), batched prefill (--ubatch up to 2048) with dual-queue async H2D staging overlap, grow-on-demand KV cache (--kv-grow) with pinned-host sparse Q4_0 KV streaming (--kv-streaming), async GPU-FP16 prefix state caching, multi-GPU VRAM MoE offload (--pipeline-windows), and BF16/IQ4_NL/IQ4_XS tensors. */
+        doc /* The server shall execute sharded qwen35 and qwen4exp GGUF v3 models with prefix caching. */
         @NormativeRef {
             spec_name = "GGUF v3";
             clause = "Sharded split.* metadata, BF16, IQ4_NL (32 elems/18 B), and IQ4_XS (256 elems/136 B)";
@@ -504,7 +974,7 @@ package HeraldRequirements {
         }
         @NormativeRef {
             spec_name = "Qwen4-35B-A3B";
-            clause = "Sharded qwen4exp hybrid Hyper-Connections + PLE + DeltaNet + QSA sparse FlashAttention (--no-qsa, top_k, compress_ratio) + native blk.40 NextN/MTP speculative decoding (--no-mtp, --mtp-drafts) + 256-expert Sparse MoE";
+            clause = "Sharded qwen4exp hybrid Hyper-Connections + PLE + DeltaNet + QSA sparse FlashAttention + MTP + 256-expert Sparse MoE + VRAM-aware KV tiering + delta prefix cache";
             uri = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF";
         }
         subject multi_arch : MultiArchModelProfile;
@@ -522,8 +992,28 @@ package HeraldRequirements {
         }
     }
 
+    requirement def <'REQ-019-01'> Qwen4ExpExecutionAndPrefixCache :> MultiArchitectureGGUFRequirement {
+        doc /* The Qwen4Exp runner shall execute sharded hybrid MoE models with VRAM-aware KV and delta caching. */
+        @NormativeRef {
+            spec_name = "Qwen4-35B-A3B";
+            clause = "Hyper-Connections (hcUpCombine), PLE (hoisted parallel batch pre-upload), DeltaNet, QSA sparse FlashAttention, blk.40 MTP, Sparse MoE, free-VRAM-aware geometric KV cache growth, live post-decode prefix continuation, append-only KV skip on partial rollback, delta/in-place snapshot extension, on-GPU FP16/FP32 state pack/unpack, and adaptive 2-GPU micro-chunking";
+            uri = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF";
+        }
+        subject multi_arch : MultiArchModelProfile;
+    }
+
+    requirement def <'REQ-019-02'> Qwen4ExpCliOptions :> MultiArchitectureGGUFRequirement {
+        doc /* The CLI bootstrap shall parse Qwen4Exp offload, QSA, MTP, KV growth, and streaming flags. */
+        @NormativeRef {
+            spec_name = "GGUF v3";
+            clause = "--kv-grow/--no-kv-grow, --kv-streaming/--no-kv-streaming, --ubatch, --moe-profile, --no-qsa, --no-mtp, --pipeline-windows";
+            uri = "https://github.com/ggml-org/ggml/blob/master/docs/gguf.md";
+        }
+        subject multi_arch : MultiArchModelProfile;
+    }
+
     requirement def <'REQ-020'> DraftlessSpeculativeDecodingRequirement {
-        doc /* The server shall provide draftless speculative decoding (SAM/PLD online Suffix Automaton, ngram-simple, and ngram-map-k) in a reusable stdlib-only library (lib/speculative/) with bounded index memory, batched target verification, zero-refeed recurrent/PLE rollback, and bit-exact greedy equivalence. */
+        doc /* The server shall provide draftless n-gram speculative decoding with exact greedy equivalence. */
         @NormativeRef {
             spec_name = "SAM-Decoding / Prompt Lookup Decoding";
             clause = "Online Suffix Automaton longest-suffix prompt lookup and draftless n-gram speculation";
@@ -554,8 +1044,38 @@ package HeraldRequirements {
         }
     }
 
+    requirement def <'REQ-020-01'> DraftlessSpecQwen35Runner :> DraftlessSpeculativeDecodingRequirement {
+        doc /* The Qwen3.5 runner shall verify draftless n-gram proposals using exact recurrent rollback. */
+        @NormativeRef {
+            spec_name = "Qwen3.5-4B";
+            clause = "Zero-refeed Gated DeltaNet and conv1d snapshot rollback verification";
+            uri = "https://huggingface.co/unsloth/Qwen3.5-4B-MTP-GGUF";
+        }
+        subject spec : DraftlessSpeculationProfile;
+    }
+
+    requirement def <'REQ-020-02'> DraftlessSpecQwen4ExpRunner :> DraftlessSpeculativeDecodingRequirement {
+        doc /* The Qwen4Exp runner shall verify draftless n-gram proposals using exact PP and TP rollback. */
+        @NormativeRef {
+            spec_name = "Qwen4-35B-A3B";
+            clause = "Zero-refeed PP/TP Gated DeltaNet, conv1d, and PLE rollback verification";
+            uri = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF";
+        }
+        subject spec : DraftlessSpeculationProfile;
+    }
+
+    requirement def <'REQ-020-03'> DraftlessSpecCliOptions :> DraftlessSpeculativeDecodingRequirement {
+        doc /* The CLI bootstrap shall parse draftless speculation mode, depth, and threshold flags. */
+        @NormativeRef {
+            spec_name = "SAM-Decoding / Prompt Lookup Decoding";
+            clause = "Online Suffix Automaton longest-suffix prompt lookup and draftless n-gram speculation";
+            uri = "https://arxiv.org/abs/2411.10666";
+        }
+        subject spec : DraftlessSpeculationProfile;
+    }
+
     requirement def <'REQ-021'> DFlash2BlockSpeculativeRequirement {
-        doc /* The server shall optionally load a DFlash2 parallel block-diffusion draft GGUF v3 model (--dflash-model), tap configured target trunk layers via stream-mean pooling, execute grouped dynamic causal convolutions and low-rank candidate path selection, verify drafted blocks against the target model with exact rollback, and preserve bit-exact greedy equivalence. */
+        doc /* The server shall optionally draft speculative token blocks using DFlash2 diffusion models. */
         @NormativeRef {
             spec_name = "DFlash2";
             clause = "Parallel block-diffusion drafting, dynamic grouped conv, and low-rank path selector";
@@ -586,25 +1106,127 @@ package HeraldRequirements {
         }
     }
 
+    requirement def <'REQ-021-01'> DFlash2DrafterModule :> DFlash2BlockSpeculativeRequirement {
+        doc /* The DFlash2 drafter shall load GGUF weights and execute dynamic convolution block drafting. */
+        @NormativeRef {
+            spec_name = "DFlash2";
+            clause = "Parallel block-diffusion drafting, dynamic grouped conv, and low-rank path selector";
+            uri = "https://huggingface.co/RadixArk";
+        }
+        subject dflash : DFlash2SpeculationProfile;
+    }
+
+    requirement def <'REQ-021-02'> DFlash2RunnerIntegration :> DFlash2BlockSpeculativeRequirement {
+        doc /* The Qwen4Exp runner shall tap target layers and verify DFlash2 blocks with exact rollback. */
+        @NormativeRef {
+            spec_name = "Qwen4-35B-A3B";
+            clause = "Target layer hidden-state tapping and shared LM head drafting";
+            uri = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF";
+        }
+        subject dflash : DFlash2SpeculationProfile;
+    }
+
+    requirement def <'REQ-021-03'> DFlash2CliOption :> DFlash2BlockSpeculativeRequirement {
+        doc /* The CLI bootstrap shall parse the optional DFlash2 draft model path flag. */
+        @NormativeRef {
+            spec_name = "GGUF v3";
+            clause = "dflash architecture metadata and Q8_0 tensor loading";
+            uri = "https://github.com/ggml-org/ggml/blob/master/docs/gguf.md";
+        }
+        subject dflash : DFlash2SpeculationProfile;
+    }
+
     dependency req001_standards from AcceptPostRequirement to OpenAIChatCompletionsSpec, RFC9110_HTTPSemantics, RFC9112_HTTP11, RFC8259_JSON;
+    dependency req001_01_standards from AcceptPostRequestHandler to RFC9110_HTTPSemantics;
+    dependency req001_02_standards from AcceptPostServerDispatch to OpenAIChatCompletionsSpec;
+    dependency req001_03_standards from AcceptPostTcpTransport to RFC9112_HTTP11;
+
     dependency req002_standards from ResponseSchemaRequirement to OpenAIChatCompletionsSpec, RFC9110_HTTPSemantics, RFC8259_JSON, JSONSchemaDraft07;
+    dependency req002_01_standards from ResponseSchemaDefinition to JSONSchemaDraft07;
+    dependency req002_02_standards from ResponseSchemaSerialisation to OpenAIChatCompletionsSpec;
+
     dependency req003_standards from StreamSSERequirement to WHATWG_HTML_SSE, OpenAIChatCompletionsSpec, RFC9112_HTTP11, JSONSchemaDraft07;
+    dependency req003_01_standards from StreamSSEChunkSerialisation to JSONSchemaDraft07;
+    dependency req003_02_standards from StreamSSEWireEmission to WHATWG_HTML_SSE;
+    dependency req003_03_standards from StreamSSEHeaderCommitBoundary to RFC9112_HTTP11;
+
     dependency req004_standards from ErrorSchemaRequirement to OpenAIChatCompletionsSpec, RFC9110_HTTPSemantics, RFC6750_BearerToken, RFC6585_HTTPStatusCodes, JSONSchemaDraft07;
+    dependency req004_01_standards from ErrorSchemaTypes to RFC9110_HTTPSemantics;
+    dependency req004_02_standards from ErrorSchemaRequestValidation to RFC6750_BearerToken;
+    dependency req004_03_standards from ErrorSchemaContract to JSONSchemaDraft07;
+
     dependency req005_standards from UsageAccountingRequirement to OpenAIChatCompletionsSpec, JSONSchemaDraft07;
+    dependency req005_01_standards from UsageAccountingCheckedMath to OpenAIChatCompletionsSpec;
+    dependency req005_02_standards from UsageAccountingSerialisation to JSONSchemaDraft07;
+    dependency req005_03_standards from UsageAccountingQwen35Runner to OpenAIChatCompletionsSpec;
+    dependency req005_04_standards from UsageAccountingQwen4ExpRunner to OpenAIChatCompletionsSpec;
+
     dependency req006_standards from FinishReasonsRequirement to OpenAIChatCompletionsSpec, JSONSchemaDraft07;
+    dependency req006_01_standards from FinishReasonsEnumMapping to OpenAIChatCompletionsSpec;
+    dependency req006_02_standards from FinishReasonsRunnerEmission to JSONSchemaDraft07;
+
     dependency req007_standards from StdlibOnlyCpp23Requirement to ISO_IEC_14882_2024_Cpp23, POSIX_2024_Interface, SysV_AMD64_ABI;
+    dependency req007_01_standards from StdlibOnlyBuildConfig to ISO_IEC_14882_2024_Cpp23;
+    dependency req007_02_standards from StdlibOnlyServerTests to ISO_IEC_14882_2024_Cpp23;
+    dependency req007_03_standards from StdlibOnlyCoverageTests to ISO_IEC_14882_2024_Cpp23;
+
     dependency req008_standards from PortableComputePlatformRequirement to POSIX_2024_Interface, Khronos_OpenCL_Spec, AMD_RDNA4_ISA, Apple_Metal_Spec;
     dependency req009_standards from PioneerModelQwen35GGUFRequirement to GGUF_v3_Spec, Qwen35_ModelSpec;
     dependency req010_standards from ReusableLibraryIsolationRequirement to ISO_IEC_25010_2023_SQuaRE, ISO_IEC_14882_2024_Cpp23;
     dependency req011_standards from ScopedLibraryFormalVerificationRequirement to IEEE_1012_2016_VV, OMG_SysML_v2_0, TLAPlus_SpecifyingSystems;
+
     dependency req012_standards from ClientCompatibilityEndpointsRequirement to OpenAIChatCompletionsSpec, RFC9110_HTTPSemantics, RFC6750_BearerToken, RFC8259_JSON, JSONSchemaDraft07;
+    dependency req012_01_standards from ClientCompatRouting to RFC9110_HTTPSemantics;
+    dependency req012_02_standards from ClientCompatStreamUsage to OpenAIChatCompletionsSpec;
+    dependency req012_03_standards from ClientCompatSerialisation to JSONSchemaDraft07;
+
     dependency req013_standards from ToolCallingRequirement to OpenAIChatCompletionsSpec, Qwen35_ModelSpec, Qwen4_35B_A3B_Model, JSONSchemaDraft07, RFC8259_JSON;
+    dependency req013_01_standards from ToolCallingParserAndTemplates to Qwen35_ModelSpec;
+    dependency req013_02_standards from ToolCallingRequestValidation to OpenAIChatCompletionsSpec;
+    dependency req013_03_standards from ToolCallingSerialisation to RFC8259_JSON;
+    dependency req013_04_standards from ToolCallingQwen35Runner to Qwen35_ModelSpec;
+    dependency req013_05_standards from ToolCallingQwen4ExpRunner to Qwen4_35B_A3B_Model;
+
     dependency req014_standards from BoundedAdmissionQueueRequirement to RFC6585_HTTPStatusCodes, POSIX_2024_Interface, ISO_IEC_14882_2024_Cpp23;
+    dependency req014_01_standards from BoundedAdmissionQueueLogic to RFC6585_HTTPStatusCodes;
+    dependency req014_02_standards from BoundedAdmissionQueueRunner to ISO_IEC_14882_2024_Cpp23;
+    dependency req014_03_standards from BoundedAdmissionQueueShutdown to POSIX_2024_Interface;
+
     dependency req015_standards from StructuredOutputsRequirement to OpenAIChatCompletionsSpec, RFC8259_JSON, JSONSchemaDraft07;
+    dependency req015_01_standards from StructuredOutputValidation to JSONSchemaDraft07;
+    dependency req015_02_standards from StructuredOutputDecoding to RFC8259_JSON;
+
     dependency req016_standards from ReasoningContentExtractionRequirement to OpenAIChatCompletionsSpec, Qwen35_ModelSpec, Qwen4_35B_A3B_Model, JSONSchemaDraft07;
+    dependency req016_01_standards from ReasoningThinkingParser to Qwen35_ModelSpec;
+    dependency req016_02_standards from ReasoningSerialisation to OpenAIChatCompletionsSpec;
+    dependency req016_03_standards from ReasoningServerAccumulation to JSONSchemaDraft07;
+    dependency req016_04_standards from ReasoningQwen35Integration to Qwen35_ModelSpec;
+    dependency req016_05_standards from ReasoningQwen4ExpIntegration to Qwen4_35B_A3B_Model;
+
     dependency req017_standards from HttpTransportErgonomicsRequirement to RFC9112_HTTP11, RFC9110_HTTPSemantics;
+    dependency req017_01_standards from HttpTransportTcpFraming to RFC9112_HTTP11;
+    dependency req017_02_standards from HttpTransportCorsHeaders to RFC9110_HTTPSemantics;
+
     dependency req018_standards from OperationalTelemetryRequirement to RFC9110_HTTPSemantics, RFC8259_JSON;
+    dependency req018_01_standards from TelemetryDataTypes to RFC8259_JSON;
+    dependency req018_02_standards from TelemetryRunnerSnapshot to RFC9110_HTTPSemantics;
+    dependency req018_03_standards from TelemetryMetricsAndLogs to RFC8259_JSON;
+    dependency req018_04_standards from TelemetryQwen35Timings to RFC8259_JSON;
+    dependency req018_05_standards from TelemetryQwen4ExpTimings to RFC8259_JSON;
+    dependency req018_06_standards from TelemetryMetricsRouting to RFC9110_HTTPSemantics;
+    dependency req018_07_standards from TelemetryCliFlags to RFC8259_JSON;
+
     dependency req019_standards from MultiArchitectureGGUFRequirement to GGUF_v3_Spec, Qwen35_ModelSpec, Qwen4_35B_A3B_Model;
+    dependency req019_01_standards from Qwen4ExpExecutionAndPrefixCache to Qwen4_35B_A3B_Model;
+    dependency req019_02_standards from Qwen4ExpCliOptions to GGUF_v3_Spec;
+
     dependency req020_standards from DraftlessSpeculativeDecodingRequirement to SAM_Decoding_Spec, ISO_IEC_14882_2024_Cpp23, Qwen35_ModelSpec, Qwen4_35B_A3B_Model;
+    dependency req020_01_standards from DraftlessSpecQwen35Runner to Qwen35_ModelSpec;
+    dependency req020_02_standards from DraftlessSpecQwen4ExpRunner to Qwen4_35B_A3B_Model;
+    dependency req020_03_standards from DraftlessSpecCliOptions to SAM_Decoding_Spec;
+
     dependency req021_standards from DFlash2BlockSpeculativeRequirement to DFlash2_Spec, GGUF_v3_Spec, Qwen4_35B_A3B_Model, ISO_IEC_14882_2024_Cpp23;
+    dependency req021_01_standards from DFlash2DrafterModule to DFlash2_Spec;
+    dependency req021_02_standards from DFlash2RunnerIntegration to Qwen4_35B_A3B_Model;
+    dependency req021_03_standards from DFlash2CliOption to GGUF_v3_Spec;
 }

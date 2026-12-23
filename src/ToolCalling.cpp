@@ -1,4 +1,4 @@
-// REQ-006, REQ-009, REQ-013.
+// REQ-006-01, REQ-009, REQ-013-01.
 #include "herald/ToolCalling.hpp"
 
 #include "json/Parser.hpp"
@@ -13,10 +13,10 @@ namespace Herald {
 
 namespace {
 
-    /// @brief Opening tag delimiting a Qwen3.5 tool invocation block (`REQ-013`).
+    /// @brief Opening tag delimiting a Qwen3.5 tool invocation block (`REQ-013-01`).
     constexpr std::string_view openToolTag { "<tool_call>" };
 
-    /// @brief Closing tag delimiting a Qwen3.5 tool invocation block (`REQ-013`).
+    /// @brief Closing tag delimiting a Qwen3.5 tool invocation block (`REQ-013-01`).
     constexpr std::string_view closeToolTag { "</tool_call>" };
 
     /// @brief Trims leading and trailing ASCII whitespace.
@@ -78,7 +78,7 @@ namespace {
         return 0;
     }
 
-    /// @brief Converts a raw Qwen3.5 XML parameter value into a typed `Json::Value` (`REQ-013`).
+    /// @brief Converts a raw Qwen3.5 XML parameter value into a typed `Json::Value` (`REQ-013-01`).
     /// @param[in] rawValue Unwrapped parameter text.
     /// @param[in] declaredType Optional JSON Schema `type` string from `tools[].function.parameters`.
     /// @return Typed `Json::Value` (keeps string when `declaredType == "string"`).
@@ -95,7 +95,7 @@ namespace {
         return Json::Value(std::string(rawValue));
     }
 
-    /// @brief Renders an assistant `ToolCall` back into Qwen3.5 XML format for multi-turn replay (`REQ-013`).
+    /// @brief Renders an assistant `ToolCall` back into Qwen3.5 XML format for multi-turn replay (`REQ-013-01`).
     /// @param[in] call Structured tool call to serialize.
     /// @param[in,out] out Destination prompt string.
     /// @throws std::bad_alloc if string or JSON allocation fails.
@@ -435,7 +435,7 @@ std::optional<ToolCall> parseToolCallBlock(
 
 namespace {
 
-    /// @brief Reports whether `sv` resembles structured tool-call markup rather than plain text (`REQ-013`).
+    /// @brief Reports whether `sv` resembles structured tool-call markup rather than plain text (`REQ-013-01`).
     /// @param[in] sv Raw slice inside an unclosed or unparseable `<tool_call>` block.
     /// @return `true` when `sv` is empty, starts with XML/JSON tool delimiters, or is a prefix of them.
     /// @throws None (noexcept).
@@ -454,7 +454,7 @@ namespace {
         return false;
     }
 
-    /// @brief Finds an embedded `<tool_call>` followed by optional whitespace and `<function=` (`REQ-013`).
+    /// @brief Finds an embedded `<tool_call>` followed by optional whitespace and `<function=` (`REQ-013-01`).
     /// @details Distinguishes an abandoned/restarted tool-call block from literal `"<tool_call>"`
     ///          strings appearing inside shell commands or quoted parameter values.
     /// @param[in] slice Substring to scan for a restarted `<tool_call>` header.
@@ -480,7 +480,7 @@ namespace {
         return std::string_view::npos;
     }
 
-    /// @brief Extracts one or more structured `ToolCall`s from a `<tool_call>` body (`REQ-013`).
+    /// @brief Extracts one or more structured `ToolCall`s from a `<tool_call>` body (`REQ-013-01`).
     /// @details Recovers from abandoned/restarted `<tool_call><function=` prefixes and supports
     ///          multiple `<function=...>` blocks. When `requireClosedFunction` is `true` (at EOF or
     ///          when splitting consecutive unclosed blocks), skips incomplete `<function=` entries

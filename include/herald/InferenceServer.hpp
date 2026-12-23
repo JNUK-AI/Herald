@@ -15,17 +15,17 @@
 
 namespace Herald {
 
-/// @brief Runtime configuration for `InferenceServer` (`REQ-001`, `REQ-004`, `REQ-017`, `REQ-018`).
+/// @brief Runtime configuration for `InferenceServer` (`REQ-001-02`, `REQ-004-01`, `REQ-017-02`, `REQ-018-03`).
 struct ServerConfig {
-    /// @brief Optional callback receiving one compact JSON access log line per completed request (`REQ-018`).
+    /// @brief Optional callback receiving one compact JSON access log line per completed request (`REQ-018-03`).
     using AccessLogSink = std::function<void(std::string_view)>;
 
     std::optional<std::string> bearerToken { }; ///< Optional expected `Authorization: Bearer` token.
     std::string modelId { "qwen3.5-4b-q4_k_m" }; ///< Default model identifier echoed in responses.
-    std::optional<std::string> corsOrigin { }; ///< Optional `Access-Control-Allow-Origin` value enabling CORS (`REQ-017`).
-    bool logRequests { false }; ///< Emits one structured JSON access log line per request to `std::clog` (`REQ-018`).
-    bool logErrors { false }; ///< Emits structured JSON error diagnostics to `std::clog` on HTTP 4xx/5xx responses (`REQ-004`, `REQ-018`).
-    AccessLogSink accessLogSink { }; ///< Optional sink overriding `std::clog` for testing (`REQ-018`).
+    std::optional<std::string> corsOrigin { }; ///< Optional `Access-Control-Allow-Origin` value enabling CORS (`REQ-017-02`).
+    bool logRequests { false }; ///< Emits one structured JSON access log line per request to `std::clog` (`REQ-018-03`).
+    bool logErrors { false }; ///< Emits structured JSON error diagnostics to `std::clog` on HTTP 4xx/5xx responses (`REQ-004-01`, `REQ-018-03`).
+    AccessLogSink accessLogSink { }; ///< Optional sink overriding `std::clog` for testing (`REQ-018-03`).
 };
 
 /// @brief Outcome of handling a single raw HTTP/1.1 request (`HeraldServer.tla`, `TerminalCleanInv`).
@@ -34,20 +34,20 @@ struct HandledResponse {
     std::string wireBytes; ///< Complete serialized HTTP/1.1 wire bytes.
     RequestState finalState { RequestState::Done }; ///< Final `HandleChatCompletion` state (always `Done`).
     bool headersCommitted { false }; ///< `true` once response headers were committed.
-    bool doneEmitted { false }; ///< `true` iff SSE `data: [DONE]\n\n` was emitted (`REQ-003`).
-    bool keepAlive { false }; ///< `true` when the transport may keep the TCP connection open (`REQ-017`).
+    bool doneEmitted { false }; ///< `true` iff SSE `data: [DONE]\n\n` was emitted (`REQ-003-02`).
+    bool keepAlive { false }; ///< `true` when the transport may keep the TCP connection open (`REQ-017-02`).
 };
 
-/// @brief Top-level `InferenceServer` executing the 13-state `HandleChatCompletion` state machine (`REQ-001`..`REQ-011`).
+/// @brief Top-level `InferenceServer` executing the 13-state `HandleChatCompletion` state machine (`REQ-001-02`..`REQ-011`).
 /// @details Composes `RequestHandler`, `ResponseSerializer`, `ModelRunner`, `Http::ResponseWriter`,
 ///          and `SSE::StreamEncoder`. Enforces `NoErrorAfterSSECommitInv`, `REQ005_UsageAccountingInv`,
 ///          and `TerminalCleanInv` structurally via an exhaustive `switch` with no `default:`.
 class InferenceServer {
 public:
-    /// @brief Optional incremental sink receiving serialized HTTP/SSE wire chunks as they are produced (`REQ-003`).
+    /// @brief Optional incremental sink receiving serialized HTTP/SSE wire chunks as they are produced (`REQ-003-02`).
     using WireSink = std::function<void(std::string_view)>;
 
-    /// @brief Fallible incremental sink returning `false` when the peer disconnects (`REQ-003`, `REQ-008`).
+    /// @brief Fallible incremental sink returning `false` when the peer disconnects (`REQ-003-02`, `REQ-008`).
     using FallibleWireSink = std::function<bool(std::string_view)>;
 
     /// @brief Constructs an `InferenceServer` bound to `modelRunner` and `config`.
@@ -62,14 +62,14 @@ public:
     /// @throws std::bad_alloc if building response buffers fails.
     [[nodiscard]] HandledResponse handleRawRequest(std::string_view rawHttp);
 
-    /// @brief Processes one raw HTTP/1.1 request, streaming SSE frames incrementally to `sink` (`REQ-003`).
+    /// @brief Processes one raw HTTP/1.1 request, streaming SSE frames incrementally to `sink` (`REQ-003-02`).
     /// @param[in] rawHttp Complete raw HTTP/1.1 request bytes.
     /// @param[in] sink Optional callback receiving headers and SSE frames immediately as tokens arrive.
     /// @return `HandledResponse` terminating in `RequestState::Done` (`TerminalCleanInv`).
     /// @throws std::bad_alloc if building response buffers fails.
     [[nodiscard]] HandledResponse handleRawRequest(std::string_view rawHttp, const WireSink& sink);
 
-    /// @brief Processes one raw HTTP/1.1 request with a disconnect-aware `FallibleWireSink` (`REQ-003`, `REQ-008`, `REQ-017`).
+    /// @brief Processes one raw HTTP/1.1 request with a disconnect-aware `FallibleWireSink` (`REQ-003-02`, `REQ-008`, `REQ-017-02`).
     /// @details Stops token generation early when `sink` returns `false`, while still completing
     ///          the state machine and releasing the execution slot (`TerminalCleanInv`).
     /// @param[in] rawHttp Complete raw HTTP/1.1 request bytes.
@@ -82,17 +82,17 @@ public:
         const FallibleWireSink& sink,
         bool allowKeepAlive = false);
 
-    /// @brief Cancels and wakes any requests waiting in the runner's admission queue (`REQ-014`).
+    /// @brief Cancels and wakes any requests waiting in the runner's admission queue (`REQ-014-01`).
     /// @throws None (noexcept).
     void cancelPendingRequests() noexcept { m_modelRunner.cancelQueuedSlots(); }
 
-    /// @brief Renders all server and runner metrics in Prometheus text exposition format 0.0.4 (`REQ-018`).
+    /// @brief Renders all server and runner metrics in Prometheus text exposition format 0.0.4 (`REQ-018-03`).
     /// @return Formatted Prometheus metrics payload.
     /// @throws std::bad_alloc if string construction fails.
     [[nodiscard]] std::string renderPrometheusMetrics() const;
 
 private:
-    /// @brief Records status, route, token, and latency telemetry counters after a request completes (`REQ-018`).
+    /// @brief Records status, route, token, and latency telemetry counters after a request completes (`REQ-018-03`).
     /// @param[in] status Final HTTP status code.
     /// @param[in] route Matched route label (`"chat_completions"`, `"models"`, `"health"`, `"metrics"`, `"options"`, `"unknown"`).
     /// @param[in] durationUs Total request wall-clock duration in microseconds.
@@ -112,11 +112,11 @@ private:
     ResponseSerializer m_serializer { }; ///< Non-streaming, chunk, and error JSON serializer.
     ModelRunner& m_modelRunner; ///< Injected model execution backend.
     ServerConfig m_config; ///< Server runtime configuration.
-    std::uint64_t m_startedAt { 0 }; ///< Unix epoch seconds captured at startup for `/v1/models` and uptime (`REQ-012`, `REQ-018`).
+    std::uint64_t m_startedAt { 0 }; ///< Unix epoch seconds captured at startup for `/v1/models` and uptime (`REQ-012-02`, `REQ-018-03`).
     std::atomic<std::uint64_t> m_requestCounter { 0 }; ///< Monotonic atomic counter used for completion IDs.
 
-    mutable std::mutex m_logMutex; ///< Serializes access log writes to `std::clog` (`REQ-018`).
-    std::atomic<std::uint64_t> m_activeRequests { 0 }; ///< Current in-flight HTTP requests (`REQ-018`).
+    mutable std::mutex m_logMutex; ///< Serializes access log writes to `std::clog` (`REQ-018-03`).
+    std::atomic<std::uint64_t> m_activeRequests { 0 }; ///< Current in-flight HTTP requests (`REQ-018-03`).
     std::atomic<std::uint64_t> m_status200 { 0 }; ///< Count of HTTP `200` responses.
     std::atomic<std::uint64_t> m_status204 { 0 }; ///< Count of HTTP `204` responses.
     std::atomic<std::uint64_t> m_status400 { 0 }; ///< Count of HTTP `400` responses.

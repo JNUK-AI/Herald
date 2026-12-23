@@ -102,7 +102,8 @@ def test_all_requirements_linked_to_normative_standards():
         dep_map.setdefault(src, set()).update(t.strip() for t in targets_raw.split(",") if t.strip())
 
     req_blocks = _extract_brace_blocks(
-        req_text, r"\brequirement\s+def\s+<'([^']+)'>\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{"
+        req_text,
+        r"\brequirement\s+def\s+<'([^']+)'>\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s*:>\s*[A-Za-z_][A-Za-z0-9_]*)?\s*\{",
     )
     assert len(req_blocks) >= 11
     assert len(catalog) == 23

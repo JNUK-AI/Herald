@@ -1,4 +1,4 @@
-// REQ-007, REQ-008, REQ-019, REQ-021.
+// REQ-007-01, REQ-008, REQ-019-01, REQ-021-01.
 #include "herald/DFlash2Drafter.hpp"
 
 #include "gguf/Quant.hpp"
@@ -14,7 +14,7 @@ namespace Herald {
 
 namespace {
 
-    /// @brief Builds a pre-commit HTTP 500 `APIError` for `DFlash2Drafter` failures (`REQ-004`, `REQ-021`).
+    /// @brief Builds a pre-commit HTTP 500 `APIError` for `DFlash2Drafter` failures (`REQ-004-01`, `REQ-021-01`).
     /// @param[in] message Human-readable error message.
     /// @param[in] code Machine-readable error code.
     /// @return Populated `APIError`.
@@ -128,7 +128,7 @@ namespace {
         }
     }
 
-    /// @brief Parses `DFlash2Config` from a validated `dflash` GGUF v3 file view (`REQ-021`).
+    /// @brief Parses `DFlash2Config` from a validated `dflash` GGUF v3 file view (`REQ-021-01`).
     /// @param[in] view Parsed GGUF v3 view.
     /// @return Populated `DFlash2Config` or `APIError`.
     /// @throws std::bad_alloc if vector allocation fails.
@@ -635,7 +635,7 @@ std::expected<void, APIError> DFlash2Drafter::injectTargetFeatures(
             return std::unexpected(ok.error());
         if (auto ok = matMat(m_bufInjV, l.attnV, m_bufInjG, count); !ok)
             return std::unexpected(ok.error());
-        // Rotate injected keys using their true absolute sequence positions (REQ-021),
+        // Rotate injected keys using their true absolute sequence positions (REQ-021-01),
         // then append into the compacted physical KV cache starting at `m_kvLen`.
         if (auto ok = m_backend->headRmsNormRope(
                 m_bufInjK, m_bufInjK, l.attnKNorm,
@@ -701,7 +701,7 @@ std::expected<std::vector<std::uint32_t>, APIError> DFlash2Drafter::draftBlock(
         if (auto ok = matMat(m_bufV, l.attnV, m_bufConvOut, B); !ok)
             return std::unexpected(ok.error());
         // Rotate draft Q/K with true absolute position `absPos` while storing and attending
-        // at physical KV offset `m_kvLen` so phases stay continuous after compaction (REQ-021).
+        // at physical KV offset `m_kvLen` so phases stay continuous after compaction (REQ-021-01).
         if (auto ok = m_backend->headRmsNormRope(m_bufQ, m_bufQ, l.attnQNorm, c.numQHeads, c.headDim, absPos, c.ropeFreqBase, c.ropeDim, B, c.rmsEps); !ok)
             return std::unexpected(dflashError(std::string(Compute::describeError(ok.error()))));
         if (auto ok = m_backend->headRmsNormRope(m_bufK, m_bufK, l.attnKNorm, c.numKVHeads, c.headDim, absPos, c.ropeFreqBase, c.ropeDim, B, c.rmsEps); !ok)
@@ -740,7 +740,7 @@ std::expected<std::vector<std::uint32_t>, APIError> DFlash2Drafter::draftBlock(
     if (auto ok = m_backend->rmsNormBatch(m_bufX, m_bufX, m_outputNorm, c.hiddenDim, B, c.rmsEps); !ok)
         return std::unexpected(dflashError(std::string(Compute::describeError(ok.error()))));
 
-    // Batch lm_head and selector_hidden across all nDraft rows in one GPU dispatch each (REQ-021).
+    // Batch lm_head and selector_hidden across all nDraft rows in one GPU dispatch each (REQ-021-01).
     const std::size_t topK = std::min<std::size_t>(c.selectorTopK, std::min<std::size_t>(vocabSize, 256));
     const std::size_t rank = c.selectorRank;
     if (auto ok = m_backend->copyFloatSlice(m_bufDraftHidden, m_bufX, c.hiddenDim, nDraft * c.hiddenDim); !ok)

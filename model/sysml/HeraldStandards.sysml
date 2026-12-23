@@ -1,5 +1,5 @@
 package HeraldStandards {
-    doc /* Normative standards catalog and verification metadata definitions governing Herald requirements. */
+    doc /* Normative standards catalogue and verification metadata definitions governing Herald requirements. */
     private import ScalarValues::*;
 
     item def NormativeSpecification {
@@ -20,6 +20,7 @@ package HeraldStandards {
     metadata def VerificationTrace {
         doc /* Machine-readable traceability link from a requirement to component, formal proofs, and runtime tests. */
         attribute requirementId : String;
+        attribute parentRequirementId : String;
         attribute subsystem : String;
         attribute status : String;
         attribute targetPhase : String;
@@ -28,6 +29,8 @@ package HeraldStandards {
         attribute bmcProof : String;
         attribute tlaModel : String;
         attribute runtimeTest : String;
+        attribute testCategories : String;
+        attribute testTargets : String;
     }
 
     item OpenAIChatCompletionsSpec : NormativeSpecification {
@@ -55,7 +58,7 @@ package HeraldStandards {
     }
 
     item RFC6750_BearerToken : NormativeSpecification {
-        doc /* OAuth 2.0 Bearer Token Usage defining Authorization header and 401 responses. */
+        doc /* OAuth 2.0 Bearer Token Usage defining Authorisation header and 401 responses. */
         :>> identifier = "RFC 6750";
         :>> title = "The OAuth 2.0 Authorization Framework: Bearer Token Usage";
         :>> version = "October 2012";
@@ -151,7 +154,7 @@ package HeraldStandards {
     }
 
     item Qwen35_ModelSpec : NormativeSpecification {
-        doc /* Qwen3.5-4B hybrid Gated DeltaNet + full GQA + MTP architecture reference artifact. */
+        doc /* Qwen3.5-4B hybrid Gated DeltaNet + full GQA + MTP architecture reference artefact. */
         :>> identifier = "Qwen3.5-4B";
         :>> title = "Qwen3.5-4B Hybrid Gated DeltaNet + GQA + MTP Model Architecture";
         :>> version = "Qwen3.5-4B-Q4_K_M";
@@ -175,7 +178,7 @@ package HeraldStandards {
     }
 
     item OMG_SysML_v2_0 : NormativeSpecification {
-        doc /* OMG Systems Modeling Language (SysML) Version 2.0 specification. */
+        doc /* OMG Systems Modelling Language (SysML) Version 2.0 specification. */
         :>> identifier = "OMG SysML v2.0";
         :>> title = "OMG Systems Modeling Language (SysML) Version 2.0";
         :>> version = "2.0";

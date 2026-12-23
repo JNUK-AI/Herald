@@ -25,7 +25,7 @@
 
 namespace Herald {
 
-/// @brief Architectural hyperparameters parsed from a `qwen4exp` GGUF v3 header (`REQ-019`).
+/// @brief Architectural hyperparameters parsed from a `qwen4exp` GGUF v3 header (`REQ-019-01`).
 struct Qwen4ExpConfig {
     std::uint32_t numLayers { 0 }; ///< Active trunk decoder blocks (excludes MTP/NextN tail layer).
     std::uint32_t numMtpLayers { 0 }; ///< Auxiliary NextN/MTP layers (`qwen4exp.nextn_predict_layers`).
@@ -66,37 +66,37 @@ struct Qwen4ExpConfig {
     std::vector<std::uint64_t> pleHeadVocabSizes; ///< Per-head prime table sizes.
 };
 
-/// @brief Runtime options configuring `Qwen4ExpModelRunner` (`REQ-005`, `REQ-006`, `REQ-008`, `REQ-019`).
+/// @brief Runtime options configuring `Qwen4ExpModelRunner` (`REQ-005-04`, `REQ-006-01`, `REQ-008`, `REQ-019-01`).
 struct Qwen4ExpRunnerOptions {
     std::size_t maxConcurrent { 1 }; ///< Maximum simultaneous requests (`429` bound).
-    std::size_t maxQueued { 8 }; ///< Maximum queued waiters before immediate `429` (`REQ-014`).
-    std::uint64_t queueTimeoutMs { 30000 }; ///< Maximum FIFO queue wait time in milliseconds (`REQ-014`).
+    std::size_t maxQueued { 8 }; ///< Maximum queued waiters before immediate `429` (`REQ-014-01`).
+    std::uint64_t queueTimeoutMs { 30000 }; ///< Maximum FIFO queue wait time in milliseconds (`REQ-014-01`).
     std::size_t maxContextTokens { 2048 }; ///< Maximum KV cache sequence length allocated per full-attn layer.
-    bool kvGrow { true }; ///< Grow-on-demand KV allocation starting at `min(maxContextTokens, kvGrowStep)` (`REQ-019`).
-    std::size_t kvGrowStep { 8192 }; ///< Token increment used when growing KV caches (`--kv-grow`, `REQ-019`).
-    bool kvStreaming { true }; ///< Stream overflow sparse Q4_0 KV from `PinnedHostZeroCopy` above VRAM cap (`REQ-019`).
+    bool kvGrow { true }; ///< Grow-on-demand KV allocation starting at `min(maxContextTokens, kvGrowStep)` (`REQ-019-01`).
+    std::size_t kvGrowStep { 8192 }; ///< Token increment used when growing KV caches (`--kv-grow`, `REQ-019-01`).
+    bool kvStreaming { true }; ///< Stream overflow sparse Q4_0 KV from `PinnedHostZeroCopy` above VRAM cap (`REQ-019-01`).
     bool enableThinking { false }; ///< Leaves `<think>` open when `true`; closes `<think></think>` when `false`.
     Compute::KvCacheType kvCacheType { Compute::KvCacheType::F16 }; ///< Active KV cache format (`F16`, `Q8_0`, `Q4_0`, `F32`).
-    std::size_t prefixCacheSlots { 4 }; ///< Maximum cached prefix snapshots (`0` disables prefix caching, `REQ-019`).
-    PrefixCachePrecision prefixCachePrecision { PrefixCachePrecision::F16 }; ///< Storage precision for cached recurrent state (`REQ-019`).
-    std::optional<std::size_t> gpuMoeLayers { std::nullopt }; ///< MoE layers offloaded to GPU (`std::nullopt` = auto-size from VRAM, `0` = all CPU, `REQ-008`, `REQ-019`).
-    std::string moeProfilePath { }; ///< Optional path to `(numLayers x numExperts)` activation profile for tiered hot/cold placement (`REQ-019`).
-    std::string moeProfileOutPath { }; ///< Optional output path to save collected expert activation histograms (`REQ-019`).
-    double pcieFrac { -1.0 }; ///< Optional cold-miss GPU PCIe fraction (`< 0` = auto, `[0, 1]` = explicit, `REQ-019`).
-    std::size_t maxPrefillBatch { 512 }; ///< Maximum prompt chunk size for batched prefill (`[1, 2048]`, `REQ-008`, `REQ-019`).
-    bool tensorParallel { false }; ///< Enables multi-GPU tensor parallelism when `backends.size() >= 2` (`REQ-008`, `REQ-019`).
+    std::size_t prefixCacheSlots { 4 }; ///< Maximum cached prefix snapshots (`0` disables prefix caching, `REQ-019-01`).
+    PrefixCachePrecision prefixCachePrecision { PrefixCachePrecision::F16 }; ///< Storage precision for cached recurrent state (`REQ-019-01`).
+    std::optional<std::size_t> gpuMoeLayers { std::nullopt }; ///< MoE layers offloaded to GPU (`std::nullopt` = auto-size from VRAM, `0` = all CPU, `REQ-008`, `REQ-019-01`).
+    std::string moeProfilePath { }; ///< Optional path to `(numLayers x numExperts)` activation profile for tiered hot/cold placement (`REQ-019-01`).
+    std::string moeProfileOutPath { }; ///< Optional output path to save collected expert activation histograms (`REQ-019-01`).
+    double pcieFrac { -1.0 }; ///< Optional cold-miss GPU PCIe fraction (`< 0` = auto, `[0, 1]` = explicit, `REQ-019-01`).
+    std::size_t maxPrefillBatch { 512 }; ///< Maximum prompt chunk size for batched prefill (`[1, 2048]`, `REQ-008`, `REQ-019-01`).
+    bool tensorParallel { false }; ///< Enables multi-GPU tensor parallelism when `backends.size() >= 2` (`REQ-008`, `REQ-019-01`).
     std::size_t moeThreads { 0 }; ///< Worker threads for parallel top-K CPU MoE (`0` = auto up to 16).
     std::optional<std::uint64_t> seed { std::nullopt }; ///< Optional deterministic PRNG seed for sampling.
-    bool enableMtp { true }; ///< Enables native `blk.40` NextN/MTP speculative decoding when weights exist (`REQ-008`, `REQ-019`).
-    std::size_t mtpDraftTokens { 2 }; ///< Speculative draft token count per MTP step (`[1, 3]`, `REQ-019`).
-    double mtpPMin { 0.15 }; ///< Minimum top-1 probability to chain additional MTP drafts (`REQ-019`).
-    std::size_t pipelineWindows { 1 }; ///< Speculative pipeline windows (`1` or `2`, `REQ-019`).
-    std::string dflashModelPath { }; ///< Optional DFlash2 draft GGUF v3 path (`REQ-021`; overrides `blk.40` MTP).
-    bool enableQsa { true }; ///< Enables QSA sparse FlashAttention when indexer weights exist (`REQ-008`, `REQ-019`).
-    Speculative::NgramConfig specConfig { }; ///< Optional draftless SAM/PLD or n-gram speculative decoding (`REQ-020`).
+    bool enableMtp { true }; ///< Enables native `blk.40` NextN/MTP speculative decoding when weights exist (`REQ-008`, `REQ-019-01`).
+    std::size_t mtpDraftTokens { 2 }; ///< Speculative draft token count per MTP step (`[1, 3]`, `REQ-019-01`).
+    double mtpPMin { 0.15 }; ///< Minimum top-1 probability to chain additional MTP drafts (`REQ-019-01`).
+    std::size_t pipelineWindows { 1 }; ///< Speculative pipeline windows (`1` or `2`, `REQ-019-01`).
+    std::string dflashModelPath { }; ///< Optional DFlash2 draft GGUF v3 path (`REQ-021-02`; overrides `blk.40` MTP).
+    bool enableQsa { true }; ///< Enables QSA sparse FlashAttention when indexer weights exist (`REQ-008`, `REQ-019-01`).
+    Speculative::NgramConfig specConfig { }; ///< Optional draftless SAM/PLD or n-gram speculative decoding (`REQ-020-02`).
 };
 
-/// @brief Multi-GPU pipeline-parallel trunk layer placement plan (`REQ-008`, `REQ-019`).
+/// @brief Multi-GPU pipeline-parallel trunk layer placement plan (`REQ-008`, `REQ-019-01`).
 /// @details Assigns each trunk layer to a compute device slot and records whether its routed
 ///          MoE weights should reside on that device, keeping proportional shares overflow-safe
 ///          across multi-GiB VRAM budgets.
@@ -106,7 +106,7 @@ struct PipelineLayerPlan {
     std::size_t outputDeviceIdx { 0 }; ///< Device index hosting the output norm and LM head.
 };
 
-/// @brief Computes an overflow-safe pipeline-parallel layer placement across devices (`REQ-008`, `REQ-019`).
+/// @brief Computes an overflow-safe pipeline-parallel layer placement across devices (`REQ-008`, `REQ-019-01`).
 /// @details Balances trunk layers proportionally to each device's available VRAM budget without
 ///          64-bit multiplication overflow (`ISO/IEC 14882:2024 [basic.fundamental]`). On full-fit
 ///          multi-GPU placements, reserves `outputBytes` on the last device and re-evaluates the
@@ -131,13 +131,32 @@ struct PipelineLayerPlan {
     std::size_t targetGpuMoeLayers,
     bool explicitMoeCount);
 
-/// @brief Multi-shard `qwen4exp` `ModelRunner` with Hyper-Connections, PLE n-gram table, and Sparse MoE (`REQ-019`).
+/// @brief Selects the backing memory tier for a grown KV cache layer (`REQ-008`, `REQ-019-01`).
+/// @details Keeps KV caches in `DeviceLocal` VRAM whenever CPU execution is active, streaming
+///          overflow is disabled, free VRAM telemetry is unavailable (`0`), or the temporary
+///          peak (`tempPeakLayerKvBytes`) fits within `freeVramBytes` while keeping
+///          `safetyReserveBytes` free.
+/// @param[in] kvStreaming Enables `PinnedHostZeroCopy` spillover when VRAM headroom is exhausted.
+/// @param[in] isCpuBackend `true` when the owning backend is `Compute::BackendKind::CpuReference`.
+/// @param[in] freeVramBytes Reported free VRAM in bytes (`0` when unknown).
+/// @param[in] tempPeakLayerKvBytes Peak temporary byte footprint while old and new K+V buffers coexist.
+/// @param[in] safetyReserveBytes Minimum VRAM headroom preserved after growth (default `512 MiB`).
+/// @return Selected `Compute::MemoryTier`.
+/// @throws None (noexcept).
+[[nodiscard]] Compute::MemoryTier selectKvCacheTier(
+    bool kvStreaming,
+    bool isCpuBackend,
+    std::size_t freeVramBytes,
+    std::size_t tempPeakLayerKvBytes,
+    std::size_t safetyReserveBytes = 512ULL * 1024ULL * 1024ULL) noexcept;
+
+/// @brief Multi-shard `qwen4exp` `ModelRunner` with Hyper-Connections, PLE n-gram table, and Sparse MoE (`REQ-019-01`).
 /// @details Keeps dense weights (`~2.95 GB`) on the supplied `Compute::Backend` (e.g., OpenCL `gfx1200`)
 ///          and executes 256-expert MoE FFNs and `IQ4_NL` PLE lookups directly from zero-copy POSIX
 ///          `mmap` shard views on the host CPU thread pool.
 class Qwen4ExpModelRunner final : public ModelRunner {
 public:
-    /// @brief Opens a single-file or multi-shard `qwen4exp` GGUF v3 model on a single backend (`REQ-019`, `GGUF-005`).
+    /// @brief Opens a single-file or multi-shard `qwen4exp` GGUF v3 model on a single backend (`REQ-019-01`, `GGUF-005`).
     /// @param[in] firstShardPath Path to the model file or shard `00001-of-MMMMM.gguf`.
     /// @param[in] backend Shared compute backend executing dense tensor operations.
     /// @param[in] options Optional runtime limits and formatting flags.
@@ -148,7 +167,7 @@ public:
         std::shared_ptr<Compute::Backend> backend,
         Qwen4ExpRunnerOptions options = { });
 
-    /// @brief Opens a single-file or multi-shard `qwen4exp` GGUF v3 model across multiple backends (`REQ-008`, `REQ-019`, `GGUF-005`).
+    /// @brief Opens a single-file or multi-shard `qwen4exp` GGUF v3 model across multiple backends (`REQ-008`, `REQ-019-01`, `GGUF-005`).
     /// @param[in] firstShardPath Path to the model file or shard `00001-of-MMMMM.gguf`.
     /// @param[in] backends Ordered non-empty list of compute backends for pipeline-parallel layer placement.
     /// @param[in] options Optional runtime limits and formatting flags.
@@ -204,47 +223,47 @@ public:
     /// @throws None (noexcept).
     [[nodiscard]] std::size_t shardCount() const noexcept { return m_model ? m_model->shardCount() : 0; }
 
-    /// @brief Returns the number of trunk MoE layers resident on compute backends (`REQ-008`, `REQ-019`).
+    /// @brief Returns the number of trunk MoE layers resident on compute backends (`REQ-008`, `REQ-019-01`).
     /// @return Count of GPU-offloaded MoE layers (`0..numLayers`).
     /// @throws None (noexcept).
     [[nodiscard]] std::size_t gpuMoeLayerCount() const noexcept { return m_gpuMoeLayerCount; }
 
-    /// @brief Returns the number of attached compute backend devices (`REQ-008`, `REQ-019`).
+    /// @brief Returns the number of attached compute backend devices (`REQ-008`, `REQ-019-01`).
     /// @return Device slot count (`>= 1`).
     /// @throws None (noexcept).
     [[nodiscard]] std::size_t deviceCount() const noexcept { return m_devices.size(); }
 
-    /// @brief Returns the count of trunk layers assigned to each device slot (`REQ-008`, `REQ-019`).
+    /// @brief Returns the count of trunk layers assigned to each device slot (`REQ-008`, `REQ-019-01`).
     /// @return Vector indexed by device slot whose elements sum to `config().numLayers` in PP mode, or equal `config().numLayers` per GPU in TP mode.
     /// @throws None (noexcept).
     [[nodiscard]] const std::vector<std::size_t>& perDeviceLayerCounts() const noexcept { return m_perDeviceLayerCounts; }
 
-    /// @brief Returns `true` when dual/multi-GPU tensor parallelism is active (`REQ-008`, `REQ-019`).
+    /// @brief Returns `true` when dual/multi-GPU tensor parallelism is active (`REQ-008`, `REQ-019-01`).
     /// @return `true` if layers are tensor-sharded across all attached backends.
     /// @throws None (noexcept).
     [[nodiscard]] bool tensorParallelActive() const noexcept { return m_tensorParallel; }
 
-    /// @brief Returns `true` when native `blk.40` MTP speculative decoding weights are loaded and active (`REQ-019`).
+    /// @brief Returns `true` when native `blk.40` MTP speculative decoding weights are loaded and active (`REQ-019-01`).
     /// @return `true` if MTP speculative decoding is active.
     /// @throws None (noexcept).
     [[nodiscard]] bool mtpActive() const noexcept { return m_mtpActive; }
 
-    /// @brief Returns `true` when DFlash2 parallel block speculative decoding is active (`REQ-021`).
+    /// @brief Returns `true` when DFlash2 parallel block speculative decoding is active (`REQ-021-02`).
     /// @return `true` if a DFlash2 draft model is loaded and enabled.
     /// @throws None (noexcept).
     [[nodiscard]] bool dflashActive() const noexcept { return m_dflash != nullptr; }
 
-    /// @brief Returns `true` when QSA sparse FlashAttention indexer weights are loaded and active (`REQ-019`).
+    /// @brief Returns `true` when QSA sparse FlashAttention indexer weights are loaded and active (`REQ-019-01`).
     /// @return `true` if QSA sparse attention is active.
     /// @throws None (noexcept).
     [[nodiscard]] bool qsaActive() const noexcept { return m_qsaActive; }
 
-    /// @brief Returns MTP draft acceptance counters from the most recent `generate`/`generateStreaming` call (`REQ-019`).
+    /// @brief Returns MTP draft acceptance counters from the most recent `generate`/`generateStreaming` call (`REQ-019-01`).
     /// @return `MtpStats` record.
     /// @throws None (noexcept).
     [[nodiscard]] MtpStats lastMtpStats() const noexcept { return m_lastMtpStats; }
 
-    /// @brief Returns draftless speculative counters from the most recent `generate`/`generateStreaming` call (`REQ-020`).
+    /// @brief Returns draftless speculative counters from the most recent `generate`/`generateStreaming` call (`REQ-020-02`).
     /// @return `Speculative::ProposerStats` record.
     /// @throws None (noexcept).
     [[nodiscard]] Speculative::ProposerStats lastSpecStats() const noexcept { return m_lastSpecStats; }
@@ -271,10 +290,10 @@ public:
         const TokenCallback& onToken) override;
 
 private:
-    /// @brief Maximum prompt token chunk processed in one batched prefill pass (`REQ-008`, `REQ-019`).
+    /// @brief Maximum prompt token chunk processed in one batched prefill pass (`REQ-008`, `REQ-019-01`).
     static constexpr std::size_t kMaxPrefillBatch = 2048;
 
-    /// @brief Maximum candidate window verified in one speculative forward pass (`REQ-020`, `REQ-021`).
+    /// @brief Maximum candidate window verified in one speculative forward pass (`REQ-020-02`, `REQ-021-02`).
     static constexpr std::size_t kMaxSpecBatch = 8;
 
     /// @brief Returns a speculative snapshot buffer array initialized to `invalidBufferId`.
@@ -305,7 +324,7 @@ private:
         std::size_t rowBytes { 0 }; ///< Encoded byte length of one `ne0`-element row.
     };
 
-    /// @brief Per-rank tensor-parallel weights and states for one layer (`REQ-008`, `REQ-019`).
+    /// @brief Per-rank tensor-parallel weights and states for one layer (`REQ-008`, `REQ-019-01`).
     struct LayerShard {
         std::size_t deviceIdx { 0 }; ///< Owning device slot index in `m_devices`.
         Compute::BufferId hcAttnNormDev { Compute::invalidBufferId }; ///< Replicated `hc_attn_norm`.
@@ -325,8 +344,8 @@ private:
         DeviceWeight ssmOut; ///< Column-sharded DeltaNet output `[hiddenDim, localValDim]`.
         Compute::BufferId convState { Compute::invalidBufferId }; ///< Sharded conv1d history.
         Compute::BufferId ssmState { Compute::invalidBufferId }; ///< Sharded DeltaNet state.
-        std::array<Compute::BufferId, kMaxSpecBatch - 1> convStateSnaps { makeInvalidSnaps() }; ///< Speculative rollback snapshots for `convState` (`REQ-020`, `REQ-021`).
-        std::array<Compute::BufferId, kMaxSpecBatch - 1> ssmStateSnaps { makeInvalidSnaps() }; ///< Speculative rollback snapshots for `ssmState` (`REQ-020`, `REQ-021`).
+        std::array<Compute::BufferId, kMaxSpecBatch - 1> convStateSnaps { makeInvalidSnaps() }; ///< Speculative rollback snapshots for `convState` (`REQ-020-02`, `REQ-021-02`).
+        std::array<Compute::BufferId, kMaxSpecBatch - 1> ssmStateSnaps { makeInvalidSnaps() }; ///< Speculative rollback snapshots for `ssmState` (`REQ-020-02`, `REQ-021-02`).
         DeviceWeight attnQ; ///< Row-sharded Q+gate `[localQDim * 2, hiddenDim]`.
         DeviceWeight attnK; ///< Row-sharded K `[localKvDim, hiddenDim]`.
         DeviceWeight attnV; ///< Row-sharded V `[localKvDim, hiddenDim]`.
@@ -335,7 +354,7 @@ private:
         DeviceWeight attnKNorm; ///< Replicated K norm `[headDim]`.
         Compute::BufferId kCache { Compute::invalidBufferId }; ///< Sharded key cache.
         Compute::BufferId vCache { Compute::invalidBufferId }; ///< Sharded value cache.
-        bool hasQsa { false }; ///< `true` when QSA sparse indexer weights & caches are active on this shard (`REQ-019`).
+        bool hasQsa { false }; ///< `true` when QSA sparse indexer weights & caches are active on this shard (`REQ-019-01`).
         DeviceWeight indexKProj; ///< Replicated QSA `indexer.k_proj` `[idxDim, hiddenDim]` (`F32`).
         DeviceWeight indexQProj; ///< Replicated QSA `indexer.q_proj` `[idxHeads * idxDim, hiddenDim]` (`F32`).
         DeviceWeight indexKNorm; ///< Replicated QSA `indexer.k_norm` `[idxDim]` (`F32`).
@@ -355,7 +374,7 @@ private:
 
     /// @brief All weights and persistent state owned by one `qwen4exp` trunk layer.
     struct LayerWeights {
-        std::size_t deviceIdx { 0 }; ///< Index into `m_devices` owning this layer's device tensors and states (`REQ-008`, `REQ-019`).
+        std::size_t deviceIdx { 0 }; ///< Index into `m_devices` owning this layer's device tensors and states (`REQ-008`, `REQ-019-01`).
         bool isRecurrent { false }; ///< `true` for Gated DeltaNet, `false` for full GQA/QSA attention.
         bool hasPle { false }; ///< `true` when this layer injects PLE n-gram features.
         std::vector<LayerShard> shards; ///< Populated with `tpSize` shards when `m_tensorParallel` is active.
@@ -379,16 +398,16 @@ private:
         std::vector<float> pleNormQuery; ///< Grouped RMSNorm gamma `[hcDim]`.
         std::vector<float> pleNormConv; ///< Grouped RMSNorm gamma `[hcDim]`.
         std::vector<float> pleConv1d; ///< Dilated depthwise kernel `[hcDim * kernelSize]`, `F32`.
-        Compute::BufferId pleNormKeyDev { Compute::invalidBufferId }; ///< Device copy of `pleNormKey` (`REQ-019`).
-        Compute::BufferId pleNormQueryDev { Compute::invalidBufferId }; ///< Device copy of `pleNormQuery` (`REQ-019`).
-        Compute::BufferId pleNormConvDev { Compute::invalidBufferId }; ///< Device copy of `pleNormConv` (`REQ-019`).
-        Compute::BufferId pleConv1dDev { Compute::invalidBufferId }; ///< Device copy of `pleConv1d` (`REQ-019`).
+        Compute::BufferId pleNormKeyDev { Compute::invalidBufferId }; ///< Device copy of `pleNormKey` (`REQ-019-01`).
+        Compute::BufferId pleNormQueryDev { Compute::invalidBufferId }; ///< Device copy of `pleNormQuery` (`REQ-019-01`).
+        Compute::BufferId pleNormConvDev { Compute::invalidBufferId }; ///< Device copy of `pleNormConv` (`REQ-019-01`).
+        Compute::BufferId pleConv1dDev { Compute::invalidBufferId }; ///< Device copy of `pleConv1d` (`REQ-019-01`).
         Compute::BufferId pleConvRingDev { Compute::invalidBufferId }; ///< Circular device conv1d ring `[histLen * hcDim]`.
         std::size_t pleHistLen { 0 }; ///< Logical circular ring length `(convKernel - 1) * ngramSize`.
         std::size_t pleRingHead { 0 }; ///< Ring index pointing to the oldest history frame.
         bool pleRingOnDevice { false }; ///< `true` when `pleConvRingDev` holds the canonical PLE history.
         std::vector<float> pleConvHistory; ///< Circular/shifted conv history `[histLen * hcDim]`.
-        std::array<std::vector<float>, kMaxSpecBatch - 1> pleConvHistorySnaps; ///< Speculative rollback snapshots for `pleConvHistory` (`REQ-020`, `REQ-021`).
+        std::array<std::vector<float>, kMaxSpecBatch - 1> pleConvHistorySnaps; ///< Speculative rollback snapshots for `pleConvHistory` (`REQ-020-02`, `REQ-021-02`).
 
         // Recurrent Gated DeltaNet weights & state.
         DeviceWeight attnQkvGate; ///< Fused `[qkv + z, hiddenDim]`.
@@ -400,8 +419,8 @@ private:
         DeviceWeight ssmOut; ///< Output projection `[hiddenDim, innerSize]`.
         Compute::BufferId convState { Compute::invalidBufferId }; ///< Device conv1d history buffer.
         Compute::BufferId ssmState { Compute::invalidBufferId }; ///< Device recurrent DeltaNet state buffer.
-        std::array<Compute::BufferId, kMaxSpecBatch - 1> convStateSnaps { makeInvalidSnaps() }; ///< Speculative rollback snapshots for `convState` (`REQ-020`, `REQ-021`).
-        std::array<Compute::BufferId, kMaxSpecBatch - 1> ssmStateSnaps { makeInvalidSnaps() }; ///< Speculative rollback snapshots for `ssmState` (`REQ-020`, `REQ-021`).
+        std::array<Compute::BufferId, kMaxSpecBatch - 1> convStateSnaps { makeInvalidSnaps() }; ///< Speculative rollback snapshots for `convState` (`REQ-020-02`, `REQ-021-02`).
+        std::array<Compute::BufferId, kMaxSpecBatch - 1> ssmStateSnaps { makeInvalidSnaps() }; ///< Speculative rollback snapshots for `ssmState` (`REQ-020-02`, `REQ-021-02`).
 
         // Full attention weights & KV cache.
         DeviceWeight attnQ; ///< `[numQHeads * headDim * 2, hiddenDim]`.
@@ -414,7 +433,7 @@ private:
         Compute::BufferId vCache { Compute::invalidBufferId }; ///< Device value cache.
         std::size_t kvCapacity { 0 }; ///< Currently allocated token capacity of `kCache`/`vCache` (`--kv-grow`).
         bool kvInHost { false }; ///< `true` when `kCache`/`vCache` live in `PinnedHostZeroCopy` (`--kv-streaming`).
-        bool hasQsa { false }; ///< `true` when QSA sparse indexer weights & caches are active on this layer (`REQ-019`).
+        bool hasQsa { false }; ///< `true` when QSA sparse indexer weights & caches are active on this layer (`REQ-019-01`).
         DeviceWeight indexKProj; ///< QSA `indexer.k_proj` `[idxDim, hiddenDim]` (`F32`).
         DeviceWeight indexQProj; ///< QSA `indexer.q_proj` `[idxHeads * idxDim, hiddenDim]` (`F32`).
         DeviceWeight indexKNorm; ///< QSA `indexer.k_norm` `[idxDim]` (`F32`).
@@ -423,7 +442,7 @@ private:
         Compute::BufferId idxKPoolCache { Compute::invalidBufferId }; ///< Pooled QSA key cache `[maxPools, idxDim]` (`F16`).
 
         // Sparse MoE router & zero-copy mmap expert tensors + optional GPU offload + device shared expert.
-        bool moeOnDevice { false }; ///< `true` when routed expert tensors live in backend VRAM (`REQ-008`, `REQ-019`).
+        bool moeOnDevice { false }; ///< `true` when routed expert tensors live in backend VRAM (`REQ-008`, `REQ-019-01`).
         std::vector<float> routerWeight; ///< Host `F32` `[expertCount * hiddenDim]`.
         std::vector<float> sharedGateWeight; ///< Host `F32` `[hiddenDim]`.
         DeviceWeight routerWeightDev; ///< Device `F32` router weights `[expertCount, hiddenDim]` when `moeOnDevice`.
@@ -434,9 +453,9 @@ private:
         Compute::BufferId gateExpsDev { Compute::invalidBufferId }; ///< Device 3D hot gate experts when `moeOnDevice`.
         Compute::BufferId upExpsDev { Compute::invalidBufferId }; ///< Device 3D hot up experts when `moeOnDevice`.
         Compute::BufferId downExpsDev { Compute::invalidBufferId }; ///< Device 3D hot down experts when `moeOnDevice`.
-        Compute::BufferId gateExpsHost { Compute::invalidBufferId }; ///< Pinned-host zero-copy cold gate experts (`REQ-008`, `REQ-019`).
-        Compute::BufferId upExpsHost { Compute::invalidBufferId }; ///< Pinned-host zero-copy cold up experts (`REQ-008`, `REQ-019`).
-        Compute::BufferId downExpsHost { Compute::invalidBufferId }; ///< Pinned-host zero-copy cold down experts (`REQ-008`, `REQ-019`).
+        Compute::BufferId gateExpsHost { Compute::invalidBufferId }; ///< Pinned-host zero-copy cold gate experts (`REQ-008`, `REQ-019-01`).
+        Compute::BufferId upExpsHost { Compute::invalidBufferId }; ///< Pinned-host zero-copy cold up experts (`REQ-008`, `REQ-019-01`).
+        Compute::BufferId downExpsHost { Compute::invalidBufferId }; ///< Pinned-host zero-copy cold down experts (`REQ-008`, `REQ-019-01`).
         Compute::BufferId expertRemapDev { Compute::invalidBufferId }; ///< Device `int32_t[expertCount]` hot/cold remap (`invalidBufferId` when all in VRAM).
         std::size_t vramExpertCount { 0 }; ///< Number of experts resident in `DeviceLocal` VRAM.
         std::size_t coldExpertCount { 0 }; ///< Number of experts resident in `PinnedHostZeroCopy` RAM.
@@ -445,7 +464,7 @@ private:
         DeviceWeight downShexp; ///< Device shared expert down `[hiddenDim, expertFfnDim]`.
     };
 
-    /// @brief Persistent lightweight thread pool executing top-K MoE experts in parallel (`REQ-019`).
+    /// @brief Persistent lightweight thread pool executing top-K MoE experts in parallel (`REQ-019-01`).
     class ExpertPool {
     public:
         /// @brief Spawns `threadCount` worker threads (0 runs inline on caller).
@@ -476,7 +495,7 @@ private:
         bool m_stop { false }; ///< Shutdown flag.
     };
 
-    /// @brief Compute backend handle and per-device scratch buffers for pipeline parallelism (`REQ-008`, `REQ-019`).
+    /// @brief Compute backend handle and per-device scratch buffers for pipeline parallelism (`REQ-008`, `REQ-019-01`).
     struct DeviceSlot {
         std::shared_ptr<Compute::Backend> backend; ///< Owned compute backend handle for this device.
         Compute::BufferId bufResHc { Compute::invalidBufferId }; ///< Resident multi-stream residual `[hcDim]`.
@@ -527,7 +546,7 @@ private:
         std::size_t seenTokensCap { 0 }; ///< Capacity of `bufSeenTokens` in `std::uint32_t` entries.
         std::size_t uploadedSeenCount { 0 }; ///< Number of unique seen IDs already uploaded for the active request.
 
-        // Lazily allocated batched prefill scratch buffers (`kMaxPrefillBatch = 512`, REQ-008, REQ-019).
+        // Lazily allocated batched prefill scratch buffers (`kMaxPrefillBatch = 512`, REQ-008, REQ-019-01).
         bool batchAllocated { false }; ///< `true` once batched prefill buffers are allocated on this device.
         Compute::BufferId bufBatchResHc { Compute::invalidBufferId }; ///< `[B, hcDim]`.
         Compute::BufferId bufBatchHcIn { Compute::invalidBufferId }; ///< `[B, hcDim]`.
@@ -567,16 +586,17 @@ private:
         Compute::BufferId bufBatchShGate { Compute::invalidBufferId }; ///< `[B, sharedExpertFfnDim]`.
         Compute::BufferId bufBatchShUp { Compute::invalidBufferId }; ///< `[B, sharedExpertFfnDim]`.
         Compute::BufferId bufBatchPleEmb { Compute::invalidBufferId }; ///< `[B, pleTotalDim]`.
+        std::vector<float> hBatchPleEmb; ///< Reusable per-device host staging for batched PLE pre-upload (`REQ-008`, `REQ-019-01`).
         Compute::BufferId bufBatchPleKey { Compute::invalidBufferId }; ///< `[B, hcDim]`.
         Compute::BufferId bufBatchPleVal { Compute::invalidBufferId }; ///< `[B, hiddenDim]`.
         Compute::BufferId bufBatchPleGated { Compute::invalidBufferId }; ///< On-device batched PLE gated value `[B, hcDim]`.
         Compute::BufferId bufBatchPleConvIn { Compute::invalidBufferId }; ///< On-device batched PLE conv input `[B, hcDim]`.
-        Compute::BufferId bufBatchAllReduceF16 { Compute::invalidBufferId }; ///< Packed FP16 staging `[B * hiddenDim]` for TP All-Reduce (`REQ-008`, `REQ-019`).
-        Compute::BufferId bufSsmSnapF16 { Compute::invalidBufferId }; ///< Reusable on-GPU FP16 snapshot scratch for `ssmState` (`REQ-019`).
+        Compute::BufferId bufBatchAllReduceF16 { Compute::invalidBufferId }; ///< Packed FP16 staging `[B * hiddenDim]` for TP All-Reduce (`REQ-008`, `REQ-019-01`).
+        Compute::BufferId bufSsmSnapF16 { Compute::invalidBufferId }; ///< Reusable on-GPU FP16 snapshot scratch for `ssmState` (`REQ-019-01`).
         std::size_t ssmSnapF16Elems { 0 }; ///< Capacity of `bufSsmSnapF16` in `uint16_t` elements.
-        Compute::BufferId bufVerifyLogits { Compute::invalidBufferId }; ///< Batched verification logits `[kMaxSpecBatch * shardVocab]` (`REQ-020`).
+        Compute::BufferId bufVerifyLogits { Compute::invalidBufferId }; ///< Batched verification logits `[kMaxSpecBatch * shardVocab]` (`REQ-020-02`).
 
-        // 2-slot VRAM cold-expert staging ring for async H2D overlap during prefill (REQ-008, REQ-019).
+        // 2-slot VRAM cold-expert staging ring for async H2D overlap during prefill (REQ-008, REQ-019-01).
         Compute::BufferId stageGate[2] { Compute::invalidBufferId, Compute::invalidBufferId }; ///< Ping-pong VRAM gate staging slots.
         Compute::BufferId stageUp[2] { Compute::invalidBufferId, Compute::invalidBufferId }; ///< Ping-pong VRAM up staging slots.
         Compute::BufferId stageDown[2] { Compute::invalidBufferId, Compute::invalidBufferId }; ///< Ping-pong VRAM down staging slots.
@@ -584,7 +604,7 @@ private:
         std::size_t stageUpBytes { 0 }; ///< Capacity of each `stageUp` slot in bytes.
         std::size_t stageDownBytes { 0 }; ///< Capacity of each `stageDown` slot in bytes.
 
-        // Native Qwen4 MTP (`blk.40`) scratch buffers (allocated only when `m_mtpActive`, REQ-019).
+        // Native Qwen4 MTP (`blk.40`) scratch buffers (allocated only when `m_mtpActive`, REQ-019-01).
         Compute::BufferId bufMtpLastHidden { Compute::invalidBufferId }; ///< Latest trunk `res_hc` `[hcDim]` carried across chunks & snapshots.
         Compute::BufferId bufMtpChainHidden { Compute::invalidBufferId }; ///< MTP output `res_hc` `[hcDim]` for chained draft steps.
         Compute::BufferId bufMtpBatchH { Compute::invalidBufferId }; ///< Pending decode hidden states `[kMaxSpecBatch, hcDim]`.
@@ -592,11 +612,11 @@ private:
         Compute::BufferId bufMtpEhIn { Compute::invalidBufferId }; ///< Single-token MTP `[e_norm; h_norm]` concat `[hcCount * 2 * hiddenDim]`.
         Compute::BufferId bufBatchMtpENorm { Compute::invalidBufferId }; ///< Batched MTP embedding norm scratch `[B, hiddenDim]`.
         Compute::BufferId bufBatchMtpEhIn { Compute::invalidBufferId }; ///< Batched MTP `[e_norm; h_norm]` concat `[B, hcCount * 2 * hiddenDim]`.
-        Compute::BufferId bufDflashMeanTmp { Compute::invalidBufferId }; ///< Scratch `[maxBatch, hiddenDim]` for DFlash2 tap (`REQ-021`).
-        Compute::BufferId bufDflashConcat { Compute::invalidBufferId }; ///< Concatenated `[maxBatch, nTarget * hiddenDim]` (`REQ-021`).
+        Compute::BufferId bufDflashMeanTmp { Compute::invalidBufferId }; ///< Scratch `[maxBatch, hiddenDim]` for DFlash2 tap (`REQ-021-02`).
+        Compute::BufferId bufDflashConcat { Compute::invalidBufferId }; ///< Concatenated `[maxBatch, nTarget * hiddenDim]` (`REQ-021-02`).
         std::size_t dflashBufBatchCap { 0 }; ///< Allocated batch capacity of DFlash2 tap buffers.
 
-        // QSA sparse indexer scratch buffers (allocated only when `m_qsaActive`, REQ-019).
+        // QSA sparse indexer scratch buffers (allocated only when `m_qsaActive`, REQ-019-01).
         Compute::BufferId bufIdxKRaw { Compute::invalidBufferId }; ///< Single-token raw indexer key `[idxDim]`.
         Compute::BufferId bufIdxQ { Compute::invalidBufferId }; ///< Single-token indexer query `[idxHeads * idxDim]`.
         Compute::BufferId bufQsaSelIdx { Compute::invalidBufferId }; ///< Single-token selected KV indices `[maxSelected]`.
@@ -607,7 +627,7 @@ private:
         Compute::BufferId bufBatchQsaSelCnt { Compute::invalidBufferId }; ///< Batched selected KV counts `[B]`.
     };
 
-    /// @brief Native Qwen4 NextN/MTP (`blk.<numLayers>`) head weights and decoder block (`REQ-019`).
+    /// @brief Native Qwen4 NextN/MTP (`blk.<numLayers>`) head weights and decoder block (`REQ-019-01`).
     struct MtpBlock {
         std::size_t eNormElems { 0 }; ///< Element count of `nextn.enorm`.
         std::size_t hNormElems { 0 }; ///< Element count of `nextn.hnorm`.
@@ -672,7 +692,7 @@ private:
         const DeviceWeight& w,
         Compute::BufferId vec) noexcept;
 
-    /// @brief Dispatches a batched matrix-matrix product on `dev.backend` according to `w.type` (`REQ-008`, `REQ-019`).
+    /// @brief Dispatches a batched matrix-matrix product on `dev.backend` according to `w.type` (`REQ-008`, `REQ-019-01`).
     /// @param[in,out] dev Owning device slot.
     /// @param[out] dst Output device buffer `[batch, w.rows]`.
     /// @param[in] w Uploaded device weight descriptor.
@@ -687,13 +707,13 @@ private:
         Compute::BufferId mat,
         std::size_t batch) noexcept;
 
-    /// @brief Ensures all full-attention KV caches hold at least `requiredTokens` (`--kv-grow`, `--kv-streaming`, `REQ-019`).
+    /// @brief Ensures all full-attention KV caches hold at least `requiredTokens` (`--kv-grow`, `--kv-streaming`, `REQ-019-01`).
     /// @param[in] requiredTokens Minimum required KV sequence capacity.
     /// @return Empty expected on success, or `500` `APIError` on allocation/copy failure.
     /// @throws None (noexcept).
     [[nodiscard]] std::expected<void, APIError> ensureKvCapacity(std::size_t requiredTokens) noexcept;
 
-    /// @brief Lazily allocates batched prefill scratch buffers on `dev` (`REQ-008`, `REQ-019`).
+    /// @brief Lazily allocates batched prefill scratch buffers on `dev` (`REQ-008`, `REQ-019-01`).
     /// @param[in,out] dev Device slot requiring batched scratch buffers.
     /// @param[in] needsPle `true` when `dev` owns at least one PLE layer.
     /// @return Empty expected on success, or `500` `APIError`.
@@ -702,7 +722,7 @@ private:
         DeviceSlot& dev,
         bool needsPle) noexcept;
 
-    /// @brief Executes one batched prefill chunk across all layers and pipeline-parallel devices (`REQ-008`, `REQ-019`).
+    /// @brief Executes one batched prefill chunk across all layers and pipeline-parallel devices (`REQ-008`, `REQ-019-01`).
     /// @param[in] tokens Prompt token slice (`2 <= tokens.size() <= kMaxPrefillBatch`).
     /// @param[in] startPos Sequence position of `tokens[0]`.
     /// @param[in] computeLogits When `true`, computes logits for `tokens.back()` into `m_devices[m_outputDeviceIdx].bufLogits`.
@@ -713,7 +733,7 @@ private:
         std::size_t startPos,
         bool computeLogits);
 
-    /// @brief Executes resident batched on-device Hyper-Connection mix writing result to `dev.bufBatchMixed` (`REQ-019`).
+    /// @brief Executes resident batched on-device Hyper-Connection mix writing result to `dev.bufBatchMixed` (`REQ-019-01`).
     /// @param[in,out] dev Owning device slot.
     /// @param[in] normWeightDev Device grouped RMSNorm gamma buffer.
     /// @param[in] normElems Element count of `normWeightDev`.
@@ -730,7 +750,7 @@ private:
         const DeviceWeight& up,
         std::size_t batch) noexcept;
 
-    /// @brief Runs the post-norm portion of batched Hyper-Connection stream mixing (`REQ-008`, `REQ-019`).
+    /// @brief Runs the post-norm portion of batched Hyper-Connection stream mixing (`REQ-008`, `REQ-019-01`).
     /// @details Skips `groupedRmsNorm` because `dev.bufBatchHcIn` was already populated by a fused
     ///          `hcResidualInjectAndNorm` call.
     /// @param[in,out] dev Target device slot.
@@ -745,7 +765,7 @@ private:
         const DeviceWeight& up,
         std::size_t batch) noexcept;
 
-    /// @brief Executes batched PLE n-gram lookup/projection and sequential dilated conv1d updates (`REQ-019`, `REQ-020`).
+    /// @brief Executes batched PLE n-gram lookup/projection and sequential dilated conv1d updates (`REQ-019-01`, `REQ-020-02`).
     /// @param[in,out] dev Device slot owning `layer`.
     /// @param[in,out] resHcBatch Multi-stream residuals `[batch, hcCount * hiddenDim]`.
     /// @param[in,out] layer Layer owning PLE weights and conv history.
@@ -760,27 +780,38 @@ private:
         std::span<const std::uint32_t> tokens,
         bool captureSnaps = false);
 
-    /// @brief Unrolls `layer.pleConvRingDev` into canonical host `layer.pleConvHistory` (`REQ-019`).
+    /// @brief Unrolls `layer.pleConvRingDev` into canonical host `layer.pleConvHistory` (`REQ-019-01`).
     /// @param[in,out] dev Device slot owning `layer`.
     /// @param[in,out] layer Layer owning PLE ring state.
     /// @return Empty expected on success, or `500` `APIError`.
     /// @throws std::bad_alloc if staging buffer allocation fails.
     [[nodiscard]] std::expected<void, APIError> syncPleRingToHost(DeviceSlot& dev, LayerWeights& layer);
 
-    /// @brief Uploads canonical host `layer.pleConvHistory` to `layer.pleConvRingDev` at head `0` (`REQ-019`).
+    /// @brief Uploads canonical host `layer.pleConvHistory` to `layer.pleConvRingDev` at head `0` (`REQ-019-01`).
     /// @param[in,out] dev Device slot owning `layer`.
     /// @param[in,out] layer Layer owning PLE ring state.
     /// @return Empty expected on success, or `500` `APIError`.
     /// @throws None (noexcept).
     [[nodiscard]] std::expected<void, APIError> syncPleRingToDevice(DeviceSlot& dev, LayerWeights& layer) noexcept;
 
-    /// @brief Prepares the n-gram PLE embedding row lookup into `m_hPleEmb` on the host (`REQ-008`, `REQ-019`).
+    /// @brief Prepares the n-gram PLE embedding row lookup into `m_hPleEmb` on the host (`REQ-008`, `REQ-019-01`).
     /// @param[in] tokenId Current token ID.
     /// @return Empty expected on success, or `500` `APIError`.
     /// @throws None (noexcept).
     [[nodiscard]] std::expected<void, APIError> preparePleEmbeddingHost(std::uint32_t tokenId) noexcept;
 
-    /// @brief Executes single-token Layer-1 PLE entirely on-device without downloading `bufResHc` (`REQ-008`, `REQ-019`).
+    /// @brief Prepares batched n-gram PLE embeddings into `outEmb`, parallelizing large chunks (`REQ-008`, `REQ-019-01`).
+    /// @param[in] tokens Batch of token IDs.
+    /// @param[in] priorHistory Token history preceding `tokens[0]` (enables race-free pipelining).
+    /// @param[out] outEmb Reusable host buffer filled with `tokens.size() * pleTotalDim` floats.
+    /// @return Empty expected on success, or `500` `APIError`.
+    /// @throws std::bad_alloc if `outEmb` fails to resize.
+    [[nodiscard]] std::expected<void, APIError> preparePleEmbeddingBatchHost(
+        std::span<const std::uint32_t> tokens,
+        std::span<const std::uint32_t> priorHistory,
+        std::vector<float>& outEmb);
+
+    /// @brief Executes single-token Layer-1 PLE entirely on-device without downloading `bufResHc` (`REQ-008`, `REQ-019-01`).
     /// @param[in,out] dev Device slot owning `layer`.
     /// @param[in,out] layer PLE layer weights and circular ring state.
     /// @param[in] tokenId Current token ID.
@@ -793,20 +824,22 @@ private:
         std::uint32_t tokenId,
         bool pleEmbPreUploaded = false);
 
-    /// @brief Executes batched Layer-1 PLE entirely on-device without downloading `bufBatchResHc` (`REQ-008`, `REQ-019`).
+    /// @brief Executes batched Layer-1 PLE entirely on-device without downloading `bufBatchResHc` (`REQ-008`, `REQ-019-01`).
     /// @param[in,out] dev Device slot owning `layer`.
     /// @param[in,out] layer PLE layer weights and circular ring state.
     /// @param[in] tokens Batch of token IDs.
     /// @param[in] priorHistory Token history preceding `tokens[0]` (enables race-free pipelining).
+    /// @param[in] pleEmbPreUploaded `true` when `dev.bufBatchPleEmb` was already uploaded prior to layer 0.
     /// @return Empty expected on success, or `500` `APIError`.
     /// @throws std::bad_alloc if host n-gram lookup buffer fails.
     [[nodiscard]] std::expected<void, APIError> runPleLayerBatchDevice(
         DeviceSlot& dev,
         LayerWeights& layer,
         std::span<const std::uint32_t> tokens,
-        std::span<const std::uint32_t> priorHistory);
+        std::span<const std::uint32_t> priorHistory,
+        bool pleEmbPreUploaded = false);
 
-    /// @brief Runs a contiguous pipeline stage `[layerBegin, layerEnd)` on one device slot (`REQ-008`, `REQ-019`).
+    /// @brief Runs a contiguous pipeline stage `[layerBegin, layerEnd)` on one device slot (`REQ-008`, `REQ-019-01`).
     /// @param[in] devIdx Device slot index owning all layers in `[layerBegin, layerEnd)`.
     /// @param[in] layerBegin Inclusive starting layer index.
     /// @param[in] layerEnd Exclusive ending layer index.
@@ -831,12 +864,12 @@ private:
         std::span<float> hostResidual,
         std::span<const std::uint32_t> priorHistory);
 
-    /// @brief Lazily allocates speculative rollback snapshots and verification logits (`REQ-020`).
+    /// @brief Lazily allocates speculative rollback snapshots and verification logits (`REQ-020-02`).
     /// @return Empty expected on success, or `500` `APIError`.
     /// @throws None (noexcept).
     [[nodiscard]] std::expected<void, APIError> ensureSpecBuffers() noexcept;
 
-    /// @brief Runs batched speculative verification of `[t0, d_1..d_{k-1}]` capturing snapshots (`REQ-020`).
+    /// @brief Runs batched speculative verification of `[t0, d_1..d_{k-1}]` capturing snapshots (`REQ-020-02`).
     /// @param[in] tokens Candidate sequence (`2 <= tokens.size() <= kMaxSpecBatch`).
     /// @param[in] startPos Sequence position of `tokens[0]`.
     /// @return Empty expected on success, or `500` `APIError`.
@@ -845,7 +878,7 @@ private:
         std::span<const std::uint32_t> tokens,
         std::size_t startPos);
 
-    /// @brief Tensor-parallel implementation of `forwardBatchVerify()` (`REQ-008`, `REQ-020`).
+    /// @brief Tensor-parallel implementation of `forwardBatchVerify()` (`REQ-008`, `REQ-020-02`).
     /// @param[in] tokens Candidate sequence (`2 <= tokens.size() <= kMaxSpecBatch`).
     /// @param[in] startPos Sequence position of `tokens[0]`.
     /// @return Empty expected on success, or `500` `APIError`.
@@ -854,7 +887,7 @@ private:
         std::span<const std::uint32_t> tokens,
         std::size_t startPos);
 
-    /// @brief Restores recurrent, PLE conv, and token-history state to snapshot `accepted` (`REQ-020`).
+    /// @brief Restores recurrent, PLE conv, and token-history state to snapshot `accepted` (`REQ-020-02`).
     /// @param[in] accepted Number of accepted draft tokens (`0..batch-2`).
     /// @param[in] batch Total candidate count passed to `forwardBatchVerify`.
     /// @return Empty expected on success, or `500` `APIError`.
@@ -863,7 +896,7 @@ private:
         std::size_t accepted,
         std::size_t batch) noexcept;
 
-    /// @brief Executes batched Sparse MoE on device or CPU fallback, writing to `dev.bufBatchBlockOut` (`REQ-019`).
+    /// @brief Executes batched Sparse MoE on device or CPU fallback, writing to `dev.bufBatchBlockOut` (`REQ-019-01`).
     /// @param[in,out] dev Device slot owning `layer`.
     /// @param[in] layer Layer owning router, experts, and shared expert.
     /// @param[in] batch Number of tokens.
@@ -885,7 +918,7 @@ private:
         std::size_t position,
         bool computeLogits);
 
-    /// @brief Executes resident on-device Hyper-Connection mix writing result to `dev.bufMixed` (`REQ-019`).
+    /// @brief Executes resident on-device Hyper-Connection mix writing result to `dev.bufMixed` (`REQ-019-01`).
     /// @details Runs `groupedRmsNorm -> matVec(downInject) -> hcActivateLo -> matVec(up) -> hcCombineStreams`
     ///          entirely on `dev.backend` with zero host↔device transfers.
     /// @param[in,out] dev Owning device slot.
@@ -902,7 +935,7 @@ private:
         const DeviceWeight& downInject,
         const DeviceWeight& up) noexcept;
 
-    /// @brief Runs the post-norm portion of single-token Hyper-Connection stream mixing (`REQ-008`, `REQ-019`).
+    /// @brief Runs the post-norm portion of single-token Hyper-Connection stream mixing (`REQ-008`, `REQ-019-01`).
     /// @details Skips `groupedRmsNorm` because `dev.bufHcIn` was already populated by a fused
     ///          `hcResidualInjectAndNorm` call.
     /// @param[in,out] dev Target device slot.
@@ -928,7 +961,7 @@ private:
         LayerWeights& layer,
         std::uint32_t tokenId);
 
-    /// @brief Executes Sparse MoE on device (`layer.moeOnDevice`) or CPU+GPU overlap, writing to `dev.bufBlockOut` (`REQ-019`).
+    /// @brief Executes Sparse MoE on device (`layer.moeOnDevice`) or CPU+GPU overlap, writing to `dev.bufBlockOut` (`REQ-019-01`).
     /// @param[in,out] dev Device slot owning `layer`.
     /// @param[in] layer Layer owning router, experts, and shared expert.
     /// @return Empty expected on success, or `500` `APIError`.
@@ -937,14 +970,14 @@ private:
         DeviceSlot& dev,
         const LayerWeights& layer);
 
-    /// @brief Executes `task(rank)` across all tensor-parallel ranks in parallel (`REQ-008`, `REQ-019`).
+    /// @brief Executes `task(rank)` across all tensor-parallel ranks in parallel (`REQ-008`, `REQ-019-01`).
     /// @param[in] task Callable invoked once per rank `0..m_devices.size()-1`.
     /// @return First `APIError` observed across ranks, or empty expected on success.
     /// @throws None (assumes `task` handles recoverable errors via `std::expected`).
     [[nodiscard]] std::expected<void, APIError> parallelDevices(
         const std::function<std::expected<void, APIError>(std::size_t)>& task) noexcept;
 
-    /// @brief Sums `bufBlockOut` / `bufBatchBlockOut` across all TP ranks and broadcasts the sum (`REQ-008`, `REQ-019`).
+    /// @brief Sums `bufBlockOut` / `bufBatchBlockOut` across all TP ranks and broadcasts the sum (`REQ-008`, `REQ-019-01`).
     /// @details Uses direct FP32 transfers for `batch < 16` (latency-bound decode) and GPU-assisted
     ///          FP16 compression for `batch >= 16` (halves PCIe bandwidth on prefill).
     /// @param[in] batch Number of tokens in the active `blockOut` buffer.
@@ -952,7 +985,7 @@ private:
     /// @throws std::bad_alloc if host staging buffers fail to resize.
     [[nodiscard]] std::expected<void, APIError> allReduceBlockOut(std::size_t batch);
 
-    /// @brief Executes single-token forward pass in tensor-parallel mode (`REQ-008`, `REQ-019`).
+    /// @brief Executes single-token forward pass in tensor-parallel mode (`REQ-008`, `REQ-019-01`).
     /// @param[in] tokenId Input token ID.
     /// @param[in] position Sequence position index.
     /// @param[in] computeLogits When `true`, computes sharded output logits on every rank.
@@ -963,7 +996,7 @@ private:
         std::size_t position,
         bool computeLogits);
 
-    /// @brief Executes batched prefill chunk in tensor-parallel mode (`REQ-008`, `REQ-019`).
+    /// @brief Executes batched prefill chunk in tensor-parallel mode (`REQ-008`, `REQ-019-01`).
     /// @param[in] tokens Prompt token slice (`2 <= tokens.size() <= kMaxPrefillBatch`).
     /// @param[in] startPos Sequence position of `tokens[0]`.
     /// @param[in] computeLogits When `true`, computes sharded output logits for `tokens.back()` on every rank.
@@ -974,7 +1007,7 @@ private:
         std::size_t startPos,
         bool computeLogits);
 
-    /// @brief Executes one rank's tensor-sharded Sparse MoE FFN (`REQ-008`, `REQ-019`).
+    /// @brief Executes one rank's tensor-sharded Sparse MoE FFN (`REQ-008`, `REQ-019-01`).
     /// @param[in,out] dev Rank device slot.
     /// @param[in] layer Owning layer metadata.
     /// @param[in] shard Rank-local sharded MoE weights.
@@ -985,7 +1018,7 @@ private:
         const LayerWeights& layer,
         const LayerShard& shard) noexcept;
 
-    /// @brief Executes one rank's batched tensor-sharded Sparse MoE FFN (`REQ-008`, `REQ-019`).
+    /// @brief Executes one rank's batched tensor-sharded Sparse MoE FFN (`REQ-008`, `REQ-019-01`).
     /// @param[in,out] dev Rank device slot.
     /// @param[in] layer Owning layer metadata.
     /// @param[in] shard Rank-local sharded MoE weights.
@@ -1001,7 +1034,7 @@ private:
     /// @brief Samples the next token ID from `m_devices[m_outputDeviceIdx].bufLogits` using request sampling controls.
     /// @details Applies repetition and presence penalties on-device (`applyTokenPenalties`) and uses
     ///          on-device `argmax` or 2-stage bitonic `topKSelect` (`1 <= top_k <= 256`) to avoid
-    ///          downloading full-vocabulary logits over PCIe (`REQ-008`, `REQ-009`, `REQ-019`).
+    ///          downloading full-vocabulary logits over PCIe (`REQ-008`, `REQ-009`, `REQ-019-01`).
     /// @param[in] request Active request parameters.
     /// @param[in] uniqueSeenIds Unique token IDs generated so far (for `repetition_penalty` / `presence_penalty`).
     /// @param[in] stepIndex Decode step index used to advance the per-request seeded PRNG.
@@ -1012,7 +1045,7 @@ private:
         std::span<const std::uint32_t> uniqueSeenIds,
         std::size_t stepIndex);
 
-    /// @brief Builds a normalized `(tokenId, probability)` distribution from active `bufLogits` (`REQ-019`).
+    /// @brief Builds a normalized `(tokenId, probability)` distribution from active `bufLogits` (`REQ-019-01`).
     /// @details Used by stochastic MTP speculative decoding for exact Leviathan et al. residual resampling.
     /// @param[in] request Active request sampling parameters.
     /// @param[in] uniqueSeenIds Unique token IDs seen so far (for repetition/presence penalties).
@@ -1024,7 +1057,7 @@ private:
         std::span<const std::uint32_t> uniqueSeenIds,
         std::vector<std::pair<std::uint32_t, double>>& outDist);
 
-    /// @brief Runs one single-token native Qwen4 MTP (`blk.40`) step (`REQ-019`).
+    /// @brief Runs one single-token native Qwen4 MTP (`blk.40`) step (`REQ-019-01`).
     /// @param[in] tokenId Input token ID paired with `hBuf`.
     /// @param[in] hBuf Device residual buffer `[hcDim]` on `outDev` (PP) or `hBufs[r]` (TP).
     /// @param[in] kvPos KV cache slot index (`ropePos - 1`).
@@ -1039,7 +1072,7 @@ private:
         std::size_t ropePos,
         bool computeLogits);
 
-    /// @brief Runs a batched native Qwen4 MTP (`blk.40`) pass (`REQ-019`).
+    /// @brief Runs a batched native Qwen4 MTP (`blk.40`) pass (`REQ-019-01`).
     /// @details For `batch == 1`, delegates to `forwardMtpToken()`. In TP mode, `hBuf` is the
     ///          `BufferId` offset selected on each rank via `useBatchH`.
     /// @param[in] tokens Input token slice (`1 <= tokens.size() <= kMaxPrefillBatch`).
@@ -1056,7 +1089,7 @@ private:
         std::size_t ropePosStart,
         bool computeLogits);
 
-    /// @brief Executes one native Qwen4 MTP (`blk.40`) step on PP or TP using explicit per-rank hidden buffers (`REQ-019`).
+    /// @brief Executes one native Qwen4 MTP (`blk.40`) step on PP or TP using explicit per-rank hidden buffers (`REQ-019-01`).
     /// @param[in] tokens Input token slice (`1 <= tokens.size() <= kMaxPrefillBatch`).
     /// @param[in] useBatchH When `true`, reads `dev.bufMtpBatchH`; when `false`, reads `dev.bufBatchResHc` (or `dev.bufMtpLastHidden` for `batch == 1`).
     /// @param[in] useChainH When `true` and `batch == 1`, reads `dev.bufMtpChainHidden`.
@@ -1075,10 +1108,10 @@ private:
 
     std::unique_ptr<Gguf::ShardedModel> m_model; ///< Owned multi-shard GGUF v3 mappings.
     Tokenizer::BpeTokenizer m_tokenizer; ///< Loaded GPT-2 BPE tokenizer.
-    std::vector<DeviceSlot> m_devices; ///< Ordered pipeline-parallel device slots (`REQ-008`, `REQ-019`).
+    std::vector<DeviceSlot> m_devices; ///< Ordered pipeline-parallel device slots (`REQ-008`, `REQ-019-01`).
     std::vector<std::size_t> m_perDeviceLayerCounts; ///< Layer counts assigned to each device slot.
     std::size_t m_outputDeviceIdx { 0 }; ///< Device slot owning `output_hc_*`, `lmHead`, and logit buffers.
-    bool m_tensorParallel { false }; ///< `true` when layers are tensor-sharded across `m_devices` (`REQ-008`, `REQ-019`).
+    bool m_tensorParallel { false }; ///< `true` when layers are tensor-sharded across `m_devices` (`REQ-008`, `REQ-019-01`).
     std::size_t m_tpSize { 1 }; ///< Active tensor-parallel world size (`1` in PP mode).
     std::size_t m_tpLocalQHeads { 0 }; ///< Per-rank full-attn Q heads in TP mode.
     std::size_t m_tpLocalKVHeads { 0 }; ///< Per-rank full-attn KV heads in TP mode.
@@ -1102,7 +1135,7 @@ private:
     std::vector<std::expected<void, APIError>> m_tpResults; ///< Per-rank status slots for active TP dispatch.
     Qwen4ExpConfig m_config; ///< Parsed hyperparameters.
     Qwen4ExpRunnerOptions m_options; ///< Runtime options.
-    AdmissionQueue m_admission; ///< Bounded FIFO request admission queue (`REQ-014`).
+    AdmissionQueue m_admission; ///< Bounded FIFO request admission queue (`REQ-014-01`).
     std::mutex m_execMutex; ///< Serializes access to mutable device/host model state.
     std::mt19937_64 m_rng; ///< Sampling PRNG.
     ExpertPool m_expertPool; ///< Persistent thread pool for parallel top-K MoE execution.
@@ -1140,7 +1173,7 @@ private:
     std::vector<std::vector<float>> m_hExpInter; ///< Per-active-expert SwiGLU buffers `[expertUsedCount][expertFfnDim]`.
     std::vector<std::uint32_t> m_tokHistory; ///< Recent token IDs for PLE n-gram context.
 
-    // Host staging buffers for batched prefill (`kMaxPrefillBatch`, REQ-008, REQ-019).
+    // Host staging buffers for batched prefill (`kMaxPrefillBatch`, REQ-008, REQ-019-01).
     std::vector<float> m_hBatchResHc; ///< `[B, hcDim]`.
     std::vector<float> m_hBatchMixed; ///< `[B, hiddenDim]`.
     std::vector<float> m_hBatchBlockOut; ///< `[B, hiddenDim]`.
@@ -1149,7 +1182,7 @@ private:
     std::vector<float> m_hBatchPleKey; ///< `[B, hcDim]`.
     std::vector<float> m_hBatchPleVal; ///< `[B, hiddenDim]`.
 
-    /// @brief Host-packed recurrent/PLE/KV snapshot for `Qwen4ExpModelRunner` prefix reuse (`REQ-018`, `REQ-019`).
+    /// @brief Host-packed recurrent/PLE/KV snapshot for `Qwen4ExpModelRunner` prefix reuse (`REQ-018-05`, `REQ-019-01`).
     struct PrefixSnapshot {
         std::vector<std::uint32_t> tokens; ///< Exact prompt token prefix corresponding to this snapshot.
         std::uint64_t lastUsedTick { 0 }; ///< Monotonic LRU access tick.
@@ -1159,52 +1192,55 @@ private:
         std::vector<std::uint32_t> tokHistory; ///< Token ID history for PLE n-gram hashing.
         std::vector<std::vector<std::byte>> kCaches; ///< Raw `kCache[0..S*kvRowBytes)` per full-attn layer.
         std::vector<std::vector<std::byte>> vCaches; ///< Raw `vCache[0..S*kvRowBytes)` per full-attn layer.
-        std::vector<std::vector<std::byte>> mtpKCaches; ///< Raw MTP `kCache[0..(S-1)*kvRowBytes)` (`1` in PP, `tpSize` in TP, `REQ-019`).
-        std::vector<std::vector<std::byte>> mtpVCaches; ///< Raw MTP `vCache[0..(S-1)*kvRowBytes)` (`1` in PP, `tpSize` in TP, `REQ-019`).
-        std::vector<float> mtpLastHidden; ///< Last trunk `res_hc` `[hcDim]` captured at snapshot end (`REQ-019`).
-        std::vector<std::vector<std::byte>> qsaRawRings; ///< QSA `idxKRawRing` bytes per QSA layer/shard (`REQ-019`).
-        std::vector<std::vector<std::byte>> qsaPoolCaches; ///< QSA `idxKPoolCache` bytes per QSA layer/shard (`REQ-019`).
+        std::vector<std::vector<std::byte>> mtpKCaches; ///< Raw MTP `kCache[0..(S-1)*kvRowBytes)` (`1` in PP, `tpSize` in TP, `REQ-019-01`).
+        std::vector<std::vector<std::byte>> mtpVCaches; ///< Raw MTP `vCache[0..(S-1)*kvRowBytes)` (`1` in PP, `tpSize` in TP, `REQ-019-01`).
+        std::vector<float> mtpLastHidden; ///< Last trunk `res_hc` `[hcDim]` captured at snapshot end (`REQ-019-01`).
+        std::vector<std::vector<std::byte>> qsaRawRings; ///< QSA `idxKRawRing` bytes per QSA layer/shard (`REQ-019-01`).
+        std::vector<std::vector<std::byte>> qsaPoolCaches; ///< QSA `idxKPoolCache` bytes per QSA layer/shard (`REQ-019-01`).
         std::size_t totalBytes { 0 }; ///< Total resident host bytes for this snapshot.
     };
 
-    /// @brief Downloads, packs, and LRU-caches the current model state after `prefixTokens` (`REQ-019`).
+    /// @brief Downloads, packs, and LRU-caches the current model state after `prefixTokens` (`REQ-019-01`).
     /// @param[in] prefixTokens Exact prompt token prefix already processed into device/host state.
     /// @return Empty expected on success, or `APIError`.
     /// @throws std::bad_alloc if snapshot buffers fail to allocate.
     [[nodiscard]] std::expected<void, APIError> capturePrefixSnapshot(std::span<const std::uint32_t> prefixTokens);
 
-    /// @brief Restores a cached `PrefixSnapshot` into device and host state (`REQ-019`).
+    /// @brief Restores a cached `PrefixSnapshot` into device and host state (`REQ-019-01`).
     /// @param[in] snap Cached snapshot to restore.
+    /// @param[in] skipAppendOnlyCaches When `true`, skips re-uploading append-only KV, QSA pool, and MTP KV caches because `snap.tokens` is already a prefix of `m_liveTokens`.
     /// @return Empty expected on success, or `APIError`.
     /// @throws std::bad_alloc if temporary unpack staging fails.
-    [[nodiscard]] std::expected<void, APIError> restorePrefixSnapshot(const PrefixSnapshot& snap);
+    [[nodiscard]] std::expected<void, APIError> restorePrefixSnapshot(
+        const PrefixSnapshot& snap,
+        bool skipAppendOnlyCaches = false);
 
     std::vector<PrefixSnapshot> m_prefixCache; ///< Bounded LRU cache of host-packed prefix snapshots.
     std::vector<std::uint32_t> m_liveTokens; ///< Exact token prefix currently resident in live state.
     std::uint64_t m_prefixCacheTick { 0 }; ///< Monotonic LRU counter.
-    std::atomic<std::uint64_t> m_prefixCacheHitsAtomic { 0 }; ///< Lock-free prefix cache hit counter (`REQ-018`).
-    std::atomic<std::uint64_t> m_prefixCacheMissesAtomic { 0 }; ///< Lock-free prefix cache miss counter (`REQ-018`).
-    std::atomic<std::uint64_t> m_prefixCacheTokensReusedAtomic { 0 }; ///< Lock-free reused prompt token counter (`REQ-018`).
-    std::atomic<std::size_t> m_prefixCacheEntriesAtomic { 0 }; ///< Lock-free resident snapshot gauge (`REQ-018`).
-    std::atomic<std::size_t> m_prefixCacheBytesAtomic { 0 }; ///< Lock-free resident snapshot byte gauge (`REQ-018`).
-    std::atomic<std::uint64_t> m_nextToolCallBatchId { 0 }; ///< Monotonic counter ensuring unique multi-turn tool call IDs (`REQ-013`).
-    bool m_specAllocated { false }; ///< `true` once speculative rollback and verify-logit buffers are allocated (`REQ-020`).
-    Speculative::ProposerStats m_lastSpecStats { }; ///< Draftless speculative counters from the last request (`REQ-020`).
-    std::atomic<std::uint64_t> m_specDraftsProposedTotal { 0 }; ///< Lock-free cumulative draftless proposed drafts (`REQ-018`, `REQ-020`).
-    std::atomic<std::uint64_t> m_specDraftsAcceptedTotal { 0 }; ///< Lock-free cumulative draftless accepted drafts (`REQ-018`, `REQ-020`).
-    std::atomic<std::uint64_t> m_specDraftsExaminedTotal { 0 }; ///< Lock-free cumulative draftless examined drafts (`REQ-018`, `REQ-020`).
-    bool m_mtpActive { false }; ///< `true` when native `blk.40` MTP head is loaded and enabled (`REQ-019`).
-    bool m_qsaActive { false }; ///< `true` when QSA sparse FlashAttention indexer is loaded and enabled (`REQ-019`).
-    std::optional<MtpBlock> m_mtp; ///< Owned native Qwen4 MTP (`blk.<numLayers>`) weights and KV cache (`REQ-019`).
-    MtpStats m_lastMtpStats { }; ///< MTP draft acceptance counters from the last request (`REQ-019`).
-    /// @brief Ensures DFlash2 tap buffers exist on `dev` for `batch` tokens (`REQ-021`).
+    std::atomic<std::uint64_t> m_prefixCacheHitsAtomic { 0 }; ///< Lock-free prefix cache hit counter (`REQ-018-05`).
+    std::atomic<std::uint64_t> m_prefixCacheMissesAtomic { 0 }; ///< Lock-free prefix cache miss counter (`REQ-018-05`).
+    std::atomic<std::uint64_t> m_prefixCacheTokensReusedAtomic { 0 }; ///< Lock-free reused prompt token counter (`REQ-018-05`).
+    std::atomic<std::size_t> m_prefixCacheEntriesAtomic { 0 }; ///< Lock-free resident snapshot gauge (`REQ-018-05`).
+    std::atomic<std::size_t> m_prefixCacheBytesAtomic { 0 }; ///< Lock-free resident snapshot byte gauge (`REQ-018-05`).
+    std::atomic<std::uint64_t> m_nextToolCallBatchId { 0 }; ///< Monotonic counter ensuring unique multi-turn tool call IDs (`REQ-013-05`).
+    bool m_specAllocated { false }; ///< `true` once speculative rollback and verify-logit buffers are allocated (`REQ-020-02`).
+    Speculative::ProposerStats m_lastSpecStats { }; ///< Draftless speculative counters from the last request (`REQ-020-02`).
+    std::atomic<std::uint64_t> m_specDraftsProposedTotal { 0 }; ///< Lock-free cumulative draftless proposed drafts (`REQ-018-05`, `REQ-020-02`).
+    std::atomic<std::uint64_t> m_specDraftsAcceptedTotal { 0 }; ///< Lock-free cumulative draftless accepted drafts (`REQ-018-05`, `REQ-020-02`).
+    std::atomic<std::uint64_t> m_specDraftsExaminedTotal { 0 }; ///< Lock-free cumulative draftless examined drafts (`REQ-018-05`, `REQ-020-02`).
+    bool m_mtpActive { false }; ///< `true` when native `blk.40` MTP head is loaded and enabled (`REQ-019-01`).
+    bool m_qsaActive { false }; ///< `true` when QSA sparse FlashAttention indexer is loaded and enabled (`REQ-019-01`).
+    std::optional<MtpBlock> m_mtp; ///< Owned native Qwen4 MTP (`blk.<numLayers>`) weights and KV cache (`REQ-019-01`).
+    MtpStats m_lastMtpStats { }; ///< MTP draft acceptance counters from the last request (`REQ-019-01`).
+    /// @brief Ensures DFlash2 tap buffers exist on `dev` for `batch` tokens (`REQ-021-02`).
     /// @param[in,out] dev Device slot needing tap scratch.
     /// @param[in] batch Required token count.
     /// @return Empty expected on success, or `500` `APIError`.
     /// @throws None (noexcept).
     [[nodiscard]] std::expected<void, APIError> ensureDflashTapBuffers(DeviceSlot& dev, std::size_t batch) noexcept;
 
-    /// @brief Taps layer `il` input residual via `hcStreamMean` into `m_dflashTapHost` (`REQ-021`).
+    /// @brief Taps layer `il` input residual via `hcStreamMean` into `m_dflashTapHost` (`REQ-021-02`).
     /// @param[in,out] dev Device slot running layer `il`.
     /// @param[in] il Trunk layer index.
     /// @param[in] resHcBuf Device residual stream buffer `[batch, hcDim]`.
@@ -1217,16 +1253,16 @@ private:
         Compute::BufferId resHcBuf,
         std::size_t batch);
 
-    /// @brief Uploads committed tapped features from `m_dflashTapHost` into DFlash2 KV cache (`REQ-021`).
+    /// @brief Uploads committed tapped features from `m_dflashTapHost` into DFlash2 KV cache (`REQ-021-02`).
     /// @param[in] count Number of committed tokens (`<= tapped batch`).
     /// @param[in] startPos Absolute sequence position of token `0`.
     /// @return Empty expected on success, or `500` `APIError`.
     /// @throws None (noexcept).
     [[nodiscard]] std::expected<void, APIError> flushDflashTap(std::size_t count, std::size_t startPos) noexcept;
 
-    std::atomic<std::uint64_t> m_mtpDraftsProposedTotal { 0 }; ///< Lock-free cumulative MTP proposed drafts (`REQ-018`, `REQ-019`).
-    std::atomic<std::uint64_t> m_mtpDraftsAcceptedTotal { 0 }; ///< Lock-free cumulative MTP accepted drafts (`REQ-018`, `REQ-019`).
-    std::unique_ptr<DFlash2Drafter> m_dflash; ///< Optional DFlash2 parallel block drafter (`REQ-021`).
+    std::atomic<std::uint64_t> m_mtpDraftsProposedTotal { 0 }; ///< Lock-free cumulative MTP proposed drafts (`REQ-018-05`, `REQ-019-01`).
+    std::atomic<std::uint64_t> m_mtpDraftsAcceptedTotal { 0 }; ///< Lock-free cumulative MTP accepted drafts (`REQ-018-05`, `REQ-019-01`).
+    std::unique_ptr<DFlash2Drafter> m_dflash; ///< Optional DFlash2 parallel block drafter (`REQ-021-02`).
     std::vector<int> m_dflashLayerSlot; ///< Maps trunk layer index to DFlash2 tap slot (`-1` if unused).
     std::vector<float> m_dflashTapHost; ///< Host interleaved target features `[batch, nTarget * hiddenDim]`.
     std::vector<float> m_dflashMeanHost; ///< Reusable host staging `[batch, hiddenDim]` for one tapped layer.

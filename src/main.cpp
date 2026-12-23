@@ -1,4 +1,4 @@
-// REQ-001, REQ-002, REQ-003, REQ-004, REQ-005, REQ-006, REQ-007, REQ-008, REQ-009, REQ-019.
+// REQ-001-01, REQ-002-01, REQ-003-01, REQ-004-01, REQ-005-01, REQ-006-01, REQ-007-01, REQ-008, REQ-009, REQ-019-02.
 #include "compute/CpuBackend.hpp"
 #include "gguf/MappedFile.hpp"
 #include "gguf/Reader.hpp"
@@ -22,7 +22,7 @@
 #include <string_view>
 #include <vector>
 
-/// @brief Minimal CLI parsing and signal wiring for the `herald` executable (`REQ-001`, `REQ-007`, `REQ-008`).
+/// @brief Minimal CLI parsing and signal wiring for the `herald` executable (`REQ-001-01`, `REQ-007-01`, `REQ-008`).
 namespace {
 
 /// @brief Active `TcpServer` pointer signaled by `SIGINT`/`SIGTERM` (async-signal-safe).
@@ -51,43 +51,43 @@ struct CliOptions {
     std::uint16_t port { 8080 }; ///< TCP listen port.
     std::optional<std::string> apiKey { }; ///< Optional Bearer API key (`RFC 6750`).
     std::optional<std::string> modelPath { }; ///< Optional GGUF v3 model path (`REQ-009`).
-    std::optional<std::string> modelId { }; ///< Optional model ID advertised by `GET /v1/models` (`REQ-012`).
-    std::optional<std::string> corsOrigin { }; ///< Optional `Access-Control-Allow-Origin` header value (`REQ-017`).
+    std::optional<std::string> modelId { }; ///< Optional model ID advertised by `GET /v1/models` (`REQ-012-01`).
+    std::optional<std::string> corsOrigin { }; ///< Optional `Access-Control-Allow-Origin` header value (`REQ-017-01`).
     BackendMode backendMode { BackendMode::Auto }; ///< Compute backend selection (`REQ-008`).
     Compute::KernelProfile kernelProfile { Compute::KernelProfile::Auto }; ///< Kernel hierarchy selection (`COMP-005`, `OCL-005`).
     std::string kernelProfileOverride { }; ///< Optional explicit profile (`"generic"`, `"x86_64/generic"`, `"amd/zen3"`, `"amd/gfx1200"`).
     bool enableMtp { true }; ///< Enables MTP speculative decoding when weights exist (`REQ-009`).
-    bool enableQsa { true }; ///< Enables QSA sparse FlashAttention when indexer weights exist (`REQ-019`).
+    bool enableQsa { true }; ///< Enables QSA sparse FlashAttention when indexer weights exist (`REQ-019-02`).
     std::size_t mtpDraftTokens { 2 }; ///< Speculative draft count per step (`[1, 3]`).
-    double mtpPMin { 0.15 }; ///< Minimum top-1 draft probability to continue MTP chaining (`REQ-019`).
-    std::size_t pipelineWindows { 1 }; ///< Speculative dual-GPU pipeline windows (`1` or `2`, `REQ-019`).
-    std::string dflashModelPath { }; ///< Optional DFlash2 parallel block-diffusion draft GGUF path (`REQ-021`).
-    Speculative::NgramKind specType { Speculative::NgramKind::Off }; ///< Draftless speculative decoding strategy (`REQ-020`).
-    std::size_t specK { Speculative::maxSpecWindow }; ///< Total speculative verification window `[t0, d_1..d_{k-1}]` (`[2, 4]`, `REQ-020`).
-    std::optional<std::size_t> specN { std::nullopt }; ///< Exact key length or minimum SAM match (`std::nullopt` = strategy default, `REQ-020`).
-    std::size_t specM { Speculative::defaultContinuationLength }; ///< Maximum continuation length proposed per hit (`[1, 64]`, `REQ-020`).
-    std::uint32_t specMinHits { 1 }; ///< Minimum hits before trusting a `MapK` key (`REQ-020`).
+    double mtpPMin { 0.15 }; ///< Minimum top-1 draft probability to continue MTP chaining (`REQ-019-02`).
+    std::size_t pipelineWindows { 1 }; ///< Speculative dual-GPU pipeline windows (`1` or `2`, `REQ-019-02`).
+    std::string dflashModelPath { }; ///< Optional DFlash2 parallel block-diffusion draft GGUF path (`REQ-021-03`).
+    Speculative::NgramKind specType { Speculative::NgramKind::Off }; ///< Draftless speculative decoding strategy (`REQ-020-03`).
+    std::size_t specK { Speculative::maxSpecWindow }; ///< Total speculative verification window `[t0, d_1..d_{k-1}]` (`[2, 4]`, `REQ-020-03`).
+    std::optional<std::size_t> specN { std::nullopt }; ///< Exact key length or minimum SAM match (`std::nullopt` = strategy default, `REQ-020-03`).
+    std::size_t specM { Speculative::defaultContinuationLength }; ///< Maximum continuation length proposed per hit (`[1, 64]`, `REQ-020-03`).
+    std::uint32_t specMinHits { 1 }; ///< Minimum hits before trusting a `MapK` key (`REQ-020-03`).
     std::size_t prefixCacheSlots { 4 }; ///< Maximum cached prefix snapshots (`0` disables prefix caching).
     Herald::PrefixCachePrecision prefixCachePrecision { Herald::PrefixCachePrecision::F16 }; ///< Prefix cache storage precision.
     Compute::KvCacheType kvCacheType { Compute::KvCacheType::F16 }; ///< Active on-device KV cache storage format (`f16`, `q8_0`, `q4_0`, `f32`).
     std::size_t maxContextTokens { 2048 }; ///< Maximum KV cache context length (`[64, 262144]`, `REQ-009`).
-    bool kvGrow { true }; ///< Grow-on-demand KV cache allocation (`--kv-grow` / `--no-kv-grow`, `REQ-019`).
-    bool kvStreaming { true }; ///< Stream sparse Q4_0 KV from pinned host above VRAM cap (`--kv-streaming`, `REQ-019`).
+    bool kvGrow { true }; ///< Grow-on-demand KV cache allocation (`--kv-grow` / `--no-kv-grow`, `REQ-019-02`).
+    bool kvStreaming { true }; ///< Stream overflow KV to pinned host when VRAM headroom is exhausted (`--kv-streaming` / `--no-kv-streaming`, `REQ-019-02`).
     bool enableThinking { false }; ///< Default Qwen3.5 thinking mode when request omits `enable_thinking` (`REQ-009`).
-    std::size_t maxConnections { 16 }; ///< Worker thread count serving concurrent TCP connections (`REQ-004`).
-    std::size_t maxQueued { 8 }; ///< Maximum queued inference requests before immediate `429` (`REQ-014`).
-    std::uint64_t queueTimeoutMs { 30000 }; ///< Maximum FIFO queue wait time in milliseconds (`REQ-014`).
+    std::size_t maxConnections { 16 }; ///< Worker thread count serving concurrent TCP connections (`REQ-004-01`).
+    std::size_t maxQueued { 8 }; ///< Maximum queued inference requests before immediate `429` (`REQ-014-01`).
+    std::uint64_t queueTimeoutMs { 30000 }; ///< Maximum FIFO queue wait time in milliseconds (`REQ-014-01`).
     int readTimeoutMs { 30000 }; ///< Per-socket read/write timeout in milliseconds (`REQ-008`).
-    int keepAliveTimeoutMs { 5000 }; ///< Idle wait between keep-alive requests in milliseconds (`REQ-017`).
-    std::size_t maxKeepAliveRequests { 64 }; ///< Maximum sequential requests per persistent connection (`REQ-017`).
-    bool logRequests { true }; ///< Emit compact JSON access log lines to `stderr` (`REQ-018`).
-    std::optional<std::size_t> gpuMoeLayers { std::nullopt }; ///< Offloaded MoE layers (`std::nullopt` = auto, `REQ-008`, `REQ-019`).
-    std::size_t ubatch { 512 }; ///< Prefill microbatch size (`[64, 2048]`, `REQ-019`).
-    std::string moeProfilePath { }; ///< Optional MoE expert activation profile input path (`REQ-019`).
-    std::string moeProfileOutPath { }; ///< Optional MoE expert activation profile output path (`REQ-019`).
-    double pcieFrac { -1.0 }; ///< Optional cold-miss GPU PCIe fraction (`< 0` = auto, `REQ-019`).
-    std::optional<std::size_t> maxGpus { std::nullopt }; ///< Maximum OpenCL GPUs to use (`std::nullopt` = auto, `REQ-008`, `REQ-019`).
-    bool tensorParallel { false }; ///< Enable multi-GPU tensor parallelism (`--tensor-parallel` / `--split-mode tensor`, `REQ-008`, `REQ-019`).
+    int keepAliveTimeoutMs { 5000 }; ///< Idle wait between keep-alive requests in milliseconds (`REQ-017-01`).
+    std::size_t maxKeepAliveRequests { 64 }; ///< Maximum sequential requests per persistent connection (`REQ-017-01`).
+    bool logRequests { true }; ///< Emit compact JSON access log lines to `stderr` (`REQ-018-07`).
+    std::optional<std::size_t> gpuMoeLayers { std::nullopt }; ///< Offloaded MoE layers (`std::nullopt` = auto, `REQ-008`, `REQ-019-02`).
+    std::size_t ubatch { 512 }; ///< Prefill microbatch size (`[64, 2048]`, `REQ-019-02`).
+    std::string moeProfilePath { }; ///< Optional MoE expert activation profile input path (`REQ-019-02`).
+    std::string moeProfileOutPath { }; ///< Optional MoE expert activation profile output path (`REQ-019-02`).
+    double pcieFrac { -1.0 }; ///< Optional cold-miss GPU PCIe fraction (`< 0` = auto, `REQ-019-02`).
+    std::optional<std::size_t> maxGpus { std::nullopt }; ///< Maximum OpenCL GPUs to use (`std::nullopt` = auto, `REQ-008`, `REQ-019-02`).
+    bool tensorParallel { false }; ///< Enable multi-GPU tensor parallelism (`--tensor-parallel` / `--split-mode tensor`, `REQ-008`, `REQ-019-02`).
     bool showHelp { false }; ///< Print usage and exit cleanly when `true`.
 };
 
@@ -97,7 +97,7 @@ void printUsage()
 {
     std::cout << "Usage: herald [--host <ipv4>] [--port <port>] [--api-key <token>] [--model <gguf-path>] [--model-id <name>] "
                  "[--backend auto|opencl|cpu] [--kernel-profile auto|generic|x86_64/generic|amd/zen3|amd/gfx1200] "
-                 "[--max-context <64..262144>] [--kv-grow|--no-kv-grow] [--kv-streaming] [--enable-thinking] [--kv-cache-type f16|q8_0|q4_0|f32] [--prefix-cache-type f16|q8_0|q4_0|f32] "
+                 "[--max-context <64..262144>] [--kv-grow|--no-kv-grow] [--kv-streaming|--no-kv-streaming] [--enable-thinking] [--kv-cache-type f16|q8_0|q4_0|f32] [--prefix-cache-type f16|q8_0|q4_0|f32] "
                  "[--prefix-cache-slots <0..64>] [--no-prefix-cache] [--max-connections <n>] [--max-queued <0..64>] "
                  "[--queue-timeout-ms <0..600000>] [--read-timeout-ms <ms>] [--cors-origin <origin>] "
                  "[--keep-alive-timeout-ms <0..600000>] [--max-keep-alive-requests <1..1024>] [--gpus auto|N] [--split-mode layer|tensor] [--tensor-parallel] [--gpu-moe-layers auto|N] [--ubatch <64..2048>] [--moe-profile <path>] [--moe-profile-out <path>] [--pcie-frac <0..1>] [--log-requests|--no-log-requests] [--no-mtp] [--mtp-drafts <1..3>] [--mtp-p-min <0..1>] [--pipeline-windows <1|2>] [--dflash-model <gguf-path>] [--no-qsa] "
@@ -170,6 +170,8 @@ void printUsage()
             opts.kvGrow = false;
         } else if (arg == "--kv-streaming") {
             opts.kvStreaming = true;
+        } else if (arg == "--no-kv-streaming") {
+            opts.kvStreaming = false;
         } else if (arg == "--enable-thinking") {
             opts.enableThinking = true;
         } else if (arg == "--kv-cache-type" && i + 1 < argc) {
@@ -377,7 +379,7 @@ void printUsage()
 
 } // namespace
 
-/// @brief Entry point for the Herald OpenAI-compatible GGUF inference server (`REQ-001`..`REQ-011`).
+/// @brief Entry point for the Herald OpenAI-compatible GGUF inference server (`REQ-001-01`..`REQ-011`).
 /// @param[in] argc Argument count.
 /// @param[in] argv Argument vector.
 /// @return `EXIT_SUCCESS` on clean exit, `EXIT_FAILURE` on startup error.
@@ -394,7 +396,7 @@ int main(int argc, char* argv[])
         return EXIT_SUCCESS;
     }
 
-    // Ignore SIGPIPE so abrupt SSE client disconnects fail send() instead of killing the process (REQ-003).
+    // Ignore SIGPIPE so abrupt SSE client disconnects fail send() instead of killing the process (REQ-003-01).
     struct sigaction ignorePipe { };
     ignorePipe.sa_handler = SIG_IGN;
     sigemptyset(&ignorePipe.sa_mask);
@@ -406,7 +408,7 @@ int main(int argc, char* argv[])
     Herald::ModelRunner* activeRunner = &deterministicRunner;
 
     if (opts->modelPath) {
-        // Detect GGUF architecture before dispatching runner and sizing OpenCL device count (REQ-019).
+        // Detect GGUF architecture before dispatching runner and sizing OpenCL device count (REQ-019-02).
         std::string arch;
         if (auto probeMap = Gguf::MappedFile::openReadOnly(*opts->modelPath); probeMap) {
             if (auto probeView = Gguf::FileView::parse(probeMap->bytes()); probeView) {
@@ -699,7 +701,7 @@ int main(int argc, char* argv[])
     (void)::sigaction(SIGINT, &stopAction, nullptr);
     (void)::sigaction(SIGTERM, &stopAction, nullptr);
 
-    std::cout << "Herald listening on http://" << opts->host << ':' << tcpServer->get()->boundPort()
+    std::cout << "Herald listening on http://" << opts->host << ':' << tcpServer->get()->boundPort() // sec-allow
               << "/v1/chat/completions\n"
               << std::flush;
 

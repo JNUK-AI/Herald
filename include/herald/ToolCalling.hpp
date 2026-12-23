@@ -12,15 +12,15 @@
 
 namespace Herald {
 
-/// @brief Formatted Qwen3.5 ChatML prompt together with prefix-cache boundary offsets (`REQ-009`, `REQ-013`).
+/// @brief Formatted Qwen3.5 ChatML prompt together with prefix-cache boundary offsets (`REQ-009`, `REQ-013-01`).
 struct FormattedChatPrompt {
     std::string fullPrompt; ///< Complete ChatML prompt ready for BPE tokenization.
     std::size_t systemPrefixChars { 0 }; ///< Byte length of the leading system + `<tools>` block (`0` if absent).
     std::size_t historyPrefixChars { 0 }; ///< Byte length of all completed turns before the final assistant prompt.
-    bool startsInThinking { false }; ///< `true` when `fullPrompt` ends with an unclosed `<think>` tag (`REQ-016`).
+    bool startsInThinking { false }; ///< `true` when `fullPrompt` ends with an unclosed `<think>` tag (`REQ-016-01`).
 };
 
-/// @brief Formats an OpenAI `ChatCompletionRequest` using Qwen3.5's exact ChatML tool template (`REQ-009`, `REQ-013`).
+/// @brief Formats an OpenAI `ChatCompletionRequest` using Qwen3.5's exact ChatML tool template (`REQ-009`, `REQ-013-01`).
 /// @details Matches `tokenizer.chat_template` embedded in `Qwen3.5-4B-Q4_K_M.gguf`: injects `# Tools`
 ///          and `<tools>...</tools>` when tools are active (`toolChoiceMode != None`), renders assistant
 ///          `tool_calls` as `<tool_call><function=...><parameter=...>`, and groups consecutive
@@ -33,7 +33,7 @@ struct FormattedChatPrompt {
     const ChatCompletionRequest& request,
     bool enableThinking);
 
-/// @brief Formats an OpenAI `ChatCompletionRequest` using Qwen4's native `chat_template` (`REQ-013`, `REQ-016`, `REQ-019`).
+/// @brief Formats an OpenAI `ChatCompletionRequest` using Qwen4's native `chat_template` (`REQ-013-01`, `REQ-016-01`, `REQ-019-01`).
 /// @details Emits `<|im_start|>system\nReasoning effort is set to <effort>.` (plus `# Tools` and
 ///          `<tools>...</tools>` when tools are active), renders assistant history with
 ///          `<think>...</think>` reasoning blocks and XML `<tool_call>` blocks, renders `role: "tool"`
@@ -47,7 +47,7 @@ struct FormattedChatPrompt {
     const ChatCompletionRequest& request,
     bool enableThinking);
 
-/// @brief Parses the body inside a `<tool_call>...</tool_call>` block into a `ToolCall` (`REQ-013`).
+/// @brief Parses the body inside a `<tool_call>...</tool_call>` block into a `ToolCall` (`REQ-013-01`).
 /// @details Supports Qwen3.5 XML `<function=NAME><parameter=KEY>VAL</parameter></function>` as the
 ///          primary format, using `ToolFunctionSpec::parameterTypes` to preserve string vs typed JSON
 ///          values, and falls back to JSON `{"name": "...", "arguments": {...}|"..."}` payloads.
@@ -61,7 +61,7 @@ struct FormattedChatPrompt {
     std::span<const ToolDefinition> tools,
     std::string callId);
 
-/// @brief Incremental token-stream parser extracting `<tool_call>...</tool_call>` blocks (`REQ-003`, `REQ-013`).
+/// @brief Incremental token-stream parser extracting `<tool_call>...</tool_call>` blocks (`REQ-003-01`, `REQ-013-01`).
 /// @details Buffers at most a partial `<tool_call>` prefix while outside a tool block so normal
 ///          assistant text streams immediately. When `</tool_call>` completes, emits a structured
 ///          `ToolCall` with a unique call ID (`call_<idPrefix>_<index>`).
@@ -73,18 +73,18 @@ public:
     /// @throws std::bad_alloc if copying `idPrefix` fails.
     StreamingToolCallParser(std::span<const ToolDefinition> tools, std::string idPrefix);
 
-    /// @brief Consumes the next decoded text chunk and emits ready text / `ToolCall` events (`REQ-013`).
+    /// @brief Consumes the next decoded text chunk and emits ready text / `ToolCall` events (`REQ-013-01`).
     /// @param[in] text Incremental decoded token text.
     /// @return Ordered `TokenEvent`s ready to emit immediately (`isFinal == false`).
     /// @throws std::bad_alloc if buffering or parsing allocates.
     [[nodiscard]] std::vector<TokenEvent> feed(std::string_view text);
 
-    /// @brief Flushes any buffered trailing text at end-of-generation (`REQ-013`).
+    /// @brief Flushes any buffered trailing text at end-of-generation (`REQ-013-01`).
     /// @return Remaining `TokenEvent`s; recovers complete unclosed tool calls and suppresses truncated `<tool_call>` markup rather than leaking raw XML into `content`.
     /// @throws std::bad_alloc if building output events allocates.
     [[nodiscard]] std::vector<TokenEvent> flush();
 
-    /// @brief Returns the count of structured `ToolCall`s emitted so far (`REQ-013`).
+    /// @brief Returns the count of structured `ToolCall`s emitted so far (`REQ-013-01`).
     /// @return Number of parsed `<tool_call>` blocks emitted.
     /// @throws None (noexcept).
     [[nodiscard]] std::size_t emittedToolCalls() const noexcept { return m_emittedCalls; }
@@ -97,7 +97,7 @@ private:
     std::size_t m_emittedCalls { 0 }; ///< Count of emitted structured `ToolCall`s.
 };
 
-/// @brief Incremental parser separating Qwen3.5 `<think>...</think>` blocks from final content (`REQ-016`).
+/// @brief Incremental parser separating Qwen3.5 `<think>...</think>` blocks from final content (`REQ-016-01`).
 /// @details When `startInThinking` is `true` (prompt ended with `<think>\n`), streams text into
 ///          `TokenEvent::isReasoning = true` until `</think>`, trims immediate `\r`/`\n`
 ///          separators, then emits all remaining output as normal content (`isReasoning = false`).
@@ -105,18 +105,18 @@ private:
 ///          stream start so plain text streams with zero extra latency once diverged.
 class StreamingThinkingParser {
 public:
-    /// @brief Constructs a streaming thinking-block parser (`REQ-016`).
+    /// @brief Constructs a streaming thinking-block parser (`REQ-016-01`).
     /// @param[in] startInThinking `true` when the prompt already opened `<think>\n`.
     /// @throws None (noexcept).
     explicit StreamingThinkingParser(bool startInThinking) noexcept;
 
-    /// @brief Consumes decoded text and emits separated reasoning and content `TokenEvent`s (`REQ-016`).
+    /// @brief Consumes decoded text and emits separated reasoning and content `TokenEvent`s (`REQ-016-01`).
     /// @param[in] piece Incremental decoded token text.
     /// @return Ordered `TokenEvent`s tagged with `isReasoning`.
     /// @throws std::bad_alloc if buffering or building output events allocates.
     [[nodiscard]] std::vector<TokenEvent> feed(std::string_view piece);
 
-    /// @brief Flushes any buffered trailing text at end-of-generation (`REQ-016`).
+    /// @brief Flushes any buffered trailing text at end-of-generation (`REQ-016-01`).
     /// @return Remaining buffered `TokenEvent`s tagged according to the active phase.
     /// @throws std::bad_alloc if building output events allocates.
     [[nodiscard]] std::vector<TokenEvent> flush();
@@ -126,7 +126,7 @@ public:
     /// @throws None (noexcept).
     [[nodiscard]] bool inThinking() const noexcept { return m_phase == Phase::InThinking; }
 
-    /// @brief Reports whether a closing `</think>` tag has been consumed (`REQ-015`, `REQ-016`).
+    /// @brief Reports whether a closing `</think>` tag has been consumed (`REQ-015-01`, `REQ-016-01`).
     /// @return `true` once reasoning has terminated and content mode has begun.
     /// @throws None (noexcept).
     [[nodiscard]] bool thinkingEnded() const noexcept { return m_thinkingEnded; }

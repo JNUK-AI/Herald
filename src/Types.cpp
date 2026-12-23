@@ -1,10 +1,34 @@
-// REQ-001, REQ-002, REQ-003, REQ-004, REQ-005, REQ-006, REQ-007, REQ-018.
+// REQ-001-01, REQ-002-01, REQ-003-01, REQ-004-01, REQ-005-01, REQ-006-01, REQ-007-01, REQ-018-01.
 #include "herald/Types.hpp"
 
+#include <array>
+#include <cstddef>
 #include <limits>
 #include <utility>
 
 namespace Herald {
+
+namespace {
+
+    /// @brief Canonical state labels indexed by `RequestState` ordinal (`REQ-004-01`).
+    /// @details Keeps `stateToString` branch-bounded while matching `HeraldBehavior.sysml`.
+    inline constexpr std::array<std::string_view, 13> requestStateNames = {
+        "Init",
+        "ParseHTTP",
+        "ValidateAuth",
+        "ParseJSON",
+        "ValidateSchema",
+        "ValidateParams",
+        "Dispatch",
+        "Generate",
+        "Serialize",
+        "EncodeSSE",
+        "SendResponse",
+        "SendError",
+        "Done"
+    };
+
+} // namespace
 
 std::expected<TokenUsage, Http::StatusCode> makeTokenUsage(
     std::uint64_t prompt,
@@ -13,9 +37,10 @@ std::expected<TokenUsage, Http::StatusCode> makeTokenUsage(
     std::optional<std::uint64_t> prefillUs,
     std::optional<std::uint64_t> decodeUs) noexcept
 {
-    // REQ-005 / REQ005_UsageAccountingInv: reject unsigned wraparound or cached > prompt.
-    if (prompt > std::numeric_limits<std::uint64_t>::max() - completion || cached > prompt)
+    // REQ-005-01 / REQ005_UsageAccountingInv: reject unsigned wraparound or cached > prompt.
+    if (prompt > std::numeric_limits<std::uint64_t>::max() - completion || cached > prompt) {
         return std::unexpected(Http::StatusCode::InternalServerError);
+    }
 
     return TokenUsage {
         .promptTokens = prompt,
@@ -38,20 +63,25 @@ std::string_view roleToString(MessageRole role) noexcept
         return "assistant";
     case MessageRole::Tool:
         return "tool";
+    default:
+        std::unreachable();
     }
-    std::unreachable();
 }
 
 std::optional<MessageRole> parseRole(std::string_view text) noexcept
 {
-    if (text == "system")
+    if (text == "system") {
         return MessageRole::System;
-    if (text == "user")
+    }
+    if (text == "user") {
         return MessageRole::User;
-    if (text == "assistant")
+    }
+    if (text == "assistant") {
         return MessageRole::Assistant;
-    if (text == "tool")
+    }
+    if (text == "tool") {
         return MessageRole::Tool;
+    }
     return std::nullopt;
 }
 
@@ -68,39 +98,16 @@ std::string_view finishReasonToString(FinishReason reason) noexcept
         return "tool_calls";
     case FinishReason::FunctionCall:
         return "function_call";
+    default:
+        std::unreachable();
     }
-    std::unreachable();
 }
 
 std::string_view stateToString(RequestState state) noexcept
 {
-    switch (state) {
-    case RequestState::Init:
-        return "Init";
-    case RequestState::ParseHTTP:
-        return "ParseHTTP";
-    case RequestState::ValidateAuth:
-        return "ValidateAuth";
-    case RequestState::ParseJSON:
-        return "ParseJSON";
-    case RequestState::ValidateSchema:
-        return "ValidateSchema";
-    case RequestState::ValidateParams:
-        return "ValidateParams";
-    case RequestState::Dispatch:
-        return "Dispatch";
-    case RequestState::Generate:
-        return "Generate";
-    case RequestState::Serialize:
-        return "Serialize";
-    case RequestState::EncodeSSE:
-        return "EncodeSSE";
-    case RequestState::SendResponse:
-        return "SendResponse";
-    case RequestState::SendError:
-        return "SendError";
-    case RequestState::Done:
-        return "Done";
+    const std::size_t index = static_cast<std::size_t>(state);
+    if (index < requestStateNames.size()) {
+        return requestStateNames[index];
     }
     std::unreachable();
 }

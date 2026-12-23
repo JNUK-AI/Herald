@@ -87,7 +87,7 @@ package HeraldBlocks {
     }
 
     part def InferenceServer {
-        doc /* Top-level Herald GGUF inference server composing request handling, generation, serialization, and SSE encoding. */
+        doc /* Top-level Herald GGUF inference server composing request handling, generation, serialisation, and SSE encoding. */
         attribute implementation : ImplementationProfile {
             :>> language_standard = "ISO/IEC 14882:2024";
             :>> third_party_dep_count = 0;

@@ -232,7 +232,8 @@ def check_standards_linkage(packages: dict[str, str]) -> tuple[list[str], int, i
         dep_map.setdefault(src, []).extend(targets)
 
     req_blocks = extract_brace_blocks(
-        req_body, r"\brequirement\s+def\s+<'([^']+)'>\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{"
+        req_body,
+        r"\brequirement\s+def\s+<'([^']+)'>\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s*:>\s*[A-Za-z_][A-Za-z0-9_]*)?\s*\{",
     )
     referenced_standards: set[str] = set()
     for match, body in req_blocks:
@@ -342,7 +343,7 @@ def check_cpp_feature_traceability(
                 continue
             checked += 1
             text = path.read_text(encoding="utf-8")
-            cited = set(re.findall(r"\bREQ-\d{3}\b", text))
+            cited = set(re.findall(r"\bREQ-\d{3}(?:-\d{2})?\b", text))
             if not cited:
                 errors.append(
                     f"{path}: unallocated feature — missing REQ-XXX requirement citation"
@@ -844,7 +845,7 @@ def check_library_formal_verification(
                 )
         for mfile in model_files:
             text = mfile.read_text(encoding="utf-8")
-            cited = set(re.findall(r"\bREQ-\d{3}\b", text))
+            cited = set(re.findall(r"\bREQ-\d{3}(?:-\d{2})?\b", text))
             if not cited:
                 errors.append(
                     f"{mfile}: REQ-011 violation — formal model must cite governing Herald REQ-XXX scope"

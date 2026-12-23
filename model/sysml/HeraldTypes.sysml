@@ -211,7 +211,7 @@ package HeraldTypes {
     }
 
     attribute def ModelArtifactProfile {
-        doc /* Reference/pioneer GGUF model artifact characteristics. */
+        doc /* Reference/pioneer GGUF model artefact characteristics. */
         attribute gguf_version : Positive;
         attribute quantization : String;
         attribute reference_model_path : String;

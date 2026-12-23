@@ -11,20 +11,23 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "[pre-commit] 1/5 Checking WebKit C++23 / OpenCL formatting..."
+echo "[pre-commit] 1/6 Checking WebKit C++23 / OpenCL formatting..."
 python3 "$VANGUARD" format "$REPO_ROOT"
 
-echo "[pre-commit] 2/5 Checking reusable-library isolation (DAG)..."
+echo "[pre-commit] 2/6 Checking reusable-library isolation (DAG)..."
 python3 "$VANGUARD" dag "$REPO_ROOT"
 
-echo "[pre-commit] 3/5 Checking ASD-STE100 style..."
+echo "[pre-commit] 3/6 Checking ASD-STE100, British English, and SI units..."
 python3 "$VANGUARD" ste100 "$REPO_ROOT"
 
-echo "[pre-commit] 4/5 Running Doxygen and Clang AST comment coverage..."
+echo "[pre-commit] 4/6 Checking Clean Code and MISRA C++:2023..."
+python3 "$VANGUARD" code-standards "$REPO_ROOT" "$TMP_BUILD"
+
+echo "[pre-commit] 5/6 Running Doxygen and Clang AST comment coverage..."
 cmake -S "$REPO_ROOT" -B "$TMP_BUILD" -G Ninja -DBUILD_TESTING=OFF >/dev/null
 python3 "$VANGUARD" doxygen "$REPO_ROOT" "$TMP_BUILD"
 
-echo "[pre-commit] 5/5 Running Vanguard sysml-verify..."
+echo "[pre-commit] 6/6 Running Vanguard sysml-verify..."
 python3 "$VANGUARD" sysml-verify "$REPO_ROOT" "$TMP_BUILD"
 
 echo "[pre-commit] All checks passed."

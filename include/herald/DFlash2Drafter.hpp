@@ -16,7 +16,7 @@
 
 namespace Herald {
 
-/// @brief Architectural hyperparameters parsed from a `dflash` GGUF v3 header (`REQ-021`).
+/// @brief Architectural hyperparameters parsed from a `dflash` GGUF v3 header (`REQ-021-01`).
 struct DFlash2Config {
     std::uint32_t numLayers { 0 }; ///< Transformer block count (`dflash.block_count`).
     std::uint32_t blockSize { 8 }; ///< Parallel draft block width including anchor (`dflash.block_size`).
@@ -38,7 +38,7 @@ struct DFlash2Config {
     std::vector<std::uint32_t> targetLayers; ///< Target trunk layer indices tapped into `fc.weight`.
 };
 
-/// @brief Read-only view of the target model's host-mapped token embedding table (`REQ-021`).
+/// @brief Read-only view of the target model's host-mapped token embedding table (`REQ-021-01`).
 struct DFlash2TokEmbdView {
     const std::byte* data { nullptr }; ///< Raw embedding tensor bytes.
     Gguf::TensorType type { Gguf::TensorType::F32 }; ///< Element quantization format.
@@ -47,14 +47,14 @@ struct DFlash2TokEmbdView {
     std::size_t vocabSize { 0 }; ///< Number of rows.
 };
 
-/// @brief RadixArk DFlash2 parallel block-diffusion speculative drafter (`REQ-007`, `REQ-008`, `REQ-021`).
+/// @brief RadixArk DFlash2 parallel block-diffusion speculative drafter (`REQ-007-01`, `REQ-008`, `REQ-021-01`).
 /// @details Runs on a single compute backend (co-located with the target model's output LM head),
 ///          maintains a compact `F16` sliding-window KV cache seeded from target-layer stream-mean
 ///          features, executes grouped dynamic causal convolutions per layer, and greedily walks
 ///          the low-rank predecessor/successor candidate lattice on the host.
 class DFlash2Drafter final {
 public:
-    /// @brief Loads a DFlash2 GGUF v3 draft model from disk (`REQ-021`).
+    /// @brief Loads a DFlash2 GGUF v3 draft model from disk (`REQ-021-01`).
     /// @param[in] path Path to the `dflash` GGUF v3 file.
     /// @param[in] backend Shared compute backend co-located with the target LM head.
     /// @return Owned `DFlash2Drafter`, or `500` `APIError` on load/validation failure.
@@ -90,7 +90,7 @@ public:
     /// @throws None (noexcept).
     [[nodiscard]] const DFlash2Config& config() const noexcept { return m_config; }
 
-    /// @brief Resets the sliding-window KV cache cursor to zero (`REQ-021`).
+    /// @brief Resets the sliding-window KV cache cursor to zero (`REQ-021-01`).
     /// @throws None (noexcept).
     void reset() noexcept
     {
@@ -103,7 +103,7 @@ public:
     /// @throws None (noexcept).
     [[nodiscard]] std::size_t kvLen() const noexcept { return m_kvLen; }
 
-    /// @brief Encodes concatenated target-layer features and appends their K/V into the draft cache (`REQ-021`).
+    /// @brief Encodes concatenated target-layer features and appends their K/V into the draft cache (`REQ-021-01`).
     /// @param[in] concatFeaturesDev Device buffer holding `[count, nTarget * hiddenDim]` floats.
     /// @param[in] count Number of committed target tokens (`> 0`).
     /// @param[in] startPos Absolute sequence position of token `0`.
@@ -114,7 +114,7 @@ public:
         std::size_t count,
         std::size_t startPos) noexcept;
 
-    /// @brief Generates up to `maxDrafts` speculative tokens in a single parallel block pass (`REQ-021`).
+    /// @brief Generates up to `maxDrafts` speculative tokens in a single parallel block pass (`REQ-021-01`).
     /// @param[in] anchorToken Last committed target token ID.
     /// @param[in] absPos Absolute sequence position of `anchorToken`.
     /// @param[in] tokEmbd Read-only view of the target model's embedding table.

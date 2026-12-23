@@ -82,12 +82,16 @@ if(BUILD_TESTING)
     target_link_libraries(herald_tests PRIVATE herald_core)
     target_compile_options(herald_tests PRIVATE -Wall -Wextra -Wpedantic -Werror -Werror=switch)
     add_test(NAME herald_tests COMMAND herald_tests)
+    set_tests_properties(herald_tests PROPERTIES LABELS "unit;system;performance")
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/vanguard/cmake/VanguardGates.cmake")
         include("${CMAKE_CURRENT_SOURCE_DIR}/tools/vanguard/cmake/VanguardGates.cmake")
         vanguard_register_gates(
             VANGUARD_DIR "${CMAKE_CURRENT_SOURCE_DIR}/tools/vanguard"
             CONFIG "${CMAKE_CURRENT_SOURCE_DIR}/vanguard.toml"
             ENABLE_DAG
+            ENABLE_TEST_MATRIX
+            ENABLE_CODE_STANDARDS
+            ENABLE_COMMIT_REPORT
         )
     endif()
 endif()

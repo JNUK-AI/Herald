@@ -14,20 +14,23 @@ VANGUARD = ROOT / "tools" / "vanguard" / "vanguard.py"
 
 
 def run_step(label: str, cmd: list[str]) -> bool:
+    """Execute one verification command and return whether it exited zero."""
     print(f"\n=== {label} ===")
     proc = subprocess.run(cmd, cwd=ROOT, check=False)
     return proc.returncode == 0
 
 
 def main() -> int:
+    """Run all Herald Vanguard verification gates and print a summary."""
     if not VANGUARD.is_file():
         print(f"ERROR: Vanguard submodule missing at {VANGUARD}", file=sys.stderr)
         return 1
 
     steps = [
-        ("1. Vanguard sysml-verify (SysML v2, ABI, Traceability, TLC, BFS, pytest)", [sys.executable, str(VANGUARD), "sysml-verify", ".", "build"]),
+        ("1. Vanguard sysml-verify (SysML v2, Granularity, Test Matrix, Code Standards, TLC, BFS, pytest)", [sys.executable, str(VANGUARD), "sysml-verify", ".", "build"]),
         ("2. Vanguard DAG & Library Isolation", [sys.executable, str(VANGUARD), "dag", "."]),
-        ("3. Vanguard ASD-STE100 Style Check", [sys.executable, str(VANGUARD), "ste100", "."]),
+        ("3. Vanguard ASD-STE100, British English & SI Units", [sys.executable, str(VANGUARD), "ste100", "."]),
+        ("4. Vanguard Clean Code & MISRA C++:2023", [sys.executable, str(VANGUARD), "code-standards", ".", "build"]),
     ]
 
     results: list[tuple[str, bool]] = []
@@ -47,7 +50,7 @@ def main() -> int:
         reqs = sorted(
             set(re.findall(r"requirement\s+def\s+<'([^']+)'>", REQ_FILE.read_text(encoding="utf-8")))
         )
-        print(f"\nRequirements Covered: {', '.join(reqs)}")
+        print(f"\nRequirements Covered: {len(reqs)} ({reqs[0]}..{reqs[-1]})")
         return 0
     return 1
 

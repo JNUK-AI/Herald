@@ -1,4 +1,4 @@
-// REQ-005, REQ-006, REQ-007, REQ-008, REQ-009.
+// REQ-005-01, REQ-006-02, REQ-007-01, REQ-008, REQ-009.
 #include "herald/ModelRunner.hpp"
 #include "herald/ToolCalling.hpp"
 
@@ -286,7 +286,7 @@ std::expected<ModelRunner::GenerationOutput, APIError> DeterministicModelRunner:
 
     output.events.push_back(TokenEvent { .text = "", .isFinal = true, .finishReason = reason });
 
-    // REQ-005: always construct TokenUsage through checked makeTokenUsage().
+    // REQ-005-01: always construct TokenUsage through checked makeTokenUsage().
     const auto usage = makeTokenUsage(promptTokens, completionTokens);
     if (!usage) {
         return std::unexpected(makeApiError(

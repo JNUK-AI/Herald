@@ -109,7 +109,7 @@ Herald/
 
 ## Running Verification
 
-Herald is formally verified using the **Vanguard** submodule (`tools/vanguard/`, `../Vanguard`), configured in [vanguard.toml](vanguard.toml), pinned by `verification/toolchain.lock`, and bounded by `verification/TCB.md`.
+Herald is formally verified using the **Vanguard** submodule (`tools/vanguard/`, `https://github.com/JNUK-AI/Vanguard.git`), configured in [vanguard.toml](vanguard.toml), pinned by `verification/toolchain.lock`, and bounded by `verification/TCB.md`.
 
 Provision local tool links and install the Git pre-commit hook (enforces Vanguard `format`, `dag`, `ste100`, `doxygen`, and `sysml-verify` on every commit):
 

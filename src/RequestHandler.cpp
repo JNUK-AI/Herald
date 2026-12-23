@@ -1,4 +1,4 @@
-// REQ-001, REQ-004, REQ-007, REQ-010.
+// REQ-001-01, REQ-004-02, REQ-007-01, REQ-010.
 #include "herald/RequestHandler.hpp"
 
 #include "herald/Schemas.hpp"
@@ -53,7 +53,7 @@ std::expected<RoutedHttpRequest, APIError> RequestHandler::parseAndRouteHttp(
 
     if (corsEnabled && parsed->method == Http::Method::Options
         && (path == chatCompletionsPath || path == modelsPath || path == healthPath || path == metricsPath)) {
-        // RFC 9110 §9.3.7 / REQ-017: route CORS preflight unauthenticated on known paths.
+        // RFC 9110 §9.3.7 / REQ-017-01: route CORS preflight unauthenticated on known paths.
         return RoutedHttpRequest { .route = EndpointRoute::OptionsPreflight, .request = std::move(*parsed) };
     }
 
@@ -275,7 +275,7 @@ std::expected<ChatCompletionRequest, APIError> RequestHandler::validateParams(co
 
         const auto* contentNode = item.find("content");
         if (!contentNode || contentNode->isNull()) {
-            // OpenAI permits null/omitted content only on assistant messages carrying tool_calls (REQ-013).
+            // OpenAI permits null/omitted content only on assistant messages carrying tool_calls (REQ-013-02).
             if (msg.role == MessageRole::Assistant && !msg.toolCalls.empty()) {
                 msg.contentIsNull = true;
             } else {
@@ -324,7 +324,7 @@ std::expected<ChatCompletionRequest, APIError> RequestHandler::validateParams(co
         req.maxTokens = static_cast<std::uint64_t>(maxTokNode->asNumber());
     }
 
-    // REQ-012: max_completion_tokens takes precedence over legacy max_tokens when both are supplied.
+    // REQ-012-01: max_completion_tokens takes precedence over legacy max_tokens when both are supplied.
     if (const auto* maxCompNode = root.find("max_completion_tokens"); maxCompNode && !maxCompNode->isNull()) {
         if (!maxCompNode->isInteger() || maxCompNode->asNumber() < static_cast<double>(minMaxTokens)) {
             return std::unexpected(makeApiError(

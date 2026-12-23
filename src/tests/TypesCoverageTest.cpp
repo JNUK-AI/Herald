@@ -1,4 +1,4 @@
-// REQ-001, REQ-002, REQ-003, REQ-004, REQ-005, REQ-006, REQ-007.
+// REQ-001-01, REQ-002-01, REQ-003-01, REQ-004-01, REQ-005-01, REQ-006-01, REQ-007-03.
 #include "../Types.cpp"
 
 #include <cstdlib>
@@ -8,7 +8,7 @@
 
 namespace {
 
-/// @brief Fails immediately with a diagnostic when `condition` is false (`REQ-007`).
+/// @brief Fails immediately with a diagnostic when `condition` is false (`REQ-007-03`).
 /// @param[in] condition Predicate expected to evaluate to `true`.
 /// @param[in] label Failure label written to `std::cerr`.
 /// @throws None (exits with `EXIT_FAILURE` on assertion failure).
@@ -22,7 +22,7 @@ void expect(bool condition, std::string_view label)
 
 } // namespace
 
-/// @brief Standalone gcov coverage harness for `src/Types.cpp` (`REQ-001`..`REQ-007`).
+/// @brief Standalone gcov coverage harness for `src/Types.cpp` (`REQ-001-01`..`REQ-007-03`).
 /// @details Exercises `makeTokenUsage`, `roleToString`, `parseRole`, `finishReasonToString`,
 ///          `stateToString`, and `makeApiError` across every enumerator and error branch.
 /// @return `EXIT_SUCCESS` when all checks pass.

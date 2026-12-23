@@ -1,4 +1,4 @@
-// REQ-001, REQ-002, REQ-003, REQ-004, REQ-005, REQ-006, REQ-007, REQ-009, REQ-010, REQ-011, REQ-021.
+// REQ-001-01, REQ-002-01, REQ-003-01, REQ-004-01, REQ-005-01, REQ-006-01, REQ-007-02, REQ-009, REQ-010, REQ-011, REQ-021-01.
 #include "compute/CpuBackend.hpp"
 #include "gguf/Quant.hpp"
 #include "gguf/Types.hpp"
@@ -35,7 +35,7 @@
 #include <unistd.h>
 #include <vector>
 
-/// @brief Standalone end-to-end contract tests for Herald's 13-state `InferenceServer` (`REQ-001`..`REQ-007`).
+/// @brief Standalone end-to-end contract tests for Herald's 13-state `InferenceServer` (`REQ-001-01`..`REQ-007-02`).
 namespace {
 
 /// @brief Verifies a boolean condition and aborts with diagnostics on failure.
@@ -81,7 +81,7 @@ std::string_view extractBody(std::string_view wireBytes) noexcept
     return (pos == std::string_view::npos) ? std::string_view { } : wireBytes.substr(pos + 4);
 }
 
-/// @brief Verifies that an error response matches `apiErrorSchema()` and terminates cleanly (`REQ-004`).
+/// @brief Verifies that an error response matches `apiErrorSchema()` and terminates cleanly (`REQ-004-01`).
 /// @param[in] resp Handled server response.
 /// @param[in] expectedStatus Expected HTTP error status.
 /// @param[in] label Assertion label.
@@ -98,7 +98,7 @@ void expectApiError(const Herald::HandledResponse& resp, Http::StatusCode expect
     expect(Json::validate(*parsed, Herald::apiErrorSchema()).has_value(), "error body matches api_error.schema.json");
 }
 
-/// @brief Tests non-streaming `200`, `REQ-002`, `REQ-005` usage accounting, and `REQ-006` finish reasons.
+/// @brief Tests non-streaming `200`, `REQ-002-01`, `REQ-005-01` usage accounting, and `REQ-006-01` finish reasons.
 /// @throws None (aborts via `expect` on failure).
 void testNonStreamingSuccess()
 {
@@ -120,7 +120,7 @@ void testNonStreamingSuccess()
     const auto prompt = static_cast<std::uint64_t>(usage->find("prompt_tokens")->asNumber());
     const auto completion = static_cast<std::uint64_t>(usage->find("completion_tokens")->asNumber());
     const auto total = static_cast<std::uint64_t>(usage->find("total_tokens")->asNumber());
-    expect(total == prompt + completion, "REQ-005 total_tokens == prompt + completion");
+    expect(total == prompt + completion, "REQ-005-01 total_tokens == prompt + completion");
 
     const auto* choices = parsed->find("choices");
     expect(choices->asArray()[0].find("finish_reason")->asString() == "stop", "default finish_reason is stop");
@@ -133,7 +133,7 @@ void testNonStreamingSuccess()
     expect(lenJson->find("choices")->asArray()[0].find("finish_reason")->asString() == "length",
         "max_tokens produces finish_reason=length");
 
-    // Overflow and cached > prompt guards in makeTokenUsage (REQ-005).
+    // Overflow and cached > prompt guards in makeTokenUsage (REQ-005-01).
     expect(!Herald::makeTokenUsage(std::numeric_limits<std::uint64_t>::max(), 1).has_value(),
         "makeTokenUsage rejects uint64 overflow");
     const auto validCachedUsage = Herald::makeTokenUsage(10, 5, 4);
@@ -143,7 +143,7 @@ void testNonStreamingSuccess()
         "makeTokenUsage rejects cached > prompt");
 }
 
-/// @brief Tests streaming SSE wire framing, chunk schemas, and `[DONE]` termination (`REQ-003`, `REQ-006`).
+/// @brief Tests streaming SSE wire framing, chunk schemas, and `[DONE]` termination (`REQ-003-01`, `REQ-006-01`).
 /// @throws None (aborts via `expect` on failure).
 void testStreamingSSE()
 {
@@ -185,7 +185,7 @@ void testStreamingSSE()
                 const auto p = static_cast<std::uint64_t>(u->find("prompt_tokens")->asNumber());
                 const auto c = static_cast<std::uint64_t>(u->find("completion_tokens")->asNumber());
                 const auto t = static_cast<std::uint64_t>(u->find("total_tokens")->asNumber());
-                expect(t == p + c, "default SSE usage chunk satisfies REQ-005");
+                expect(t == p + c, "default SSE usage chunk satisfies REQ-005-01");
                 const auto* details = u->find("prompt_tokens_details");
                 expect(details != nullptr && details->isObject(), "default SSE usage includes prompt_tokens_details");
                 const auto* cachedNode = details->find("cached_tokens");
@@ -200,7 +200,7 @@ void testStreamingSSE()
     expect(sawDone && sawUsage && chunkCount >= 2, "SSE emitted chunks, default usage chunk, and terminal [DONE]");
 }
 
-/// @brief Tests all error status codes `400`, `401`, `404`, `405`, `429`, and `500` (`REQ-004`).
+/// @brief Tests all error status codes `400`, `401`, `404`, `405`, `429`, and `500` (`REQ-004-01`).
 /// @throws None (aborts via `expect` on failure).
 void testAllErrorStatuses()
 {
@@ -580,7 +580,7 @@ void testSyntheticQwen35MtpEquivalence()
         expect(mtpOut->usage.promptTokens == refOut->usage.promptTokens
                 && mtpOut->usage.completionTokens == refOut->usage.completionTokens
                 && mtpOut->usage.totalTokens == mtpOut->usage.promptTokens + mtpOut->usage.completionTokens,
-            "MTP usage accounting matches REQ-005");
+            "MTP usage accounting matches REQ-005-01");
         expect((*mtpRunner)->lastMtpStats().draftsProposed > 0, "MTP proposed drafts");
     }
 
@@ -588,7 +588,7 @@ void testSyntheticQwen35MtpEquivalence()
     expect(cpu->liveBufferCount() == 0, "synthetic Qwen3.5 MTP frees all backend buffers");
 }
 
-/// @brief Verifies draftless SAM/PLD and n-gram speculative decoding match greedy baseline verbatim on Qwen3.5 (`REQ-020`).
+/// @brief Verifies draftless SAM/PLD and n-gram speculative decoding match greedy baseline verbatim on Qwen3.5 (`REQ-020-01`).
 /// @throws None (aborts via `expect` on assertion failure).
 void testDraftlessSpeculativeQwen35()
 {
@@ -691,7 +691,7 @@ void testLiveQwen35PioneerIfAvailable()
     const auto promptTok = static_cast<std::uint64_t>(usage->find("prompt_tokens")->asNumber());
     const auto compTok = static_cast<std::uint64_t>(usage->find("completion_tokens")->asNumber());
     const auto totalTok = static_cast<std::uint64_t>(usage->find("total_tokens")->asNumber());
-    expect(totalTok == promptTok + compTok, "live REQ-005 usage accounting");
+    expect(totalTok == promptTok + compTok, "live REQ-005-01 usage accounting");
 
     const auto& content = parsed->find("choices")->asArray()[0].find("message")->find("content")->asString();
     expect(!content.empty(), "live Qwen3.5-4B produced non-empty reply");
@@ -720,7 +720,7 @@ void testLiveQwen35PioneerIfAvailable()
 
 } // namespace
 
-/// @brief Verifies incremental `WireSink` SSE emission ordering (`REQ-003`).
+/// @brief Verifies incremental `WireSink` SSE emission ordering (`REQ-003-01`).
 /// @throws None (aborts via `expect` on failure).
 void testIncrementalSSESink()
 {
@@ -741,7 +741,7 @@ void testIncrementalSSESink()
     expect(chunks.back().find("data: [DONE]\n\n") != std::string::npos, "last sink chunk ends with [DONE]");
 }
 
-/// @brief Connects a blocking IPv4 TCP socket to `127.0.0.1:port` (`REQ-001`, `REQ-008`).
+/// @brief Connects a blocking IPv4 TCP socket to `127.0.0.1:port` (`REQ-001-01`, `REQ-008`).
 /// @param[in] port Host-byte-order TCP port.
 /// @return Connected socket descriptor.
 /// @throws None (aborts via `expect` on failure).
@@ -788,7 +788,7 @@ std::string readAllLoopback(int fd)
     return out;
 }
 
-/// @brief Controlled `ModelRunner` for deterministic concurrency and SSE disconnect tests (`REQ-003`, `REQ-004`).
+/// @brief Controlled `ModelRunner` for deterministic concurrency and SSE disconnect tests (`REQ-003-01`, `REQ-004-01`).
 class BlockingTestRunner final : public Herald::ModelRunner {
 public:
     /// @brief Attempts to acquire the sole active request slot.
@@ -826,7 +826,7 @@ public:
         return out;
     }
 
-    /// @brief Streams up to 200 tokens with a short pause so disconnect tests can close mid-stream (`REQ-003`).
+    /// @brief Streams up to 200 tokens with a short pause so disconnect tests can close mid-stream (`REQ-003-01`).
     /// @param[in] request Validated chat completion request.
     /// @param[in] onToken Token callback returning `false` on peer disconnect.
     /// @return Validated `TokenUsage`.
@@ -877,7 +877,7 @@ private:
     std::shared_future<void> m_gate { m_gatePromise.get_future().share() }; ///< Shared unblock future.
 };
 
-/// @brief Integration tests for hardened `Herald::TcpServer` over loopback TCP (`REQ-001`, `REQ-003`, `REQ-004`, `REQ-008`).
+/// @brief Integration tests for hardened `Herald::TcpServer` over loopback TCP (`REQ-001-01`, `REQ-003-01`, `REQ-004-01`, `REQ-008`).
 /// @throws None (aborts via `expect` on failure).
 void testTcpServerHardening()
 {
@@ -1010,7 +1010,7 @@ void testTcpServerHardening()
     serverThread.join();
 }
 
-/// @brief Verifies `top_k`, `presence_penalty`, per-request `enable_thinking`, and custom `maxContextTokens` (`REQ-004`, `REQ-009`).
+/// @brief Verifies `top_k`, `presence_penalty`, per-request `enable_thinking`, and custom `maxContextTokens` (`REQ-004-01`, `REQ-009`).
 /// @throws None (aborts via `expect` on failure).
 void testModelCardSamplingAndThinking()
 {
@@ -1252,7 +1252,7 @@ void testPrefixStateCaching()
     }
 }
 
-/// @brief Verifies OpenAI drop-in client compatibility endpoints and request fields (`REQ-012`).
+/// @brief Verifies OpenAI drop-in client compatibility endpoints and request fields (`REQ-012-01`).
 /// @details Covers unauthenticated `GET /health` (`200`/`405`), authenticated `GET /v1/models`
 ///          (`200`/`401`/`405`), SSE `stream_options.include_usage` trailing `choices: []` usage chunk,
 ///          standard request fields (`max_completion_tokens`, `seed`, `n=1`, `user`), validation
@@ -1324,7 +1324,7 @@ void testClientCompatibilityEndpoints()
         const auto p = static_cast<std::uint64_t>(u->find("prompt_tokens")->asNumber());
         const auto c = static_cast<std::uint64_t>(u->find("completion_tokens")->asNumber());
         const auto t = static_cast<std::uint64_t>(u->find("total_tokens")->asNumber());
-        expect(t == p + c, "trailing stream usage satisfies REQ-005");
+        expect(t == p + c, "trailing stream usage satisfies REQ-005-01");
 
         // 2b. Explicit stream_options.include_usage=false omits the trailing usage chunk while preserving [DONE].
         const auto noUsageResp = server.handleRawRequest(makePostRequest(
@@ -1382,7 +1382,7 @@ void testClientCompatibilityEndpoints()
     }
 }
 
-/// @brief Verifies native OpenAI tool calling (`tools`, `tool_choice`, `tool_calls`, `role: "tool"`) (`REQ-013`).
+/// @brief Verifies native OpenAI tool calling (`tools`, `tool_choice`, `tool_calls`, `role: "tool"`) (`REQ-013-01`).
 /// @details Covers Qwen3.5 XML ChatML prompt formatting, split-token streaming tool-call parsing,
 ///          typed argument coercion, JSON fallback, non-streaming and SSE streaming `tool_calls`
 ///          responses with `finish_reason == "tool_calls"`, `tool_choice == "none"`, and `400` errors.
@@ -1460,7 +1460,7 @@ void testToolCallingEndToEnd()
         expect(args1.has_value() && args1->find("location")->asString() == "Paris",
             "JSON fallback tool call parsed");
 
-        // 2b. Truncated parameter XML must not parse as empty-arg tool call, and must not leak into content (REQ-013).
+        // 2b. Truncated parameter XML must not parse as empty-arg tool call, and must not leak into content (REQ-013-01).
         Herald::ToolDefinition shellDef;
         shellDef.type = "function";
         shellDef.function.name = "shell";
@@ -1582,7 +1582,7 @@ void testToolCallingEndToEnd()
                 "literal <tool_call> inside parameter value preserved");
         }
         {
-            // 2c. formatQwen4ChatPrompt synchronizes startsInThinking with resolved reasoning_effort (REQ-016).
+            // 2c. formatQwen4ChatPrompt synchronizes startsInThinking with resolved reasoning_effort (REQ-016-01).
             Herald::ChatCompletionRequest effortReq;
             effortReq.model = "qwen4";
             effortReq.messages.push_back(Herald::ChatMessage { .role = Herald::MessageRole::User, .content = "hi" });
@@ -1593,7 +1593,7 @@ void testToolCallingEndToEnd()
             expect(Herald::formatQwen4ChatPrompt(effortReq, false).startsInThinking,
                 "formatQwen4ChatPrompt sets startsInThinking=true when reasoning_effort=high");
 
-            // 2d. formatQwen4ChatPrompt preserves whitespace verbatim on system/user/tool and trims only assistant (REQ-013, REQ-019).
+            // 2d. formatQwen4ChatPrompt preserves whitespace verbatim on system/user/tool and trims only assistant (REQ-013-01, REQ-019-01).
             Herald::ChatCompletionRequest wsReq;
             wsReq.model = "qwen4";
             wsReq.messages.push_back(Herald::ChatMessage { .role = Herald::MessageRole::System, .content = "  sys indent\n" });
@@ -1671,7 +1671,7 @@ void testToolCallingEndToEnd()
     }
 }
 
-/// @brief Verifies bounded FIFO request admission queue (`REQ-014`).
+/// @brief Verifies bounded FIFO request admission queue (`REQ-014-01`).
 /// @details Covers strict FIFO wakeup order, immediate `429` on queue overflow, timeout `429`,
 ///          and prompt wakeup of queued loopback HTTP requests during `TcpServer::requestStop()`.
 /// @throws None (aborts via `expect` on failure).
@@ -1797,7 +1797,7 @@ void testBoundedAdmissionQueue()
     }
 }
 
-/// @brief Verifies `response_format` validation, prompt injection, and structured output responses (`REQ-015`).
+/// @brief Verifies `response_format` validation, prompt injection, and structured output responses (`REQ-015-01`).
 /// @throws None (aborts via `expect` on assertion failure).
 void testStructuredOutputs()
 {
@@ -1855,7 +1855,7 @@ void testStructuredOutputs()
         "formatQwen35ChatPrompt injects JSON schema instruction");
 }
 
-/// @brief Verifies `StreamingThinkingParser`, `reasoning_content` serialization, and combined tool/multi-turn behavior (`REQ-016`).
+/// @brief Verifies `StreamingThinkingParser`, `reasoning_content` serialization, and combined tool/multi-turn behavior (`REQ-016-01`).
 /// @throws None (aborts via `expect` on assertion failure).
 void testReasoningContentExtraction()
 {
@@ -1968,7 +1968,7 @@ void testReasoningContentExtraction()
     }
 }
 
-/// @brief Verifies CORS `OPTIONS` preflight, `Access-Control-Allow-*` headers, chunked requests, and HTTP/1.1 keep-alive (`REQ-017`).
+/// @brief Verifies CORS `OPTIONS` preflight, `Access-Control-Allow-*` headers, chunked requests, and HTTP/1.1 keep-alive (`REQ-017-01`).
 /// @throws None (aborts via `expect` on assertion failure).
 void testHttpTransportErgonomics()
 {
@@ -2105,7 +2105,7 @@ void testHttpTransportErgonomics()
     }
 }
 
-/// @brief Test `ModelRunner` returning scripted `TokenUsage` timings and optional streaming delay (`REQ-018`).
+/// @brief Test `ModelRunner` returning scripted `TokenUsage` timings and optional streaming delay (`REQ-018-01`).
 class TimedTelemetryTestRunner final : public Herald::ModelRunner {
 public:
     /// @brief Constructs a `TimedTelemetryTestRunner` with fixed `usage` and optional pre-token delay.
@@ -2156,7 +2156,7 @@ private:
     std::uint64_t m_firstTokenDelayMs { 0 }; ///< Simulated buffering delay before first event.
 };
 
-/// @brief Verifies unauthenticated `GET /metrics` Prometheus exposition and structured JSON access logging (`REQ-018`).
+/// @brief Verifies unauthenticated `GET /metrics` Prometheus exposition and structured JSON access logging (`REQ-018-01`).
 /// @throws None (aborts via `expect` on assertion failure).
 void testOperationalTelemetry()
 {
@@ -2244,7 +2244,7 @@ void testOperationalTelemetry()
             && badLog->find("request_keys") && badLog->find("request_keys")->isArray(),
         "400 access log includes stage, code, schema detail, body size, and request keys");
 
-    // 5. Verify split prefill/decode throughput excludes cached tokens and parser buffering (REQ-018).
+    // 5. Verify split prefill/decode throughput excludes cached tokens and parser buffering (REQ-018-01).
     auto near = [](double actual, double expected) noexcept {
         return std::abs(actual - expected) < 1e-4;
     };
@@ -2380,7 +2380,7 @@ void testOperationalTelemetry()
     }
 }
 
-/// @brief Builds a minimal valid synthetic `qwen4exp` GGUF v3 image for unit testing (`REQ-019`).
+/// @brief Builds a minimal valid synthetic `qwen4exp` GGUF v3 image for unit testing (`REQ-019-01`).
 /// @details Uses 2 trunk layers (layer 0 recurrent Gated DeltaNet, layer 1 full GQA attention),
 ///          `hcCount = 2`, `hcLowRank = 4`, and Sparse MoE (`2` experts, top-`1`, plus shared expert).
 /// @return Complete GGUF v3 binary image.
@@ -2462,7 +2462,7 @@ std::vector<std::byte> buildSyntheticQwen4ExpGguf(std::uint32_t qHeads = 2, std:
             addTensor(pfx + "attn_output.weight", { qHeads * headDim, hidden }, 0.01F);
             addTensor(pfx + "attn_q_norm.weight", { headDim }, 1.0F);
             addTensor(pfx + "attn_k_norm.weight", { headDim }, 1.0F);
-            // PLE n-gram table projection & conv weights on layer 1 (REQ-019).
+            // PLE n-gram table projection & conv weights on layer 1 (REQ-019-01).
             addTensor("per_layer_token_embd.weight", { 4, 8 }, 0.03F);
             addTensor(pfx + "ple_key.weight", { 16, hcDim }, 0.02F);
             addTensor(pfx + "ple_value.weight", { 16, hidden }, 0.02F);
@@ -2654,7 +2654,7 @@ std::vector<std::byte> buildSyntheticQwen4ExpGguf(std::uint32_t qHeads = 2, std:
     return out;
 }
 
-/// @brief Verifies synthetic `qwen4exp` loading, forward pass, usage accounting, and cleanup (`REQ-019`).
+/// @brief Verifies synthetic `qwen4exp` loading, forward pass, usage accounting, and cleanup (`REQ-019-01`).
 /// @throws None (aborts via `expect` on failure).
 void testQwen4ExpSyntheticForward()
 {
@@ -2688,7 +2688,7 @@ void testQwen4ExpSyntheticForward()
     expect(resp2.status == Http::StatusCode::Ok, "synthetic qwen4exp follow-up HTTP 200");
     const auto tel = (*runner)->telemetrySnapshot();
     expect(tel.prefixCacheHits >= 1 && tel.prefixCacheTokensReused > 0, "synthetic qwen4exp prefix cache hit");
-    // Verify Qwen4ExpModelRunner populates prefillUs/decodeUs and reports decodeUs == 0 for max_tokens=1 (REQ-018).
+    // Verify Qwen4ExpModelRunner populates prefillUs/decodeUs and reports decodeUs == 0 for max_tokens=1 (REQ-018-01).
     {
         const Herald::ChatCompletionRequest q4TimingReq {
             .model = "qwen4exp-tiny",
@@ -2733,7 +2733,7 @@ void testQwen4ExpSyntheticForward()
         noCacheRunner->reset();
         expect(cpuNoCache->liveBufferCount() == 0, "uncached qwen4exp frees all buffers");
     }
-    // Omitting max_tokens must not silently truncate at 256 tokens (REQ-013, REQ-019).
+    // Omitting max_tokens must not silently truncate at 256 tokens (REQ-013-01, REQ-019-01).
     {
         auto cpuLong = std::make_shared<Compute::CpuBackend>();
         auto longRunner = Herald::Qwen4ExpModelRunner::loadFromBuffer(
@@ -2762,7 +2762,7 @@ void testQwen4ExpSyntheticForward()
     runner->reset();
     expect(cpu->liveBufferCount() == 0, "synthetic qwen4exp frees all backend buffers");
 
-    // Verify batched prefill (maxPrefillBatch=64) matches token-by-token (maxPrefillBatch=1) greedy output (REQ-008, REQ-019).
+    // Verify batched prefill (maxPrefillBatch=64) matches token-by-token (maxPrefillBatch=1) greedy output (REQ-008, REQ-019-01).
     {
         auto cpuUnbatched = std::make_shared<Compute::CpuBackend>();
         auto unbatchedRunner = Herald::Qwen4ExpModelRunner::loadFromBuffer(
@@ -2788,7 +2788,7 @@ void testQwen4ExpSyntheticForward()
         expect(cpuUnbatched->liveBufferCount() == 0, "unbatched qwen4exp frees all buffers");
     }
 
-    // Verify 2-device pipeline-parallel execution matches single-device greedy output (REQ-008, REQ-019).
+    // Verify 2-device pipeline-parallel execution matches single-device greedy output (REQ-008, REQ-019-01).
     const std::string_view singleBody = extractBody(resp.wireBytes);
     for (const std::size_t moeOpt : { std::size_t { 0 }, std::size_t { 2 } }) {
         auto cpu0 = std::make_shared<Compute::CpuBackend>();
@@ -2823,7 +2823,7 @@ void testQwen4ExpSyntheticForward()
         expect(cpu0->liveBufferCount() == 0 && cpu1->liveBufferCount() == 0, "dual-device qwen4exp frees all buffers");
     }
 
-    // Verify dual-device tensor-parallel (TP=2) rejects indivisible kvHeads=1 and matches single-device on kvHeads=2/ssmRatio=2 (REQ-008, REQ-019).
+    // Verify dual-device tensor-parallel (TP=2) rejects indivisible kvHeads=1 and matches single-device on kvHeads=2/ssmRatio=2 (REQ-008, REQ-019-01).
     {
         auto bad0 = std::make_shared<Compute::CpuBackend>();
         auto bad1 = std::make_shared<Compute::CpuBackend>();
@@ -2895,7 +2895,7 @@ void testQwen4ExpSyntheticForward()
             "TP=2 qwen4exp frees all buffers");
     }
 
-    // Verify draftless SAM/PLD speculative decoding matches greedy baseline verbatim on qwen4exp (PP and TP=2, REQ-020).
+    // Verify draftless SAM/PLD speculative decoding matches greedy baseline verbatim on qwen4exp (PP and TP=2, REQ-020-01).
     {
         const auto specGguf = buildSyntheticQwen4ExpGguf(4U, 2U, 4U);
         const std::string specBody = R"({"model":"qwen4exp-tiny","messages":[{"role":"user","content":"hi hi hi hi hi"}],"temperature":0.0,"max_tokens":10})";
@@ -3000,7 +3000,7 @@ void testQwen4ExpSyntheticForward()
         "formatQwen4ChatPrompt closes think block when reasoning_effort=off");
 }
 
-/// @brief Verifies native Qwen4 `blk.2` MTP speculative decoding parity across PP, TP=2, prefix cache, and stochastic mode (`REQ-019`).
+/// @brief Verifies native Qwen4 `blk.2` MTP speculative decoding parity across PP, TP=2, prefix cache, and stochastic mode (`REQ-019-01`).
 /// @throws None (aborts via `expect` on assertion failure).
 void testQwen4ExpMtpEquivalence()
 {
@@ -3126,7 +3126,7 @@ void testQwen4ExpMtpEquivalence()
         "qwen4exp MTP frees all buffers with zero leaks");
 }
 
-/// @brief Verifies Qwen4 QSA sparse FlashAttention across PP, TP=2, warm prefix cache, and zero leaks (`REQ-019`).
+/// @brief Verifies Qwen4 QSA sparse FlashAttention across PP, TP=2, warm prefix cache, and zero leaks (`REQ-019-01`).
 /// @throws None (aborts via `expect` on assertion failure).
 void testQwen4ExpQsaSparseAttention()
 {
@@ -3181,7 +3181,7 @@ void testQwen4ExpQsaSparseAttention()
         "qwen4exp QSA frees all buffers with zero leaks");
 }
 
-/// @brief Verifies overflow-safe proportional multi-GPU layer placement at multi-GiB scales (`REQ-008`, `REQ-019`).
+/// @brief Verifies overflow-safe proportional multi-GPU layer placement at multi-GiB scales (`REQ-008`, `REQ-019-01`).
 /// @details Guards against 64-bit unsigned multiplication overflow when `effBudget[d] * totalLayerBytes`
 ///          or `budget[d] * totalDense` exceeds `SIZE_MAX`, and checks 3-GPU share re-evaluation inside
 ///          the device-advance loop.
@@ -3279,7 +3279,7 @@ void testPipelineLayerPlacementOverflow()
     }
 }
 
-/// @brief Verifies bit-exact greedy parity for dual-device chunk-pipelined prefill (`REQ-008`, `REQ-019`).
+/// @brief Verifies bit-exact greedy parity for dual-device chunk-pipelined prefill (`REQ-008`, `REQ-019-01`).
 /// @details Forces multi-chunk prefill (`maxPrefillBatch = 4`) across 2 `CpuBackend` devices and
 ///          verifies the pipelined output matches single-device execution verbatim.
 /// @throws None (aborts via `expect` on assertion failure).
@@ -3330,7 +3330,7 @@ void testQwen4ExpDualDevicePipelinedPrefill()
         "pipelined prefill frees all buffers with zero leaks");
 }
 
-/// @brief Builds a minimal synthetic `dflash` GGUF v3 draft model matching `buildSyntheticQwen4ExpGguf` (`REQ-021`).
+/// @brief Builds a minimal synthetic `dflash` GGUF v3 draft model matching `buildSyntheticQwen4ExpGguf` (`REQ-021-01`).
 /// @details Uses 1 transformer block, `block_size = 4`, `hidden = 8`, `ffn = 16`, `qHeads = 2`,
 ///          `kvHeads = 1`, `headDim = 4`, `conv_kernel_size = 2`, `conv_group_size = 4`,
 ///          `selector_rank = 4`, `selector_top_k = 2`, and `target_layers = [0, 1]`.
@@ -3498,7 +3498,7 @@ std::vector<std::byte> buildSyntheticDFlash2Gguf(std::uint32_t slidingWindow = 6
     return out;
 }
 
-/// @brief Verifies DFlash2 synthetic drafting, greedy parity, and zero buffer leaks (`REQ-021`).
+/// @brief Verifies DFlash2 synthetic drafting, greedy parity, and zero buffer leaks (`REQ-021-01`).
 /// @details Loads a minimal `dflash` GGUF v3 drafter alongside the synthetic `qwen4exp` model on
 ///          `CpuBackend`, confirms drafts are proposed and accepted/rejected cleanly, and asserts
 ///          exact greedy output parity against baseline decoding.
@@ -3565,7 +3565,7 @@ void testDFlash2SyntheticDraftAndParity()
         "DFlash2 frees all backend buffers with zero leaks");
 }
 
-/// @brief Verifies DFlash2 preserves absolute RoPE phases across sliding-window KV compaction (`REQ-021`).
+/// @brief Verifies DFlash2 preserves absolute RoPE phases across sliding-window KV compaction (`REQ-021-01`).
 /// @details Feeds 10 distinct feature rows into a compacting drafter (`slidingWindow=8`, `blockSize=4`,
 ///          `m_kvCap=12`) in chunks `[0..5]` and `[6..9]`, triggering `ensureKvSpace(4)` (`keep=4`, `drop=2`).
 ///          Compares `draftBlock(anchor=1, absPos=10)` against a non-compacting reference drafter fed the
@@ -3644,7 +3644,161 @@ void testDFlash2CompactionRopeParity()
     expect(cpu->liveBufferCount() == 0, "DFlash2 compaction parity frees all buffers with zero leaks");
 }
 
-/// @brief Entry point for Herald core server end-to-end tests (`REQ-001`..`REQ-021`).
+/// @brief Tests free-VRAM-aware KV tier selection, live prefix continuation, partial rollback, and delta snapshots (`REQ-008`, `REQ-018-01`, `REQ-019-01`).
+/// @throws None (aborts via `expect` on assertion failure).
+void testQwen4ExpLongContextAndPrefixCacheOpts()
+{
+    // 1. Unit tests for selectKvCacheTier (REQ-008, REQ-019-01).
+    constexpr std::size_t kGiB = 1024ULL * 1024ULL * 1024ULL;
+    constexpr std::size_t kMiB = 1024ULL * 1024ULL;
+    expect(Herald::selectKvCacheTier(true, false, 4ULL * kGiB, 75ULL * kMiB) == Compute::MemoryTier::DeviceLocal,
+        "selectKvCacheTier keeps 131K q4_0 layer in DeviceLocal when 4 GiB VRAM is free");
+    expect(Herald::selectKvCacheTier(true, false, 400ULL * kMiB, 75ULL * kMiB) == Compute::MemoryTier::PinnedHostZeroCopy,
+        "selectKvCacheTier spills to PinnedHostZeroCopy when free VRAM drops below 512 MiB guard");
+    expect(Herald::selectKvCacheTier(false, false, 400ULL * kMiB, 75ULL * kMiB) == Compute::MemoryTier::DeviceLocal,
+        "selectKvCacheTier respects --no-kv-streaming even when free VRAM is tight");
+    expect(Herald::selectKvCacheTier(true, true, 0ULL, 75ULL * kMiB) == Compute::MemoryTier::DeviceLocal,
+        "selectKvCacheTier stays DeviceLocal on CPU reference backend");
+    expect(Herald::selectKvCacheTier(true, false, 0ULL, 75ULL * kMiB) == Compute::MemoryTier::DeviceLocal,
+        "selectKvCacheTier stays DeviceLocal when free VRAM telemetry is unavailable");
+    expect(Herald::selectKvCacheTier(true, false, std::numeric_limits<std::size_t>::max(), std::numeric_limits<std::size_t>::max()) == Compute::MemoryTier::PinnedHostZeroCopy,
+        "selectKvCacheTier handles extreme byte sizes without overflow");
+
+    // 2. Parity tests for live post-decode prefix continuation, diverged-tail partial restore,
+    //    and delta prefix snapshot extension across QSA off/on and single/dual-device PP.
+    auto extractMsgContent = [](const std::string& wireBytes) -> std::string {
+        const auto parsed = Json::parse(extractBody(wireBytes));
+        expect(parsed.has_value(), "prefix opt response parses as JSON");
+        return parsed->find("choices")->asArray()[0].find("message")->find("content")->asString();
+    };
+    auto extractPromptAndCached = [](const std::string& wireBytes) -> std::pair<std::uint64_t, std::uint64_t> {
+        const auto parsed = Json::parse(extractBody(wireBytes));
+        expect(parsed.has_value(), "prefix opt usage response parses as JSON");
+        const auto* usage = parsed->find("usage");
+        const auto promptTok = static_cast<std::uint64_t>(usage->find("prompt_tokens")->asNumber());
+        const auto* details = usage->find("prompt_tokens_details");
+        const auto cachedTok = details ? static_cast<std::uint64_t>(details->find("cached_tokens")->asNumber()) : 0ULL;
+        return { promptTok, cachedTok };
+    };
+    auto jsonEscape = [](std::string_view s) -> std::string {
+        std::string out;
+        out.reserve(s.size());
+        for (const char c : s) {
+            if (c == '\\' || c == '"') {
+                out.push_back('\\');
+                out.push_back(c);
+            } else if (c == '\n') {
+                out.append("\\n");
+            } else if (c == '\r') {
+                out.append("\\r");
+            } else if (c == '\t') {
+                out.append("\\t");
+            } else {
+                out.push_back(c);
+            }
+        }
+        return out;
+    };
+
+    for (const bool withQsa : { false, true }) {
+        const auto ggufBytes = withQsa
+            ? buildSyntheticQwen4ExpGguf(4U, 2U, 4U, false, true)
+            : buildSyntheticQwen4ExpGguf();
+
+        for (const bool dualDevice : { false, true }) {
+            std::vector<std::shared_ptr<Compute::CpuBackend>> cachedCpuBackends;
+            std::vector<std::shared_ptr<Compute::Backend>> cachedBackends;
+            auto cpu0 = std::make_shared<Compute::CpuBackend>();
+            cachedCpuBackends.push_back(cpu0);
+            cachedBackends.push_back(cpu0);
+            if (dualDevice) {
+                auto cpu1 = std::make_shared<Compute::CpuBackend>();
+                cachedCpuBackends.push_back(cpu1);
+                cachedBackends.push_back(cpu1);
+            }
+
+            Herald::Qwen4ExpRunnerOptions cachedOpts;
+            cachedOpts.maxConcurrent = 1;
+            cachedOpts.maxContextTokens = 128;
+            cachedOpts.enableThinking = false;
+            cachedOpts.enableMtp = false;
+            cachedOpts.enableQsa = withQsa;
+            cachedOpts.prefixCacheSlots = 4;
+            cachedOpts.kvGrow = true;
+            cachedOpts.kvGrowStep = 8;
+            cachedOpts.moeThreads = 1;
+
+            auto cachedRunner = Herald::Qwen4ExpModelRunner::loadFromBuffer(ggufBytes, cachedBackends, cachedOpts);
+            expect(cachedRunner.has_value(), "load synthetic qwen4exp for prefix cache opt parity");
+            Herald::InferenceServer cachedServer(**cachedRunner);
+
+            auto cpuCold = std::make_shared<Compute::CpuBackend>();
+            Herald::Qwen4ExpRunnerOptions coldOpts = cachedOpts;
+            coldOpts.prefixCacheSlots = 0;
+            auto coldRunner = Herald::Qwen4ExpModelRunner::loadFromBuffer(ggufBytes, cpuCold, coldOpts);
+            expect(coldRunner.has_value(), "load synthetic qwen4exp cold baseline");
+            Herald::InferenceServer coldServer(**coldRunner);
+
+            // Turn 1: cold prompt prefill + 3-token decode (captures P1, leaves P1 + [t0,t1] live).
+            const std::string turn1Body = R"({"model":"qwen4exp-tiny","messages":[{"role":"user","content":"hi"}],"temperature":0.0,"max_tokens":3})";
+            const auto resp1 = cachedServer.handleRawRequest(makePostRequest(turn1Body));
+            const auto cold1 = coldServer.handleRawRequest(makePostRequest(turn1Body));
+            expect(resp1.status == Http::StatusCode::Ok && cold1.status == Http::StatusCode::Ok, "turn1 HTTP 200");
+            const std::string reply1 = extractMsgContent(resp1.wireBytes);
+            expect(reply1 == extractMsgContent(cold1.wireBytes), "turn1 matches cold baseline");
+            const auto [p1Tok, c1Tok] = extractPromptAndCached(resp1.wireBytes);
+            expect(c1Tok == 0 && p1Tok > 0, "turn1 is cold cache miss");
+
+            // Turn 2a: exact live continuation over prompt1 + reply1 (tests liveIsStrictPrefix zero-restore path).
+            const std::string turn2aBody = std::string(R"({"model":"qwen4exp-tiny","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":")")
+                + jsonEscape(reply1)
+                + R"("},{"role":"user","content":"next"}],"temperature":0.0,"max_tokens":3})";
+            const auto resp2a = cachedServer.handleRawRequest(makePostRequest(turn2aBody));
+            const auto cold2a = coldServer.handleRawRequest(makePostRequest(turn2aBody));
+            expect(resp2a.status == Http::StatusCode::Ok && cold2a.status == Http::StatusCode::Ok, "turn2a HTTP 200");
+            expect(extractMsgContent(resp2a.wireBytes) == extractMsgContent(cold2a.wireBytes),
+                "live post-decode prefix continuation matches cold baseline verbatim");
+            const auto [p2aTok, c2aTok] = extractPromptAndCached(resp2a.wireBytes);
+            expect(c2aTok >= p1Tok && p2aTok > c2aTok, "turn2a hits prefix/live cache");
+            expect((*cachedRunner)->telemetrySnapshot().prefixCacheHits == 1U, "turn2a records 1 prefix cache hit");
+
+            // Turn 2b: shares prompt1 but diverges inside assistant tail (tests partial recurrent-only restore).
+            const std::string turn2bBody = R"({"model":"qwen4exp-tiny","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"ZZ"},{"role":"user","content":"xyz"}],"temperature":0.0,"max_tokens":3})";
+            const auto resp2b = cachedServer.handleRawRequest(makePostRequest(turn2bBody));
+            const auto cold2b = coldServer.handleRawRequest(makePostRequest(turn2bBody));
+            expect(resp2b.status == Http::StatusCode::Ok && cold2b.status == Http::StatusCode::Ok, "turn2b HTTP 200");
+            expect(extractMsgContent(resp2b.wireBytes) == extractMsgContent(cold2b.wireBytes),
+                "diverged-tail partial recurrent restore matches cold baseline verbatim");
+            expect((*cachedRunner)->telemetrySnapshot().prefixCacheHits == 2U, "turn2b records 2nd prefix cache hit");
+
+            // Turn 3: extends turn2b (tests delta capturePrefixSnapshot extension).
+            const std::string turn3Body = R"({"model":"qwen4exp-tiny","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"ZZ"},{"role":"user","content":"xyz"},{"role":"assistant","content":"WW"},{"role":"user","content":"end"}],"temperature":0.0,"max_tokens":3})";
+            const auto resp3 = cachedServer.handleRawRequest(makePostRequest(turn3Body));
+            const auto cold3 = coldServer.handleRawRequest(makePostRequest(turn3Body));
+            expect(resp3.status == Http::StatusCode::Ok && cold3.status == Http::StatusCode::Ok, "turn3 HTTP 200");
+            expect(extractMsgContent(resp3.wireBytes) == extractMsgContent(cold3.wireBytes),
+                "delta-extended prefix snapshot continuation matches cold baseline verbatim");
+            expect((*cachedRunner)->telemetrySnapshot().prefixCacheHits == 3U, "turn3 records 3rd prefix cache hit");
+
+            // Turn 4: hits turn2b's delta-captured snapshot with a diverged suffix.
+            const std::string turn4Body = R"({"model":"qwen4exp-tiny","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"ZZ"},{"role":"user","content":"xyz"},{"role":"assistant","content":"DIFF"},{"role":"user","content":"end"}],"temperature":0.0,"max_tokens":3})";
+            const auto resp4 = cachedServer.handleRawRequest(makePostRequest(turn4Body));
+            const auto cold4 = coldServer.handleRawRequest(makePostRequest(turn4Body));
+            expect(resp4.status == Http::StatusCode::Ok && cold4.status == Http::StatusCode::Ok, "turn4 HTTP 200");
+            expect(extractMsgContent(resp4.wireBytes) == extractMsgContent(cold4.wireBytes),
+                "delta snapshot restore after diverged suffix matches cold baseline verbatim");
+            expect((*cachedRunner)->telemetrySnapshot().prefixCacheHits == 4U, "turn4 records 4th prefix cache hit");
+
+            cachedRunner->reset();
+            coldRunner->reset();
+            for (const auto& b : cachedCpuBackends)
+                expect(b->liveBufferCount() == 0, "prefix cache opt cached runner frees all buffers");
+            expect(cpuCold->liveBufferCount() == 0, "prefix cache opt cold runner frees all buffers");
+        }
+    }
+}
+
+/// @brief Entry point for Herald core server end-to-end tests (`REQ-001-01`..`REQ-021-01`).
 /// @return `EXIT_SUCCESS` when all assertions pass.
 /// @throws None (aborts via `expect` on assertion failure).
 int main()
@@ -3671,6 +3825,7 @@ int main()
     testQwen4ExpMtpEquivalence();
     testQwen4ExpQsaSparseAttention();
     testQwen4ExpDualDevicePipelinedPrefill();
+    testQwen4ExpLongContextAndPrefixCacheOpts();
     testDFlash2SyntheticDraftAndParity();
     testDFlash2CompactionRopeParity();
     testLiveQwen35PioneerIfAvailable();

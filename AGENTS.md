@@ -53,9 +53,10 @@ model/schemas/    # JSON Schema Draft-07 contracts (6 files)
 model/tla/        # TLA+ specifications & TLC configs (6 files: HeraldServer, ToolCallParser, PrefixCacheSync)
 verification/     # Vanguard toolchain.lock, TCB.md, and bounded libFuzzer harnesses
 vanguard.toml     # Vanguard formal verification & quality-gate manifest
-tools/vanguard/   # Vanguard Git submodule (../Vanguard)
+tools/vanguard/   # Vanguard Git submodule (https://github.com/JNUK-AI/Vanguard.git)
 tools/            # provision_vanguard_tools.py, vanguard_hooks.py, check_sysml.py, check_tla.py, verify_all.py, pytest tests
 .clang-format     # WebKit C++23 formatting configuration
+.clang-tidy       # Vanguard MISRA C++:2023-aligned clang-tidy configuration
 Doxyfile          # Strict Doxygen configuration (HTML + XML, WARN_AS_ERROR = FAIL_ON_WARNINGS)
 Doxyfile.in       # CMake out-of-source Doxygen template for Vanguard CTest gates
 ARCHITECTURE.md   # System, behavioral, invariant, and citation architecture
@@ -68,25 +69,37 @@ Required verification commands (run inside the repository root):
 # Provision local Vanguard tool cache (.cache/verify-tools/) and lock file
 python3 tools/provision_vanguard_tools.py --write-lock
 
-# Install the automated pre-commit hook (runs Vanguard format, dag, ste100, doxygen, sysml-verify)
+# Install Git hooks (pre-commit runs format, dag, ste100, code-standards, doxygen, sysml-verify; commit-msg runs commit-report)
 python3 tools/install_hooks.py
 
 # Full Vanguard verification gate (via verify_all.py or directly)
 python3 tools/verify_all.py
 python3 tools/vanguard/vanguard.py sysml-verify . build
 
-# Quality gates & CTest (9 C++23 suites + 7 Vanguard gates)
+# Quality gates & CTest (10/10 targets: herald_tests + 9 Vanguard gates)
 python3 tools/vanguard/vanguard.py format .
 python3 tools/vanguard/vanguard.py dag .
 python3 tools/vanguard/vanguard.py ste100 .
+python3 tools/vanguard/vanguard.py code-standards . build
+python3 tools/vanguard/vanguard.py test-matrix . build
+python3 tools/vanguard/vanguard.py commit-report . --staged --commit-msg-file .git/COMMIT_EDITMSG
 python3 tools/vanguard/vanguard.py doxygen . build
 python3 tools/vanguard/vanguard.py coverage . build
-python3 tools/vanguard/vanguard.py sanitizers . build
+python3 tools/vanguard/vanguard.py sanitisers . build
 cmake -S . -B build -G Ninja && cmake --build build && ctest --test-dir build --output-on-failure
 
 # Standalone Doxygen gate (must exit 0 with zero warnings)
 doxygen Doxyfile
 ```
+
+### Vanguard `1705c03` Strict Adherence Rules
+
+- **Requirement Granularity (`[granularity]`):** Keep parent requirements `REQ-001`..`REQ-021` decomposed into atomic leaf requirements (`REQ-XXX-NN`), each one active sentence (`<= 25` words, `<= 2` conjunctions, single `shall`), with leaf-only inline citations in `include/` and `src/`.
+- **Clean Code & MISRA C++:2023 (`[code_standards]`, `tools/vanguard/rules/CODING_STANDARDS.md`):** Keep functions within `<= 50` body lines, `<= 5` parameters, `<= 4` nesting levels, and `<= 12` cyclomatic complexity. Legacy runners (`Qwen4ExpRunner`, `Qwen35Runner`, etc.) and flat `include/herald/` namespaces migrate incrementally into `code_standards` and directory-aligned namespaces.
+- **Full-Spectrum Test Matrix (`[testing]`, `profile = "service"`):** Satisfy all nine service disciplines (`unit`, `smoke`, `integration`, `system`, `coverage`, `fuzz`, `performance`, `security`, `resilience`) bound via `testCategories` and `testTargets` in `model/sysml/HeraldVerification.sysml`.
+- **Sanitiser Completeness & Per-File Coverage (`[sanitisers]`, `[coverage]`):** Include every `src/[A-Z]*.cpp` file in `herald_asan_tests`, keep `verification/fuzz/fuzz_request_handler.cpp` green, and maintain aggregate and per-file `gcov` line, function, and branch floors.
+- **British English & SI Units (`[ste100]`):** Write normative prose, SysML docs, and commit reports in British English with metric SI units, using `verification/acronym-allowlist.json` for domain acronyms.
+- **Commit Engineering Reports (`[commit_report]`):** For every substantive commit, generate and validate `docs/reports/commits/YYYY-MM-DD-<slug>.md` with Executive Summary, diagrams/SVG charts, and LaTeX math (or use a justified `Report-Exempt` trailer).
 
 ---
 

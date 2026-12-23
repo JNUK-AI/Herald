@@ -1,4 +1,4 @@
-// REQ-005, REQ-006, REQ-007, REQ-008, REQ-009, REQ-018.
+// REQ-005-03, REQ-006-01, REQ-007-01, REQ-008, REQ-009, REQ-018-04.
 #include "herald/Qwen35Runner.hpp"
 #include "herald/ToolCalling.hpp"
 
@@ -786,7 +786,7 @@ std::expected<void, APIError> Qwen35ModelRunner::initialize(std::span<const std:
         };
     }
 
-    // Allocate snapshot rollback and verify-logit buffers whenever MTP or draftless speculation is enabled (REQ-009, REQ-020).
+    // Allocate snapshot rollback and verify-logit buffers whenever MTP or draftless speculation is enabled (REQ-009, REQ-020-01).
     const std::size_t specDraftCount = m_options.specConfig.enabled() ? (m_options.specConfig.validated().specK - 1) : 0;
     const std::size_t snapSlotCount = std::max(m_mtp.loaded ? m_mtpDraftCount : 0, specDraftCount);
     if (snapSlotCount > 0) {
@@ -2010,7 +2010,7 @@ std::expected<TokenUsage, APIError> Qwen35ModelRunner::generateStreaming(
     std::size_t mtpPos = 0;
     std::size_t offset = 0;
 
-    // REQ-018: measure runner prefill duration separately from streaming parser buffering.
+    // REQ-018-04: measure runner prefill duration separately from streaming parser buffering.
     const auto prefillStart = std::chrono::steady_clock::now();
 
     // Look up longest matching cached prefix snapshot strictly shorter than promptIds.
@@ -2198,7 +2198,7 @@ std::expected<TokenUsage, APIError> Qwen35ModelRunner::generateStreaming(
         if (!piece)
             return std::unexpected(runnerError(std::string(Tokenizer::describeError(piece.error()))));
         if (piece->empty()) {
-            // Preserve structural reasoning/tool delimiter tags even when marked token_type=3 (CONTROL) (REQ-013, REQ-016).
+            // Preserve structural reasoning/tool delimiter tags even when marked token_type=3 (CONTROL) (REQ-013-04, REQ-016-04).
             if (const auto raw = m_tokenizer->decodeToken(nextId, false); raw
                 && (*raw == "<think>" || *raw == "</think>" || *raw == "<tool_call>" || *raw == "</tool_call>")) {
                 piece = *raw;
@@ -2246,7 +2246,7 @@ std::expected<TokenUsage, APIError> Qwen35ModelRunner::generateStreaming(
                         }
                     }
                 } else {
-                    // Emit delta immediately before launching the next forward pass (REQ-003, REQ-016).
+                    // Emit delta immediately before launching the next forward pass (REQ-003-01, REQ-016-04).
                     if (!onToken(tev)) {
                         cancelled = true;
                         stopLoop = true;
@@ -2289,7 +2289,7 @@ std::expected<TokenUsage, APIError> Qwen35ModelRunner::generateStreaming(
         && maxGen > 1;
     std::optional<std::chrono::steady_clock::time_point> decodeStart { };
     if (useDraftless) {
-        // Draftless SAM/PLD or n-gram greedy speculative decoding with zero-refeed rollback (REQ-020).
+        // Draftless SAM/PLD or n-gram greedy speculative decoding with zero-refeed rollback (REQ-020-01).
         const Speculative::NgramConfig specCfg = m_options.specConfig.validated();
         auto proposer = Speculative::NgramProposer::seeded(specCfg, promptIds);
         std::optional<std::uint32_t> pendingTok;
@@ -2312,7 +2312,7 @@ std::expected<TokenUsage, APIError> Qwen35ModelRunner::generateStreaming(
                 break;
             }
 
-            // Observe t0 BEFORE proposing so the continuation predicts the token after t0 (REQ-020).
+            // Observe t0 BEFORE proposing so the continuation predicts the token after t0 (REQ-020-01).
             proposer.observe(std::span(&t0, 1));
             const std::uint64_t remainingGen = maxGen - completionTokens;
             const std::size_t remainingCtx = (m_options.maxContextTokens > pos + 1) ? (m_options.maxContextTokens - pos - 1) : 0;
@@ -2422,7 +2422,7 @@ std::expected<TokenUsage, APIError> Qwen35ModelRunner::generateStreaming(
         std::vector<std::pair<std::uint32_t, double>> targetDist;
 
         while (!stopLoop && completionTokens < maxGen && pos < m_options.maxContextTokens) {
-            // REQ-018: start decode clock immediately before the first decode step after firstTok from prefill.
+            // REQ-018-04: start decode clock immediately before the first decode step after firstTok from prefill.
             if (!decodeStart)
                 decodeStart = std::chrono::steady_clock::now();
             const std::uint64_t remainingGen = maxGen - completionTokens;

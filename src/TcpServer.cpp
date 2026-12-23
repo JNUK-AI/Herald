@@ -1,4 +1,4 @@
-// REQ-001, REQ-003, REQ-004, REQ-007, REQ-008.
+// REQ-001-03, REQ-003-03, REQ-004-01, REQ-007-01, REQ-008.
 #include "herald/TcpServer.hpp"
 
 #include "http/ResponseWriter.hpp"
@@ -91,7 +91,7 @@ namespace {
         (void)::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
     }
 
-    /// @brief Transmits all bytes over `fd` using `MSG_NOSIGNAL` to survive peer disconnects (`REQ-003`).
+    /// @brief Transmits all bytes over `fd` using `MSG_NOSIGNAL` to survive peer disconnects (`REQ-003-03`).
     /// @param[in] fd Connected client socket descriptor.
     /// @param[in] data Serialized HTTP/1.1 or SSE bytes.
     /// @return `true` if all bytes were written, `false` on disconnect or write error.
@@ -117,7 +117,7 @@ namespace {
         return true;
     }
 
-    /// @brief Emits an immediate HTTP `429 Too Many Requests` JSON envelope when the accept queue is full (`REQ-004`).
+    /// @brief Emits an immediate HTTP `429 Too Many Requests` JSON envelope when the accept queue is full (`REQ-004-01`).
     /// @param[in] clientFd Connected client socket descriptor.
     /// @throws None (noexcept).
     void sendQueueFull429(int clientFd) noexcept
@@ -132,7 +132,7 @@ namespace {
         }
     }
 
-    /// @brief Reads bytes from `fd` into `raw` until one HTTP/1.1 request is complete or invalid (`REQ-001`, `REQ-017`).
+    /// @brief Reads bytes from `fd` into `raw` until one HTTP/1.1 request is complete or invalid (`REQ-001-03`, `REQ-017-01`).
     /// @param[in] fd Connected client socket descriptor.
     /// @param[in,out] raw Persistent read buffer (retains pipelined bytes across keep-alive requests).
     /// @param[in] maxHeaders Maximum permitted header section bytes.
@@ -194,7 +194,7 @@ namespace {
         return Http::inspectRequestFraming(raw, maxHeaders, maxBody);
     }
 
-    /// @brief Waits up to `timeoutMs` for `fd` to become readable, waking promptly on `stopRequested` (`REQ-017`).
+    /// @brief Waits up to `timeoutMs` for `fd` to become readable, waking promptly on `stopRequested` (`REQ-017-01`).
     /// @param[in] fd Connected socket descriptor.
     /// @param[in] timeoutMs Maximum idle wait in milliseconds.
     /// @param[in] stopRequested Shutdown flag checked every 50 ms slice.
@@ -248,7 +248,7 @@ TcpServer::~TcpServer() noexcept
         m_shuttingDown = true;
     }
     m_queueCv.notify_all();
-    // REQ-014: wake any worker threads blocked in ModelRunner's FIFO admission queue before join().
+    // REQ-014-03: wake any worker threads blocked in ModelRunner's FIFO admission queue before join().
     m_server.cancelPendingRequests();
     for (auto& w : m_workers) {
         if (w.joinable())
@@ -402,7 +402,7 @@ void TcpServer::serve()
         m_shuttingDown = true;
     }
     m_queueCv.notify_all();
-    // REQ-014: wake any worker threads blocked in ModelRunner's FIFO admission queue before join().
+    // REQ-014-03: wake any worker threads blocked in ModelRunner's FIFO admission queue before join().
     m_server.cancelPendingRequests();
     for (auto& w : m_workers) {
         if (w.joinable())

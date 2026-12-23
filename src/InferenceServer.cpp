@@ -1,4 +1,4 @@
-// REQ-001, REQ-002, REQ-003, REQ-004, REQ-005, REQ-006, REQ-007, REQ-010, REQ-011.
+// REQ-001-02, REQ-002-01, REQ-003-02, REQ-004-01, REQ-005-01, REQ-006-01, REQ-007-01, REQ-010, REQ-011.
 #include "herald/InferenceServer.hpp"
 
 #include "http/ResponseWriter.hpp"
@@ -27,7 +27,7 @@ namespace {
         return secs > 0 ? static_cast<std::uint64_t>(secs) : 0;
     }
 
-    /// @brief Produces a bounded, printable-ASCII single-line preview for diagnostic logs (`REQ-004`, `REQ-018`).
+    /// @brief Produces a bounded, printable-ASCII single-line preview for diagnostic logs (`REQ-004-01`, `REQ-018-03`).
     /// @param[in] text Input byte slice.
     /// @param[in] maxBytes Maximum bytes included before truncation.
     /// @param[in] stopAtNewline Stops at the first CR/LF when `true` (used for HTTP request lines).
@@ -50,7 +50,7 @@ namespace {
         return out;
     }
 
-    /// @brief RAII scope guard decrementing an atomic in-flight request counter (`REQ-018`).
+    /// @brief RAII scope guard decrementing an atomic in-flight request counter (`REQ-018-03`).
     class ActiveRequestGuard {
     public:
         /// @brief Increments `counter` on entry.
@@ -76,7 +76,7 @@ namespace {
         std::atomic<std::uint64_t>& m_counter; ///< Tracked active request counter.
     };
 
-    /// @brief Maps an `EndpointRoute` to its canonical Prometheus label (`REQ-018`).
+    /// @brief Maps an `EndpointRoute` to its canonical Prometheus label (`REQ-018-03`).
     /// @param[in] route Matched endpoint route.
     /// @return Static lowercase route label.
     /// @throws None (noexcept).
@@ -372,18 +372,18 @@ HandledResponse InferenceServer::handleRawRequestWithSink(
                 matchedRouteLabel = routeLabel(route);
                 httpReq = std::move(res->request);
                 if (route == EndpointRoute::OptionsPreflight) {
-                    // RFC 9110 §9.3.7 / REQ-017: answer CORS preflight immediately with 204 No Content.
+                    // RFC 9110 §9.3.7 / REQ-017-02: answer CORS preflight immediately with 204 No Content.
                     isPreflight = true;
                     finalStatus = Http::StatusCode::NoContent;
                     state = RequestState::SendResponse;
                 } else if (route == EndpointRoute::Metrics) {
-                    // REQ-018: expose unauthenticated Prometheus metrics in text exposition format 0.0.4.
+                    // REQ-018-03: expose unauthenticated Prometheus metrics in text exposition format 0.0.4.
                     responseContentType = "text/plain; version=0.0.4; charset=utf-8";
                     responseBody = renderPrometheusMetrics();
                     finalStatus = Http::StatusCode::Ok;
                     state = RequestState::SendResponse;
                 } else if (route == EndpointRoute::Health) {
-                    // REQ-012 / ParseHTTP_Health: liveness probe bypasses auth and JSON parsing.
+                    // REQ-012-02 / ParseHTTP_Health: liveness probe bypasses auth and JSON parsing.
                     auto healthJson = m_serializer.serializeHealth(HealthResponse { .status = "ok" });
                     if (!healthJson) {
                         currentError = std::move(healthJson.error());
@@ -410,7 +410,7 @@ HandledResponse InferenceServer::handleRawRequestWithSink(
                 errorStage = "ValidateAuth";
                 state = RequestState::SendError;
             } else if (route == EndpointRoute::Models) {
-                // REQ-012 / ValidateAuth_AcceptModels: authenticated GET /v1/models returns OpenAI list.
+                // REQ-012-02 / ValidateAuth_AcceptModels: authenticated GET /v1/models returns OpenAI list.
                 ModelsListResponse listResp;
                 listResp.data.push_back(ModelInfo {
                     .id = m_config.modelId,
@@ -507,7 +507,7 @@ HandledResponse InferenceServer::handleRawRequestWithSink(
                 break;
             }
 
-            // True incremental SSE streaming (REQ-003, REQ-013): commit headers on first token or tool_call event.
+            // True incremental SSE streaming (REQ-003-02, REQ-013-01): commit headers on first token or tool_call event.
             bool firstDelta = true;
             std::uint64_t nextToolIdx = 0;
             bool emittedToolCall = false;
@@ -630,7 +630,7 @@ HandledResponse InferenceServer::handleRawRequestWithSink(
                 const auto finalJson = m_serializer.serializeChunk(finalChunk);
                 const std::string_view finalPayload = finalJson ? std::string_view(*finalJson) : std::string_view(fallbackFinal);
                 if (chatReq.streamIncludeUsage && res.has_value()) {
-                    // REQ-012 / EncodeSSE_Finish: emit finish chunk, then trailing choices: [] usage chunk + [DONE].
+                    // REQ-012-02 / EncodeSSE_Finish: emit finish chunk, then trailing choices: [] usage chunk + [DONE].
                     if (auto frame = sseEncoder.encodeChunk(finalPayload)) {
                         if (auto out = writer.writeStreamChunk(*frame))
                             emitWire(*out);
@@ -875,7 +875,7 @@ HandledResponse InferenceServer::handleRawRequestWithSink(
     if (m_config.logRequests || m_config.accessLogSink || (m_config.logErrors && isError)) {
         const double durationMs = static_cast<double>(durationUs) / 1000.0;
         const double durationSec = static_cast<double>(durationUs) / 1e6;
-        // REQ-018: compute prefill TPS over uncached prompt tokens using runner prefill duration when reported.
+        // REQ-018-03: compute prefill TPS over uncached prompt tokens using runner prefill duration when reported.
         const std::uint64_t uncachedPromptTokens = (logPromptTokens > logCachedTokens)
             ? (logPromptTokens - logCachedTokens)
             : 0ULL;
@@ -886,7 +886,7 @@ HandledResponse InferenceServer::handleRawRequestWithSink(
         } else if (ttftUs && *ttftUs > 0 && uncachedPromptTokens > 0) {
             prefillTokPerSec = static_cast<double>(uncachedPromptTokens) / (static_cast<double>(*ttftUs) / 1e6);
         }
-        // REQ-018: prefer runner-measured decode duration so streaming parser buffering cannot inflate decode TPS.
+        // REQ-018-03: prefer runner-measured decode duration so streaming parser buffering cannot inflate decode TPS.
         double decodeTokPerSec = 0.0;
         if (logDecodeUs.has_value()) {
             if (*logDecodeUs > 0 && logCompletionTokens > 0) {
@@ -931,7 +931,7 @@ HandledResponse InferenceServer::handleRawRequestWithSink(
         logObj.emplace_back("decode_tokens_per_sec", Json::Value(std::isfinite(decodeTokPerSec) ? decodeTokPerSec : 0.0));
         logObj.emplace_back("tokens_per_sec", Json::Value(std::isfinite(decodeTokPerSec) ? decodeTokPerSec : 0.0));
         if (isError) {
-            // REQ-004, REQ-018: include structured diagnostic context on all 4xx/5xx responses.
+            // REQ-004-01, REQ-018-03: include structured diagnostic context on all 4xx/5xx responses.
             logObj.emplace_back("error_stage", Json::Value(errorStage));
             logObj.emplace_back("error_type", Json::Value(currentError.type));
             if (currentError.code)
