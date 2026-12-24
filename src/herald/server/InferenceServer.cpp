@@ -243,8 +243,20 @@ namespace {
             }
             return;
         }
+        // REQ-003-02: An empty non-final event signals that the first token was decoded while output is buffered (e.g. `<tool_call>`).
+        herald::types::ChoiceDelta choiceDelta;
+        if (!ev.isReasoning && !ev.toolCall.has_value() && ev.text.empty()) {
+            if (!delta.firstDelta) {
+                return;
+            }
+            choiceDelta.index = 0;
+            choiceDelta.role  = herald::types::MessageRole::Assistant;
+            delta.firstDelta  = false;
+        } else {
+            choiceDelta = buildChoiceDelta(ev, delta);
+        }
         const herald::types::ChatCompletionChunk chunk {
-            .id = ctx.completionId, .object = "chat.completion.chunk", .created = ctx.created, .model = ctx.chatReq.model, .choices = { buildChoiceDelta(ev, delta) }
+            .id = ctx.completionId, .object = "chat.completion.chunk", .created = ctx.created, .model = ctx.chatReq.model, .choices = { std::move(choiceDelta) }
         };
         const std::expected<std::string, herald::types::APIError> json = serializer.serializeChunk(chunk);
         if (!json) {

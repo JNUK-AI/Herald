@@ -3665,6 +3665,58 @@ void testDFlash2CompactionRopeParity()
     expect(compactDraft.has_value() && refDraft.has_value(), "draftBlock succeeds on compacting and reference drafters");
     expect(!compactDraft->empty() && *compactDraft == *refDraft, "DFlash2 compacted drafts match non-compacted reference verbatim");
 
+    // Verify stochastic lattice sampling returns normalised distributions q_s and is seed-reproducible.
+    std::mt19937_64 rngA(12345ULL);
+    std::mt19937_64 rngB(12345ULL);
+    std::vector<herald::runner::DFlash2SlotDist> distsA;
+    std::vector<herald::runner::DFlash2SlotDist> distsB;
+    auto stochReqA             = draftReq;
+    stochReqA.sample           = true;
+    stochReqA.temperature      = 0.7F;
+    stochReqA.rng              = &rngA;
+    stochReqA.outDistributions = &distsA;
+    auto stochReqB             = stochReqA;
+    stochReqB.rng              = &rngB;
+    stochReqB.outDistributions = &distsB;
+    const auto sDraftA         = (*ref)->draftBlock(stochReqA);
+    const auto sDraftB         = (*ref)->draftBlock(stochReqB);
+    expect(sDraftA.has_value() && sDraftB.has_value(), "stochastic DFlash2 draftBlock succeeds");
+    expect(*sDraftA == *sDraftB && distsA.size() == sDraftA->size() && distsB.size() == sDraftB->size(),
+        "stochastic DFlash2 drafts are reproducible per seed and emit matching distributions");
+    for (std::size_t s = 0U; s < sDraftA->size(); ++s) {
+        double sumP   = 0.0;
+        double picked = 0.0;
+        for (const auto& [tid, prob] : distsA[s]) {
+            sumP += prob;
+            if (tid == (*sDraftA)[s]) {
+                picked = prob;
+            }
+        }
+        expect(std::abs(sumP - 1.0) < 1e-6 && picked > 0.0, "DFlash2 slot distribution sums to 1 with positive draft mass");
+    }
+
+    // Active-block sizing parity: maxDrafts=2 (activeBlock=3) matches leading tokens of maxDrafts=3 (activeBlock=4).
+    auto shortReq      = draftReq;
+    shortReq.maxDrafts = 2U;
+    const auto shortD  = (*ref)->draftBlock(shortReq);
+    expect(shortD.has_value() && shortD->size() == 2U, "active-block short draftBlock succeeds");
+    expect((*shortD)[0] == (*refDraft)[0] && (*shortD)[1] == (*refDraft)[1],
+        "active-block DFlash2 matches full-block greedy prefix verbatim");
+
+    // Tail-preserving injectTargetFeatures when count >= m_kvCap (compact slidingWindow=8, m_kvCap=12).
+    const std::size_t overCount = 14U;
+    std::vector<float> overFeats(overCount * featDim);
+    for (std::size_t t = 0; t < overCount; ++t) {
+        for (std::size_t d = 0; d < featDim; ++d) {
+            overFeats[t * featDim + d] = std::cos(static_cast<float>(t * 7U + d * 5U + 3U)) * 0.25F;
+        }
+    }
+    auto overBuf = cpu->allocate(overFeats.size() * sizeof(float));
+    expect(overBuf.has_value() && cpu->upload(*overBuf, std::as_bytes(std::span<const float>(overFeats))), "upload over-window DFlash2 features");
+    expect((*compact)->injectTargetFeatures(*overBuf, overCount, 0U).has_value(), "inject over-window chunk into compacting DFlash2");
+    expect((*compact)->kvLen() == 8U, "over-window DFlash2 inject preserves slidingWindow tail rows");
+    expect(cpu->free(*overBuf).has_value(), "free over-window DFlash2 buffer");
+
     compact->reset();
     ref->reset();
     expect(cpu->free(*featBuf0).has_value()
@@ -3829,6 +3881,411 @@ void testQwen4ExpLongContextAndPrefixCacheOpts()
     }
 }
 
+/// @brief Verifies host-RAM-aware OpenZFS PLE I/O mode selection and anonymous RAM parity (`REQ-019-02`).
+/// @throws None (aborts via `expect` on assertion failure).
+void testPleIoModeDecision()
+{
+    using herald::runner::PleIoMode;
+    using herald::runner::resolvePleIoMode;
+    using herald::runner::shouldUseZfsPlePread;
+    constexpr std::size_t giB     = 1024ULL * 1024ULL * 1024ULL;
+    constexpr std::size_t ple10G  = 10ULL * giB;
+    constexpr std::size_t mem30G  = 30ULL * giB;
+    constexpr std::size_t mem14G  = 14ULL * giB;
+    constexpr std::size_t maxSize = std::numeric_limits<std::size_t>::max();
+
+    expect(resolvePleIoMode(PleIoMode::Auto, false, ple10G, mem14G) == PleIoMode::Mmap, "auto on non-ZFS keeps mmap");
+    expect(resolvePleIoMode(PleIoMode::Auto, true, ple10G, mem30G) == PleIoMode::Ram, "auto on ZFS with 30 GiB picks anonymous ram");
+    expect(resolvePleIoMode(PleIoMode::Auto, true, ple10G, mem14G) == PleIoMode::Pread, "auto on ZFS with 14 GiB picks pread");
+    expect(resolvePleIoMode(PleIoMode::Auto, true, ple10G, 0ULL) == PleIoMode::Pread, "auto on ZFS with unknown RAM picks pread");
+    expect(resolvePleIoMode(PleIoMode::Auto, true, maxSize - 1ULL, mem30G) == PleIoMode::Pread, "auto handles headroom overflow via pread");
+    expect(resolvePleIoMode(PleIoMode::Ram, false, ple10G, mem14G) == PleIoMode::Ram, "explicit ram overrides heuristic");
+    expect(resolvePleIoMode(PleIoMode::Mmap, true, ple10G, mem14G) == PleIoMode::Mmap, "explicit mmap overrides ZFS heuristic");
+    expect(resolvePleIoMode(PleIoMode::Pread, false, ple10G, mem30G) == PleIoMode::Pread, "explicit pread overrides non-ZFS heuristic");
+    expect(!shouldUseZfsPlePread(PleIoMode::Auto, true, ple10G, mem30G), "auto ZFS ram does not use pread");
+    expect(shouldUseZfsPlePread(PleIoMode::Auto, true, ple10G, mem14G), "auto ZFS tight RAM uses pread");
+
+    const std::vector<std::byte> gguf = buildSyntheticQwen4ExpGguf();
+    auto cpuMmap                      = std::make_shared<compute::CpuBackend>();
+    auto cpuRam                       = std::make_shared<compute::CpuBackend>();
+    herald::runner::Qwen4ExpRunnerOptions mmapOpts;
+    mmapOpts.maxContextTokens = 64;
+    mmapOpts.enableThinking   = false;
+    mmapOpts.enableMtp        = false;
+    mmapOpts.pleIoMode        = PleIoMode::Mmap;
+    auto ramOpts              = mmapOpts;
+    ramOpts.pleIoMode         = PleIoMode::Ram;
+    auto mmapRunner           = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(gguf, cpuMmap, mmapOpts);
+    auto ramRunner            = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(gguf, cpuRam, ramOpts);
+    expect(mmapRunner.has_value() && ramRunner.has_value(), "load mmap and ram PLE synthetic runners");
+    expect((*ramRunner)->activePleIoMode() == PleIoMode::Ram, "ram runner reports activePleIoMode() == Ram");
+    const std::string body = R"({"model":"qwen4exp-ple","messages":[{"role":"user","content":"hi ok"}],"temperature":0.0,"max_tokens":6})";
+    herald::server::InferenceServer mmapServer(**mmapRunner);
+    herald::server::InferenceServer ramServer(**ramRunner);
+    const auto mResp = mmapServer.handleRawRequest(makePostRequest(body));
+    const auto rResp = ramServer.handleRawRequest(makePostRequest(body));
+    expect((mResp.status == http::StatusCode::Ok) && (rResp.status == http::StatusCode::Ok), "PLE mmap and ram HTTP 200");
+    const auto mJson = json::parse(extractBody(mResp.wireBytes));
+    const auto rJson = json::parse(extractBody(rResp.wireBytes));
+    expect(mJson->find("choices")->asArray()[0].find("message")->find("content")->asString()
+            == rJson->find("choices")->asArray()[0].find("message")->find("content")->asString(),
+        "PLE anonymous RAM matches mmap verbatim");
+    ramRunner->reset();
+    mmapRunner->reset();
+    expect((cpuMmap->liveBufferCount() == 0U) && (cpuRam->liveBufferCount() == 0U), "PLE mode test frees all buffers");
+}
+
+/// @brief Verifies topology-aware `--split-mode auto` selection (`REQ-019-06`).
+/// @throws None (aborts via `expect` on assertion failure).
+void testAutoSplitModeTopologyDecision()
+{
+    using herald::runner::shouldUseAutoTensorParallel;
+    constexpr std::size_t giB = 1024ULL * 1024ULL * 1024ULL;
+    const compute::DeviceTopologyInfo fast16A { .totalMemBytes = 16ULL * giB, .freeMemBytes = 16ULL * giB, .estPcieBandwidthGBps = 31.5, .pciBdf = { } };
+    const compute::DeviceTopologyInfo fast16B { .totalMemBytes = 16ULL * giB, .freeMemBytes = 16ULL * giB, .estPcieBandwidthGBps = 31.5, .pciBdf = { } };
+    const compute::DeviceTopologyInfo slowChipset { .totalMemBytes = 16ULL * giB, .freeMemBytes = 16ULL * giB, .estPcieBandwidthGBps = 3.94, .pciBdf = { } };
+    const compute::DeviceTopologyInfo dispTight { .totalMemBytes = 16ULL * giB, .freeMemBytes = 13500ULL * 1024ULL * 1024ULL, .estPcieBandwidthGBps = 31.5, .pciBdf = { } };
+
+    expect(shouldUseAutoTensorParallel(std::array { fast16A, fast16B }, false), "symmetric fast PCIe + VRAM selects TP");
+    expect(!shouldUseAutoTensorParallel(std::array { fast16A, slowChipset }, false), "asymmetric chipset PCIe keeps PP");
+    expect(!shouldUseAutoTensorParallel(std::array { dispTight, fast16B }, false), "asymmetric display VRAM keeps PP");
+    expect(!shouldUseAutoTensorParallel(std::array { fast16A, fast16B }, true), "DFlash2 active forces PP");
+    expect(!shouldUseAutoTensorParallel(std::array { fast16A }, false), "single GPU never selects TP");
+}
+
+/// @brief Verifies DFlash2 sliding-window prefix caching and rollback parity (`REQ-021-02`, `REQ-019-03`).
+/// @throws None (aborts via `expect` on assertion failure).
+void testDFlash2PrefixCacheParity()
+{
+    const std::vector<std::byte> targetGguf = buildSyntheticQwen4ExpGguf();
+    const std::vector<std::byte> dflashGguf = buildSyntheticDFlash2Gguf(64U, 8U);
+    const std::filesystem::path dflashPath  = "/tmp/herald_test_dflash2_pcache.gguf";
+    {
+        std::ofstream ofs(dflashPath, std::ios::binary | std::ios::trunc);
+        expect(ofs.is_open(), "create dflash2 prefix cache temp file");
+        ofs.write(reinterpret_cast<const char*>(dflashGguf.data()), static_cast<std::streamsize>(dflashGguf.size()));
+        expect(ofs.good(), "write dflash2 prefix cache temp file");
+    }
+    auto extractMsg = [](const std::string& wireBytes) -> std::string {
+        const auto parsed = json::parse(extractBody(wireBytes));
+        expect(parsed.has_value(), "dflash2 prefix cache response parses as JSON");
+        return parsed->find("choices")->asArray()[0].find("message")->find("content")->asString();
+    };
+    auto cpuBase = std::make_shared<compute::CpuBackend>();
+    herald::runner::Qwen4ExpRunnerOptions baseOpts;
+    baseOpts.maxContextTokens = 128;
+    baseOpts.enableThinking   = false;
+    baseOpts.maxPrefillBatch  = 4;
+    baseOpts.prefixCacheSlots = 0;
+    baseOpts.gpuMoeLayers     = 2;
+    baseOpts.enableMtp        = false;
+    auto baseRunner           = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(targetGguf, cpuBase, baseOpts);
+    expect(baseRunner.has_value(), "load dflash2 prefix cache baseline");
+    herald::server::InferenceServer baseServer(**baseRunner);
+
+    auto cpuDf                                   = std::make_shared<compute::CpuBackend>();
+    herald::runner::Qwen4ExpRunnerOptions dfOpts = baseOpts;
+    dfOpts.prefixCacheSlots                      = 4;
+    dfOpts.mtpPMin                               = 0.0;
+    dfOpts.dflashModelPath                       = dflashPath.string();
+    auto dfRunner                                = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(targetGguf, cpuDf, dfOpts);
+    std::error_code rmEc;
+    std::filesystem::remove(dflashPath, rmEc);
+    expect(dfRunner.has_value() && (*dfRunner)->dflashActive(), "load dflash2 prefix cache runner");
+    herald::server::InferenceServer dfServer(**dfRunner);
+
+    const std::string t1 = R"({"model":"qwen4exp-df","messages":[{"role":"user","content":"hi ok"}],"temperature":0.0,"max_tokens":6})";
+    const auto r1        = dfServer.handleRawRequest(makePostRequest(t1));
+    const auto c1        = baseServer.handleRawRequest(makePostRequest(t1));
+    expect((r1.status == http::StatusCode::Ok) && (c1.status == http::StatusCode::Ok), "dflash2 pcache turn1 HTTP 200");
+    const std::string reply1 = extractMsg(r1.wireBytes);
+    expect(reply1 == extractMsg(c1.wireBytes), "dflash2 pcache turn1 matches baseline");
+
+    const std::string t2 = std::string(R"({"model":"qwen4exp-df","messages":[{"role":"user","content":"hi ok"},{"role":"assistant","content":")")
+        + reply1 + R"("},{"role":"user","content":"next"}],"temperature":0.0,"max_tokens":6})";
+    const auto r2 = dfServer.handleRawRequest(makePostRequest(t2));
+    const auto c2 = baseServer.handleRawRequest(makePostRequest(t2));
+    expect((r2.status == http::StatusCode::Ok) && (c2.status == http::StatusCode::Ok), "dflash2 pcache turn2 HTTP 200");
+    expect(extractMsg(r2.wireBytes) == extractMsg(c2.wireBytes), "dflash2 pcache turn2 live continuation matches baseline");
+
+    const std::string t3 = R"({"model":"qwen4exp-df","messages":[{"role":"user","content":"hi ok"},{"role":"assistant","content":"ZZ"},{"role":"user","content":"alt"}],"temperature":0.0,"max_tokens":6})";
+    const auto r3        = dfServer.handleRawRequest(makePostRequest(t3));
+    const auto c3        = baseServer.handleRawRequest(makePostRequest(t3));
+    expect((r3.status == http::StatusCode::Ok) && (c3.status == http::StatusCode::Ok), "dflash2 pcache turn3 HTTP 200");
+    expect(extractMsg(r3.wireBytes) == extractMsg(c3.wireBytes), "dflash2 pcache turn3 diverged restore matches baseline");
+    expect((*dfRunner)->telemetrySnapshot().prefixCacheHits >= 2U, "dflash2 pcache recorded >= 2 prefix cache hits");
+
+    dfRunner->reset();
+    baseRunner->reset();
+    expect((cpuBase->liveBufferCount() == 0U) && (cpuDf->liveBufferCount() == 0U), "dflash2 pcache frees all buffers");
+}
+
+/// @brief Verifies `TP=2` on-device PLE ring parity and prefix caching against cold PP (`REQ-019-06`, `REQ-019-03`).
+/// @throws None (aborts via `expect` on assertion failure).
+void testQwen4ExpTpPleParityAndPrefixCache()
+{
+    auto extractMsg = [](const std::string& wireBytes) -> std::string {
+        const auto parsed = json::parse(extractBody(wireBytes));
+        expect(parsed.has_value(), "TP+PLE response parses as JSON");
+        return parsed->find("choices")->asArray()[0].find("message")->find("content")->asString();
+    };
+    auto escJson = [](std::string_view s) -> std::string {
+        std::string out;
+        for (const char c : s) {
+            if ((c == '\\') || (c == '"')) {
+                out.push_back('\\');
+            }
+            out.push_back(c);
+        }
+        return out;
+    };
+    const std::vector<std::byte> gguf = buildSyntheticQwen4ExpGguf(4U, 2U, 4U);
+    auto cpuRef                       = std::make_shared<compute::CpuBackend>();
+    herald::runner::Qwen4ExpRunnerOptions refOpts;
+    refOpts.maxContextTokens = 128;
+    refOpts.enableThinking   = false;
+    refOpts.maxPrefillBatch  = 16;
+    refOpts.gpuMoeLayers     = 2;
+    refOpts.moeThreads       = 1;
+    refOpts.prefixCacheSlots = 0;
+    refOpts.enableMtp        = false;
+    auto refRunner           = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(gguf, cpuRef, refOpts);
+    expect(refRunner.has_value(), "load TP+PLE cold PP reference runner");
+    herald::server::InferenceServer refServer(**refRunner);
+
+    auto tp0                                     = std::make_shared<compute::CpuBackend>();
+    auto tp1                                     = std::make_shared<compute::CpuBackend>();
+    herald::runner::Qwen4ExpRunnerOptions tpOpts = refOpts;
+    tpOpts.tensorParallel                        = true;
+    tpOpts.prefixCacheSlots                      = 4;
+    auto tpRunner                                = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(
+        gguf, std::vector<std::shared_ptr<compute::Backend>> { tp0, tp1 }, tpOpts);
+    expect(tpRunner.has_value() && ((*tpRunner)->deviceCount() == 2U), "load TP=2 PLE runner");
+    herald::server::InferenceServer tpServer(**tpRunner);
+
+    const std::string t1 = R"({"model":"qwen4exp-tp-ple","messages":[{"role":"user","content":"hi ok"}],"temperature":0.0,"max_tokens":4})";
+    const auto r1        = tpServer.handleRawRequest(makePostRequest(t1));
+    const auto c1        = refServer.handleRawRequest(makePostRequest(t1));
+    expect((r1.status == http::StatusCode::Ok) && (c1.status == http::StatusCode::Ok), "TP+PLE turn1 HTTP 200");
+    const std::string reply1 = extractMsg(r1.wireBytes);
+    expect(reply1 == extractMsg(c1.wireBytes), "TP+PLE turn1 matches cold PP baseline");
+
+    const std::string t2 = std::string(R"({"model":"qwen4exp-tp-ple","messages":[{"role":"user","content":"hi ok"},{"role":"assistant","content":")")
+        + escJson(reply1) + R"("},{"role":"user","content":"next"}],"temperature":0.0,"max_tokens":4})";
+    const auto r2 = tpServer.handleRawRequest(makePostRequest(t2));
+    const auto c2 = refServer.handleRawRequest(makePostRequest(t2));
+    expect((r2.status == http::StatusCode::Ok) && (c2.status == http::StatusCode::Ok), "TP+PLE turn2 HTTP 200");
+    expect(extractMsg(r2.wireBytes) == extractMsg(c2.wireBytes), "TP+PLE turn2 continuation matches cold PP");
+
+    const std::string t3 = R"({"model":"qwen4exp-tp-ple","messages":[{"role":"user","content":"hi ok"},{"role":"assistant","content":"ZZ"},{"role":"user","content":"alt"}],"temperature":0.0,"max_tokens":4})";
+    const auto r3        = tpServer.handleRawRequest(makePostRequest(t3));
+    const auto c3        = refServer.handleRawRequest(makePostRequest(t3));
+    expect((r3.status == http::StatusCode::Ok) && (c3.status == http::StatusCode::Ok), "TP+PLE turn3 HTTP 200");
+    expect(extractMsg(r3.wireBytes) == extractMsg(c3.wireBytes), "TP+PLE turn3 diverged restore matches cold PP");
+    expect((*tpRunner)->telemetrySnapshot().prefixCacheHits >= 2U, "TP+PLE recorded prefix cache hits on turns 2 and 3");
+
+    tpRunner->reset();
+    refRunner->reset();
+    expect((cpuRef->liveBufferCount() == 0U) && (tp0->liveBufferCount() == 0U) && (tp1->liveBufferCount() == 0U),
+        "TP+PLE test frees all buffers with zero leaks");
+}
+
+/// @brief Exercises stochastic `SAM` draftless speculation and multi-turn proposer cache reuse (`REQ-020-02`).
+/// @param[in] gguf Synthetic Qwen4Exp GGUF image.
+/// @throws None (aborts via `expect` on assertion failure).
+void verifyStochasticSamQwen4Exp(const std::vector<std::byte>& gguf)
+{
+    auto cpu = std::make_shared<compute::CpuBackend>();
+    herald::runner::Qwen4ExpRunnerOptions opts;
+    opts.maxContextTokens = 128;
+    opts.enableThinking   = false;
+    opts.maxPrefillBatch  = 16;
+    opts.gpuMoeLayers     = 2;
+    opts.moeThreads       = 1;
+    opts.prefixCacheSlots = 4;
+    opts.enableMtp        = false;
+    opts.specConfig       = speculative::NgramConfig {
+        .kind    = speculative::NgramKind::Sam,
+        .n       = 2U,
+        .m       = 8U,
+        .minHits = 1U,
+        .specK   = 4U
+    };
+    auto runner = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(gguf, cpu, opts);
+    expect(runner.has_value(), "load Qwen4Exp stochastic SAM runner");
+    herald::server::InferenceServer server(**runner);
+
+    for (const int seed : { 1, 2, 3, 4, 5, 6 }) {
+        const std::string t1 = std::string(R"({"model":"qwen4exp-sam","messages":[{"role":"user","content":"hi ho hk ih io ik oh oi ok kh ki ko"}],"temperature":0.7,"seed":)")
+            + std::to_string(seed) + R"(,"max_tokens":12})";
+        const auto r1 = server.handleRawRequest(makePostRequest(t1));
+        expect(r1.status == http::StatusCode::Ok, "stochastic SAM turn1 HTTP 200");
+        const auto j1 = json::parse(extractBody(r1.wireBytes));
+        expect(j1.has_value() && json::validate(*j1, herald::types::chatCompletionResponseSchema()).has_value(),
+            "stochastic SAM turn1 schema valid");
+
+        const std::string t2 = std::string(R"({"model":"qwen4exp-sam","messages":[{"role":"user","content":"hi ho hk ih io ik oh oi ok kh ki ko"},{"role":"assistant","content":"hi ok"},{"role":"user","content":"hi ho hk ih io ik"}],"temperature":0.7,"seed":)")
+            + std::to_string(seed) + R"(,"max_tokens":12})";
+        const auto r2 = server.handleRawRequest(makePostRequest(t2));
+        expect(r2.status == http::StatusCode::Ok, "stochastic SAM turn2 HTTP 200");
+    }
+    expect((*runner)->telemetrySnapshot().specDraftsProposedTotal > 0U, "stochastic SAM proposed drafts > 0");
+
+    runner->reset();
+    expect(cpu->liveBufferCount() == 0U, "stochastic SAM runner frees all buffers");
+}
+
+/// @brief Exercises stochastic `DFlash2` speculation at `temperature = 0.7` (`REQ-021-02`).
+/// @param[in] targetGguf Synthetic Qwen4Exp GGUF image.
+/// @throws None (aborts via `expect` on assertion failure).
+void verifyStochasticDflashQwen4Exp(const std::vector<std::byte>& targetGguf)
+{
+    const std::vector<std::byte> dflashGguf = buildSyntheticDFlash2Gguf(64U, 8U);
+    const std::filesystem::path dflashPath  = "/tmp/herald_test_dflash2_stoch.gguf";
+    {
+        std::ofstream ofs(dflashPath, std::ios::binary | std::ios::trunc);
+        expect(ofs.is_open(), "create stochastic dflash2 temp file");
+        ofs.write(reinterpret_cast<const char*>(dflashGguf.data()), static_cast<std::streamsize>(dflashGguf.size()));
+        expect(ofs.good(), "write stochastic dflash2 temp file");
+    }
+    auto cpu = std::make_shared<compute::CpuBackend>();
+    herald::runner::Qwen4ExpRunnerOptions opts;
+    opts.maxContextTokens = 64;
+    opts.maxPrefillBatch  = 4;
+    opts.prefixCacheSlots = 0;
+    opts.gpuMoeLayers     = 2;
+    opts.enableMtp        = false;
+    opts.mtpPMin          = 0.0;
+    opts.dflashModelPath  = dflashPath.string();
+    auto runner           = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(targetGguf, cpu, opts);
+    std::error_code rmEc;
+    std::filesystem::remove(dflashPath, rmEc);
+    expect(runner.has_value() && (*runner)->dflashActive(), "load Qwen4Exp stochastic DFlash2 runner");
+
+    herald::server::InferenceServer server(**runner);
+    for (const int seed : { 1, 2, 3, 4, 5, 6 }) {
+        const std::string body = std::string(R"({"model":"qwen4exp-dflash","messages":[{"role":"user","content":"hi ok"}],"temperature":0.7,"seed":)")
+            + std::to_string(seed) + R"(,"max_tokens":10,"stream":false})";
+        const auto resp = server.handleRawRequest(makePostRequest(body));
+        expect(resp.status == http::StatusCode::Ok, "stochastic DFlash2 HTTP 200");
+    }
+    expect((*runner)->telemetrySnapshot().mtpDraftsProposedTotal > 0U, "stochastic DFlash2 proposed drafts > 0");
+
+    runner->reset();
+    expect(cpu->liveBufferCount() == 0U, "stochastic DFlash2 runner frees all buffers");
+}
+
+/// @brief Tests stochastic `SAM` and `DFlash2` speculation on `Qwen4ExpModelRunner` (`REQ-020-02`, `REQ-021-02`).
+/// @throws None (aborts via `expect` on assertion failure).
+void testQwen4ExpStochasticSpecAndProposerCache()
+{
+    const std::vector<std::byte> gguf = buildSyntheticQwen4ExpGguf();
+    verifyStochasticSamQwen4Exp(gguf);
+    verifyStochasticDflashQwen4Exp(gguf);
+}
+
+/// @brief Stub runner emitting an empty first-token sentinel before a buffered tool call (`REQ-003-02`, `REQ-013-03`).
+struct BufferedToolCallRunner final : public herald::runner::ModelRunner {
+    std::vector<std::string>* wireFrames { nullptr }; ///< Sink frame log sampled right after sentinel delivery.
+    std::size_t framesAfterSentinel { 0U }; ///< Count of frames flushed before the tool call event arrived.
+
+    /// @brief Always grants a capacity slot for deterministic testing.
+    /// @return `true`.
+    /// @throws None (noexcept).
+    [[nodiscard]] bool tryAcquireSlot() noexcept override { return true; }
+
+    /// @brief Releases capacity slot (no-op).
+    /// @throws None (noexcept).
+    void releaseSlot() noexcept override { }
+
+    /// @brief Builds the tool call + terminal event pair used by both sync and streaming paths.
+    /// @return Populated `ToolCall` record.
+    /// @throws std::bad_alloc if strings fail to allocate.
+    [[nodiscard]] static herald::types::ToolCall makeSampleToolCall()
+    {
+        return herald::types::ToolCall {
+            .id       = "call_buf_0",
+            .type     = "function",
+            .function = herald::types::ToolCallFunction { .name = "ping", .arguments = R"({"ok":true})" }
+        };
+    }
+
+    /// @brief Returns non-streaming buffered tool-call output.
+    /// @param[in] request Ignored chat request.
+    /// @return `GenerationOutput` ending with `FinishReason::ToolCalls`.
+    /// @throws std::bad_alloc if event allocation fails.
+    [[nodiscard]] std::expected<GenerationOutput, herald::types::APIError> generate(
+        const herald::types::ChatCompletionRequest& request) override
+    {
+        (void)request;
+        GenerationOutput out;
+        out.events.push_back(herald::types::TokenEvent { .text = { }, .toolCall = makeSampleToolCall(), .isFinal = false });
+        out.events.push_back(herald::types::TokenEvent { .text = { }, .isFinal = true, .finishReason = herald::types::FinishReason::ToolCalls });
+        out.usage = *herald::types::makeTokenUsage(4U, 2U);
+        return out;
+    }
+
+    /// @brief Streams an empty sentinel token before the tool-call delta to verify early header commit.
+    /// @param[in] request Ignored chat request.
+    /// @param[in] onToken Streaming callback.
+    /// @return Validated `TokenUsage`.
+    /// @throws std::bad_alloc if event allocation fails.
+    [[nodiscard]] std::expected<herald::types::TokenUsage, herald::types::APIError> generateStreaming(
+        const herald::types::ChatCompletionRequest& request,
+        const TokenCallback& onToken) override
+    {
+        (void)request;
+        (void)onToken(herald::types::TokenEvent { .text = { } });
+        framesAfterSentinel = (wireFrames != nullptr) ? wireFrames->size() : 0U;
+        (void)onToken(herald::types::TokenEvent { .text = { }, .toolCall = makeSampleToolCall(), .isFinal = false });
+        (void)onToken(herald::types::TokenEvent { .text = { }, .isFinal = true, .finishReason = herald::types::FinishReason::ToolCalls });
+        return *herald::types::makeTokenUsage(4U, 2U);
+    }
+};
+
+/// @brief Verifies immediate SSE header commit and role-only first delta on buffered tool calls (`REQ-003-02`, `REQ-013-03`).
+/// @throws None (aborts via `expect` on assertion failure).
+void testStreamingBufferedToolCallImmediateHeaders()
+{
+    std::vector<std::string> frames;
+    BufferedToolCallRunner runner;
+    runner.wireFrames = &frames;
+    herald::server::InferenceServer server(runner);
+
+    const std::string streamBody = R"({"model":"qwen3.5","messages":[{"role":"user","content":"call ping"}],"stream":true})";
+    const auto streamResp        = server.handleRawRequest(makePostRequest(streamBody), [&](std::string_view chunk) {
+        frames.emplace_back(chunk);
+    });
+    expect(streamResp.status == http::StatusCode::Ok, "buffered tool call stream HTTP 200");
+    expect(streamResp.headersCommitted && streamResp.doneEmitted, "buffered tool call stream committed and terminated");
+    expect(runner.framesAfterSentinel >= 2U, "empty sentinel flushed SSE headers and role-only delta before tool_call arrived");
+    expect(frames[0].find("text/event-stream") != std::string::npos, "first frame holds SSE headers");
+    const std::size_t dataStart = frames[1].find("data: ");
+    expect(dataStart != std::string::npos, "sentinel frame contains SSE data prefix");
+    const std::size_t dataEnd        = frames[1].find("\n\n", dataStart);
+    const std::string_view firstData = std::string_view(frames[1]).substr(dataStart + 6U, dataEnd - (dataStart + 6U));
+    const auto firstJson             = json::parse(firstData);
+    expect(firstJson.has_value() && json::validate(*firstJson, herald::types::chatCompletionChunkSchema()).has_value(),
+        "role-only sentinel chunk matches chat_completion_chunk.schema.json");
+    const json::Value* deltaObj = firstJson->find("choices")->asArray()[0].find("delta");
+    expect((deltaObj->find("role") != nullptr) && (deltaObj->find("role")->asString() == "assistant") && (deltaObj->find("content") == nullptr),
+        "sentinel delta carries role=assistant without content");
+    std::string allWire;
+    for (const std::string& f : frames) {
+        allWire.append(f);
+    }
+    expect(allWire.find(R"("finish_reason":"tool_calls")") != std::string::npos, "stream finishes with tool_calls");
+
+    const std::string syncBody = R"({"model":"qwen3.5","messages":[{"role":"user","content":"call ping"}],"stream":false})";
+    const auto syncResp        = server.handleRawRequest(makePostRequest(syncBody));
+    expect(syncResp.status == http::StatusCode::Ok, "buffered tool call non-streaming HTTP 200");
+    const auto syncJson = json::parse(extractBody(syncResp.wireBytes));
+    expect(syncJson.has_value() && json::validate(*syncJson, herald::types::chatCompletionResponseSchema()).has_value(),
+        "non-streaming buffered tool call response valid");
+    expect(syncJson->find("choices")->asArray()[0].find("finish_reason")->asString() == "tool_calls",
+        "non-streaming finish_reason remains tool_calls");
+}
+
 /// @brief Entry point for Herald core server end-to-end tests (`REQ-001-01`..`REQ-021-01`).
 /// @return `EXIT_SUCCESS` when all assertions pass.
 /// @throws None (aborts via `expect` on assertion failure).
@@ -3859,6 +4316,12 @@ int main()
     testQwen4ExpLongContextAndPrefixCacheOpts();
     testDFlash2SyntheticDraftAndParity();
     testDFlash2CompactionRopeParity();
+    testPleIoModeDecision();
+    testAutoSplitModeTopologyDecision();
+    testDFlash2PrefixCacheParity();
+    testQwen4ExpTpPleParityAndPrefixCache();
+    testQwen4ExpStochasticSpecAndProposerCache();
+    testStreamingBufferedToolCallImmediateHeaders();
     testLiveQwen35PioneerIfAvailable();
     std::cout << "herald_tests PASSED\n";
     return EXIT_SUCCESS;

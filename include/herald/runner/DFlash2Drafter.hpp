@@ -10,9 +10,11 @@
 #include <cstdint>
 #include <expected>
 #include <memory>
+#include <random>
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace herald::runner {
@@ -48,6 +50,9 @@ struct DFlash2TokEmbdView {
     std::size_t vocabSize { 0 }; ///< Number of rows.
 };
 
+/// @brief Normalized candidate probability distribution `(tokenId, prob)` for one DFlash2 draft slot (`REQ-021-01`).
+using DFlash2SlotDist = std::vector<std::pair<std::uint32_t, double>>;
+
 /// @brief Parameters bundled for `DFlash2Drafter::draftBlock` (`REQ-021-01`).
 struct DFlash2DraftRequest {
     std::uint32_t anchorToken { 0 }; ///< Last committed target token ID.
@@ -58,6 +63,10 @@ struct DFlash2DraftRequest {
     std::size_t vocabSize { 0 }; ///< Vocabulary size of the target model.
     double pMin { 0.0 }; ///< Minimum selector transition probability to continue drafting (`0` disables pruning).
     std::size_t maxDrafts { 0 }; ///< Maximum number of draft tokens to emit (`<= blockSize - 1`).
+    bool sample { false }; ///< Sample stochastically from selector candidate probabilities when `true`.
+    float temperature { 1.0F }; ///< Temperature scaling selector scores when `sample == true`.
+    std::mt19937_64* rng { nullptr }; ///< Caller PRNG used when `sample == true`.
+    std::vector<DFlash2SlotDist>* outDistributions { nullptr }; ///< Optional per-slot normalized draft distributions `q_s`.
 };
 
 /// @brief RadixArk DFlash2 parallel block-diffusion speculative drafter (`REQ-007-01`, `REQ-008`, `REQ-021-01`).
@@ -138,10 +147,29 @@ public:
         m_kvStartPos = 0;
     }
 
+    /// @brief Host snapshot of the DFlash2 sliding-window KV cache (`REQ-021-01`).
+    struct Snapshot {
+        std::size_t kvLen { 0 }; ///< Active committed KV row count.
+        std::size_t kvStartPos { 0 }; ///< Absolute sequence position of KV slot `0`.
+        std::vector<std::vector<std::byte>> kCaches; ///< Packed `F16` K cache bytes per draft layer.
+        std::vector<std::vector<std::byte>> vCaches; ///< Packed `F16` V cache bytes per draft layer.
+    };
+
     /// @brief Returns the number of committed target tokens currently in the draft KV cache.
     /// @return Committed KV token count.
     /// @throws None (noexcept).
     [[nodiscard]] std::size_t kvLen() const noexcept { return m_kvLen; }
+
+    /// @brief Captures a host snapshot of the active sliding-window KV cache (`REQ-021-01`).
+    /// @return Populated `Snapshot` on success, or `500` `APIError`.
+    /// @throws std::bad_alloc if snapshot storage fails to allocate.
+    [[nodiscard]] std::expected<Snapshot, herald::types::APIError> captureSnapshot() const;
+
+    /// @brief Restores the sliding-window KV cache from a previously captured `Snapshot` (`REQ-021-01`).
+    /// @param[in] snap Snapshot previously returned by `captureSnapshot()`.
+    /// @return Empty expected on success, or `500` `APIError`.
+    /// @throws None (noexcept).
+    [[nodiscard]] std::expected<void, herald::types::APIError> restoreSnapshot(const Snapshot& snap) noexcept;
 
     /// @brief Encodes concatenated target-layer features and appends their K/V into the draft cache (`REQ-021-01`).
     /// @param[in] concatFeaturesDev Device buffer holding `[count, nTarget * hiddenDim]` floats.
@@ -269,78 +297,124 @@ private:
 
     /// @brief Runs QKV projections and dynamic conv for one draft attention sub-block (`REQ-021-01`).
     /// @param[in] layer Layer weights.
+    /// @param[in] activeBlock Active block token count (`1 + nDraft`).
     /// @return Empty expected on success, or `APIError`.
     /// @throws std::bad_alloc if error formatting fails.
-    [[nodiscard]] std::expected<void, herald::types::APIError> runDraftAttnQkv(const LayerWeights& layer);
+    [[nodiscard]] std::expected<void, herald::types::APIError> runDraftAttnQkv(
+        const LayerWeights& layer,
+        std::size_t activeBlock);
 
     /// @brief Runs RoPE, KV append, attention, and output residual for one draft layer (`REQ-021-01`).
     /// @param[in,out] layer Layer weights and KV cache.
     /// @param[in] absPos Absolute sequence position of anchor token.
     /// @param[in] attnScale Attention scaling factor.
+    /// @param[in] activeBlock Active block token count (`1 + nDraft`).
     /// @return Empty expected on success, or `APIError`.
     /// @throws std::bad_alloc if error formatting fails.
     [[nodiscard]] std::expected<void, herald::types::APIError> runDraftAttnCore(
         LayerWeights& layer,
         std::size_t absPos,
-        float attnScale);
+        float attnScale,
+        std::size_t activeBlock);
 
-    /// @brief Computes draft logits and downloads selector gate vectors (`REQ-021-01`).
+    /// @brief Batched host readout of selector gates and top-K draft candidates (`REQ-021-01`).
+    struct DraftBatchReadout {
+        std::vector<float> gates; ///< Selector gate matrix `[nDraft * selectorRank]`.
+        std::vector<float> topVals; ///< Top-K logit values `[nDraft * topK]`.
+        std::vector<std::uint32_t> topIds; ///< Top-K candidate token IDs `[nDraft * topK]`.
+        std::size_t topK { 0 }; ///< Candidate count per slot.
+    };
+
+    /// @brief Computes draft logits, runs batched top-K selection, and downloads all readout tensors (`REQ-021-01`).
     /// @param[in] request Bundled draft block request.
     /// @param[in] nDraft Number of draft slots (`>= 1`).
-    /// @param[out] gateHost Destination gate buffer `[nDraft * selectorRank]`.
+    /// @param[in] activeBlock Active block token count (`1 + nDraft`).
+    /// @param[out] out Populated gates and per-slot top-K candidate arrays.
     /// @return Empty expected on success, or `APIError`.
-    /// @throws std::bad_alloc if error formatting fails.
-    [[nodiscard]] std::expected<void, herald::types::APIError> computeDraftLogits(
+    /// @throws std::bad_alloc if readout vectors fail to allocate.
+    [[nodiscard]] std::expected<void, herald::types::APIError> computeAndReadDraftCandidates(
         const DFlash2DraftRequest& request,
         std::size_t nDraft,
-        std::vector<float>& gateHost);
+        std::size_t activeBlock,
+        DraftBatchReadout& out);
+
+    /// @brief Downloads selector gates and batched top-K candidates in one flush cycle (`REQ-021-01`).
+    /// @param[in] nDraft Number of draft slots (`>= 1`).
+    /// @param[in] topK Candidate count per slot.
+    /// @param[out] out Populated gates and per-slot top-K candidate arrays.
+    /// @return Empty expected on success, or `APIError`.
+    /// @throws std::bad_alloc if readout vectors fail to allocate.
+    [[nodiscard]] std::expected<void, herald::types::APIError> downloadDraftReadout(
+        std::size_t nDraft,
+        std::size_t topK,
+        DraftBatchReadout& out);
+
+    /// @brief Selects draft tokens sequentially from pre-fetched selector candidates (`REQ-021-01`).
+    /// @param[in] nDraft Number of draft slots (`>= 1`).
+    /// @param[in] readout Pre-fetched selector gates and top-K candidates.
+    /// @param[in,out] request Bundled draft request (optional `outDistributions` appended on sample).
+    /// @return Vector of drafted token IDs (possibly shorter than `nDraft` if `pMin` prunes a slot).
+    /// @throws std::bad_alloc if draft vector fails to allocate.
+    [[nodiscard]] std::expected<std::vector<std::uint32_t>, herald::types::APIError> collectSelectedDrafts(
+        std::size_t nDraft,
+        const DraftBatchReadout& readout,
+        const DFlash2DraftRequest& request);
 
     /// @brief Runs one transformer layer's attention sub-block over the parallel draft block (`REQ-021-01`).
     /// @param[in,out] layer Layer weights and KV cache.
     /// @param[in] absPos Absolute sequence position of anchor token.
     /// @param[in] attnScale Attention scaling factor.
+    /// @param[in] activeBlock Active block token count (`1 + nDraft`).
     /// @return Empty expected on success, or `APIError`.
     /// @throws std::bad_alloc if error formatting fails.
     [[nodiscard]] std::expected<void, herald::types::APIError> runDraftAttention(
         LayerWeights& layer,
         std::size_t absPos,
-        float attnScale);
+        float attnScale,
+        std::size_t activeBlock);
 
     /// @brief Runs one transformer layer's FFN sub-block over the parallel draft block (`REQ-021-01`).
     /// @param[in] layer Layer weights.
+    /// @param[in] activeBlock Active block token count (`1 + nDraft`).
     /// @return Empty expected on success, or `APIError`.
     /// @throws std::bad_alloc if error formatting fails.
-    [[nodiscard]] std::expected<void, herald::types::APIError> runDraftFfn(const LayerWeights& layer);
+    [[nodiscard]] std::expected<void, herald::types::APIError> runDraftFfn(
+        const LayerWeights& layer,
+        std::size_t activeBlock);
 
     /// @brief Runs one transformer layer over the parallel draft block (`REQ-021-01`).
     /// @param[in,out] layer Layer weights and KV cache.
     /// @param[in] absPos Absolute sequence position of anchor token.
     /// @param[in] attnScale Attention scaling factor.
+    /// @param[in] activeBlock Active block token count (`1 + nDraft`).
     /// @return Empty expected on success, or `APIError`.
     /// @throws std::bad_alloc if error formatting fails.
     [[nodiscard]] std::expected<void, herald::types::APIError> runDraftLayer(
         LayerWeights& layer,
         std::size_t absPos,
-        float attnScale);
+        float attnScale,
+        std::size_t activeBlock);
 
-    /// @brief Uploads anchor and mask token embeddings for the draft block (`REQ-021-01`).
+    /// @brief Uploads anchor and mask token embeddings for the active draft block (`REQ-021-01`).
     /// @param[in] request Bundled draft block request.
+    /// @param[in] activeBlock Active block token count (`1 + nDraft`).
     /// @return Empty expected on success, or `APIError`.
     /// @throws std::bad_alloc if host staging allocation fails.
     [[nodiscard]] std::expected<void, herald::types::APIError> prepareDraftEmbeddings(
-        const DFlash2DraftRequest& request);
+        const DFlash2DraftRequest& request,
+        std::size_t activeBlock);
 
-    /// @brief Runs greedy low-rank predecessor/successor selection over one draft slot (`REQ-021-01`).
+    /// @brief Selects one draft token on the host from pre-fetched selector candidates (`REQ-021-01`).
     /// @param[in] slot Draft slot index `[0, nDraft)`.
     /// @param[in] prevTok Previously selected token ID.
-    /// @param[in] gateRow Pointer to `[rank]` selector gate weights for `slot`.
-    /// @param[in] request Bundled draft block request.
+    /// @param[in] readout Pre-fetched selector gates and top-K candidates.
+    /// @param[in,out] request Bundled draft request (optional `outDistributions` appended on sample).
     /// @return Selected token ID, or `std::nullopt` when pruned by `pMin`, or `APIError`.
     /// @throws std::bad_alloc if temporary buffers fail to allocate.
-    [[nodiscard]] std::expected<std::optional<std::uint32_t>, herald::types::APIError> selectDraftToken(
+    [[nodiscard]] std::expected<std::optional<std::uint32_t>, herald::types::APIError> selectDraftTokenHost(
         std::size_t slot,
         std::uint32_t prevTok,
-        const float* gateRow,
+        const DraftBatchReadout& readout,
         const DFlash2DraftRequest& request);
 
     /// @brief Executes matrix-matrix multiply for a `DeviceWeight` handle (`REQ-021-01`).
@@ -368,6 +442,36 @@ private:
         const DeviceWeight& w,
         compute::BufferId mat,
         std::size_t batch) const noexcept;
+
+    /// @brief Slices the trailing `slidingWindow` rows when an inject batch exceeds KV capacity (`REQ-021-01`).
+    /// @param[in,out] concatFeaturesDev Updated to point at `m_bufTailConcat` on success.
+    /// @param[in,out] count Updated to the kept tail token count.
+    /// @param[in,out] startPos Updated to the absolute position of the first kept tail token.
+    /// @return Empty expected on success, or `APIError`.
+    /// @throws std::bad_alloc if error formatting fails.
+    [[nodiscard]] std::expected<void, herald::types::APIError> sliceTailFeatures(
+        compute::BufferId& concatFeaturesDev,
+        std::size_t& count,
+        std::size_t& startPos) noexcept;
+    /// @brief Ensures KV/encoder capacity and projects target features through `fc` and RMSNorm (`REQ-021-01`).
+    /// @param[in] concatFeaturesDev Device buffer holding `[count, nTarget * hiddenDim]` floats.
+    /// @param[in] count Number of committed target tokens (`> 0`).
+    /// @return Empty expected on success, or `APIError`.
+    /// @throws None (noexcept).
+    [[nodiscard]] std::expected<void, herald::types::APIError> encodeTargetFeatures(
+        compute::BufferId concatFeaturesDev,
+        std::size_t count) noexcept;
+
+    /// @brief Projects encoded target features into one layer's K/V cache with RoPE (`REQ-021-01`).
+    /// @param[in,out] layer Target layer weights and KV cache.
+    /// @param[in] count Number of committed target tokens (`> 0`).
+    /// @param[in] startPos Absolute sequence position of token `0`.
+    /// @return Empty expected on success, or `APIError`.
+    /// @throws None (noexcept).
+    [[nodiscard]] std::expected<void, herald::types::APIError> injectLayerKv(
+        LayerWeights& layer,
+        std::size_t count,
+        std::size_t startPos) noexcept;
 
     /// @brief Compacts the sliding-window KV cache when near capacity.
     /// @param[in] incoming New token count to append (plus draft block headroom).
@@ -432,6 +536,9 @@ private:
     compute::BufferId m_bufSlotLogits { compute::invalidBufferId }; ///< `[vocabSize]` single-slot slice for `topKSelect`.
     compute::BufferId m_bufTopKVals { compute::invalidBufferId }; ///< `[256]`
     compute::BufferId m_bufTopKIds { compute::invalidBufferId }; ///< `[256]`
+    compute::BufferId m_bufBatchTopKVals { compute::invalidBufferId }; ///< `[B-1, 256]` batched top-K logit values.
+    compute::BufferId m_bufBatchTopKIds { compute::invalidBufferId }; ///< `[B-1, 256]` batched top-K token IDs.
+    compute::BufferId m_bufKvCompact { compute::invalidBufferId }; ///< On-device KV compaction scratch buffer.
     compute::BufferId m_bufDraftHidden { compute::invalidBufferId }; ///< `[B-1, hiddenDim]` batched draft rows.
 
     // Lazily sized encoder scratch (`injectTargetFeatures`).
@@ -439,6 +546,7 @@ private:
     compute::BufferId m_bufInjG { compute::invalidBufferId }; ///< `[m_injectCap, hiddenDim]`
     compute::BufferId m_bufInjK { compute::invalidBufferId }; ///< `[m_injectCap, kvDim]`
     compute::BufferId m_bufInjV { compute::invalidBufferId }; ///< `[m_injectCap, kvDim]`
+    compute::BufferId m_bufTailConcat { compute::invalidBufferId }; ///< Tail-slice buffer when `count > slidingWindow`.
 };
 
 } // namespace herald::runner

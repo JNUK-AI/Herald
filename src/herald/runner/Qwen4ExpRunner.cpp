@@ -7,13 +7,16 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <limits>
 #include <numeric>
 #include <string>
+#include <sys/mman.h>
 #include <unordered_set>
 
 namespace herald::runner {
@@ -620,6 +623,141 @@ compute::MemoryTier selectKvCacheTier(
     return compute::MemoryTier::PinnedHostZeroCopy;
 }
 
+PleIoMode resolvePleIoMode(
+    PleIoMode requested,
+    bool isZfs,
+    std::size_t pleBytes,
+    std::size_t effectiveMemAvailableBytes) noexcept
+{
+    if (requested != PleIoMode::Auto) {
+        return requested;
+    }
+    if (!isZfs) {
+        return PleIoMode::Mmap;
+    }
+    if (effectiveMemAvailableBytes == 0U) {
+        return PleIoMode::Pread;
+    }
+    const bool fitsRam = (pleBytes <= effectiveMemAvailableBytes) && ((effectiveMemAvailableBytes - pleBytes) >= kPleMmapHeadroomBytes);
+    return fitsRam ? PleIoMode::Ram : PleIoMode::Pread;
+}
+
+bool shouldUseZfsPlePread(
+    PleIoMode mode,
+    bool isZfs,
+    std::size_t pleBytes,
+    std::size_t hostMemAvailableBytes) noexcept
+{
+    return resolvePleIoMode(mode, isZfs, pleBytes, hostMemAvailableBytes) == PleIoMode::Pread;
+}
+
+bool shouldUseAutoTensorParallel(
+    std::span<const compute::DeviceTopologyInfo> topologies,
+    bool hasDflash) noexcept
+{
+    if ((topologies.size() < 2U) || hasDflash) {
+        return false;
+    }
+    std::size_t minFree = std::numeric_limits<std::size_t>::max();
+    std::size_t maxFree = 0U;
+    for (const compute::DeviceTopologyInfo& topo : topologies) {
+        if ((topo.estPcieBandwidthGBps > 0.0) && (topo.estPcieBandwidthGBps < 12.0)) {
+            return false;
+        }
+        if (topo.freeMemBytes > 0U) {
+            minFree = std::min(minFree, topo.freeMemBytes);
+            maxFree = std::max(maxFree, topo.freeMemBytes);
+        }
+    }
+    if ((maxFree > 0U) && (minFree < maxFree)) {
+        return static_cast<double>(minFree) >= (0.88 * static_cast<double>(maxFree));
+    }
+    return true;
+}
+
+namespace {
+
+    /// @brief Parses a single integer key-value line from `/proc/meminfo` or `arcstats` (`REQ-019-02`).
+    /// @param[in] line Input line text.
+    /// @param[in] prefix Key prefix to match.
+    /// @param[out] outVal Parsed unsigned value.
+    /// @return `true` when matched and parsed successfully.
+    /// @throws None (noexcept).
+    [[nodiscard]] bool parseLeadingUint(std::string_view line, std::string_view prefix, std::size_t& outVal) noexcept
+    {
+        if (!line.starts_with(prefix)) {
+            return false;
+        }
+        std::string_view rest = line.substr(prefix.size());
+        while (!rest.empty() && ((rest.front() == ' ') || (rest.front() == '\t'))) {
+            rest.remove_prefix(1U);
+        }
+        const std::from_chars_result res = std::from_chars(rest.data(), rest.data() + rest.size(), outVal);
+        return res.ec == std::errc { };
+    }
+
+    /// @brief Queries reclaimable OpenZFS ARC bytes (`max(0, size - c_min)`) (`REQ-019-02`).
+    /// @return Reclaimable ARC bytes, or `0` if unavailable.
+    /// @throws None (noexcept).
+    [[nodiscard]] std::size_t queryReclaimableZfsArcBytes() noexcept
+    {
+        std::ifstream arcstats("/proc/spl/kstat/zfs/arcstats");
+        if (!arcstats.is_open()) {
+            return 0U;
+        }
+        std::size_t arcSize = 0U;
+        std::size_t arcMin  = 0U;
+        std::string line;
+        while (std::getline(arcstats, line)) {
+            std::size_t val = 0U;
+            if (line.starts_with("size ")) {
+                std::size_t sp = line.rfind(' ');
+                if ((sp != std::string::npos) && parseLeadingUint(std::string_view(line).substr(sp + 1U), "", val)) {
+                    arcSize = val;
+                }
+            } else if (line.starts_with("c_min ")) {
+                std::size_t sp = line.rfind(' ');
+                if ((sp != std::string::npos) && parseLeadingUint(std::string_view(line).substr(sp + 1U), "", val)) {
+                    arcMin = val;
+                }
+            } else {
+                // Other ARC statistics are irrelevant to reclaimable headroom.
+            }
+        }
+        return (arcSize > arcMin) ? (arcSize - arcMin) : 0U;
+    }
+
+    /// @brief Queries Linux `MemAvailable` plus optional reclaimable OpenZFS ARC in bytes (`REQ-019-02`).
+    /// @param[in] isZfs When `true`, adds reclaimable ZFS ARC bytes with saturation.
+    /// @return Effective available host RAM in bytes, or `0` if unavailable.
+    /// @throws None (noexcept).
+    [[nodiscard]] std::size_t queryHostEffectiveMemAvailableBytes(bool isZfs) noexcept
+    {
+        std::ifstream meminfo("/proc/meminfo");
+        if (!meminfo.is_open()) {
+            return 0U;
+        }
+        constexpr std::string_view prefix { "MemAvailable:" };
+        constexpr std::size_t bytesPerKib = 1024U;
+        std::size_t availBytes            = 0U;
+        std::string line;
+        while (std::getline(meminfo, line)) {
+            std::size_t kib = 0U;
+            if (parseLeadingUint(line, prefix, kib)) {
+                availBytes = (kib <= (std::numeric_limits<std::size_t>::max() / bytesPerKib)) ? (kib * bytesPerKib) : std::numeric_limits<std::size_t>::max();
+                break;
+            }
+        }
+        if (!isZfs || (availBytes == 0U)) {
+            return availBytes;
+        }
+        const std::size_t arcReclaim = queryReclaimableZfsArcBytes();
+        const std::size_t maxSz      = std::numeric_limits<std::size_t>::max();
+        return (availBytes <= (maxSz - arcReclaim)) ? (availBytes + arcReclaim) : maxSz;
+    }
+
+} // namespace
+
 void Qwen4ExpModelRunner::ExpertPool::startWorkers(std::size_t threadCount)
 {
     auto runBatch = [this](const std::function<void(std::size_t)>* task, std::size_t count) {
@@ -823,6 +961,7 @@ struct RunnerInitOps {
         freeBuf(b, layer.pleNormConvDev);
         freeBuf(b, layer.pleConv1dDev);
         freeBuf(b, layer.pleConvRingDev);
+        freeBuf(b, layer.pleConvRingPrevDev);
         freeBuf(b, layer.attnQkvGate.id);
         freeBuf(b, layer.ssmBetaAlpha.id);
         freeBuf(b, layer.ssmConv1d.id);
@@ -946,6 +1085,8 @@ struct RunnerInitOps {
         freeBuf(b, d.bufTopKVals);
         freeBuf(b, d.bufTopKIds);
         freeBuf(b, d.bufVerifyLogits);
+        freeBuf(b, d.bufVerifyTopKVals);
+        freeBuf(b, d.bufVerifyTopKIds);
         freeBuf(b, d.bufSeenTokens);
         d.seenTokensCap     = 0;
         d.uploadedSeenCount = 0;
@@ -1139,12 +1280,70 @@ struct RunnerInitOps {
     }
 
     /// @brief Binds the host PLE embedding table and configures ZFS `pread` or non-ZFS `MADV_RANDOM` (`REQ-019-01`).
-    /// @details On OpenZFS, enables `pread()` so lookups hit ARC directly without VFS double-caching and
-    ///          drops any stale VFS pages; on non-ZFS filesystems, retains zero-copy `mmap` and suppresses
-    ///          sequential readahead on non-zero shards (`POSIX.1-2024`, `GGUF-005`).
-    /// @param[in,out] runner Target runner instance.
-    /// @return Empty expected on success, or runner error if the tensor is missing or invalid.
-    /// @throws std::bad_alloc when error message construction fails.
+    /// @brief Populates an anonymous RAM mapping in 4 MiB stripes across worker threads (`REQ-019-02`).
+    static void populatePleAnonStripes(
+        const gguf::ShardedModel& model,
+        std::size_t shardIdx,
+        std::span<const std::byte> src,
+        std::byte* dst)
+    {
+        constexpr std::size_t kStripeBytes = 4ULL * 1024ULL * 1024ULL;
+        const std::size_t totalBytes       = src.size();
+        const std::size_t stripeCount      = (totalBytes + kStripeBytes - 1U) / kStripeBytes;
+        const std::size_t workers          = std::min<std::size_t>(8U, std::max<std::size_t>(1U, stripeCount));
+        std::atomic<std::size_t> nextStripe { 0U };
+        auto runWorker = [&]() noexcept {
+            for (std::size_t s = nextStripe.fetch_add(1U, std::memory_order_relaxed); s < stripeCount; s = nextStripe.fetch_add(1U, std::memory_order_relaxed)) {
+                const std::size_t off = s * kStripeBytes;
+                const std::size_t len = std::min(kStripeBytes, totalBytes - off);
+                const std::span<const std::byte> srcSlice(src.data() + off, len);
+                const std::span<std::byte> dstSlice(dst + off, len);
+                if (!model.readTensorBytes(shardIdx, srcSlice, dstSlice)) {
+                    std::memcpy(dst + off, src.data() + off, len);
+                }
+            }
+        };
+        std::vector<std::thread> threads;
+        for (std::size_t w = 1U; w < workers; ++w) {
+            threads.emplace_back(runWorker);
+        }
+        runWorker();
+        for (std::thread& t : threads) {
+            t.join();
+        }
+    }
+
+    /// @brief Materialises `m_pleTable` into read-only anonymous THP RAM (`REQ-019-02`).
+    [[nodiscard]] static bool materializePleToAnonRam(
+        Qwen4ExpModelRunner& runner,
+        const gguf::TensorRef& ref) noexcept
+    {
+        const std::size_t pleBytes = ref.data.size();
+        if (pleBytes == 0U) {
+            return false;
+        }
+        void* const ptr = ::mmap(nullptr, pleBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (ptr == MAP_FAILED) {
+            return false;
+        }
+#ifdef MADV_HUGEPAGE
+        (void)::madvise(ptr, pleBytes, MADV_HUGEPAGE);
+#endif
+#ifdef MADV_DONTDUMP
+        (void)::madvise(ptr, pleBytes, MADV_DONTDUMP);
+#endif
+        populatePleAnonStripes(*runner.m_model, ref.shardIndex, ref.data, static_cast<std::byte*>(ptr));
+        runner.m_model->releaseTensorPages(ref);
+        (void)::mprotect(ptr, pleBytes, PROT_READ);
+        runner.m_pleAnonPtr      = ptr;
+        runner.m_pleAnonBytes    = pleBytes;
+        runner.m_pleTable.data   = static_cast<const std::byte*>(ptr);
+        runner.m_pleUsePread     = false;
+        runner.m_activePleIoMode = PleIoMode::Ram;
+        return true;
+    }
+
+    /// @brief Binds `per_layer_token_embd.weight` metadata and records its target I/O mode (`REQ-019-01`, `REQ-019-02`).
     [[nodiscard]] static ApiVoid bindPleTable(Qwen4ExpModelRunner& runner)
     {
         const ApiVoid ok = bindHost(*runner.m_model, "per_layer_token_embd.weight", runner.m_pleTable);
@@ -1155,8 +1354,32 @@ struct RunnerInitOps {
         if (!ref) {
             return { };
         }
-        runner.m_pleShardIndex = ref->shardIndex;
-        runner.m_pleUsePread   = runner.m_model->isShardZfs(ref->shardIndex);
+        runner.m_pleShardIndex     = ref->shardIndex;
+        const bool isZfs           = runner.m_model->isShardZfs(ref->shardIndex);
+        const std::size_t availMem = (isZfs && (runner.m_options.pleIoMode == PleIoMode::Auto)) ? queryHostEffectiveMemAvailableBytes(true) : 0U;
+        runner.m_activePleIoMode   = resolvePleIoMode(runner.m_options.pleIoMode, isZfs, ref->data.size(), availMem);
+        runner.m_pleUsePread       = (runner.m_activePleIoMode == PleIoMode::Pread);
+        return { };
+    }
+
+    /// @brief Finalises the PLE table backing (anonymous THP RAM, `pread()`, or `mmap`) after GPU upload (`REQ-019-02`).
+    static void finalizePleTable(Qwen4ExpModelRunner& runner) noexcept
+    {
+        if (runner.m_pleTable.data == nullptr) {
+            return;
+        }
+        const std::optional<gguf::TensorRef> ref = runner.m_model->findTensor("per_layer_token_embd.weight");
+        if (!ref) {
+            return;
+        }
+        const bool isZfs = runner.m_model->isShardZfs(ref->shardIndex);
+        if (runner.m_activePleIoMode == PleIoMode::Ram) {
+            if (materializePleToAnonRam(runner, *ref)) {
+                return;
+            }
+            runner.m_activePleIoMode = isZfs ? PleIoMode::Pread : PleIoMode::Mmap;
+            runner.m_pleUsePread     = (runner.m_activePleIoMode == PleIoMode::Pread);
+        }
         if (runner.m_pleUsePread) {
             runner.m_model->releaseTensorPages(*ref);
         } else if (ref->shardIndex > 0U) {
@@ -1164,7 +1387,6 @@ struct RunnerInitOps {
         } else {
             // Shard 0 stays mapped sequentially for resident metadata and embeddings.
         }
-        return { };
     }
 
     /// @brief Loads and dequantizes a host `F32` vector tensor (`REQ-019-01`).
@@ -1341,8 +1563,8 @@ struct RunnerInitOps {
         const gguf::ShardedModel& model,
         const Qwen4ExpConfig& c,
         const ModelDims& dims,
-        std::uint32_t i,
-        std::size_t maxCtx) noexcept
+        const Qwen4ExpRunnerOptions& opts,
+        std::uint32_t i) noexcept
     {
         const std::string pfx = "blk." + std::to_string(i) + ".";
         std::size_t d         = tensorDeviceBytes(model, pfx + "hc_attn_norm.weight", true)
@@ -1374,7 +1596,8 @@ struct RunnerInitOps {
             + tensorDeviceBytes(model, pfx + "attn_output.weight")
             + tensorDeviceBytes(model, pfx + "attn_q_norm.weight", true)
             + tensorDeviceBytes(model, pfx + "attn_k_norm.weight", true)
-            + 2ULL * maxCtx * dims.kvRowBytes;
+            + 2ULL * opts.maxContextTokens * dims.kvRowBytes
+            + measureTpQsaBytes(model, c, opts, i);
     }
 
     /// @brief Measures exact per-layer dense and MoE footprints (`REQ-008`, `REQ-019-01`).
@@ -1382,7 +1605,7 @@ struct RunnerInitOps {
         const gguf::ShardedModel& model,
         const Qwen4ExpConfig& c,
         const ModelDims& dims,
-        std::size_t maxCtx)
+        const Qwen4ExpRunnerOptions& opts)
     {
         LayerFootprints fp;
         fp.denseBytes.assign(c.numLayers, 0);
@@ -1394,7 +1617,7 @@ struct RunnerInitOps {
             + tensorDeviceBytes(model, "output_hc_up.weight")
             + lmBytes + (64ULL * 1024ULL * 1024ULL);
         for (std::uint32_t i = 0; i < c.numLayers; ++i) {
-            fp.denseBytes[i]                          = measureDenseLayerBytes(model, c, dims, i, maxCtx);
+            fp.denseBytes[i]                          = measureDenseLayerBytes(model, c, dims, opts, i);
             const std::string pfx                     = "blk." + std::to_string(i) + ".";
             const std::optional<gguf::TensorRef> rRef = model.findTensor(pfx + "ffn_gate_inp.weight");
             const std::optional<gguf::TensorRef> sRef = model.findTensor(pfx + "ffn_gate_inp_shexp.weight");
@@ -1985,7 +2208,7 @@ struct RunnerInitOps {
                 continue;
             }
             anyGpu                        = true;
-            constexpr std::size_t reserve = 1024ULL * 1024ULL * 1024ULL;
+            constexpr std::size_t reserve = 2048ULL * 1024ULL * 1024ULL;
             const std::size_t baseMem     = (topo.freeMemBytes > 0) ? topo.freeMemBytes : b.deviceGlobalMemBytes();
             minGpuBudget                  = std::min(minGpuBudget, (baseMem > reserve) ? (baseMem - reserve) : 0);
         }
@@ -2220,6 +2443,39 @@ struct RunnerInitOps {
         return loadTpMoeShard(runner, layer, args);
     }
 
+    /// @brief Releases page-cache pages for uploaded TP layer tensors (`REQ-008`, `REQ-019-01`).
+    static void releaseTpUploadedLayerPages(
+        const gguf::ShardedModel& model,
+        const std::string& pfx,
+        bool isRecurrent,
+        bool loadMoe) noexcept
+    {
+        const auto dropOne = [&model, &pfx](std::string_view suffix) noexcept {
+            const std::optional<gguf::TensorRef> ref = model.findTensor(pfx + std::string(suffix));
+            if (ref.has_value()) {
+                model.releaseTensorPages(*ref);
+            }
+        };
+        dropOne("ffn_gate_shexp.weight");
+        dropOne("ffn_up_shexp.weight");
+        dropOne("ffn_down_shexp.weight");
+        if (isRecurrent) {
+            dropOne("attn_qkv_gate.weight");
+            dropOne("ssm_beta_alpha.weight");
+            dropOne("ssm_out.weight");
+        } else {
+            dropOne("attn_q.weight");
+            dropOne("attn_k.weight");
+            dropOne("attn_v.weight");
+            dropOne("attn_output.weight");
+        }
+        if (loadMoe) {
+            dropOne("ffn_gate_exps.weight");
+            dropOne("ffn_up_exps.weight");
+            dropOne("ffn_down_exps.weight");
+        }
+    }
+
     /// @brief Loads one trunk layer across all TP ranks (`REQ-008`, `REQ-019-01`).
     [[nodiscard]] static ApiVoid loadTpLayer(
         Qwen4ExpModelRunner& runner,
@@ -2239,7 +2495,7 @@ struct RunnerInitOps {
             return ok2;
         }
         if (layer.hasPle) {
-            const ApiVoid ok = loadPleWeights(*runner.m_devices[0].backend, *runner.m_model, c, pfx, layer);
+            const ApiVoid ok = loadPpLayerPle(*runner.m_devices[0].backend, *runner.m_model, c, pfx, layer);
             if (!ok.has_value()) {
                 return ok;
             }
@@ -2250,6 +2506,9 @@ struct RunnerInitOps {
             if (!rk.has_value()) {
                 return rk;
             }
+        }
+        if (runner.m_devices[0].backend->info().kind != compute::BackendKind::CpuReference) {
+            releaseTpUploadedLayerPages(*runner.m_model, pfx, layer.isRecurrent, loadMoe);
         }
         return { };
     }
@@ -2584,10 +2843,12 @@ struct RunnerInitOps {
         }
         slot.bufExpIds.value = expIdsBuf->value;
         if ((rank == 0) && sh.hasAnyPle && (sh.pleTotalDim > 0)) {
-            const std::array<std::pair<std::size_t, BufId*>, 3> pleSpecs { {
+            const std::array<std::pair<std::size_t, BufId*>, 5> pleSpecs { {
                 { sh.pleTotalDim, &slot.bufPleEmb },
                 { sh.hcDim, &slot.bufPleKey },
                 { runner.m_config.hiddenDim, &slot.bufPleVal },
+                { sh.hcDim, &slot.bufPleGated },
+                { sh.hcDim, &slot.bufPleConvIn },
             } };
             if (!allocF32OnTable(devB, pleSpecs)) {
                 return std::unexpected(detail::runnerError("Failed to allocate TP PLE scratch buffers", "alloc_failed"));
@@ -2616,17 +2877,122 @@ struct RunnerInitOps {
         return { };
     }
 
+    /// @brief Estimates PLE tensor and ring bytes for one TP layer (`REQ-008`, `REQ-019-01`).
+    [[nodiscard]] static std::size_t measureTpPleBytes(
+        const gguf::ShardedModel& model,
+        const Qwen4ExpConfig& c,
+        const TpShapes& sh,
+        const std::string& pfx) noexcept
+    {
+        const std::size_t histLen = (c.pleConvKernel > 1U) ? static_cast<std::size_t>(c.pleConvKernel - 1U) * c.pleNgramSize : 0U;
+        return tensorDeviceBytes(model, pfx + "ple_key.weight", true)
+            + tensorDeviceBytes(model, pfx + "ple_value.weight", true)
+            + tensorDeviceBytes(model, pfx + "ple_norm_key.weight", true)
+            + tensorDeviceBytes(model, pfx + "ple_norm_query.weight", true)
+            + tensorDeviceBytes(model, pfx + "ple_norm_conv.weight", true)
+            + tensorDeviceBytes(model, pfx + "ple_conv1d.weight", true)
+            + histLen * sh.hcDim * sizeof(float);
+    }
+
+    /// @brief Estimates sharded per-rank dense bytes for one TP trunk layer (`REQ-008`, `REQ-019-01`).
+    [[nodiscard]] static std::size_t measureTpDenseLayerBytes(
+        const gguf::ShardedModel& model,
+        const Qwen4ExpConfig& c,
+        const TpShapes& sh,
+        std::uint32_t i,
+        std::size_t maxCtx) noexcept
+    {
+        const std::string pfx    = "blk." + std::to_string(i) + ".";
+        const std::size_t shSexp = (tensorDeviceBytes(model, pfx + "ffn_gate_shexp.weight")
+                                       + tensorDeviceBytes(model, pfx + "ffn_up_shexp.weight")
+                                       + tensorDeviceBytes(model, pfx + "ffn_down_shexp.weight"))
+            / sh.tp;
+        std::size_t total = tensorDeviceBytes(model, pfx + "hc_attn_norm.weight", true)
+            + tensorDeviceBytes(model, pfx + "hc_attn_down_inject.weight")
+            + tensorDeviceBytes(model, pfx + "hc_attn_up.weight")
+            + tensorDeviceBytes(model, pfx + "hc_ffn_norm.weight", true)
+            + tensorDeviceBytes(model, pfx + "hc_ffn_down_inject.weight")
+            + tensorDeviceBytes(model, pfx + "hc_ffn_up.weight")
+            + shSexp;
+        if (c.pleLayers[i]) {
+            total += measureTpPleBytes(model, c, sh, pfx);
+        }
+        if (c.recurrentLayers[i]) {
+            const std::size_t shRec = (tensorDeviceBytes(model, pfx + "attn_qkv_gate.weight")
+                                          + tensorDeviceBytes(model, pfx + "ssm_beta_alpha.weight")
+                                          + tensorDeviceBytes(model, pfx + "ssm_conv1d.weight", true)
+                                          + tensorDeviceBytes(model, pfx + "ssm_dt.bias", true)
+                                          + tensorDeviceBytes(model, pfx + "ssm_a", true)
+                                          + tensorDeviceBytes(model, pfx + "ssm_out.weight"))
+                / sh.tp;
+            return total + shRec + tensorDeviceBytes(model, pfx + "ssm_norm.weight", true)
+                + sh.localConvDim * (c.ssmConvKernel - 1U) * sizeof(float)
+                + sh.localSsmV * c.ssmStateSize * c.ssmStateSize * sizeof(float);
+        }
+        const std::size_t shAttn = (tensorDeviceBytes(model, pfx + "attn_q.weight")
+                                       + tensorDeviceBytes(model, pfx + "attn_k.weight")
+                                       + tensorDeviceBytes(model, pfx + "attn_v.weight")
+                                       + tensorDeviceBytes(model, pfx + "attn_output.weight"))
+            / sh.tp;
+        return total + shAttn + tensorDeviceBytes(model, pfx + "attn_q_norm.weight", true)
+            + tensorDeviceBytes(model, pfx + "attn_k_norm.weight", true) + 2ULL * maxCtx * sh.localKvRowBytes;
+    }
+
+    /// @brief Estimates replicated QSA indexer bytes for one TP layer (`REQ-008`, `REQ-019-01`).
+    [[nodiscard]] static std::size_t measureTpQsaBytes(
+        const gguf::ShardedModel& model,
+        const Qwen4ExpConfig& c,
+        const Qwen4ExpRunnerOptions& opts,
+        std::uint32_t i) noexcept
+    {
+        const std::string pfx       = "blk." + std::to_string(i) + ".";
+        const std::uint32_t layerCr = (i < c.indexerCompressRatios.size()) ? c.indexerCompressRatios[i] : c.indexerCompressRatio;
+        if (c.recurrentLayers[i]) {
+            return 0U;
+        }
+        if (!hasQsaTensors(model, c, opts, pfx, layerCr)) {
+            return 0U;
+        }
+        const std::size_t maxPools = opts.maxContextTokens / layerCr + 1U;
+        return tensorDeviceBytes(model, pfx + "indexer.k_proj.weight", true)
+            + tensorDeviceBytes(model, pfx + "indexer.q_proj.weight", true)
+            + tensorDeviceBytes(model, pfx + "indexer.k_norm.weight", true)
+            + tensorDeviceBytes(model, pfx + "indexer.q_norm.weight", true)
+            + (16ULL * c.indexerKeyLength * sizeof(float))
+            + (maxPools * c.indexerKeyLength * sizeof(std::uint16_t));
+    }
+
+    /// @brief Estimates total sharded per-rank base VRAM footprint before routed MoE (`REQ-008`, `REQ-019-01`).
+    [[nodiscard]] static std::size_t measureTpRankBaseBytes(
+        const gguf::ShardedModel& model,
+        const Qwen4ExpConfig& c,
+        const TpShapes& sh,
+        const Qwen4ExpRunnerOptions& opts,
+        bool hasOutputWeight) noexcept
+    {
+        constexpr std::size_t kScratchBytes = 64ULL * 1024ULL * 1024ULL;
+        const std::size_t lmBytes           = hasOutputWeight ? tensorDeviceBytes(model, "output.weight") : tensorDeviceBytes(model, "token_embd.weight");
+        std::size_t total                   = tensorDeviceBytes(model, "output_hc_norm.weight", true)
+            + tensorDeviceBytes(model, "output_hc_down.weight")
+            + tensorDeviceBytes(model, "output_hc_up.weight")
+            + (lmBytes / sh.tp)
+            + kScratchBytes;
+        for (std::uint32_t i = 0; i < c.numLayers; ++i) {
+            total += measureTpDenseLayerBytes(model, c, sh, i, opts.maxContextTokens);
+            total += measureTpQsaBytes(model, c, opts, i);
+        }
+        return total;
+    }
+
     /// @brief Loads all TP trunk layers within the per-rank VRAM budget (`REQ-008`, `REQ-019-01`).
     [[nodiscard]] static std::expected<std::size_t, herald::types::APIError> loadAllTpLayers(
         Qwen4ExpModelRunner& runner,
         const TpShapes& sh,
         const LayerFootprints& fp,
-        const std::pair<std::size_t, bool>& gpuBudget)
+        const std::pair<std::size_t, bool>& gpuBudget,
+        bool hasOutputWeight)
     {
-        std::size_t perRankUsed = fp.outputBytes;
-        for (const std::size_t d : fp.denseBytes) {
-            perRankUsed += d;
-        }
+        std::size_t perRankUsed     = measureTpRankBaseBytes(*runner.m_model, runner.m_config, sh, runner.m_options, hasOutputWeight);
         const std::size_t targetMoe = runner.m_options.gpuMoeLayers.has_value()
             ? std::min<std::size_t>(*runner.m_options.gpuMoeLayers, runner.m_config.numLayers)
             : (gpuBudget.second ? runner.m_config.numLayers : 0);
@@ -2644,8 +3010,23 @@ struct RunnerInitOps {
                 ++runner.m_gpuMoeLayerCount;
                 perRankUsed += shardMoeNeed;
             }
+            logLayerLoadProgress(i + 1U, runner.m_config.numLayers, 0U);
         }
         return perRankUsed;
+    }
+
+    /// @brief Assigns resolved TP dimensions to `runner` (`REQ-008`, `REQ-019-01`).
+    static void applyTpShapes(Qwen4ExpModelRunner& runner, const TpShapes& sh) noexcept
+    {
+        runner.m_tensorParallel  = true;
+        runner.m_tpSize          = sh.tp;
+        runner.m_tpLocalQHeads   = sh.localQHeads;
+        runner.m_tpLocalKVHeads  = sh.localKVHeads;
+        runner.m_tpLocalSsmG     = sh.localSsmG;
+        runner.m_tpLocalSsmV     = sh.localSsmV;
+        runner.m_tpLocalExpFfn   = sh.localFf;
+        runner.m_tpLocalShFfn    = sh.localShFfn;
+        runner.m_outputDeviceIdx = 0;
     }
 
     /// @brief Completes tensor-parallel initialization (`REQ-008`, `REQ-019-01`).
@@ -2661,16 +3042,8 @@ struct RunnerInitOps {
         if (!sh.has_value()) {
             return std::unexpected(sh.error());
         }
-        runner.m_tensorParallel  = true;
-        runner.m_tpSize          = sh->tp;
-        runner.m_tpLocalQHeads   = sh->localQHeads;
-        runner.m_tpLocalKVHeads  = sh->localKVHeads;
-        runner.m_tpLocalSsmG     = sh->localSsmG;
-        runner.m_tpLocalSsmV     = sh->localSsmV;
-        runner.m_tpLocalExpFfn   = sh->localFf;
-        runner.m_tpLocalShFfn    = sh->localShFfn;
-        runner.m_outputDeviceIdx = 0;
-        const ApiVoid ok2        = bindHost(*runner.m_model, "token_embd.weight", runner.m_tokEmbd);
+        applyTpShapes(runner, *sh);
+        const ApiVoid ok2 = bindHost(*runner.m_model, "token_embd.weight", runner.m_tokEmbd);
         if (!ok2.has_value()) {
             return ok2;
         }
@@ -2683,7 +3056,7 @@ struct RunnerInitOps {
             return ok;
         }
         const std::pair<std::size_t, bool> gpuBudget                   = computeMinTpGpuBudget(runner);
-        const std::expected<std::size_t, herald::types::APIError> used = loadAllTpLayers(runner, *sh, fp, gpuBudget);
+        const std::expected<std::size_t, herald::types::APIError> used = loadAllTpLayers(runner, *sh, fp, gpuBudget, hasOutputWeight);
         if (!used.has_value()) {
             return std::unexpected(used.error());
         }
@@ -2695,8 +3068,35 @@ struct RunnerInitOps {
         if (!mtp.has_value()) {
             return mtp;
         }
+        if (sh->hasAnyPle) {
+            finalizePleTable(runner);
+        }
         spawnTpWorkers(runner, sh->tp);
         return { };
+    }
+
+    /// @brief Computes free-VRAM budget for a single PP device slot (`REQ-008`, `REQ-019-01`).
+    [[nodiscard]] static std::size_t computeSinglePpDeviceBudget(
+        const compute::Backend& b,
+        std::size_t devIdx,
+        std::size_t numDevices,
+        std::size_t baseReserve) noexcept
+    {
+        const std::size_t totalGlobalMem = b.deviceGlobalMemBytes();
+        if ((b.info().kind == compute::BackendKind::CpuReference) || (totalGlobalMem == 0U)) {
+            return 0U;
+        }
+        const compute::DeviceTopologyInfo topo = b.deviceTopology();
+        const bool primaryMulti                = (devIdx == 0U) && (numDevices > 1U);
+        const std::size_t dispOff              = primaryMulti ? (2600ULL * 1024ULL * 1024ULL) : 0ULL;
+        const std::size_t fallbackFree         = totalGlobalMem - std::min(totalGlobalMem, dispOff);
+        const std::size_t baseFree             = (topo.freeMemBytes > 0U) ? topo.freeMemBytes : fallbackFree;
+        std::size_t dispHeadroom               = 0U;
+        if (primaryMulti && (topo.freeMemBytes > 0U) && ((topo.freeMemBytes * 10ULL) < (totalGlobalMem * 9ULL))) {
+            dispHeadroom = 1024ULL * 1024ULL * 1024ULL;
+        }
+        const std::size_t reserve = baseReserve + dispHeadroom;
+        return baseFree - std::min(baseFree, reserve);
     }
 
     /// @brief Computes free-VRAM budgets per device for PP placement (`REQ-008`, `REQ-019-01`).
@@ -2707,28 +3107,43 @@ struct RunnerInitOps {
         const Qwen4ExpConfig& c      = runner.m_config;
         const std::size_t numDevices = runner.m_devices.size();
         std::vector<std::size_t> budget(numDevices, 0);
-        totalBudget                  = 0;
-        const std::size_t estKvBytes = compute::kvCacheRowBytes(runner.m_options.kvCacheType, static_cast<std::size_t>(c.numKVHeads) * c.headDim)
-            * std::min<std::size_t>(runner.m_options.maxContextTokens, 8192) * 2ULL;
+        totalBudget           = 0;
         std::size_t qsaLayers = 0;
         for (const bool rec : c.recurrentLayers) {
             qsaLayers += rec ? std::size_t { 0 } : std::size_t { 1 };
         }
-        const std::size_t estKvState = qsaLayers * estKvBytes + (c.numLayers - qsaLayers) * (2ULL * 1024ULL * 1024ULL);
+        const std::size_t batchCap         = std::clamp<std::size_t>(std::max(runner.m_options.maxPrefillBatch, Qwen4ExpModelRunner::kMaxSpecBatch), 1U, Qwen4ExpModelRunner::kMaxPrefillBatch);
+        const std::size_t batchScratchEst  = batchCap * 640ULL * 1024ULL;
+        const std::size_t recLayers        = (c.numLayers > qsaLayers) ? (c.numLayers - qsaLayers) : 0U;
+        const std::size_t specSnapPerLayer = (Qwen4ExpModelRunner::kMaxSpecBatch - 1U) * static_cast<std::size_t>(c.ssmTimeStepRank) * c.ssmStateSize * c.ssmStateSize * sizeof(float);
+        const std::size_t specReserve      = ((recLayers + numDevices - 1U) / numDevices) * specSnapPerLayer;
+        const std::size_t baseReserve      = (1024ULL * 1024ULL * 1024ULL) + batchScratchEst + specReserve;
         for (std::size_t d = 0; d < numDevices; ++d) {
-            const compute::Backend& b        = *runner.m_devices[d].backend;
-            const std::size_t totalGlobalMem = b.deviceGlobalMemBytes();
-            if ((b.info().kind == compute::BackendKind::CpuReference) || (totalGlobalMem == 0)) {
-                continue;
-            }
-            const compute::DeviceTopologyInfo topo = b.deviceTopology();
-            const std::size_t dispOff              = ((d == 0) && (numDevices > 1)) ? (2600ULL * 1024ULL * 1024ULL) : 0ULL;
-            const std::size_t baseFree             = (topo.freeMemBytes > 0) ? topo.freeMemBytes : ((totalGlobalMem > dispOff) ? (totalGlobalMem - dispOff) : 0ULL);
-            const std::size_t reserve              = (estKvState / numDevices) + (1024ULL * 1024ULL * 1024ULL);
-            budget[d]                              = (baseFree > reserve) ? (baseFree - reserve) : 0;
+            budget[d] = computeSinglePpDeviceBudget(*runner.m_devices[d].backend, d, numDevices, baseReserve);
             totalBudget += budget[d];
         }
         return budget;
+    }
+
+    /// @brief Releases uploaded PP output-head tensor pages on non-CPU backends (`REQ-019-01`).
+    static void releasePpOutputPages(const gguf::ShardedModel& model, const compute::Backend& outB, const ModelDims& dims) noexcept
+    {
+        if (outB.info().kind == compute::BackendKind::CpuReference) {
+            return;
+        }
+        const std::array<std::string_view, 2> names { "output_hc_down.weight", "output_hc_up.weight" };
+        for (const std::string_view name : names) {
+            const std::optional<gguf::TensorRef> ref = model.findTensor(name);
+            if (ref.has_value()) {
+                model.releaseTensorPages(*ref);
+            }
+        }
+        if (dims.hasOutputWeight) {
+            const std::optional<gguf::TensorRef> ref = model.findTensor("output.weight");
+            if (ref.has_value()) {
+                model.releaseTensorPages(*ref);
+            }
+        }
     }
 
     /// @brief Loads host token/PLE tables and output-device LM head (`REQ-019-01`).
@@ -2760,6 +3175,7 @@ struct RunnerInitOps {
         if (!ok) {
             return ok;
         }
+        releasePpOutputPages(*runner.m_model, outB, dims);
         return dims.hasAnyPle ? bindPleTable(runner) : ApiVoid { };
     }
 
@@ -3022,6 +3438,39 @@ struct RunnerInitOps {
         return m;
     }
 
+    /// @brief Uploads PP attention/QSA/shared-expert/MoE weights and releases uploaded pages (`REQ-008`, `REQ-019-01`).
+    [[nodiscard]] static ApiVoid loadPpLayerBody(
+        Qwen4ExpModelRunner& runner,
+        compute::Backend& devB,
+        const ModelDims& dims,
+        std::uint32_t i,
+        bool wantMoe)
+    {
+        const Qwen4ExpConfig& c = runner.m_config;
+        const std::string pfx   = "blk." + std::to_string(i) + ".";
+        LayerWeights& layer     = runner.m_layers[i];
+        const ApiVoid ok2       = loadPpLayerAttn(runner, devB, dims, pfx, layer);
+        if (!ok2.has_value()) {
+            return ok2;
+        }
+        if (!layer.isRecurrent) {
+            const std::uint32_t layerCr = (i < c.indexerCompressRatios.size()) ? c.indexerCompressRatios[i] : c.indexerCompressRatio;
+            const ApiVoid qsa           = loadQsaInto(runner, devB, pfx, layerCr, layer);
+            if (!qsa.has_value()) {
+                return qsa;
+            }
+        }
+        const ApiVoid ok = loadSharedExpertWeights(devB, *runner.m_model, pfx, layer);
+        if (!ok.has_value()) {
+            return ok;
+        }
+        const ApiVoid moeOk = loadPpLayerMoe(runner, devB, pfx, layer, wantMoe);
+        if (moeOk.has_value() && (devB.info().kind != compute::BackendKind::CpuReference)) {
+            releaseTpUploadedLayerPages(*runner.m_model, pfx, layer.isRecurrent, false);
+        }
+        return moeOk;
+    }
+
     /// @brief Loads one PP trunk layer (`REQ-008`, `REQ-019-01`).
     [[nodiscard]] static ApiVoid loadPpLayer(
         Qwen4ExpModelRunner& runner,
@@ -3053,22 +3502,7 @@ struct RunnerInitOps {
         if (!pleOk.has_value()) {
             return pleOk;
         }
-        const ApiVoid ok2 = loadPpLayerAttn(runner, devB, dims, pfx, layer);
-        if (!ok2.has_value()) {
-            return ok2;
-        }
-        if (!layer.isRecurrent) {
-            const std::uint32_t layerCr = (i < c.indexerCompressRatios.size()) ? c.indexerCompressRatios[i] : c.indexerCompressRatio;
-            const ApiVoid qsa           = loadQsaInto(runner, devB, pfx, layerCr, layer);
-            if (!qsa.has_value()) {
-                return qsa;
-            }
-        }
-        const ApiVoid ok = loadSharedExpertWeights(devB, *runner.m_model, pfx, layer);
-        if (!ok.has_value()) {
-            return ok;
-        }
-        return loadPpLayerMoe(runner, devB, pfx, layer, plan.wantMoeOnDevice[i]);
+        return loadPpLayerBody(runner, devB, dims, i, plan.wantMoeOnDevice[i]);
     }
 
     /// @brief Allocates PP scratch buffers for one active device slot (`REQ-008`, `REQ-019-01`).
@@ -3248,8 +3682,15 @@ struct RunnerInitOps {
         releaseTpOutputShards(runner);
         for (LayerWeights& layer : runner.m_layers) {
             if (!runner.m_devices.empty() && (runner.m_devices[0].backend != nullptr)) {
-                freeBuf(*runner.m_devices[0].backend, layer.pleKey.id);
-                freeBuf(*runner.m_devices[0].backend, layer.pleValue.id);
+                compute::Backend& b0 = *runner.m_devices[0].backend;
+                freeBuf(b0, layer.pleKey.id);
+                freeBuf(b0, layer.pleValue.id);
+                freeBuf(b0, layer.pleNormKeyDev);
+                freeBuf(b0, layer.pleNormQueryDev);
+                freeBuf(b0, layer.pleNormConvDev);
+                freeBuf(b0, layer.pleConv1dDev);
+                freeBuf(b0, layer.pleConvRingDev);
+                freeBuf(b0, layer.pleConvRingPrevDev);
             }
             for (LayerShard& sh : layer.shards) {
                 if ((sh.deviceIdx < runner.m_devices.size()) && (runner.m_devices[sh.deviceIdx].backend != nullptr)) {
@@ -3359,34 +3800,24 @@ struct RunnerInitOps {
         (void)std::fflush(stderr);
     }
 
-    /// @brief Completes pipeline-parallel initialization (`REQ-008`, `REQ-019-01`).
-    [[nodiscard]] static ApiVoid initializePipelineParallel(
+    /// @brief Computes auxiliary VRAM reserved on the PP output device for DFlash2/MTP (`REQ-008`, `REQ-019-01`).
+    [[nodiscard]] static std::size_t computePpAuxOutputReserve(const Qwen4ExpModelRunner& runner) noexcept
+    {
+        if (!runner.m_options.dflashModelPath.empty()) {
+            return 640ULL * 1024ULL * 1024ULL;
+        }
+        if (runner.m_options.enableMtp && (runner.m_config.numMtpLayers > 0U)) {
+            return 768ULL * 1024ULL * 1024ULL;
+        }
+        return 0ULL;
+    }
+
+    /// @brief Finalises PP scratch buffers, MTP/DFlash2 drafters, and PLE backing (`REQ-008`, `REQ-019-01`).
+    [[nodiscard]] static ApiVoid finalizePpTail(
         Qwen4ExpModelRunner& runner,
         const ModelDims& dims,
-        const LayerFootprints& fp)
+        const std::vector<bool>& deviceHasPle)
     {
-        const Qwen4ExpConfig& c               = runner.m_config;
-        std::size_t totalBudget               = 0;
-        const std::vector<std::size_t> budget = computePpDeviceBudgets(runner, totalBudget);
-        const std::size_t targetMoe           = runner.m_options.gpuMoeLayers.has_value()
-            ? std::min<std::size_t>(*runner.m_options.gpuMoeLayers, c.numLayers)
-            : ((totalBudget > 0) ? c.numLayers : 0);
-        const PipelineLayerPlan plan          = planPipelineLayerPlacement(PipelinePlacementInput {
-            budget, fp.denseBytes, fp.moeBytes, &fp.moeSupported, fp.outputBytes, targetMoe, runner.m_options.gpuMoeLayers.has_value() });
-        runner.m_outputDeviceIdx              = plan.outputDeviceIdx;
-        const ApiVoid out                     = loadPpOutputWeights(runner, dims);
-        if (!out) {
-            return out;
-        }
-        std::vector<bool> deviceHasPle(runner.m_devices.size(), false);
-        runner.m_layers.resize(c.numLayers);
-        for (std::uint32_t i = 0; i < c.numLayers; ++i) {
-            const ApiVoid lr = loadPpLayer(runner, dims, i, plan, deviceHasPle);
-            if (!lr) {
-                return lr;
-            }
-            logLayerLoadProgress(i + 1U, c.numLayers, plan.layerDevice[i]);
-        }
         const ApiVoid sc = allocPpDeviceScratch(runner, dims, deviceHasPle);
         if (!sc) {
             return sc;
@@ -3403,8 +3834,43 @@ struct RunnerInitOps {
         if (!qsa) {
             return qsa;
         }
+        if (dims.hasAnyPle) {
+            finalizePleTable(runner);
+        }
         resizeHostBuffers(runner, dims.hcDim, dims.pleTotalDim, dims.hasAnyPle);
         return { };
+    }
+
+    /// @brief Completes pipeline-parallel initialization (`REQ-008`, `REQ-019-01`).
+    [[nodiscard]] static ApiVoid initializePipelineParallel(
+        Qwen4ExpModelRunner& runner,
+        const ModelDims& dims,
+        const LayerFootprints& fp)
+    {
+        const Qwen4ExpConfig& c               = runner.m_config;
+        std::size_t totalBudget               = 0;
+        const std::vector<std::size_t> budget = computePpDeviceBudgets(runner, totalBudget);
+        const std::size_t targetMoe           = runner.m_options.gpuMoeLayers.has_value()
+            ? std::min<std::size_t>(*runner.m_options.gpuMoeLayers, c.numLayers)
+            : ((totalBudget > 0) ? c.numLayers : 0);
+        const std::size_t auxOutReserve       = computePpAuxOutputReserve(runner);
+        const PipelineLayerPlan plan          = planPipelineLayerPlacement(PipelinePlacementInput {
+            budget, fp.denseBytes, fp.moeBytes, &fp.moeSupported, fp.outputBytes + auxOutReserve, targetMoe, runner.m_options.gpuMoeLayers.has_value() });
+        runner.m_outputDeviceIdx              = plan.outputDeviceIdx;
+        const ApiVoid out                     = loadPpOutputWeights(runner, dims);
+        if (!out) {
+            return out;
+        }
+        std::vector<bool> deviceHasPle(runner.m_devices.size(), false);
+        runner.m_layers.resize(c.numLayers);
+        for (std::uint32_t i = 0; i < c.numLayers; ++i) {
+            const ApiVoid lr = loadPpLayer(runner, dims, i, plan, deviceHasPle);
+            if (!lr) {
+                return lr;
+            }
+            logLayerLoadProgress(i + 1U, c.numLayers, plan.layerDevice[i]);
+        }
+        return finalizePpTail(runner, dims, deviceHasPle);
     }
 };
 /// @endcond
@@ -3463,6 +3929,11 @@ void Qwen4ExpModelRunner::releaseBuffers() noexcept
             RunnerInitOps::releaseDeviceAuxScratch(*d.backend, d);
         }
     }
+    if (m_pleAnonPtr != nullptr) {
+        (void)::munmap(m_pleAnonPtr, m_pleAnonBytes);
+        m_pleAnonPtr   = nullptr;
+        m_pleAnonBytes = 0U;
+    }
 }
 
 ApiRunner Qwen4ExpModelRunner::initialize(
@@ -3480,7 +3951,7 @@ ApiRunner Qwen4ExpModelRunner::initialize(
     if (dims.kvRowBytes == 0) {
         return std::unexpected(detail::runnerError("Invalid KV cache type", "invalid_kv_cache_type"));
     }
-    const RunnerInitOps::LayerFootprints fp = RunnerInitOps::measureLayerFootprints(*runner->m_model, runner->m_config, dims, options.maxContextTokens);
+    const RunnerInitOps::LayerFootprints fp = RunnerInitOps::measureLayerFootprints(*runner->m_model, runner->m_config, dims, options);
     if (options.tensorParallel && (runner->m_devices.size() >= 2)) {
         const ApiVoid tp = RunnerInitOps::initializeTensorParallel(*runner, fp, dims.hasOutputWeight);
         return tp ? ApiRunner { std::move(runner) } : std::unexpected(tp.error());

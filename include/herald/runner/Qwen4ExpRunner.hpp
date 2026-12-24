@@ -156,6 +156,57 @@ struct Qwen4ExpConfig {
     std::vector<std::uint64_t> pleHeadVocabSizes; ///< Per-head prime table sizes.
 };
 
+/// @brief Host I/O strategy for the shard-2 PLE n-gram embedding table (`REQ-019-01`, `REQ-019-02`).
+enum class PleIoMode : std::uint8_t {
+    Auto, ///< Keep `mmap` on non-ZFS; on OpenZFS use resident anonymous THP `ram` when RAM fits, else `pread()`.
+    Ram, ///< Materialise the PLE table into read-only anonymous THP RAM and release file VFS pages.
+    Mmap, ///< Force zero-copy `mmap` lookups regardless of filesystem type.
+    Pread ///< Force `pread()` lookups and drop VFS page-cache pages for the PLE tensor.
+};
+
+/// @brief Minimum host `MemAvailable` headroom preserved above the PLE table size for automatic `ram`/`mmap` (`8 GiB`, `REQ-019-01`).
+inline constexpr std::size_t kPleMmapHeadroomBytes = 8ULL * 1024ULL * 1024ULL * 1024ULL;
+
+/// @brief Resolves the effective PLE table I/O policy for this host (`REQ-019-02`).
+/// @details Honours explicit `Ram`, `Mmap`, or `Pread` overrides. Under `Auto`, keeps zero-copy `mmap`
+///          on non-ZFS filesystems. On OpenZFS, never returns `Mmap`: picks anonymous THP `Ram` when
+///          `effectiveMemAvailableBytes` holds `pleBytes + kPleMmapHeadroomBytes`, else `Pread`.
+/// @param[in] requested Configured PLE I/O policy.
+/// @param[in] isZfs `true` when the shard resides on an OpenZFS filesystem.
+/// @param[in] pleBytes Byte footprint of `per_layer_token_embd.weight`.
+/// @param[in] effectiveMemAvailableBytes Host `MemAvailable` plus reclaimable ZFS ARC in bytes (`0` when unknown).
+/// @return Effective `PleIoMode` (`Ram`, `Mmap`, or `Pread`).
+/// @throws None (noexcept).
+[[nodiscard]] PleIoMode resolvePleIoMode(
+    PleIoMode requested,
+    bool isZfs,
+    std::size_t pleBytes,
+    std::size_t effectiveMemAvailableBytes) noexcept;
+
+/// @brief Decides whether `m_pleTable` lookups should use `pread()` rather than RAM/`mmap` (`REQ-019-02`).
+/// @param[in] mode Configured PLE I/O policy.
+/// @param[in] isZfs `true` when the shard resides on an OpenZFS filesystem.
+/// @param[in] pleBytes Byte footprint of `per_layer_token_embd.weight`.
+/// @param[in] hostMemAvailableBytes Linux `MemAvailable` (plus reclaimable ARC on OpenZFS) in bytes (`0` when unknown).
+/// @return `true` when `resolvePleIoMode(...) == PleIoMode::Pread`.
+/// @throws None (noexcept).
+[[nodiscard]] bool shouldUseZfsPlePread(
+    PleIoMode mode,
+    bool isZfs,
+    std::size_t pleBytes,
+    std::size_t hostMemAvailableBytes) noexcept;
+
+/// @brief Decides whether `--split-mode auto` should choose tensor parallelism over pipeline parallelism (`REQ-019-06`).
+/// @details Returns `false` for fewer than two GPUs, when DFlash2 is enabled, when any GPU sits behind
+///          a narrow PCIe link (`< 12.0 GB/s`), or when free VRAM across GPUs is asymmetric (`min < 0.88 * max`).
+/// @param[in] topologies Per-device topology records reported by compute backends.
+/// @param[in] hasDflash `true` when a DFlash2 draft model is configured.
+/// @return `true` when symmetric tensor parallelism is beneficial and safe.
+/// @throws None (noexcept).
+[[nodiscard]] bool shouldUseAutoTensorParallel(
+    std::span<const compute::DeviceTopologyInfo> topologies,
+    bool hasDflash) noexcept;
+
 /// @brief Runtime options configuring `Qwen4ExpModelRunner` (`REQ-005-04`, `REQ-006-01`, `REQ-008`, `REQ-019-01`).
 struct Qwen4ExpRunnerOptions {
     std::size_t maxConcurrent { 1 }; ///< Maximum simultaneous requests (`429` bound).
@@ -165,6 +216,7 @@ struct Qwen4ExpRunnerOptions {
     bool kvGrow { true }; ///< Grow-on-demand KV allocation starting at `min(maxContextTokens, kvGrowStep)` (`REQ-019-01`).
     std::size_t kvGrowStep { 8192 }; ///< Token increment used when growing KV caches (`--kv-grow`, `REQ-019-01`).
     bool kvStreaming { true }; ///< Stream overflow sparse Q4_0 KV from `PinnedHostZeroCopy` above VRAM cap (`REQ-019-01`).
+    PleIoMode pleIoMode { PleIoMode::Auto }; ///< Host PLE n-gram table I/O policy (`REQ-019-01`, `REQ-019-02`).
     bool enableThinking { false }; ///< Leaves `<think>` open when `true`; closes `<think></think>` when `false`.
     compute::KvCacheType kvCacheType { compute::KvCacheType::F16 }; ///< Active KV cache format (`F16`, `Q8_0`, `Q4_0`, `F32`).
     std::size_t prefixCacheSlots { 4 }; ///< Maximum cached prefix snapshots (`0` disables prefix caching, `REQ-019-01`).
@@ -358,9 +410,14 @@ public:
     [[nodiscard]] bool dflashActive() const noexcept { return m_dflash != nullptr; }
 
     /// @brief Returns `true` when PLE n-gram lookups use `pread()` against OpenZFS ARC (`REQ-019-01`).
-    /// @return `true` if `m_pleTable` resides on OpenZFS and uses `pread()`, else `false` (`mmap`).
+    /// @return `true` if `m_pleTable` uses `pread()`, else `false` (`ram` or `mmap`).
     /// @throws None (noexcept).
     [[nodiscard]] bool pleUsesPread() const noexcept { return m_pleUsePread; }
+
+    /// @brief Returns the active resolved PLE table I/O strategy (`REQ-019-02`).
+    /// @return Effective `PleIoMode` (`Ram`, `Mmap`, or `Pread`).
+    /// @throws None (noexcept).
+    [[nodiscard]] PleIoMode activePleIoMode() const noexcept { return m_activePleIoMode; }
 
     /// @brief Returns `true` when QSA sparse FlashAttention indexer weights are loaded and active (`REQ-019-01`).
     /// @return `true` if QSA sparse attention is active.
@@ -520,8 +577,10 @@ private:
         compute::BufferId pleNormConvDev { compute::invalidBufferId }; ///< Device copy of `pleNormConv` (`REQ-019-01`).
         compute::BufferId pleConv1dDev { compute::invalidBufferId }; ///< Device copy of `pleConv1d` (`REQ-019-01`).
         compute::BufferId pleConvRingDev { compute::invalidBufferId }; ///< Circular device conv1d ring `[histLen * hcDim]`.
+        compute::BufferId pleConvRingPrevDev { compute::invalidBufferId }; ///< Pre-verify backup ring for on-device rollback (`REQ-020-02`, `REQ-021-02`).
         std::size_t pleHistLen { 0 }; ///< Logical circular ring length `(convKernel - 1) * ngramSize`.
         std::size_t pleRingHead { 0 }; ///< Ring index pointing to the oldest history frame.
+        std::size_t pleVerifySavedHead { 0 }; ///< Saved `pleRingHead` prior to speculative verify batch (`REQ-020-02`, `REQ-021-02`).
         bool pleRingOnDevice { false }; ///< `true` when `pleConvRingDev` holds the canonical PLE history.
         std::vector<float> pleConvHistory; ///< Circular/shifted conv history `[histLen * hcDim]`.
         std::array<std::vector<float>, kMaxSpecBatch - 1> pleConvHistorySnaps; ///< Speculative rollback snapshots for `pleConvHistory` (`REQ-020-02`, `REQ-021-02`).
@@ -732,6 +791,8 @@ private:
         compute::BufferId bufSsmSnapF16 { compute::invalidBufferId }; ///< Reusable on-GPU FP16 snapshot scratch for `ssmState` (`REQ-019-01`).
         std::size_t ssmSnapF16Elems { 0 }; ///< Capacity of `bufSsmSnapF16` in `uint16_t` elements.
         compute::BufferId bufVerifyLogits { compute::invalidBufferId }; ///< Batched verification logits `[kMaxSpecBatch * shardVocab]` (`REQ-020-02`).
+        compute::BufferId bufVerifyTopKVals { compute::invalidBufferId }; ///< Batched verify top-K logit values `[kMaxSpecBatch * 256]` (`REQ-020-02`).
+        compute::BufferId bufVerifyTopKIds { compute::invalidBufferId }; ///< Batched verify top-K/argmax IDs `[kMaxSpecBatch * 256]` (`REQ-020-02`).
 
         // 2-slot VRAM cold-expert staging ring for async H2D overlap during prefill (REQ-008, REQ-019-01).
         std::array<compute::BufferId, 2> stageGate { compute::invalidBufferId, compute::invalidBufferId }; ///< Ping-pong VRAM gate staging slots.
@@ -1307,8 +1368,11 @@ private:
     // Model-level tensors.
     HostTensor m_tokEmbd; ///< Zero-copy `token_embd.weight`.
     HostTensor m_pleTable; ///< Shard-2 `per_layer_token_embd.weight`.
+    void* m_pleAnonPtr { nullptr }; ///< Anonymous THP RAM mapping when `m_activePleIoMode == PleIoMode::Ram`.
+    std::size_t m_pleAnonBytes { 0 }; ///< Byte size of `m_pleAnonPtr`.
     std::size_t m_pleShardIndex { 0 }; ///< Shard index owning `m_pleTable`.
-    bool m_pleUsePread { false }; ///< `true` when `m_pleTable` resides on OpenZFS (use `pread` for ARC).
+    PleIoMode m_activePleIoMode { PleIoMode::Mmap }; ///< Resolved PLE table I/O mode (`REQ-019-02`).
+    bool m_pleUsePread { false }; ///< `true` when `m_pleTable` uses `pread()` against OpenZFS ARC.
     std::vector<float> m_outputHcNorm; ///< Final HC mixer norm gamma `[hiddenDim]` (or `[hcDim]`).
     compute::BufferId m_outputHcNormDev { compute::invalidBufferId }; ///< Device copy of `m_outputHcNorm`.
     std::size_t m_outputHcNormElems { 0 }; ///< Logical element count of `m_outputHcNorm`.
@@ -1363,6 +1427,7 @@ private:
         std::vector<float> mtpLastHidden; ///< Last trunk `res_hc` `[hcDim]` captured at snapshot end (`REQ-019-01`).
         std::vector<std::vector<std::byte>> qsaRawRings; ///< QSA `idxKRawRing` bytes per QSA layer/shard (`REQ-019-01`).
         std::vector<std::vector<std::byte>> qsaPoolCaches; ///< QSA `idxKPoolCache` bytes per QSA layer/shard (`REQ-019-01`).
+        std::optional<DFlash2Drafter::Snapshot> dflashSnap; ///< Optional DFlash2 sliding-window KV snapshot (`REQ-021-02`).
         std::size_t totalBytes { 0 }; ///< Total resident host bytes for this snapshot.
     };
 
@@ -1381,7 +1446,20 @@ private:
         const PrefixSnapshot& snap,
         bool skipAppendOnlyCaches = false);
 
+    /// @brief Character-to-token boundary marker at a ChatML `<|im_start|>` delimiter (`REQ-019-07`).
+    struct PromptTokenBoundary {
+        std::size_t charOffset { 0 }; ///< UTF-8 byte offset in `m_cachedPromptText`.
+        std::size_t tokenOffset { 0 }; ///< Corresponding token count in `m_cachedPromptIds`.
+    };
+
     std::vector<PrefixSnapshot> m_prefixCache; ///< Bounded LRU cache of host-packed prefix snapshots.
+    std::vector<std::vector<std::byte>> m_stagingConvScratch; ///< Reusable convState snapshot buffers avoiding per-turn page faults (`REQ-019-03`).
+    std::vector<std::vector<std::byte>> m_stagingSsmScratch; ///< Reusable ssmState snapshot buffers avoiding per-turn page faults (`REQ-019-03`).
+    std::string m_cachedPromptText; ///< Most recently encoded formatted ChatML prompt (`REQ-019-07`).
+    std::vector<std::uint32_t> m_cachedPromptIds; ///< Token IDs corresponding to `m_cachedPromptText` (`REQ-019-07`).
+    std::vector<PromptTokenBoundary> m_cachedPromptBoundaries; ///< Monotonic `<|im_start|>` and EOF boundaries (`REQ-019-07`).
+    std::optional<speculative::NgramProposer> m_cachedProposer; ///< Cached incremental draftless proposer reused across turns (`REQ-020-02`).
+    std::vector<std::uint32_t> m_cachedProposerTokens; ///< Exact committed token sequence indexed by `m_cachedProposer` (`REQ-020-02`).
     std::vector<std::uint32_t> m_liveTokens; ///< Exact token prefix currently resident in live state.
     std::uint64_t m_prefixCacheTick { 0 }; ///< Monotonic LRU counter.
     std::atomic<std::uint64_t> m_prefixCacheHitsAtomic { 0 }; ///< Lock-free prefix cache hit counter (`REQ-018-05`).
@@ -1430,6 +1508,7 @@ private:
     std::atomic<std::uint64_t> m_mtpDraftsAcceptedTotal { 0 }; ///< Lock-free cumulative MTP accepted drafts (`REQ-018-05`, `REQ-019-01`).
     std::unique_ptr<DFlash2Drafter> m_dflash; ///< Optional DFlash2 parallel block drafter (`REQ-021-02`).
     std::vector<int> m_dflashLayerSlot; ///< Maps trunk layer index to DFlash2 tap slot (`-1` if unused).
+    std::size_t m_dflashOnDeviceCount { 0 }; ///< Tokens currently tapped directly into `outDev.bufDflashConcat` on GPU (`REQ-021-02`).
     std::vector<float> m_dflashTapHost; ///< Host interleaved target features `[batch, nTarget * hiddenDim]`.
     std::vector<float> m_dflashMeanHost; ///< Reusable host staging `[batch, hiddenDim]` for one tapped layer.
 };

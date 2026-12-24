@@ -1006,7 +1006,7 @@ package HeraldRequirements {
         doc /* The CLI bootstrap shall parse Qwen4Exp offload, QSA, MTP, KV growth, and streaming flags. */
         @NormativeRef {
             spec_name = "GGUF v3";
-            clause = "--kv-grow/--no-kv-grow, --kv-streaming/--no-kv-streaming, --ubatch, --moe-profile, --no-qsa, --no-mtp, --pipeline-windows";
+            clause = "--kv-grow/--no-kv-grow, --kv-streaming/--no-kv-streaming, --ple-io, --split-mode, --ubatch, --moe-profile, --no-qsa, --no-mtp, --pipeline-windows";
             uri = "https://github.com/ggml-org/ggml/blob/master/docs/gguf.md";
         }
         subject multi_arch : MultiArchModelProfile;
@@ -1081,7 +1081,7 @@ package HeraldRequirements {
         }
         @NormativeRef {
             spec_name = "Qwen4-35B-A3B";
-            clause = "Zero-refeed PP/TP Gated DeltaNet, conv1d, and PLE rollback verification";
+            clause = "Zero-refeed PP/TP Gated DeltaNet, conv1d, and PLE rollback verification (greedy and Leviathan stochastic)";
             uri = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF";
         }
         subject spec : DraftlessSpeculationProfile;
@@ -1108,7 +1108,7 @@ package HeraldRequirements {
         doc /* The Qwen4Exp runner shall verify draftless n-gram proposals using exact PP and TP rollback. */
         @NormativeRef {
             spec_name = "Qwen4-35B-A3B";
-            clause = "Zero-refeed PP/TP Gated DeltaNet, conv1d, and PLE rollback verification";
+            clause = "Zero-refeed PP/TP Gated DeltaNet, conv1d, and PLE rollback verification (greedy and Leviathan stochastic)";
             uri = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF";
         }
         subject spec : DraftlessSpeculationProfile;
@@ -1128,7 +1128,7 @@ package HeraldRequirements {
         doc /* The server shall optionally draft speculative token blocks using DFlash2 diffusion models. */
         @NormativeRef {
             spec_name = "DFlash2";
-            clause = "Parallel block-diffusion drafting, dynamic grouped conv, and low-rank path selector";
+            clause = "Parallel block-diffusion drafting, dynamic grouped conv, and greedy/stochastic low-rank path selector";
             uri = "https://huggingface.co/RadixArk";
         }
         @NormativeRef {
@@ -1138,7 +1138,7 @@ package HeraldRequirements {
         }
         @NormativeRef {
             spec_name = "Qwen4-35B-A3B";
-            clause = "Target layer hidden-state tapping and shared LM head drafting";
+            clause = "Target layer hidden-state tapping, shared LM head drafting, sliding-window prefix caching, and greedy/stochastic rollback verification";
             uri = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF";
         }
         @NormativeRef {
@@ -1160,7 +1160,7 @@ package HeraldRequirements {
         doc /* The DFlash2 drafter shall load GGUF weights and execute dynamic convolution block drafting. */
         @NormativeRef {
             spec_name = "DFlash2";
-            clause = "Parallel block-diffusion drafting, dynamic grouped conv, and low-rank path selector";
+            clause = "Parallel block-diffusion drafting, dynamic grouped conv, and greedy/stochastic low-rank path selector";
             uri = "https://huggingface.co/RadixArk";
         }
         subject dflash : DFlash2SpeculationProfile;
@@ -1170,7 +1170,7 @@ package HeraldRequirements {
         doc /* The Qwen4Exp runner shall tap target layers and verify DFlash2 blocks with exact rollback. */
         @NormativeRef {
             spec_name = "Qwen4-35B-A3B";
-            clause = "Target layer hidden-state tapping and shared LM head drafting";
+            clause = "Target layer hidden-state tapping, shared LM head drafting, sliding-window prefix caching, and greedy/stochastic rollback verification";
             uri = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF";
         }
         subject dflash : DFlash2SpeculationProfile;

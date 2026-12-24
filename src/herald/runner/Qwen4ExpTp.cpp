@@ -570,7 +570,19 @@ struct TpOps {
         if (!layer.hasPle) {
             return normReady;
         }
-        DeviceSlot& dev0                                      = runner.m_devices[0];
+        DeviceSlot& dev0 = runner.m_devices[0];
+        if (layer.pleConvRingDev != compute::invalidBufferId) {
+            const std::expected<void, herald::types::APIError> p = runner.runPleLayerDevice(dev0, layer, tokenId, false);
+            if (!p.has_value()) {
+                return std::unexpected(p.error());
+            }
+            const std::expected<void, herald::types::APIError> d = detail::wrapCompute(dev0.backend->download(dev0.bufResHc, std::as_writable_bytes(std::span(runner.m_hResHc))));
+            if (!d.has_value()) {
+                return std::unexpected(d.error());
+            }
+            const std::expected<void, herald::types::APIError> b = broadcastHostResidual(runner, runner.m_hResHc, false);
+            return b.has_value() ? std::expected<bool, herald::types::APIError>(false) : std::unexpected(b.error());
+        }
         const std::expected<void, herald::types::APIError> d2 = detail::wrapCompute(dev0.backend->download(dev0.bufResHc, std::as_writable_bytes(std::span(runner.m_hResHc))));
         if (!d2) {
             return std::unexpected(d2.error());
@@ -596,7 +608,19 @@ struct TpOps {
         if (!layer.hasPle) {
             return normReady;
         }
-        DeviceSlot& dev0                                      = runner.m_devices[0];
+        DeviceSlot& dev0 = runner.m_devices[0];
+        if (layer.pleConvRingDev != compute::invalidBufferId) {
+            const std::expected<void, herald::types::APIError> p = runner.runPleLayerBatchDevice(dev0, layer, tokens, runner.m_tokHistory, false);
+            if (!p.has_value()) {
+                return std::unexpected(p.error());
+            }
+            const std::expected<void, herald::types::APIError> d = detail::wrapCompute(dev0.backend->download(dev0.bufBatchResHc, std::as_writable_bytes(std::span(runner.m_hBatchResHc))));
+            if (!d.has_value()) {
+                return std::unexpected(d.error());
+            }
+            const std::expected<void, herald::types::APIError> b = broadcastHostResidual(runner, runner.m_hBatchResHc, true);
+            return b.has_value() ? std::expected<bool, herald::types::APIError>(false) : std::unexpected(b.error());
+        }
         const std::expected<void, herald::types::APIError> d2 = detail::wrapCompute(dev0.backend->download(dev0.bufBatchResHc, std::as_writable_bytes(std::span(runner.m_hBatchResHc))));
         if (!d2) {
             return std::unexpected(d2.error());

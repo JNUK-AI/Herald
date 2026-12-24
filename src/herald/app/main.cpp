@@ -48,6 +48,13 @@ enum class BackendMode : std::uint8_t {
     Cpu ///< Force `compute::CpuBackend`.
 };
 
+/// @brief Requested multi-GPU split strategy (`REQ-019-02`, `REQ-019-06`).
+enum class SplitMode : std::uint8_t {
+    Auto, ///< Pick tensor parallelism only on symmetric fast links without DFlash2.
+    Layer, ///< Pipeline-parallel layer splitting across devices.
+    Tensor ///< Force tensor parallelism across devices.
+};
+
 /// @brief Parsed command-line options for the Herald server executable.
 struct CliOptions {
     std::string host { "127.0.0.1" }; ///< Bind IPv4 address.
@@ -84,13 +91,15 @@ struct CliOptions {
     int keepAliveTimeoutMs { 5000 }; ///< Idle wait between keep-alive requests in milliseconds.
     std::size_t maxKeepAliveRequests { 64 }; ///< Maximum requests per persistent connection.
     bool logRequests { true }; ///< Emit compact JSON access log lines (`REQ-018-07`).
+    herald::runner::PleIoMode pleIoMode { herald::runner::PleIoMode::Auto }; ///< PLE table host I/O policy (`REQ-019-02`).
     std::optional<std::size_t> gpuMoeLayers { std::nullopt }; ///< Offloaded MoE layers (`REQ-019-02`).
     std::size_t ubatch { 512 }; ///< Prefill microbatch size (`[64, 2048]`).
     std::string moeProfilePath { }; ///< Optional MoE expert activation profile input path.
     std::string moeProfileOutPath { }; ///< Optional MoE expert activation profile output path.
     double pcieFrac { -1.0 }; ///< Optional cold-miss GPU PCIe fraction.
     std::optional<std::size_t> maxGpus { std::nullopt }; ///< Maximum OpenCL GPUs to use.
-    bool tensorParallel { false }; ///< Enable multi-GPU tensor parallelism.
+    SplitMode splitMode { SplitMode::Layer }; ///< Multi-GPU split mode (`REQ-019-02`, `REQ-019-06`).
+    bool tensorParallel { false }; ///< Resolved tensor-parallel override when `splitMode == Tensor`.
     bool showHelp { false }; ///< Print usage and exit cleanly when `true`.
 };
 
@@ -194,16 +203,57 @@ template <typename T>
     return std::nullopt;
 }
 
+/// @brief Parses a `herald::runner::PleIoMode` string token (`REQ-019-02`).
+/// @param[in] text Raw CLI argument (`"auto"`, `"ram"`, `"mmap"`, or `"pread"`).
+/// @return Parsed policy, or `std::nullopt`.
+/// @throws None (noexcept).
+[[nodiscard]] std::optional<herald::runner::PleIoMode> parsePleIoMode(std::string_view text) noexcept
+{
+    if (text == "auto") {
+        return herald::runner::PleIoMode::Auto;
+    }
+    if (text == "ram") {
+        return herald::runner::PleIoMode::Ram;
+    }
+    if (text == "mmap") {
+        return herald::runner::PleIoMode::Mmap;
+    }
+    if (text == "pread") {
+        return herald::runner::PleIoMode::Pread;
+    }
+    return std::nullopt;
+}
+
+/// @brief Formats an active `herald::runner::PleIoMode` for startup logs (`REQ-019-02`).
+/// @param[in] mode Resolved PLE I/O mode.
+/// @return Canonical startup log label.
+/// @throws None (noexcept).
+[[nodiscard]] std::string_view pleIoModeLabel(herald::runner::PleIoMode mode) noexcept
+{
+    switch (mode) {
+    case herald::runner::PleIoMode::Ram:
+        return ", ple=ram";
+    case herald::runner::PleIoMode::Pread:
+        return ", ple=zfs-pread";
+    case herald::runner::PleIoMode::Mmap:
+        return ", ple=mmap";
+    case herald::runner::PleIoMode::Auto:
+        return ", ple=auto";
+    default:
+        return ", ple=mmap";
+    }
+}
+
 /// @brief Prints command-line usage information to stdout.
 /// @throws None.
 void printUsage()
 {
     std::cout << "Usage: herald [--host <ipv4>] [--port <port>] [--api-key <token>] [--model <gguf-path>] [--model-id <name>] "
                  "[--backend auto|opencl|cpu] [--kernel-profile auto|generic|x86_64/generic|amd/zen3|amd/gfx1200] "
-                 "[--max-context <64..262144>] [--kv-grow|--no-kv-grow] [--kv-streaming|--no-kv-streaming] [--enable-thinking] [--kv-cache-type f16|q8_0|q4_0|f32] [--prefix-cache-type f16|q8_0|q4_0|f32] "
+                 "[--max-context <64..262144>] [--kv-grow|--no-kv-grow] [--kv-streaming|--no-kv-streaming] [--ple-io auto|ram|mmap|pread] [--enable-thinking] [--kv-cache-type f16|q8_0|q4_0|f32] [--prefix-cache-type f16|q8_0|q4_0|f32] "
                  "[--prefix-cache-slots <0..64>] [--no-prefix-cache] [--max-connections <n>] [--max-queued <0..64>] "
                  "[--queue-timeout-ms <0..600000>] [--read-timeout-ms <ms>] [--cors-origin <origin>] "
-                 "[--keep-alive-timeout-ms <0..600000>] [--max-keep-alive-requests <1..1024>] [--gpus auto|N] [--split-mode layer|tensor] [--tensor-parallel] [--gpu-moe-layers auto|N] [--ubatch <64..2048>] [--moe-profile <path>] [--moe-profile-out <path>] [--pcie-frac <0..1>] [--log-requests|--no-log-requests] [--no-mtp] [--mtp-drafts <1..3>] [--mtp-p-min <0..1>] [--pipeline-windows <1|2>] [--dflash-model <gguf-path>] [--no-qsa] "
+                 "[--keep-alive-timeout-ms <0..600000>] [--max-keep-alive-requests <1..1024>] [--gpus auto|N] [--split-mode auto|layer|tensor] [--tensor-parallel] [--gpu-moe-layers auto|N] [--ubatch <64..2048>] [--moe-profile <path>] [--moe-profile-out <path>] [--pcie-frac <0..1>] [--log-requests|--no-log-requests] [--no-mtp] [--mtp-drafts <1..3>] [--mtp-p-min <0..1>] [--pipeline-windows <1|2>] [--dflash-model <gguf-path>] [--no-qsa] "
                  "[--spec-type off|pld|sam|prompt-lookup|ngram-simple|ngram-map-k] [--spec-k <2..4>] [--spec-n <2..64>] [--spec-m <1..64>] [--spec-min-hits <1..1000>]\n";
 }
 
@@ -239,6 +289,7 @@ void printUsage()
         return true;
     }
     if (arg == "--tensor-parallel") {
+        opts.splitMode      = SplitMode::Tensor;
         opts.tensorParallel = true;
         return true;
     }
@@ -359,11 +410,22 @@ void printUsage()
         return parseKernelProfileFlag(val, opts);
     }
     if (arg == "--split-mode") {
-        if ((val != "layer") && (val != "tensor")) {
-            return -1;
+        if (val == "auto") {
+            opts.splitMode      = SplitMode::Auto;
+            opts.tensorParallel = false;
+            return 1;
         }
-        opts.tensorParallel = (val == "tensor");
-        return 1;
+        if (val == "layer") {
+            opts.splitMode      = SplitMode::Layer;
+            opts.tensorParallel = false;
+            return 1;
+        }
+        if (val == "tensor") {
+            opts.splitMode      = SplitMode::Tensor;
+            opts.tensorParallel = true;
+            return 1;
+        }
+        return -1;
     }
     return 0;
 }
@@ -444,6 +506,9 @@ template <typename Enum, typename Fn>
     }
     if (arg == "--prefix-cache-type") {
         return assignEnum(val, parsePrefixPrecision, opts.prefixCachePrecision);
+    }
+    if (arg == "--ple-io") {
+        return assignEnum(val, parsePleIoMode, opts.pleIoMode);
     }
     if (arg == "--spec-type") {
         return assignEnum(val, speculative::parseNgramKind, opts.specType);
@@ -703,21 +768,31 @@ void logBackends(std::string_view arch, const std::vector<std::shared_ptr<comput
     std::vector<std::shared_ptr<compute::Backend>> backends)
 {
     herald::runner::Qwen4ExpRunnerOptions q4Opts;
-    q4Opts.maxQueued                                                                                    = opts.maxQueued;
-    q4Opts.queueTimeoutMs                                                                               = opts.queueTimeoutMs;
-    q4Opts.maxContextTokens                                                                             = opts.maxContextTokens;
-    q4Opts.kvGrow                                                                                       = opts.kvGrow;
-    q4Opts.kvStreaming                                                                                  = opts.kvStreaming;
-    q4Opts.enableThinking                                                                               = opts.enableThinking;
-    q4Opts.kvCacheType                                                                                  = opts.kvCacheType;
-    q4Opts.prefixCacheSlots                                                                             = opts.prefixCacheSlots;
-    q4Opts.prefixCachePrecision                                                                         = opts.prefixCachePrecision;
-    q4Opts.gpuMoeLayers                                                                                 = opts.gpuMoeLayers;
-    q4Opts.maxPrefillBatch                                                                              = opts.ubatch;
-    q4Opts.moeProfilePath                                                                               = opts.moeProfilePath;
-    q4Opts.moeProfileOutPath                                                                            = opts.moeProfileOutPath;
-    q4Opts.pcieFrac                                                                                     = opts.pcieFrac;
-    q4Opts.tensorParallel                                                                               = opts.tensorParallel;
+    q4Opts.maxQueued            = opts.maxQueued;
+    q4Opts.queueTimeoutMs       = opts.queueTimeoutMs;
+    q4Opts.maxContextTokens     = opts.maxContextTokens;
+    q4Opts.kvGrow               = opts.kvGrow;
+    q4Opts.kvStreaming          = opts.kvStreaming;
+    q4Opts.pleIoMode            = opts.pleIoMode;
+    q4Opts.enableThinking       = opts.enableThinking;
+    q4Opts.kvCacheType          = opts.kvCacheType;
+    q4Opts.prefixCacheSlots     = opts.prefixCacheSlots;
+    q4Opts.prefixCachePrecision = opts.prefixCachePrecision;
+    q4Opts.gpuMoeLayers         = opts.gpuMoeLayers;
+    q4Opts.maxPrefillBatch      = opts.ubatch;
+    q4Opts.moeProfilePath       = opts.moeProfilePath;
+    q4Opts.moeProfileOutPath    = opts.moeProfileOutPath;
+    q4Opts.pcieFrac             = opts.pcieFrac;
+    bool useTp                  = opts.tensorParallel;
+    if (opts.splitMode == SplitMode::Auto) {
+        std::vector<compute::DeviceTopologyInfo> topos;
+        topos.reserve(backends.size());
+        for (const std::shared_ptr<compute::Backend>& b : backends) {
+            topos.push_back(b->deviceTopology());
+        }
+        useTp = herald::runner::shouldUseAutoTensorParallel(topos, !opts.dflashModelPath.empty());
+    }
+    q4Opts.tensorParallel                                                                               = useTp;
     q4Opts.enableMtp                                                                                    = specCfg.enabled() ? false : opts.enableMtp;
     q4Opts.mtpDraftTokens                                                                               = opts.mtpDraftTokens;
     q4Opts.mtpPMin                                                                                      = opts.mtpPMin;
@@ -730,9 +805,11 @@ void logBackends(std::string_view arch, const std::vector<std::shared_ptr<comput
         std::cerr << "Failed to load Qwen4Exp model: " << loaded.error().message << '\n';
         return nullptr;
     }
+    const std::string_view pleTag   = ((*loaded)->config().pleNgramSize > 0U) ? pleIoModeLabel((*loaded)->activePleIoMode()) : "";
+    const std::string_view splitTag = ((*loaded)->deviceCount() >= 2U) ? ((*loaded)->tensorParallelActive() ? ", split=tp" : ", split=pp") : "";
     std::cout << "Loaded Qwen4Exp GGUF v3 model (" << (*loaded)->config().numLayers << " trunk layers, gpus=" << (*loaded)->deviceCount()
-              << ", kv_cache=" << kvTypeLabel(opts.kvCacheType) << ", prefix_cache=" << opts.prefixCacheSlots << "x" << precisionLabel(opts.prefixCachePrecision)
-              << ", MTP=" << ((*loaded)->mtpActive() ? "enabled" : "disabled") << ((*loaded)->dflashActive() ? ", DFlash2=enabled" : "") << ((*loaded)->pleUsesPread() ? ", ple=zfs-pread" : "") << ")\n";
+              << splitTag << ", kv_cache=" << kvTypeLabel(opts.kvCacheType) << ", prefix_cache=" << opts.prefixCacheSlots << "x" << precisionLabel(opts.prefixCachePrecision)
+              << ", MTP=" << ((*loaded)->mtpActive() ? "enabled" : "disabled") << ((*loaded)->dflashActive() ? ", DFlash2=enabled" : "") << pleTag << ")\n";
     return std::move(*loaded);
 }
 

@@ -741,6 +741,7 @@ private:
         herald::types::FinishReason reason { herald::types::FinishReason::Length }; ///< Active finish reason.
         bool cancelled { false }; ///< Set when `onToken` returns `false`.
         bool stopLoop { false }; ///< Set on stop token, stop sequence, or cancellation.
+        bool emittedStreamEvent { false }; ///< `true` once at least one SSE token event was emitted.
         bool constraintActive { false }; ///< `true` once thinking ends or is disabled.
         std::optional<herald::types::StreamingToolCallParser> toolParser; ///< Optional tool-call XML parser.
         std::optional<json::JsonConstraint> jsonConstraint; ///< Optional JSON Schema constraint.

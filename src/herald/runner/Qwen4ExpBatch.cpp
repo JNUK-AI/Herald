@@ -1513,7 +1513,10 @@ std::expected<void, herald::types::APIError> Qwen4ExpModelRunner::preparePleEmbe
             firstErr = std::unexpected(r.error());
         }
     };
-    if (batch >= 32) {
+    constexpr std::size_t kMinPleParallelPread = 2U;
+    constexpr std::size_t kMinPleParallelMmap  = 32U;
+    const std::size_t minParallel              = m_pleUsePread ? kMinPleParallelPread : kMinPleParallelMmap;
+    if (batch >= minParallel) {
         m_expertPool.parallelFor(batch, fillRow);
     } else {
         for (std::size_t t = 0; t < batch; ++t) {

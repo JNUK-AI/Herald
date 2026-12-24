@@ -2798,6 +2798,7 @@ void Qwen35ModelRunner::dispatchThinkingEvents(
         return;
     }
     for (const herald::types::TokenEvent& tev : thinkingEvents) {
+        ctx.emittedStreamEvent = true;
         if (!emitOneEvent(tev, *ctx.onToken, ctx.toolParser)) {
             ctx.cancelled = true;
             ctx.stopLoop  = true;
@@ -2831,6 +2832,15 @@ std::expected<void, herald::types::APIError> Qwen35ModelRunner::emitDecodedToken
     const std::vector<herald::types::TokenEvent> thinkingEvents = ctx.thinkingParser.feed(emit);
     feedJsonConstraintEvents(ctx.jsonConstraint, ctx.constraintActive, ctx.thinkingParser.thinkingEnded(), *piece, thinkingEvents);
     dispatchThinkingEvents(ctx, thinkingEvents);
+    // REQ-003-02: Emit one empty sentinel event if the first decoded token was buffered (e.g. `<tool_call>`).
+    if (!ctx.cancelled && !ctx.emittedStreamEvent && (ctx.onToken != nullptr) && (*ctx.onToken != nullptr)) {
+        ctx.emittedStreamEvent = true;
+        const herald::types::TokenEvent sentinel { .text = { } };
+        if (!(*ctx.onToken)(sentinel)) {
+            ctx.cancelled = true;
+            ctx.stopLoop  = true;
+        }
+    }
     if (hitStop) {
         ctx.reason   = herald::types::FinishReason::Stop;
         ctx.stopLoop = true;

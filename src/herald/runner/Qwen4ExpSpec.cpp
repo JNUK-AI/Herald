@@ -466,13 +466,26 @@ struct SpecOps {
         return finishVerifyLayerPp(runner, dev, il, batch);
     }
 
-    /// @brief Runs host PLE batch step capturing rollback snapshots (`REQ-020-02`).
+    /// @brief Runs on-device (when allocated) or host PLE batch step capturing rollback state (`REQ-020-02`, `REQ-021-02`).
     [[nodiscard]] static std::expected<void, herald::types::APIError> runVerifyPlePp(
         Qwen4ExpModelRunner& runner,
         DeviceSlot& dev,
         LayerWeights& layer,
         std::span<const std::uint32_t> tokens)
     {
+        if ((layer.pleConvRingDev != compute::invalidBufferId) && (layer.pleConvRingPrevDev != compute::invalidBufferId) && (layer.pleHistLen > 0U)) {
+            const std::expected<void, herald::types::APIError> syncOk = runner.syncPleRingToDevice(dev, layer);
+            if (!syncOk) {
+                return syncOk;
+            }
+            const std::size_t ringBytes                           = layer.pleHistLen * static_cast<std::size_t>(runner.m_config.hcCount) * runner.m_config.hiddenDim * sizeof(float);
+            layer.pleVerifySavedHead                              = layer.pleRingHead;
+            const std::expected<void, herald::types::APIError> cp = detail::wrapCompute(dev.backend->copyBuffer(layer.pleConvRingPrevDev, layer.pleConvRingDev, ringBytes));
+            if (!cp) {
+                return cp;
+            }
+            return runner.runPleLayerBatchDevice(dev, layer, tokens, runner.m_tokHistory, false);
+        }
         const std::expected<void, herald::types::APIError> d2 = detail::wrapCompute(dev.backend->download(dev.bufBatchResHc, std::as_writable_bytes(std::span(runner.m_hBatchResHc))));
         if (!d2) {
             return d2;
@@ -512,7 +525,36 @@ struct SpecOps {
         if (!cs) {
             return cs;
         }
-        return runner.matMat(outDev, outDev.bufVerifyLogits, runner.m_lmHead, outDev.bufBatchMixed, batch);
+        const std::expected<void, herald::types::APIError> lm = runner.matMat(outDev, outDev.bufVerifyLogits, runner.m_lmHead, outDev.bufBatchMixed, batch);
+        if (lm) {
+            (void)outDev.backend->flush();
+        }
+        return lm;
+    }
+
+    /// @brief Runs optional rank-0 PLE verify step and broadcasts updated residual to TP ranks (`REQ-020-02`).
+    [[nodiscard]] static std::expected<bool, herald::types::APIError> runVerifyPleAndBroadcastTp(
+        Qwen4ExpModelRunner& runner,
+        LayerWeights& layer,
+        std::span<const std::uint32_t> tokens,
+        bool normReady)
+    {
+        if (!layer.hasPle) {
+            return normReady;
+        }
+        DeviceSlot& dev0                                       = runner.m_devices[0];
+        const std::expected<void, herald::types::APIError> ok2 = runVerifyPlePp(runner, dev0, layer, tokens);
+        if (!ok2) {
+            return std::unexpected(ok2.error());
+        }
+        if ((layer.pleConvRingDev != compute::invalidBufferId) && (layer.pleConvRingPrevDev != compute::invalidBufferId) && (layer.pleHistLen > 0U)) {
+            const std::expected<void, herald::types::APIError> dl = detail::wrapCompute(dev0.backend->download(dev0.bufBatchResHc, std::as_writable_bytes(std::span(runner.m_hBatchResHc))));
+            if (!dl) {
+                return std::unexpected(dl.error());
+            }
+        }
+        const std::expected<void, herald::types::APIError> b = runner.parallelDevices([&](std::size_t r) -> std::expected<void, herald::types::APIError> { return detail::wrapCompute(runner.m_devices[r].backend->upload(runner.m_devices[r].bufBatchResHc, std::as_bytes(std::span(runner.m_hBatchResHc)))); });
+        return b ? std::expected<bool, herald::types::APIError>(false) : std::unexpected(b.error());
     }
 
     /// @brief Runs one TP speculative verify layer (`REQ-020-02`).
@@ -523,19 +565,13 @@ struct SpecOps {
         std::size_t startPos,
         bool normReady)
     {
-        LayerWeights& layer     = runner.m_layers[il];
-        const std::size_t batch = tokens.size();
-        if (layer.hasPle) {
-            const std::expected<void, herald::types::APIError> ok2 = runVerifyPlePp(runner, runner.m_devices[0], layer, tokens);
-            if (!ok2) {
-                return std::unexpected(ok2.error());
-            }
-            const std::expected<void, herald::types::APIError> b = runner.parallelDevices([&](std::size_t r) -> std::expected<void, herald::types::APIError> { return detail::wrapCompute(runner.m_devices[r].backend->upload(runner.m_devices[r].bufBatchResHc, std::as_bytes(std::span(runner.m_hBatchResHc)))); });
-            if (!b) {
-                return std::unexpected(b.error());
-            }
-            normReady = false;
+        LayerWeights& layer                                      = runner.m_layers[il];
+        const std::size_t batch                                  = tokens.size();
+        const std::expected<bool, herald::types::APIError> ready = runVerifyPleAndBroadcastTp(runner, layer, tokens, normReady);
+        if (!ready.has_value()) {
+            return ready;
         }
+        normReady                                             = *ready;
         const std::expected<void, herald::types::APIError> s1 = runner.parallelDevices([&](std::size_t r) -> std::expected<void, herald::types::APIError> {
             DeviceSlot& dev                                      = runner.m_devices[r];
             LayerShard& sh                                       = layer.shards[r];
@@ -1041,6 +1077,46 @@ struct SpecOps {
         return runMtpBatchTailTp(runner, mtp, { lastOff, batch }, computeLogits);
     }
 
+    /// @brief Allocates on-device PLE pre-verify backup rings (`REQ-020-02`, `REQ-021-02`).
+    [[nodiscard]] static std::expected<void, herald::types::APIError> allocPlePrevRings(Qwen4ExpModelRunner& runner) noexcept
+    {
+        const std::size_t hcDim = static_cast<std::size_t>(runner.m_config.hcCount) * runner.m_config.hiddenDim;
+        for (LayerWeights& layer : runner.m_layers) {
+            if (!layer.hasPle || (layer.pleConvRingDev == compute::invalidBufferId) || (layer.pleHistLen == 0U)) {
+                continue;
+            }
+            const std::size_t devIdx                              = runner.m_tensorParallel ? 0U : layer.deviceIdx;
+            const std::expected<void, herald::types::APIError> ok = ensureBufferAllocated(*runner.m_devices[devIdx].backend, layer.pleConvRingPrevDev, layer.pleHistLen * hcDim * sizeof(float), "Failed to allocate PLE verify backup ring");
+            if (!ok) {
+                return ok;
+            }
+        }
+        return { };
+    }
+
+    /// @brief Restores one layer's PLE circular ring on-device after speculative rollback (`REQ-020-02`, `REQ-021-02`).
+    [[nodiscard]] static std::expected<void, herald::types::APIError> restorePleLayerOnDevice(
+        Qwen4ExpModelRunner& runner,
+        LayerWeights& layer,
+        std::size_t accepted) noexcept
+    {
+        DeviceSlot& dev                                       = runner.m_devices[runner.m_tensorParallel ? 0U : layer.deviceIdx];
+        const std::size_t slotBytes                           = static_cast<std::size_t>(runner.m_config.hcCount) * runner.m_config.hiddenDim * sizeof(float);
+        const std::expected<void, herald::types::APIError> cp = detail::wrapCompute(dev.backend->copyBuffer(layer.pleConvRingDev, layer.pleConvRingPrevDev, layer.pleHistLen * slotBytes));
+        if (!cp) {
+            return cp;
+        }
+        for (std::size_t t = 0U; t <= accepted; ++t) {
+            const std::size_t dstSlot                              = (layer.pleVerifySavedHead + t) % layer.pleHistLen;
+            const std::expected<void, herald::types::APIError> row = detail::wrapCompute(dev.backend->copyBuffer(layer.pleConvRingDev, dev.bufBatchPleConvIn, slotBytes, dstSlot * slotBytes, t * slotBytes));
+            if (!row) {
+                return row;
+            }
+        }
+        layer.pleRingHead = (layer.pleVerifySavedHead + accepted + 1U) % layer.pleHistLen;
+        return { };
+    }
+
     /// @brief Allocates speculative snapshot arrays across TP or PP layers (`REQ-020-02`).
     [[nodiscard]] static std::expected<void, herald::types::APIError> allocAllSpecSnapshots(
         Qwen4ExpModelRunner& runner,
@@ -1053,12 +1129,21 @@ struct SpecOps {
                     return ok;
                 }
             }
-            return allocTpSpecLayerSnaps(runner, bytes);
+            const std::expected<void, herald::types::APIError> tpOk = allocTpSpecLayerSnaps(runner, bytes);
+            return tpOk ? allocPlePrevRings(runner) : tpOk;
         }
         DeviceSlot& outDev                                     = runner.m_devices[runner.m_outputDeviceIdx];
         const std::expected<void, herald::types::APIError> ok2 = ensureBufferAllocated(*outDev.backend, outDev.bufVerifyLogits, Qwen4ExpModelRunner::kMaxSpecBatch * runner.m_config.vocabSize * sizeof(float), "Failed to allocate speculative verify logits");
         if (!ok2) {
             return ok2;
+        }
+        const std::expected<void, herald::types::APIError> okV = ensureBufferAllocated(*outDev.backend, outDev.bufVerifyTopKVals, Qwen4ExpModelRunner::kMaxSpecBatch * 256U * sizeof(float), "Failed to allocate speculative verify top-K values");
+        if (!okV) {
+            return okV;
+        }
+        const std::expected<void, herald::types::APIError> okI = ensureBufferAllocated(*outDev.backend, outDev.bufVerifyTopKIds, Qwen4ExpModelRunner::kMaxSpecBatch * 256U * sizeof(std::uint32_t), "Failed to allocate speculative verify top-K IDs");
+        if (!okI) {
+            return okI;
         }
         for (LayerWeights& layer : runner.m_layers) {
             if (!layer.isRecurrent) {
@@ -1069,7 +1154,7 @@ struct SpecOps {
                 return ok;
             }
         }
-        return { };
+        return allocPlePrevRings(runner);
     }
 
     /// @brief Allocates TP recurrent speculative snapshot arrays (`REQ-020-02`).
@@ -1189,20 +1274,26 @@ struct SpecOps {
         std::size_t startPos,
         std::size_t curDev)
     {
-        bool normReady = false;
+        bool normReady          = false;
+        std::size_t layersOnDev = 0U;
         for (std::size_t il = 0; il < runner.m_layers.size(); ++il) {
             if (runner.m_layers[il].deviceIdx != curDev) {
                 const std::expected<void, herald::types::APIError> tr = transferBatchResidual(runner, curDev, runner.m_layers[il].deviceIdx);
                 if (!tr) {
                     return std::unexpected(tr.error());
                 }
-                curDev    = runner.m_layers[il].deviceIdx;
-                normReady = false;
+                curDev      = runner.m_layers[il].deviceIdx;
+                normReady   = false;
+                layersOnDev = 0U;
             }
             const std::expected<bool, herald::types::APIError> next = runVerifyLayerPp(runner, il, tokens, startPos, normReady);
             if (!next) {
                 return std::unexpected(next.error());
             }
+            if ((layersOnDev == 0U) || ((layersOnDev % 4U) == 0U)) {
+                (void)runner.m_devices[curDev].backend->flush();
+            }
+            ++layersOnDev;
             normReady = *next;
         }
         return curDev;
@@ -1312,10 +1403,20 @@ std::expected<void, herald::types::APIError> Qwen4ExpModelRunner::restoreSpecSte
         return ok;
     }
     for (LayerWeights& layer : m_layers) {
-        if (layer.hasPle && (accepted < layer.pleConvHistorySnaps.size())) {
+        if (!layer.hasPle) {
+            continue;
+        }
+        if (layer.pleRingOnDevice && (layer.pleConvRingPrevDev != compute::invalidBufferId) && (layer.pleHistLen > 0U)) {
+            const std::expected<void, herald::types::APIError> rb = SpecOps::restorePleLayerOnDevice(*this, layer, accepted);
+            if (!rb) {
+                return rb;
+            }
+        } else if (accepted < layer.pleConvHistorySnaps.size()) {
             layer.pleConvHistory  = layer.pleConvHistorySnaps[accepted];
             layer.pleRingOnDevice = false;
             layer.pleRingHead     = 0;
+        } else {
+            // Layer has no captured PLE rollback state.
         }
     }
     const std::size_t drop = (batch - 1) - accepted;

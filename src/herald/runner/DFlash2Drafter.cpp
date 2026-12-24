@@ -233,6 +233,19 @@ namespace {
         return id ? *id : compute::invalidBufferId;
     }
 
+    /// @brief Releases `buf` when it holds a valid allocated buffer handle (`REQ-021-01`).
+    /// @param[in,out] backend Compute backend owning the buffer.
+    /// @param[in] buf Expected allocation result.
+    /// @throws None (noexcept).
+    void releaseExpectedBuffer(
+        compute::Backend& backend,
+        const std::expected<compute::BufferId, compute::ErrorCode>& buf) noexcept
+    {
+        if (buf.has_value()) {
+            releaseComputeBufferId(backend, *buf);
+        }
+    }
+
     /// @brief Dispatches single-vector `matVec` for supported tensor formats (`REQ-021-01`).
     /// @param[in,out] backend Compute backend.
     /// @param[in] dst Output buffer `[rows]`.
@@ -344,22 +357,108 @@ namespace {
         return baseScore + pair;
     }
 
-    /// @brief Checks whether the top-1 candidate softmax probability meets `pMin` (`REQ-021-01`).
+    /// @brief Computes softmax probabilities over candidate scores scaled by `effTemp` (`REQ-021-01`).
     /// @param[in] scores Candidate scores for one draft slot.
     /// @param[in] bestScore Maximum score in `scores`.
-    /// @param[in] pMin Minimum probability threshold.
-    /// @return `true` if drafting should keep the token.
+    /// @param[in] effTemp Effective sampling temperature (`> 0`).
+    /// @param[out] outProbs Output unnormalised weights `exp((s - best) / effTemp)`.
+    /// @return Sum of exponentials across `scores`.
     /// @throws None (noexcept).
-    [[nodiscard]] bool passesDflashMinProb(std::span<const float> scores, float bestScore, double pMin) noexcept
+    [[nodiscard]] double computeDflashSlotWeights(
+        std::span<const float> scores,
+        float bestScore,
+        float effTemp,
+        std::span<double> outProbs) noexcept
     {
-        if (pMin <= 0.0) {
-            return true;
+        const double invTemp = 1.0 / static_cast<double>(std::max(effTemp, 1e-5F));
+        double sumExp        = 0.0;
+        for (std::size_t k = 0; k < scores.size(); ++k) {
+            const double w = std::exp(static_cast<double>(scores[k] - bestScore) * invTemp);
+            outProbs[k]    = w;
+            sumExp += w;
         }
-        float sumExp = 0.0F;
-        for (const float s : scores) {
-            sumExp += std::exp(s - bestScore);
+        return sumExp;
+    }
+
+    /// @brief Samples a candidate index deterministically in ascending token-ID order (`REQ-021-01`).
+    /// @param[in] slotIds Candidate token IDs.
+    /// @param[in] probs Normalised candidate probabilities summing to `1.0`.
+    /// @param[in] bestIdx Fallback argmax index on floating-point rounding overshoot.
+    /// @param[in,out] rng Caller PRNG.
+    /// @return Chosen candidate index in `[0, slotIds.size())`.
+    /// @throws std::bad_alloc if index ordering vector fails to allocate.
+    [[nodiscard]] std::size_t sampleDflashCandidateIdx(
+        std::span<const std::uint32_t> slotIds,
+        std::span<const double> probs,
+        std::size_t bestIdx,
+        std::mt19937_64& rng)
+    {
+        std::vector<std::size_t> order(slotIds.size());
+        for (std::size_t k = 0; k < order.size(); ++k) {
+            order[k] = k;
         }
-        return (sumExp <= 0.0F) || ((1.0F / sumExp) >= static_cast<float>(pMin));
+        std::sort(order.begin(), order.end(), [slotIds](std::size_t a, std::size_t b) noexcept {
+            return slotIds[a] < slotIds[b];
+        });
+        double u = std::uniform_real_distribution<double>(0.0, 1.0)(rng);
+        for (const std::size_t k : order) {
+            u -= probs[k];
+            if (u < 0.0) {
+                return k;
+            }
+        }
+        return bestIdx;
+    }
+
+    /// @brief Appends a normalised `DFlash2SlotDist` for one sampled slot (`REQ-021-01`).
+    /// @param[in] slotIds Candidate token IDs.
+    /// @param[in] probs Normalised candidate probabilities.
+    /// @param[out] outDistributions Destination vector of per-slot distributions.
+    /// @throws std::bad_alloc if vector allocation fails.
+    void recordDflashSlotDist(
+        std::span<const std::uint32_t> slotIds,
+        std::span<const double> probs,
+        std::vector<DFlash2SlotDist>& outDistributions)
+    {
+        DFlash2SlotDist dist;
+        dist.reserve(slotIds.size());
+        for (std::size_t k = 0; k < slotIds.size(); ++k) {
+            dist.emplace_back(slotIds[k], probs[k]);
+        }
+        outDistributions.push_back(std::move(dist));
+    }
+
+    /// @brief Picks the greedy or stochastically sampled candidate index for one slot (`REQ-021-01`).
+    /// @param[in] slotIds Candidate token IDs.
+    /// @param[in] scores Candidate scores matching `slotIds`.
+    /// @param[in] best Maximum `(score, index)` pair.
+    /// @param[in] request Bundled draft request controlling sampling and `pMin`.
+    /// @return Selected token ID, or `std::nullopt` when pruned by `pMin`.
+    /// @throws std::bad_alloc if probability or distribution vectors fail to allocate.
+    [[nodiscard]] std::optional<std::uint32_t> finalizeDflashSlotChoice(
+        std::span<const std::uint32_t> slotIds,
+        std::span<const float> scores,
+        std::pair<float, std::size_t> best,
+        const DFlash2DraftRequest& request)
+    {
+        const bool doSample = request.sample && (request.rng != nullptr) && (request.temperature > 0.0F);
+        const float effTemp = doSample ? std::max(request.temperature, 1e-5F) : 1.0F;
+        std::vector<double> probs(slotIds.size());
+        const double sumExp = computeDflashSlotWeights(scores, best.first, effTemp, probs);
+        if ((request.pMin > 0.0) && (sumExp > 0.0) && ((1.0 / sumExp) < request.pMin)) {
+            return std::nullopt;
+        }
+        if (!doSample) {
+            return slotIds[best.second];
+        }
+        for (double& p : probs) {
+            p /= sumExp;
+        }
+        const std::size_t chosen = sampleDflashCandidateIdx(slotIds, probs, best.second, *request.rng);
+        if (request.outDistributions != nullptr) {
+            recordDflashSlotDist(slotIds, probs, *request.outDistributions);
+        }
+        return slotIds[chosen];
     }
 
     /// @brief Binds a host mmap selector table tensor view (`REQ-021-01`).
@@ -400,11 +499,12 @@ DFlash2Drafter::~DFlash2Drafter() noexcept
 void DFlash2Drafter::releaseScratchBuffers() noexcept
 {
     compute::Backend& b = *m_backend;
-    const std::array<compute::BufferId*, 20> bufs {
+    const std::array<compute::BufferId*, 24> bufs {
         &m_bufX, &m_bufNorm, &m_bufConvDyn, &m_bufConvOut, &m_bufQ, &m_bufK, &m_bufV,
         &m_bufAttnOut, &m_bufProjOut, &m_bufFfnGate, &m_bufFfnUp, &m_bufSelGate,
-        &m_bufLogits, &m_bufSlotLogits, &m_bufTopKVals, &m_bufTopKIds, &m_bufDraftHidden,
-        &m_bufInjG, &m_bufInjK, &m_bufInjV
+        &m_bufLogits, &m_bufSlotLogits, &m_bufTopKVals, &m_bufTopKIds,
+        &m_bufBatchTopKVals, &m_bufBatchTopKIds, &m_bufKvCompact, &m_bufDraftHidden,
+        &m_bufInjG, &m_bufInjK, &m_bufInjV, &m_bufTailConcat
     };
     for (compute::BufferId* const id : bufs) {
         releaseComputeBuffer(b, *id);
@@ -598,7 +698,7 @@ std::expected<void, herald::types::APIError> DFlash2Drafter::allocateScratchBuff
     const std::size_t block      = c.blockSize;
     const std::size_t convDynDim = 2ULL * c.convKernelSize * (c.hiddenDim / c.convGroupSize);
     const std::size_t draftRows  = block - 1;
-    const std::array<std::pair<compute::BufferId*, std::size_t>, 16> specs { {
+    const std::array<std::pair<compute::BufferId*, std::size_t>, 17> specs { {
         { &m_bufX, block * c.hiddenDim },
         { &m_bufNorm, block * c.hiddenDim },
         { &m_bufConvDyn, block * convDynDim },
@@ -614,6 +714,7 @@ std::expected<void, herald::types::APIError> DFlash2Drafter::allocateScratchBuff
         { &m_bufLogits, draftRows * m_selectorPred.rows },
         { &m_bufSlotLogits, m_selectorPred.rows },
         { &m_bufTopKVals, 256 },
+        { &m_bufBatchTopKVals, draftRows * 256 },
         { &m_bufDraftHidden, draftRows * c.hiddenDim },
     } };
     for (const std::pair<compute::BufferId*, std::size_t>& s : specs) {
@@ -622,11 +723,19 @@ std::expected<void, herald::types::APIError> DFlash2Drafter::allocateScratchBuff
             return std::unexpected(dflashError("Failed to allocate DFlash2 scratch buffers", "alloc_failed"));
         }
     }
-    const std::expected<compute::BufferId, compute::ErrorCode> topKIds = b.allocate(256 * sizeof(std::uint32_t));
-    if (!topKIds) {
+    const std::size_t kvRowBytes                                         = compute::kvCacheRowBytes(compute::KvCacheType::F16, kvDim);
+    const std::expected<compute::BufferId, compute::ErrorCode> topKIds   = b.allocate(256 * sizeof(std::uint32_t));
+    const std::expected<compute::BufferId, compute::ErrorCode> batchIds  = b.allocate(draftRows * 256 * sizeof(std::uint32_t));
+    const std::expected<compute::BufferId, compute::ErrorCode> kvCompact = b.allocate(m_kvCap * kvRowBytes);
+    if (!topKIds || !batchIds || !kvCompact) {
+        releaseExpectedBuffer(b, topKIds);
+        releaseExpectedBuffer(b, batchIds);
+        releaseExpectedBuffer(b, kvCompact);
         return std::unexpected(dflashError("Failed to allocate DFlash2 scratch buffers", "alloc_failed"));
     }
-    m_bufTopKIds.value = topKIds->value;
+    m_bufTopKIds.value      = topKIds->value;
+    m_bufBatchTopKIds.value = batchIds->value;
+    m_bufKvCompact.value    = kvCompact->value;
     return { };
 }
 
@@ -719,6 +828,48 @@ std::expected<void, herald::types::APIError> DFlash2Drafter::ensureInjectScratch
     return { };
 }
 
+std::expected<DFlash2Drafter::Snapshot, herald::types::APIError> DFlash2Drafter::captureSnapshot() const
+{
+    Snapshot snap;
+    snap.kvLen                 = m_kvLen;
+    snap.kvStartPos            = m_kvStartPos;
+    const std::size_t rowBytes = compute::kvCacheRowBytes(
+        compute::KvCacheType::F16, static_cast<std::size_t>(m_config.numKVHeads) * m_config.headDim);
+    const std::size_t bytes = m_kvLen * rowBytes;
+    snap.kCaches.reserve(m_layers.size());
+    snap.vCaches.reserve(m_layers.size());
+    for (const LayerWeights& layer : m_layers) {
+        std::vector<std::byte> kRaw(bytes);
+        std::vector<std::byte> vRaw(bytes);
+        if (bytes > 0U) {
+            if (!m_backend->download(layer.kCache, kRaw) || !m_backend->download(layer.vCache, vRaw)) {
+                return std::unexpected(dflashError("Failed to capture DFlash2 KV snapshot", "download_failed"));
+            }
+        }
+        snap.kCaches.push_back(std::move(kRaw));
+        snap.vCaches.push_back(std::move(vRaw));
+    }
+    return snap;
+}
+
+std::expected<void, herald::types::APIError> DFlash2Drafter::restoreSnapshot(const Snapshot& snap) noexcept
+{
+    if ((snap.kCaches.size() != m_layers.size()) || (snap.vCaches.size() != m_layers.size())) {
+        return std::unexpected(dflashError("DFlash2 snapshot layer count mismatch", "snapshot_mismatch"));
+    }
+    for (std::size_t i = 0; i < m_layers.size(); ++i) {
+        if (!snap.kCaches[i].empty()) {
+            if (!m_backend->upload(m_layers[i].kCache, snap.kCaches[i])
+                || !m_backend->upload(m_layers[i].vCache, snap.vCaches[i])) {
+                return std::unexpected(dflashError("Failed to restore DFlash2 KV snapshot", "upload_failed"));
+            }
+        }
+    }
+    m_kvLen      = snap.kvLen;
+    m_kvStartPos = snap.kvStartPos;
+    return { };
+}
+
 std::expected<void, herald::types::APIError> DFlash2Drafter::ensureKvSpace(std::size_t incoming) noexcept
 {
     if (m_kvLen + incoming + m_config.blockSize <= m_kvCap) {
@@ -728,19 +879,99 @@ std::expected<void, herald::types::APIError> DFlash2Drafter::ensureKvSpace(std::
     const std::size_t keep     = std::min({ m_kvLen, m_kvCap / 2, maxKeep });
     const std::size_t drop     = m_kvLen - keep;
     const std::size_t rowBytes = compute::kvCacheRowBytes(compute::KvCacheType::F16, static_cast<std::size_t>(m_config.numKVHeads) * m_config.headDim);
-    std::vector<std::byte> stage(m_kvLen * rowBytes);
+    const std::size_t keepB    = keep * rowBytes;
+    const std::size_t dropB    = drop * rowBytes;
     for (LayerWeights& layer : m_layers) {
         if (keep == 0) {
             continue;
         }
-        const std::span<const std::byte> view(stage.data() + drop * rowBytes, keep * rowBytes);
-        if (!m_backend->download(layer.kCache, stage) || !m_backend->upload(layer.kCache, view)
-            || !m_backend->download(layer.vCache, stage) || !m_backend->upload(layer.vCache, view)) {
+        const bool ok = m_backend->copyBuffer(m_bufKvCompact, layer.kCache, keepB, 0, dropB).has_value()
+            && m_backend->copyBuffer(layer.kCache, m_bufKvCompact, keepB, 0, 0).has_value()
+            && m_backend->copyBuffer(m_bufKvCompact, layer.vCache, keepB, 0, dropB).has_value()
+            && m_backend->copyBuffer(layer.vCache, m_bufKvCompact, keepB, 0, 0).has_value();
+        if (!ok) {
             return std::unexpected(dflashError("DFlash2 KV compact failed", "kv_compact_failed"));
         }
     }
     m_kvLen = keep;
     m_kvStartPos += drop;
+    return { };
+}
+
+std::expected<void, herald::types::APIError> DFlash2Drafter::sliceTailFeatures(
+    compute::BufferId& concatFeaturesDev,
+    std::size_t& count,
+    std::size_t& startPos) noexcept
+{
+    const std::size_t keepTail = std::min<std::size_t>(m_config.slidingWindow, m_kvCap - m_config.blockSize);
+    if ((keepTail == 0U) || (m_fc.cols == 0U)) {
+        m_kvLen      = 0;
+        m_kvStartPos = startPos + count;
+        count        = 0U;
+        return { };
+    }
+    if (m_bufTailConcat == compute::invalidBufferId) {
+        const std::expected<compute::BufferId, compute::ErrorCode> tb = m_backend->allocate(keepTail * m_fc.cols * sizeof(float));
+        if (!tb) {
+            return std::unexpected(dflashError("Failed to allocate DFlash2 tail slice buffer", "alloc_failed"));
+        }
+        m_bufTailConcat.value = tb->value;
+    }
+    const std::size_t skipRows = count - keepTail;
+    if (!m_backend->copyFloatSlice(m_bufTailConcat, concatFeaturesDev, skipRows * m_fc.cols, keepTail * m_fc.cols).has_value()) {
+        return std::unexpected(dflashError("Failed to slice DFlash2 tail features", "compute_failed"));
+    }
+    m_kvLen           = 0U;
+    m_kvStartPos      = startPos + skipRows;
+    concatFeaturesDev = m_bufTailConcat;
+    count             = keepTail;
+    startPos += skipRows;
+    return { };
+}
+
+std::expected<void, herald::types::APIError> DFlash2Drafter::encodeTargetFeatures(
+    compute::BufferId concatFeaturesDev,
+    std::size_t count) noexcept
+{
+    const std::expected<void, herald::types::APIError> kvOk = this->ensureKvSpace(count);
+    if (!kvOk) {
+        return std::unexpected(kvOk.error());
+    }
+    const std::expected<void, herald::types::APIError> scOk = this->ensureInjectScratch(count);
+    if (!scOk) {
+        return std::unexpected(scOk.error());
+    }
+    const std::expected<void, herald::types::APIError> fcOk = this->matMat(m_bufInjG, m_fc, concatFeaturesDev, count);
+    if (!fcOk) {
+        return std::unexpected(fcOk.error());
+    }
+    const std::expected<void, compute::ErrorCode> normOk = m_backend->rmsNormBatch({ m_bufInjG, m_bufInjG, m_encOutputNorm, m_config.hiddenDim, count, m_config.rmsEps });
+    if (!normOk) {
+        return std::unexpected(computeErr(normOk.error()));
+    }
+    return { };
+}
+
+std::expected<void, herald::types::APIError> DFlash2Drafter::injectLayerKv(
+    LayerWeights& layer,
+    std::size_t count,
+    std::size_t startPos) noexcept
+{
+    const DFlash2Config& c                                 = m_config;
+    const std::size_t kvDim                                = static_cast<std::size_t>(c.numKVHeads) * c.headDim;
+    const std::expected<void, herald::types::APIError> kOk = matMat(m_bufInjK, layer.attnK, m_bufInjG, count);
+    if (!kOk) {
+        return std::unexpected(kOk.error());
+    }
+    const std::expected<void, herald::types::APIError> vOk = matMat(m_bufInjV, layer.attnV, m_bufInjG, count);
+    if (!vOk) {
+        return std::unexpected(vOk.error());
+    }
+    const bool kvOk = m_backend->headRmsNormRope({ m_bufInjK, m_bufInjK, layer.attnKNorm, c.numKVHeads, c.headDim, startPos, c.ropeFreqBase, c.ropeDim, count, c.rmsEps }).has_value()
+        && m_backend->kvCacheAppendBatch({ layer.kCache, layer.vCache, m_bufInjK, m_bufInjV, m_kvLen, kvDim, count, compute::KvCacheType::F16 }).has_value();
+    if (!kvOk) {
+        return std::unexpected(dflashError("Failed to inject DFlash2 layer KV", "compute_failed"));
+    }
     return { };
 }
 
@@ -753,57 +984,36 @@ std::expected<void, herald::types::APIError> DFlash2Drafter::injectTargetFeature
         return { };
     }
     if (count >= m_kvCap) {
-        m_kvLen      = 0;
-        m_kvStartPos = startPos;
-        return { };
+        const std::expected<void, herald::types::APIError> sl = sliceTailFeatures(concatFeaturesDev, count, startPos);
+        if (!sl || (count == 0U)) {
+            return sl;
+        }
     }
-    const std::expected<void, herald::types::APIError> ok9 = this->ensureKvSpace(count);
-    if (!ok9) {
-        return std::unexpected(ok9.error());
-    }
-    const std::expected<void, herald::types::APIError> ok8 = this->ensureInjectScratch(count);
-    if (!ok8) {
-        return std::unexpected(ok8.error());
-    }
-    const DFlash2Config& c                                 = m_config;
-    const std::size_t kvDim                                = static_cast<std::size_t>(c.numKVHeads) * c.headDim;
-    const std::expected<void, herald::types::APIError> ok7 = this->matMat(m_bufInjG, m_fc, concatFeaturesDev, count);
-    if (!ok7) {
-        return std::unexpected(ok7.error());
-    }
-    const std::expected<void, compute::ErrorCode> ok6 = m_backend->rmsNormBatch({ m_bufInjG, m_bufInjG, m_encOutputNorm, c.hiddenDim, count, c.rmsEps });
-    if (!ok6) {
-        return std::unexpected(computeErr(ok6.error()));
+    const std::expected<void, herald::types::APIError> encOk = encodeTargetFeatures(concatFeaturesDev, count);
+    if (!encOk) {
+        return std::unexpected(encOk.error());
     }
     for (LayerWeights& layer : m_layers) {
-        const std::expected<void, herald::types::APIError> ok5 = matMat(m_bufInjK, layer.attnK, m_bufInjG, count);
-        if (!ok5) {
-            return std::unexpected(ok5.error());
-        }
-        const std::expected<void, herald::types::APIError> ok4 = matMat(m_bufInjV, layer.attnV, m_bufInjG, count);
-        if (!ok4) {
-            return std::unexpected(ok4.error());
-        }
-        const bool kvOk = m_backend->headRmsNormRope({ m_bufInjK, m_bufInjK, layer.attnKNorm, c.numKVHeads, c.headDim, startPos, c.ropeFreqBase, c.ropeDim, count, c.rmsEps }).has_value()
-            && m_backend->kvCacheAppendBatch({ layer.kCache, layer.vCache, m_bufInjK, m_bufInjV, m_kvLen, kvDim, count, compute::KvCacheType::F16 }).has_value();
-        if (!kvOk) {
-            return std::unexpected(dflashError("Failed to inject DFlash2 layer KV", "compute_failed"));
+        const std::expected<void, herald::types::APIError> layOk = injectLayerKv(layer, count, startPos);
+        if (!layOk) {
+            return std::unexpected(layOk.error());
         }
     }
     m_kvLen += count;
     return { };
 }
 
-std::expected<void, herald::types::APIError> DFlash2Drafter::runDraftAttnQkv(const LayerWeights& layer)
+std::expected<void, herald::types::APIError> DFlash2Drafter::runDraftAttnQkv(
+    const LayerWeights& layer,
+    std::size_t activeBlock)
 {
-    const DFlash2Config& c  = m_config;
-    const std::size_t block = c.blockSize;
-    const bool ok           = this->m_backend->rmsNormBatch({ m_bufNorm, m_bufX, layer.attnNorm, c.hiddenDim, block, c.rmsEps }).has_value()
-        && matMat(m_bufConvDyn, layer.attnConvProj, m_bufNorm, block).has_value()
-        && m_backend->dflash2DynamicConv({ m_bufConvOut, m_bufNorm, m_bufConvDyn, layer.attnConvBase, c.hiddenDim, block, c.convKernelSize, c.convGroupSize, 0 }).has_value()
-        && matMat(m_bufQ, layer.attnQ, m_bufConvOut, block).has_value()
-        && matMat(m_bufK, layer.attnK, m_bufConvOut, block).has_value()
-        && matMat(m_bufV, layer.attnV, m_bufConvOut, block).has_value();
+    const DFlash2Config& c = m_config;
+    const bool ok          = this->m_backend->rmsNormBatch({ m_bufNorm, m_bufX, layer.attnNorm, c.hiddenDim, activeBlock, c.rmsEps }).has_value()
+        && matMat(m_bufConvDyn, layer.attnConvProj, m_bufNorm, activeBlock).has_value()
+        && m_backend->dflash2DynamicConv({ m_bufConvOut, m_bufNorm, m_bufConvDyn, layer.attnConvBase, c.hiddenDim, activeBlock, c.convKernelSize, c.convGroupSize, 0 }).has_value()
+        && matMat(m_bufQ, layer.attnQ, m_bufConvOut, activeBlock).has_value()
+        && matMat(m_bufK, layer.attnK, m_bufConvOut, activeBlock).has_value()
+        && matMat(m_bufV, layer.attnV, m_bufConvOut, activeBlock).has_value();
     if (!ok) {
         return std::unexpected(dflashError("DFlash2 attention QKV projection failed", "proj_failed"));
     }
@@ -813,18 +1023,18 @@ std::expected<void, herald::types::APIError> DFlash2Drafter::runDraftAttnQkv(con
 std::expected<void, herald::types::APIError> DFlash2Drafter::runDraftAttnCore(
     LayerWeights& layer,
     std::size_t absPos,
-    float attnScale)
+    float attnScale,
+    std::size_t activeBlock)
 {
     const DFlash2Config& c  = m_config;
     const std::size_t kvDim = static_cast<std::size_t>(c.numKVHeads) * c.headDim;
-    const std::size_t block = c.blockSize;
-    const bool ok           = this->m_backend->headRmsNormRope({ m_bufQ, m_bufQ, layer.attnQNorm, c.numQHeads, c.headDim, absPos, c.ropeFreqBase, c.ropeDim, block, c.rmsEps }).has_value()
-        && m_backend->headRmsNormRope({ m_bufK, m_bufK, layer.attnKNorm, c.numKVHeads, c.headDim, absPos, c.ropeFreqBase, c.ropeDim, block, c.rmsEps }).has_value()
-        && m_backend->kvCacheAppendBatch({ layer.kCache, layer.vCache, m_bufK, m_bufV, m_kvLen, kvDim, block, compute::KvCacheType::F16 }).has_value()
-        && m_backend->gqaAttentionBatch({ m_bufAttnOut, m_bufQ, layer.kCache, layer.vCache, c.numQHeads, c.numKVHeads, c.headDim, m_kvLen, block, attnScale, compute::KvCacheType::F16 }).has_value()
-        && matMat(m_bufProjOut, layer.attnOutput, m_bufAttnOut, block).has_value()
-        && m_backend->dflash2DynamicConv({ m_bufConvOut, m_bufProjOut, m_bufConvDyn, layer.attnConvBase, c.hiddenDim, block, c.convKernelSize, c.convGroupSize, 1 }).has_value()
-        && m_backend->add(m_bufX, m_bufX, m_bufConvOut, block * c.hiddenDim).has_value();
+    const bool ok           = this->m_backend->headRmsNormRope({ m_bufQ, m_bufQ, layer.attnQNorm, c.numQHeads, c.headDim, absPos, c.ropeFreqBase, c.ropeDim, activeBlock, c.rmsEps }).has_value()
+        && m_backend->headRmsNormRope({ m_bufK, m_bufK, layer.attnKNorm, c.numKVHeads, c.headDim, absPos, c.ropeFreqBase, c.ropeDim, activeBlock, c.rmsEps }).has_value()
+        && m_backend->kvCacheAppendBatch({ layer.kCache, layer.vCache, m_bufK, m_bufV, m_kvLen, kvDim, activeBlock, compute::KvCacheType::F16 }).has_value()
+        && m_backend->gqaAttentionBatch({ m_bufAttnOut, m_bufQ, layer.kCache, layer.vCache, c.numQHeads, c.numKVHeads, c.headDim, m_kvLen, activeBlock, attnScale, compute::KvCacheType::F16 }).has_value()
+        && matMat(m_bufProjOut, layer.attnOutput, m_bufAttnOut, activeBlock).has_value()
+        && m_backend->dflash2DynamicConv({ m_bufConvOut, m_bufProjOut, m_bufConvDyn, layer.attnConvBase, c.hiddenDim, activeBlock, c.convKernelSize, c.convGroupSize, 1 }).has_value()
+        && m_backend->add(m_bufX, m_bufX, m_bufConvOut, activeBlock * c.hiddenDim).has_value();
     if (!ok) {
         return std::unexpected(dflashError("DFlash2 attention block failed", "attn_failed"));
     }
@@ -834,48 +1044,76 @@ std::expected<void, herald::types::APIError> DFlash2Drafter::runDraftAttnCore(
 std::expected<void, herald::types::APIError> DFlash2Drafter::runDraftAttention(
     LayerWeights& layer,
     std::size_t absPos,
-    float attnScale)
+    float attnScale,
+    std::size_t activeBlock)
 {
-    const std::expected<void, herald::types::APIError> ok = this->runDraftAttnQkv(layer);
+    const std::expected<void, herald::types::APIError> ok = this->runDraftAttnQkv(layer, activeBlock);
     if (!ok) {
         return std::unexpected(ok.error());
     }
-    return runDraftAttnCore(layer, absPos, attnScale);
+    return runDraftAttnCore(layer, absPos, attnScale, activeBlock);
 }
 
-std::expected<void, herald::types::APIError> DFlash2Drafter::computeDraftLogits(
-    const DFlash2DraftRequest& request,
+std::expected<void, herald::types::APIError> DFlash2Drafter::downloadDraftReadout(
     std::size_t nDraft,
-    std::vector<float>& gateHost)
+    std::size_t topK,
+    DraftBatchReadout& out)
 {
-    const DFlash2Config& c = m_config;
-
-    const DeviceWeight lmHead { .id = request.lmHeadId, .type = request.lmHeadType, .rows = request.vocabSize, .cols = c.hiddenDim };
-
-    const bool ok = this->m_backend->rmsNormBatch({ m_bufX, m_bufX, m_outputNorm, c.hiddenDim, c.blockSize, c.rmsEps }).has_value()
-        && m_backend->copyFloatSlice(m_bufDraftHidden, m_bufX, c.hiddenDim, nDraft * c.hiddenDim).has_value()
-        && matMatRaw(m_bufLogits, lmHead, m_bufDraftHidden, nDraft).has_value()
-        && matMat(m_bufSelGate, m_selectorHidden, m_bufDraftHidden, nDraft).has_value()
-        && m_backend->download(m_bufSelGate, std::as_writable_bytes(std::span(gateHost))).has_value();
-    if (!ok) {
-        return std::unexpected(dflashError("Failed to compute DFlash2 draft logits", "draft_logits_failed"));
+    (void)m_backend->flush();
+    out.topK = topK;
+    out.gates.resize(nDraft * m_config.selectorRank);
+    out.topVals.resize(nDraft * topK);
+    out.topIds.resize(nDraft * topK);
+    const bool dlOk = m_backend->download(m_bufSelGate, std::as_writable_bytes(std::span(out.gates))).has_value()
+        && m_backend->download(m_bufBatchTopKVals, std::as_writable_bytes(std::span(out.topVals))).has_value()
+        && m_backend->download(m_bufBatchTopKIds, std::as_writable_bytes(std::span(out.topIds))).has_value();
+    if (!dlOk) {
+        return std::unexpected(dflashError("Failed to read DFlash2 draft candidates", "download_failed"));
     }
     return { };
 }
 
-std::expected<void, herald::types::APIError> DFlash2Drafter::runDraftFfn(const LayerWeights& layer)
+std::expected<void, herald::types::APIError> DFlash2Drafter::computeAndReadDraftCandidates(
+    const DFlash2DraftRequest& request,
+    std::size_t nDraft,
+    std::size_t activeBlock,
+    DraftBatchReadout& out)
 {
-    const DFlash2Config& c  = m_config;
-    const std::size_t block = c.blockSize;
-    const bool ffnOk        = this->m_backend->rmsNormBatch({ m_bufNorm, m_bufX, layer.ffnNorm, c.hiddenDim, block, c.rmsEps }).has_value()
-        && matMat(m_bufConvDyn, layer.ffnConvProj, m_bufNorm, block).has_value()
-        && m_backend->dflash2DynamicConv({ m_bufConvOut, m_bufNorm, m_bufConvDyn, layer.ffnConvBase, c.hiddenDim, block, c.convKernelSize, c.convGroupSize, 0 }).has_value()
-        && matMat(m_bufFfnGate, layer.ffnGate, m_bufConvOut, block).has_value()
-        && matMat(m_bufFfnUp, layer.ffnUp, m_bufConvOut, block).has_value()
-        && m_backend->siluMul(m_bufFfnGate, m_bufFfnGate, m_bufFfnUp, block * c.ffnDim).has_value()
-        && matMat(m_bufProjOut, layer.ffnDown, m_bufFfnGate, block).has_value()
-        && m_backend->dflash2DynamicConv({ m_bufConvOut, m_bufProjOut, m_bufConvDyn, layer.ffnConvBase, c.hiddenDim, block, c.convKernelSize, c.convGroupSize, 1 }).has_value()
-        && m_backend->add(m_bufX, m_bufX, m_bufConvOut, block * c.hiddenDim).has_value();
+    const DFlash2Config& c = m_config;
+    const std::size_t topK = std::min<std::size_t>(c.selectorTopK, std::min<std::size_t>(request.vocabSize, 256U));
+
+    const DeviceWeight lmHead { .id = request.lmHeadId, .type = request.lmHeadType, .rows = request.vocabSize, .cols = c.hiddenDim };
+
+    bool ok = this->m_backend->rmsNormBatch({ m_bufX, m_bufX, m_outputNorm, c.hiddenDim, activeBlock, c.rmsEps }).has_value()
+        && m_backend->copyFloatSlice(m_bufDraftHidden, m_bufX, c.hiddenDim, nDraft * c.hiddenDim).has_value()
+        && matMatRaw(m_bufLogits, lmHead, m_bufDraftHidden, nDraft).has_value()
+        && matMat(m_bufSelGate, m_selectorHidden, m_bufDraftHidden, nDraft).has_value();
+    for (std::size_t slot = 0; ok && (slot < nDraft); ++slot) {
+        ok = m_backend->copyFloatSlice(m_bufSlotLogits, m_bufLogits, slot * request.vocabSize, request.vocabSize).has_value()
+            && m_backend->topKSelect(m_bufTopKVals, m_bufTopKIds, m_bufSlotLogits, request.vocabSize, topK).has_value()
+            && m_backend->copyBuffer(m_bufBatchTopKVals, m_bufTopKVals, topK * sizeof(float), slot * topK * sizeof(float), 0).has_value()
+            && m_backend->copyBuffer(m_bufBatchTopKIds, m_bufTopKIds, topK * sizeof(std::uint32_t), slot * topK * sizeof(std::uint32_t), 0).has_value();
+    }
+    if (!ok) {
+        return std::unexpected(dflashError("Failed to compute DFlash2 draft logits", "draft_logits_failed"));
+    }
+    return downloadDraftReadout(nDraft, topK, out);
+}
+
+std::expected<void, herald::types::APIError> DFlash2Drafter::runDraftFfn(
+    const LayerWeights& layer,
+    std::size_t activeBlock)
+{
+    const DFlash2Config& c = m_config;
+    const bool ffnOk       = this->m_backend->rmsNormBatch({ m_bufNorm, m_bufX, layer.ffnNorm, c.hiddenDim, activeBlock, c.rmsEps }).has_value()
+        && matMat(m_bufConvDyn, layer.ffnConvProj, m_bufNorm, activeBlock).has_value()
+        && m_backend->dflash2DynamicConv({ m_bufConvOut, m_bufNorm, m_bufConvDyn, layer.ffnConvBase, c.hiddenDim, activeBlock, c.convKernelSize, c.convGroupSize, 0 }).has_value()
+        && matMat(m_bufFfnGate, layer.ffnGate, m_bufConvOut, activeBlock).has_value()
+        && matMat(m_bufFfnUp, layer.ffnUp, m_bufConvOut, activeBlock).has_value()
+        && m_backend->siluMul(m_bufFfnGate, m_bufFfnGate, m_bufFfnUp, activeBlock * c.ffnDim).has_value()
+        && matMat(m_bufProjOut, layer.ffnDown, m_bufFfnGate, activeBlock).has_value()
+        && m_backend->dflash2DynamicConv({ m_bufConvOut, m_bufProjOut, m_bufConvDyn, layer.ffnConvBase, c.hiddenDim, activeBlock, c.convKernelSize, c.convGroupSize, 1 }).has_value()
+        && m_backend->add(m_bufX, m_bufX, m_bufConvOut, activeBlock * c.hiddenDim).has_value();
     if (!ffnOk) {
         return std::unexpected(dflashError("DFlash2 FFN block failed", "ffn_failed"));
     }
@@ -885,30 +1123,32 @@ std::expected<void, herald::types::APIError> DFlash2Drafter::runDraftFfn(const L
 std::expected<void, herald::types::APIError> DFlash2Drafter::runDraftLayer(
     LayerWeights& layer,
     std::size_t absPos,
-    float attnScale)
+    float attnScale,
+    std::size_t activeBlock)
 {
-    const std::expected<void, herald::types::APIError> ok = this->runDraftAttention(layer, absPos, attnScale);
+    const std::expected<void, herald::types::APIError> ok = this->runDraftAttention(layer, absPos, attnScale, activeBlock);
     if (!ok) {
         return std::unexpected(ok.error());
     }
-    return runDraftFfn(layer);
+    return runDraftFfn(layer, activeBlock);
 }
 
 std::expected<void, herald::types::APIError> DFlash2Drafter::prepareDraftEmbeddings(
-    const DFlash2DraftRequest& request)
+    const DFlash2DraftRequest& request,
+    std::size_t activeBlock)
 {
     const DFlash2Config& c            = m_config;
     const DFlash2TokEmbdView& tokEmbd = *request.tokEmbd;
     if ((request.anchorToken >= tokEmbd.vocabSize) || (c.maskTokenId >= tokEmbd.vocabSize)) {
         return std::unexpected(dflashError("DFlash2 token ID out of range", "invalid_token"));
     }
-    std::vector<float> embHost(c.blockSize * c.hiddenDim);
+    std::vector<float> embHost(activeBlock * c.hiddenDim);
     std::vector<float> maskEmb(c.hiddenDim);
     if (!dequantizeRowDflash(tokEmbd.data + static_cast<std::size_t>(request.anchorToken) * tokEmbd.rowBytes, tokEmbd.type, c.hiddenDim, embHost.data())
         || !dequantizeRowDflash(tokEmbd.data + static_cast<std::size_t>(c.maskTokenId) * tokEmbd.rowBytes, tokEmbd.type, c.hiddenDim, maskEmb.data())) {
         return std::unexpected(dflashError("Unsupported target token embedding format", "unsupported_type"));
     }
-    for (std::size_t t = 1; t < c.blockSize; ++t) {
+    for (std::size_t t = 1; t < activeBlock; ++t) {
         std::memcpy(embHost.data() + t * c.hiddenDim, maskEmb.data(), c.hiddenDim * sizeof(float));
     }
     if (!this->m_backend->upload(m_bufX, std::as_bytes(std::span(embHost)))) {
@@ -917,26 +1157,22 @@ std::expected<void, herald::types::APIError> DFlash2Drafter::prepareDraftEmbeddi
     return { };
 }
 
-std::expected<std::optional<std::uint32_t>, herald::types::APIError> DFlash2Drafter::selectDraftToken(
+std::expected<std::optional<std::uint32_t>, herald::types::APIError> DFlash2Drafter::selectDraftTokenHost(
     std::size_t slot,
     std::uint32_t prevTok,
-    const float* gateRow,
+    const DraftBatchReadout& readout,
     const DFlash2DraftRequest& request)
 {
     const DFlash2Config& c = m_config;
-    const std::size_t topK = std::min<std::size_t>(c.selectorTopK, std::min<std::size_t>(request.vocabSize, 256));
+    const std::size_t topK = readout.topK;
     const std::size_t rank = c.selectorRank;
-    std::vector<float> topVals(topK);
-    std::vector<std::uint32_t> topIds(topK);
+    const float* gateRow   = readout.gates.data() + slot * rank;
+    const std::span<const float> slotVals(readout.topVals.data() + slot * topK, topK);
+    const std::span<const std::uint32_t> slotIds(readout.topIds.data() + slot * topK, topK);
     std::vector<float> predVec(rank);
-    const bool ready = this->m_backend->copyFloatSlice(m_bufSlotLogits, m_bufLogits, slot * request.vocabSize, request.vocabSize).has_value()
-        && m_backend->topKSelect(m_bufTopKVals, m_bufTopKIds, m_bufSlotLogits, request.vocabSize, topK).has_value()
-        && m_backend->download(m_bufTopKVals, std::as_writable_bytes(std::span(topVals))).has_value()
-        && m_backend->download(m_bufTopKIds, std::as_writable_bytes(std::span(topIds))).has_value()
-        && (prevTok < m_selectorPred.rows)
-        && dequantizeRowDflash(m_selectorPred.data + static_cast<std::size_t>(prevTok) * m_selectorPred.rowBytes, m_selectorPred.type, rank, predVec.data());
-    if (!ready) {
-        return std::unexpected(dflashError("Failed to prepare DFlash2 selector candidates", "download_failed"));
+    if ((prevTok >= m_selectorPred.rows)
+        || !dequantizeRowDflash(m_selectorPred.data + static_cast<std::size_t>(prevTok) * m_selectorPred.rowBytes, m_selectorPred.type, rank, predVec.data())) {
+        return std::unexpected(dflashError("Failed to decode DFlash2 predecessor row", "unsupported_type"));
     }
     for (std::size_t r = 0; r < rank; ++r) {
         predVec[r] *= gateRow[r];
@@ -947,7 +1183,7 @@ std::expected<std::optional<std::uint32_t>, herald::types::APIError> DFlash2Draf
     std::size_t bestIdx = 0;
     float bestScore     = -std::numeric_limits<float>::infinity();
     for (std::size_t k = 0; k < topK; ++k) {
-        const std::optional<float> sc = scoreCandidatePair(succMeta, topIds[k], predVec, succVec, topVals[k] * c.logitScale);
+        const std::optional<float> sc = scoreCandidatePair(succMeta, slotIds[k], predVec, succVec, slotVals[k] * c.logitScale);
         if (!sc) {
             return std::unexpected(dflashError("Failed to score DFlash2 candidate", "unsupported_type"));
         }
@@ -957,37 +1193,18 @@ std::expected<std::optional<std::uint32_t>, herald::types::APIError> DFlash2Draf
             bestIdx   = k;
         }
     }
-    return passesDflashMinProb(scores, bestScore, request.pMin) ? std::optional<std::uint32_t> { topIds[bestIdx] } : std::optional<std::uint32_t> { std::nullopt };
+    return finalizeDflashSlotChoice(slotIds, scores, { bestScore, bestIdx }, request);
 }
 
-std::expected<std::vector<std::uint32_t>, herald::types::APIError> DFlash2Drafter::draftBlock(
+std::expected<std::vector<std::uint32_t>, herald::types::APIError> DFlash2Drafter::collectSelectedDrafts(
+    std::size_t nDraft,
+    const DraftBatchReadout& readout,
     const DFlash2DraftRequest& request)
 {
-    const DFlash2Config& c   = m_config;
-    const std::size_t nDraft = std::min<std::size_t>(request.maxDrafts, c.blockSize - 1);
-    if ((nDraft == 0) || (m_kvLen + c.blockSize > m_kvCap)) {
-        return std::vector<std::uint32_t> { };
-    }
-    const std::expected<void, herald::types::APIError> ok3 = prepareDraftEmbeddings(request);
-    if (!ok3) {
-        return std::unexpected(ok3.error());
-    }
-    const float attnScale = 1.0F / std::sqrt(static_cast<float>(c.headDim));
-    for (LayerWeights& layer : m_layers) {
-        const std::expected<void, herald::types::APIError> ok = this->runDraftLayer(layer, request.absPos, attnScale);
-        if (!ok) {
-            return std::unexpected(ok.error());
-        }
-    }
-    std::vector<float> gateHost(nDraft * c.selectorRank);
-    const std::expected<void, herald::types::APIError> ok2 = computeDraftLogits(request, nDraft, gateHost);
-    if (!ok2) {
-        return std::unexpected(ok2.error());
-    }
     std::vector<std::uint32_t> drafts;
     std::uint32_t prevTok = request.anchorToken;
     for (std::size_t slot = 0; slot < nDraft; ++slot) {
-        const std::expected<std::optional<std::uint32_t>, herald::types::APIError> sel = selectDraftToken(slot, prevTok, gateHost.data() + slot * c.selectorRank, request);
+        const std::expected<std::optional<std::uint32_t>, herald::types::APIError> sel = selectDraftTokenHost(slot, prevTok, readout, request);
         if (!sel) {
             return std::unexpected(sel.error());
         }
@@ -998,6 +1215,40 @@ std::expected<std::vector<std::uint32_t>, herald::types::APIError> DFlash2Drafte
         drafts.push_back(prevTok);
     }
     return drafts;
+}
+
+std::expected<std::vector<std::uint32_t>, herald::types::APIError> DFlash2Drafter::draftBlock(
+    const DFlash2DraftRequest& request)
+{
+    if (request.outDistributions != nullptr) {
+        request.outDistributions->clear();
+    }
+    const DFlash2Config& c   = m_config;
+    const std::size_t nDraft = std::min<std::size_t>(request.maxDrafts, c.blockSize - 1);
+    if ((nDraft == 0) || (m_kvLen + nDraft + 1U > m_kvCap)) {
+        return std::vector<std::uint32_t> { };
+    }
+    const std::size_t activeBlock                          = nDraft + 1U;
+    const std::expected<void, herald::types::APIError> ok3 = prepareDraftEmbeddings(request, activeBlock);
+    if (!ok3) {
+        return std::unexpected(ok3.error());
+    }
+    const float attnScale = 1.0F / std::sqrt(static_cast<float>(c.headDim));
+    for (std::size_t li = 0; li < m_layers.size(); ++li) {
+        const std::expected<void, herald::types::APIError> ok = this->runDraftLayer(m_layers[li], request.absPos, attnScale, activeBlock);
+        if (!ok) {
+            return std::unexpected(ok.error());
+        }
+        if ((li == 0U) && (m_layers.size() > 1U)) {
+            (void)m_backend->flush();
+        }
+    }
+    DraftBatchReadout readout;
+    const std::expected<void, herald::types::APIError> ok2 = computeAndReadDraftCandidates(request, nDraft, activeBlock, readout);
+    if (!ok2) {
+        return std::unexpected(ok2.error());
+    }
+    return collectSelectedDrafts(nDraft, readout, request);
 }
 
 } // namespace herald::runner
