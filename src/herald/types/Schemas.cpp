@@ -10,14 +10,14 @@ namespace herald::types {
 
 namespace {
 
-    /// @brief Parses a static schema literal once and returns a cached `Json::Value`.
+    /// @brief Parses a static schema literal once and returns a cached `json::Value`.
     /// @param[in] source JSON Schema Draft-07 text literal matching `model/schemas/*.schema.json`.
     /// @param[in] label Schema name used in failure diagnostics.
-    /// @return Parsed `Json::Value`.
+    /// @return Parsed `json::Value`.
     /// @throws std::runtime_error if the embedded literal fails to parse (programmer error).
-    [[nodiscard]] Json::Value parseStaticSchema(std::string_view source, const char* label)
+    [[nodiscard]] json::Value parseStaticSchema(std::string_view source, const char* label)
     {
-        std::expected<Json::Value, Json::ParseError> parsed = Json::parse(source);
+        std::expected<json::Value, json::ParseError> parsed = json::parse(source);
         if (!parsed) {
             throw std::runtime_error(std::string("Failed to parse embedded schema: ") + label);
         }
@@ -497,33 +497,33 @@ namespace {
 
 } // namespace
 
-const Json::Value& chatCompletionRequestSchema()
+const json::Value& chatCompletionRequestSchema()
 {
-    static const Json::Value schema = parseStaticSchema(
+    static const json::Value schema = parseStaticSchema(
         chatCompletionRequestSchemaJson,
         "chat_completion_request.schema.json");
     return schema;
 }
 
-const Json::Value& chatCompletionResponseSchema()
+const json::Value& chatCompletionResponseSchema()
 {
-    static const Json::Value schema = parseStaticSchema(
+    static const json::Value schema = parseStaticSchema(
         chatCompletionResponseSchemaJson,
         "chat_completion_response.schema.json");
     return schema;
 }
 
-const Json::Value& chatCompletionChunkSchema()
+const json::Value& chatCompletionChunkSchema()
 {
-    static const Json::Value schema = parseStaticSchema(
+    static const json::Value schema = parseStaticSchema(
         chatCompletionChunkSchemaJson,
         "chat_completion_chunk.schema.json");
     return schema;
 }
 
-const Json::Value& apiErrorSchema()
+const json::Value& apiErrorSchema()
 {
-    static const Json::Value schema = parseStaticSchema(
+    static const json::Value schema = parseStaticSchema(
         R"({
             "type": "object",
             "additionalProperties": false,
@@ -556,9 +556,9 @@ const Json::Value& apiErrorSchema()
     return schema;
 }
 
-const Json::Value& modelsListResponseSchema()
+const json::Value& modelsListResponseSchema()
 {
-    static const Json::Value schema = parseStaticSchema(
+    static const json::Value schema = parseStaticSchema(
         R"({
             "type": "object",
             "additionalProperties": false,
@@ -586,9 +586,9 @@ const Json::Value& modelsListResponseSchema()
     return schema;
 }
 
-const Json::Value& healthResponseSchema()
+const json::Value& healthResponseSchema()
 {
-    static const Json::Value schema = parseStaticSchema(
+    static const json::Value schema = parseStaticSchema(
         R"({
             "type": "object",
             "additionalProperties": false,

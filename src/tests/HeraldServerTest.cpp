@@ -86,16 +86,16 @@ std::string_view extractBody(std::string_view wireBytes) noexcept
 /// @param[in] expectedStatus Expected HTTP error status.
 /// @param[in] label Assertion label.
 /// @throws None (aborts via `expect` on failure).
-void expectApiError(const herald::server::HandledResponse& resp, Http::StatusCode expectedStatus, std::string_view label)
+void expectApiError(const herald::server::HandledResponse& resp, http::StatusCode expectedStatus, std::string_view label)
 {
     expect(resp.status == expectedStatus, label);
     expect(resp.finalState == herald::types::RequestState::Done, "TerminalCleanInv: finalState is Done");
     expect(resp.headersCommitted, "headersCommitted on error response");
     expect(!resp.doneEmitted, "doneEmitted false on error response");
 
-    const auto parsed = Json::parse(extractBody(resp.wireBytes));
+    const auto parsed = json::parse(extractBody(resp.wireBytes));
     expect(parsed.has_value(), "error body parses as JSON");
-    expect(Json::validate(*parsed, herald::types::apiErrorSchema()).has_value(), "error body matches api_error.schema.json");
+    expect(json::validate(*parsed, herald::types::apiErrorSchema()).has_value(), "error body matches api_error.schema.json");
 }
 
 /// @brief Tests non-streaming `200`, `REQ-002-01`, `REQ-005-01` usage accounting, and `REQ-006-01` finish reasons.
@@ -106,20 +106,20 @@ void testNonStreamingSuccess()
     herald::server::InferenceServer server(runner);
 
     const std::string body = R"({"model":"qwen3.5-4b","messages":[{"role":"user","content":"hello world"}]})";
-    const auto resp = server.handleRawRequest(makePostRequest(body));
-    expect(resp.status == Http::StatusCode::Ok, "non-streaming HTTP 200");
+    const auto resp        = server.handleRawRequest(makePostRequest(body));
+    expect(resp.status == http::StatusCode::Ok, "non-streaming HTTP 200");
     expect(resp.finalState == herald::types::RequestState::Done, "non-streaming reaches Done");
     expect(resp.headersCommitted && !resp.doneEmitted, "non-streaming flags");
 
-    const auto parsed = Json::parse(extractBody(resp.wireBytes));
+    const auto parsed = json::parse(extractBody(resp.wireBytes));
     expect(parsed.has_value(), "response body is valid JSON");
-    expect(Json::validate(*parsed, herald::types::chatCompletionResponseSchema()).has_value(),
+    expect(json::validate(*parsed, herald::types::chatCompletionResponseSchema()).has_value(),
         "response matches chat_completion_response.schema.json");
 
-    const auto* usage = parsed->find("usage");
-    const auto prompt = static_cast<std::uint64_t>(usage->find("prompt_tokens")->asNumber());
+    const auto* usage     = parsed->find("usage");
+    const auto prompt     = static_cast<std::uint64_t>(usage->find("prompt_tokens")->asNumber());
     const auto completion = static_cast<std::uint64_t>(usage->find("completion_tokens")->asNumber());
-    const auto total = static_cast<std::uint64_t>(usage->find("total_tokens")->asNumber());
+    const auto total      = static_cast<std::uint64_t>(usage->find("total_tokens")->asNumber());
     expect(total == prompt + completion, "REQ-005-01 total_tokens == prompt + completion");
 
     const auto* choices = parsed->find("choices");
@@ -127,9 +127,9 @@ void testNonStreamingSuccess()
 
     // max_tokens = 2 forces finish_reason == "length".
     const std::string lenBody = R"({"model":"qwen3.5-4b","messages":[{"role":"user","content":"hi"}],"max_tokens":2})";
-    const auto lenResp = server.handleRawRequest(makePostRequest(lenBody));
-    expect(lenResp.status == Http::StatusCode::Ok, "max_tokens HTTP 200");
-    const auto lenJson = Json::parse(extractBody(lenResp.wireBytes));
+    const auto lenResp        = server.handleRawRequest(makePostRequest(lenBody));
+    expect(lenResp.status == http::StatusCode::Ok, "max_tokens HTTP 200");
+    const auto lenJson = json::parse(extractBody(lenResp.wireBytes));
     expect(lenJson->find("choices")->asArray()[0].find("finish_reason")->asString() == "length",
         "max_tokens produces finish_reason=length");
 
@@ -151,8 +151,8 @@ void testStreamingSSE()
     herald::server::InferenceServer server(runner);
 
     const std::string body = R"({"model":"qwen3.5-4b","messages":[{"role":"user","content":"go"}],"stream":true})";
-    const auto resp = server.handleRawRequest(makePostRequest(body));
-    expect(resp.status == Http::StatusCode::Ok, "SSE HTTP 200");
+    const auto resp        = server.handleRawRequest(makePostRequest(body));
+    expect(resp.status == http::StatusCode::Ok, "SSE HTTP 200");
     expect(resp.finalState == herald::types::RequestState::Done, "SSE reaches Done");
     expect(resp.headersCommitted && resp.doneEmitted, "SSE headersCommitted and doneEmitted true");
     expect(resp.wireBytes.find("Content-Type: text/event-stream\r\n") != std::string::npos,
@@ -161,8 +161,8 @@ void testStreamingSSE()
     std::string_view remaining = extractBody(resp.wireBytes);
     expect(!remaining.empty(), "SSE body non-empty");
 
-    bool sawDone = false;
-    bool sawUsage = false;
+    bool sawDone           = false;
+    bool sawUsage          = false;
     std::size_t chunkCount = 0;
     while (!remaining.empty()) {
         const std::size_t sep = remaining.find("\n\n");
@@ -176,9 +176,9 @@ void testStreamingSSE()
             sawDone = true;
             expect(remaining.empty(), "[DONE] is strictly the final frame");
         } else {
-            const auto chunkJson = Json::parse(payload);
+            const auto chunkJson = json::parse(payload);
             expect(chunkJson.has_value(), "SSE chunk is valid JSON");
-            expect(Json::validate(*chunkJson, herald::types::chatCompletionChunkSchema()).has_value(),
+            expect(json::validate(*chunkJson, herald::types::chatCompletionChunkSchema()).has_value(),
                 "SSE chunk matches chat_completion_chunk.schema.json");
             if (const auto* u = chunkJson->find("usage"); u && u->isObject()) {
                 expect(chunkJson->find("choices")->asArray().empty(), "default SSE usage chunk has empty choices");
@@ -209,48 +209,48 @@ void testAllErrorStatuses()
     cfg.bearerToken = "secret-token";
     herald::server::InferenceServer server(runner, cfg);
 
-    expectApiError(server.handleRawRequest("BADREQUEST\r\n\r\n"), Http::StatusCode::BadRequest, "400 malformed HTTP");
-    expectApiError(server.handleRawRequest("POST /wrong HTTP/1.1\r\n\r\n"), Http::StatusCode::NotFound, "404 wrong path");
+    expectApiError(server.handleRawRequest("BADREQUEST\r\n\r\n"), http::StatusCode::BadRequest, "400 malformed HTTP");
+    expectApiError(server.handleRawRequest("POST /wrong HTTP/1.1\r\n\r\n"), http::StatusCode::NotFound, "404 wrong path");
     expectApiError(server.handleRawRequest("GET /v1/chat/completions HTTP/1.1\r\n\r\n"),
-        Http::StatusCode::MethodNotAllowed, "405 GET method");
-    expectApiError(server.handleRawRequest(makePostRequest("{}")), Http::StatusCode::Unauthorized, "401 missing bearer");
+        http::StatusCode::MethodNotAllowed, "405 GET method");
+    expectApiError(server.handleRawRequest(makePostRequest("{}")), http::StatusCode::Unauthorized, "401 missing bearer");
     expectApiError(server.handleRawRequest(makePostRequest("{}", "Bearer wrong")),
-        Http::StatusCode::Unauthorized, "401 wrong bearer");
+        http::StatusCode::Unauthorized, "401 wrong bearer");
     expectApiError(server.handleRawRequest(makePostRequest("{bad-json", "Bearer secret-token")),
-        Http::StatusCode::BadRequest, "400 invalid JSON");
+        http::StatusCode::BadRequest, "400 invalid JSON");
     expectApiError(server.handleRawRequest(makePostRequest(R"({"model":"x"})", "Bearer secret-token")),
-        Http::StatusCode::BadRequest, "400 schema missing messages");
+        http::StatusCode::BadRequest, "400 schema missing messages");
     expectApiError(server.handleRawRequest(
                        makePostRequest(R"({"model":"x","messages":[{"role":"user","content":"hi"}],"temperature":3.0})",
                            "Bearer secret-token")),
-        Http::StatusCode::BadRequest, "400 temperature out of range");
+        http::StatusCode::BadRequest, "400 temperature out of range");
     expectApiError(server.handleRawRequest(
                        makePostRequest(R"({"model":"x","messages":[{"role":"user","content":"hi"}],"top_k":0})",
                            "Bearer secret-token")),
-        Http::StatusCode::BadRequest, "400 top_k below 1");
+        http::StatusCode::BadRequest, "400 top_k below 1");
     expectApiError(server.handleRawRequest(
                        makePostRequest(R"({"model":"x","messages":[{"role":"user","content":"hi"}],"top_k":1.5})",
                            "Bearer secret-token")),
-        Http::StatusCode::BadRequest, "400 top_k non-integer");
+        http::StatusCode::BadRequest, "400 top_k non-integer");
     expectApiError(server.handleRawRequest(
                        makePostRequest(R"({"model":"x","messages":[{"role":"user","content":"hi"}],"presence_penalty":2.1})",
                            "Bearer secret-token")),
-        Http::StatusCode::BadRequest, "400 presence_penalty above 2.0");
+        http::StatusCode::BadRequest, "400 presence_penalty above 2.0");
     expectApiError(server.handleRawRequest(
                        makePostRequest(R"({"model":"x","messages":[{"role":"user","content":"hi"}],"presence_penalty":-2.1})",
                            "Bearer secret-token")),
-        Http::StatusCode::BadRequest, "400 presence_penalty below -2.0");
+        http::StatusCode::BadRequest, "400 presence_penalty below -2.0");
     expectApiError(server.handleRawRequest(
                        makePostRequest(R"({"model":"x","messages":[{"role":"user","content":"hi"}],"enable_thinking":"yes"})",
                            "Bearer secret-token")),
-        Http::StatusCode::BadRequest, "400 enable_thinking non-boolean");
+        http::StatusCode::BadRequest, "400 enable_thinking non-boolean");
 
     // Exhaust concurrency slot to trigger 429 Too Many Requests.
     expect(runner.tryAcquireSlot(), "acquire sole slot");
     expectApiError(server.handleRawRequest(
                        makePostRequest(R"({"model":"x","messages":[{"role":"user","content":"hi"}]})",
                            "Bearer secret-token")),
-        Http::StatusCode::TooManyRequests, "429 capacity exhausted");
+        http::StatusCode::TooManyRequests, "429 capacity exhausted");
     runner.releaseSlot();
 
     // Simulate pre-commit model failure to trigger 500 Internal Server Error.
@@ -258,7 +258,7 @@ void testAllErrorStatuses()
     expectApiError(server.handleRawRequest(
                        makePostRequest(R"({"model":"x","messages":[{"role":"user","content":"hi"}]})",
                            "Bearer secret-token")),
-        Http::StatusCode::InternalServerError, "500 pre-commit failure");
+        http::StatusCode::InternalServerError, "500 pre-commit failure");
 }
 
 /// @brief Appends a little-endian scalar value to a synthetic GGUF byte vector.
@@ -292,32 +292,32 @@ void appendGgufStr(std::vector<std::byte>& buf, std::string_view s)
 /// @throws std::bad_alloc if buffer allocation fails.
 std::vector<std::byte> buildSyntheticQwen35Gguf(bool includeMtp = false)
 {
-    constexpr std::uint32_t layers = 4;
-    constexpr std::uint32_t hidden = 16;
-    constexpr std::uint32_t ffn = 32;
-    constexpr std::uint32_t qHeads = 2;
-    constexpr std::uint32_t kvHeads = 1;
-    constexpr std::uint32_t headDim = 8;
-    constexpr std::uint32_t ropeDim = 4;
-    constexpr std::uint32_t ssmConv = 4;
-    constexpr std::uint32_t ssmState = 4;
+    constexpr std::uint32_t layers    = 4;
+    constexpr std::uint32_t hidden    = 16;
+    constexpr std::uint32_t ffn       = 32;
+    constexpr std::uint32_t qHeads    = 2;
+    constexpr std::uint32_t kvHeads   = 1;
+    constexpr std::uint32_t headDim   = 8;
+    constexpr std::uint32_t ropeDim   = 4;
+    constexpr std::uint32_t ssmConv   = 4;
+    constexpr std::uint32_t ssmState  = 4;
     constexpr std::uint32_t ssmGroups = 2;
-    constexpr std::uint32_t ssmRank = 4;
-    constexpr std::uint32_t ssmInner = 16;
-    constexpr std::uint32_t convDim = 2 * ssmGroups * ssmState + ssmRank * ssmState; // 32
-    constexpr std::uint32_t vocab = 12;
+    constexpr std::uint32_t ssmRank   = 4;
+    constexpr std::uint32_t ssmInner  = 16;
+    constexpr std::uint32_t convDim   = 2 * ssmGroups * ssmState + ssmRank * ssmState; // 32
+    constexpr std::uint32_t vocab     = 12;
 
     struct TensorSpec {
         std::string name;
         std::vector<std::uint64_t> dims;
-        Gguf::TensorType type;
+        gguf::TensorType type;
         std::uint64_t offset;
         std::vector<std::byte> bytes;
     };
 
     std::vector<TensorSpec> specs;
     std::uint64_t curOff = 0;
-    auto addTensor = [&](std::string name, std::vector<std::uint64_t> dims, float fillVal) {
+    auto addTensor       = [&](std::string name, std::vector<std::uint64_t> dims, float fillVal) {
         std::uint64_t count = 1;
         for (const auto d : dims)
             count *= d;
@@ -327,11 +327,11 @@ std::vector<std::byte> buildSyntheticQwen35Gguf(bool includeMtp = false)
         std::vector<std::byte> raw(count * sizeof(float));
         std::memcpy(raw.data(), vals.data(), raw.size());
         specs.push_back(TensorSpec {
-            .name = std::move(name),
-            .dims = std::move(dims),
-            .type = Gguf::TensorType::F32,
+            .name   = std::move(name),
+            .dims   = std::move(dims),
+            .type   = gguf::TensorType::F32,
             .offset = curOff,
-            .bytes = std::move(raw) });
+            .bytes  = std::move(raw) });
         curOff += count * sizeof(float);
     };
     auto addQ80Tensor = [&](std::string name, std::vector<std::uint64_t> dims) {
@@ -341,20 +341,20 @@ std::vector<std::byte> buildSyntheticQwen35Gguf(bool includeMtp = false)
         while ((curOff % 32) != 0)
             ++curOff;
         const std::size_t nBlocks = count / 32;
-        std::vector<Gguf::BlockQ80> blocks(nBlocks);
+        std::vector<gguf::BlockQ80> blocks(nBlocks);
         for (std::size_t b = 0; b < nBlocks; ++b) {
             blocks[b].d = 0x2400U; // ~0.0078125
             for (std::size_t j = 0; j < 32; ++j)
                 blocks[b].qs[j] = static_cast<std::int8_t>((b + j) % 5 - 2);
         }
-        std::vector<std::byte> raw(blocks.size() * sizeof(Gguf::BlockQ80));
+        std::vector<std::byte> raw(blocks.size() * sizeof(gguf::BlockQ80));
         std::memcpy(raw.data(), blocks.data(), raw.size());
         specs.push_back(TensorSpec {
-            .name = std::move(name),
-            .dims = std::move(dims),
-            .type = Gguf::TensorType::Q8_0,
+            .name   = std::move(name),
+            .dims   = std::move(dims),
+            .type   = gguf::TensorType::Q8_0,
             .offset = curOff,
-            .bytes = std::move(raw) });
+            .bytes  = std::move(raw) });
         curOff += raw.size();
     };
 
@@ -413,7 +413,7 @@ std::vector<std::byte> buildSyntheticQwen35Gguf(bool includeMtp = false)
     const std::vector<std::int32_t> vocabTypes { 1, 1, 1, 1, 1, 1, 1, 3, 3, 3, 4, 4 };
 
     std::vector<std::byte> buf;
-    for (const char c : Gguf::magicBytes)
+    for (const char c : gguf::magicBytes)
         buf.push_back(static_cast<std::byte>(c));
     appendLe<std::uint32_t>(buf, 3);
     appendLe<std::uint64_t>(buf, specs.size());
@@ -421,17 +421,17 @@ std::vector<std::byte> buildSyntheticQwen35Gguf(bool includeMtp = false)
 
     auto kvStr = [&](std::string_view k, std::string_view v) {
         appendGgufStr(buf, k);
-        appendLe<std::uint32_t>(buf, static_cast<std::uint32_t>(Gguf::MetadataType::String));
+        appendLe<std::uint32_t>(buf, static_cast<std::uint32_t>(gguf::MetadataType::String));
         appendGgufStr(buf, v);
     };
     auto kvU32 = [&](std::string_view k, std::uint32_t v) {
         appendGgufStr(buf, k);
-        appendLe<std::uint32_t>(buf, static_cast<std::uint32_t>(Gguf::MetadataType::UInt32));
+        appendLe<std::uint32_t>(buf, static_cast<std::uint32_t>(gguf::MetadataType::UInt32));
         appendLe<std::uint32_t>(buf, v);
     };
     auto kvF32 = [&](std::string_view k, float v) {
         appendGgufStr(buf, k);
-        appendLe<std::uint32_t>(buf, static_cast<std::uint32_t>(Gguf::MetadataType::Float32));
+        appendLe<std::uint32_t>(buf, static_cast<std::uint32_t>(gguf::MetadataType::Float32));
         appendLe<float>(buf, v);
     };
 
@@ -453,8 +453,8 @@ std::vector<std::byte> buildSyntheticQwen35Gguf(bool includeMtp = false)
     kvU32("qwen35.ssm.inner_size", ssmInner);
 
     appendGgufStr(buf, "tokenizer.ggml.tokens");
-    appendLe<std::uint32_t>(buf, static_cast<std::uint32_t>(Gguf::MetadataType::Array));
-    appendLe<std::uint32_t>(buf, static_cast<std::uint32_t>(Gguf::MetadataType::String));
+    appendLe<std::uint32_t>(buf, static_cast<std::uint32_t>(gguf::MetadataType::Array));
+    appendLe<std::uint32_t>(buf, static_cast<std::uint32_t>(gguf::MetadataType::String));
     appendLe<std::uint64_t>(buf, vocabTokens.size());
     for (const auto& t : vocabTokens)
         appendGgufStr(buf, t);
@@ -467,8 +467,8 @@ std::vector<std::byte> buildSyntheticQwen35Gguf(bool includeMtp = false)
         kvU32("qwen35.nextn_predict_layers", 1);
 
     appendGgufStr(buf, "tokenizer.ggml.token_type");
-    appendLe<std::uint32_t>(buf, static_cast<std::uint32_t>(Gguf::MetadataType::Array));
-    appendLe<std::uint32_t>(buf, static_cast<std::uint32_t>(Gguf::MetadataType::Int32));
+    appendLe<std::uint32_t>(buf, static_cast<std::uint32_t>(gguf::MetadataType::Array));
+    appendLe<std::uint32_t>(buf, static_cast<std::uint32_t>(gguf::MetadataType::Int32));
     appendLe<std::uint64_t>(buf, vocabTypes.size());
     for (const auto tt : vocabTypes)
         appendLe<std::int32_t>(buf, tt);
@@ -499,8 +499,8 @@ std::vector<std::byte> buildSyntheticQwen35Gguf(bool includeMtp = false)
 void testSyntheticQwen35EndToEnd()
 {
     const auto ggufBytes = buildSyntheticQwen35Gguf();
-    auto cpu = std::make_shared<Compute::CpuBackend>();
-    auto runner = herald::runner::Qwen35ModelRunner::loadFromBuffer(
+    auto cpu             = std::make_shared<compute::CpuBackend>();
+    auto runner          = herald::runner::Qwen35ModelRunner::loadFromBuffer(
         ggufBytes,
         cpu,
         herald::runner::Qwen35RunnerOptions { .maxConcurrent = 1, .maxContextTokens = 64, .enableThinking = false });
@@ -509,11 +509,11 @@ void testSyntheticQwen35EndToEnd()
 
     herald::server::InferenceServer server(**runner);
     const std::string body = R"({"model":"qwen3.5-tiny","messages":[{"role":"user","content":"hi"}],"temperature":0.0,"max_tokens":4})";
-    const auto resp = server.handleRawRequest(makePostRequest(body));
-    expect(resp.status == Http::StatusCode::Ok, "synthetic Qwen3.5 HTTP 200");
-    const auto parsed = Json::parse(extractBody(resp.wireBytes));
+    const auto resp        = server.handleRawRequest(makePostRequest(body));
+    expect(resp.status == http::StatusCode::Ok, "synthetic Qwen3.5 HTTP 200");
+    const auto parsed = json::parse(extractBody(resp.wireBytes));
     expect(parsed.has_value(), "synthetic Qwen3.5 valid JSON");
-    expect(Json::validate(*parsed, herald::types::chatCompletionResponseSchema()).has_value(),
+    expect(json::validate(*parsed, herald::types::chatCompletionResponseSchema()).has_value(),
         "synthetic Qwen3.5 matches response schema");
     runner->reset();
     expect(cpu->liveBufferCount() == 0, "synthetic Qwen3.5 frees all backend buffers");
@@ -524,7 +524,7 @@ void testSyntheticQwen35EndToEnd()
 void testSyntheticQwen35MtpEquivalence()
 {
     const auto ggufBytes = buildSyntheticQwen35Gguf(true);
-    auto cpu = std::make_shared<Compute::CpuBackend>();
+    auto cpu             = std::make_shared<compute::CpuBackend>();
 
     auto refRunner = herald::runner::Qwen35ModelRunner::loadFromBuffer(
         ggufBytes,
@@ -533,13 +533,13 @@ void testSyntheticQwen35MtpEquivalence()
     expect(refRunner.has_value() && !(*refRunner)->mtpActive(), "load synthetic model with MTP disabled");
 
     const herald::types::ChatCompletionRequest req {
-        .model = "qwen3.5-tiny",
-        .messages = { herald::types::ChatMessage { .role = herald::types::MessageRole::User, .content = "hi", .toolCalls = { } } },
-        .stream = false,
-        .maxTokens = 6,
+        .model       = "qwen3.5-tiny",
+        .messages    = { herald::types::ChatMessage { .role = herald::types::MessageRole::User, .content = "hi", .toolCalls = { } } },
+        .stream      = false,
+        .maxTokens   = 6,
         .temperature = 0.0,
-        .topP = 1.0,
-        .stop = { }
+        .topP        = 1.0,
+        .stop        = { }
     };
     const auto refOut = (*refRunner)->generate(req);
     expect(refOut.has_value(), "baseline greedy generation succeeds");
@@ -547,8 +547,8 @@ void testSyntheticQwen35MtpEquivalence()
         "Qwen35ModelRunner reports prefillUs and decodeUs");
     {
         herald::types::ChatCompletionRequest singleTokReq = req;
-        singleTokReq.maxTokens = 1;
-        const auto singleOut = (*refRunner)->generate(singleTokReq);
+        singleTokReq.maxTokens                            = 1;
+        const auto singleOut                              = (*refRunner)->generate(singleTokReq);
         expect(singleOut.has_value() && singleOut->usage.prefillUs.has_value()
                 && singleOut->usage.decodeUs.has_value() && *singleOut->usage.decodeUs == 0,
             "Qwen35ModelRunner reports zero decodeUs for max_tokens=1");
@@ -562,11 +562,11 @@ void testSyntheticQwen35MtpEquivalence()
             ggufBytes,
             cpu,
             herald::runner::Qwen35RunnerOptions {
-                .maxConcurrent = 1,
+                .maxConcurrent    = 1,
                 .maxContextTokens = 64,
-                .enableThinking = false,
-                .enableMtp = true,
-                .mtpDraftTokens = drafts });
+                .enableThinking   = false,
+                .enableMtp        = true,
+                .mtpDraftTokens   = drafts });
         expect(mtpRunner.has_value() && (*mtpRunner)->mtpActive(), "load synthetic model with MTP enabled");
         expect((*mtpRunner)->config().numMtpLayers == 1U, "synthetic model reports 1 MTP layer");
 
@@ -593,26 +593,26 @@ void testSyntheticQwen35MtpEquivalence()
 void testDraftlessSpeculativeQwen35()
 {
     const auto ggufBytes = buildSyntheticQwen35Gguf(false);
-    auto cpu = std::make_shared<Compute::CpuBackend>();
+    auto cpu             = std::make_shared<compute::CpuBackend>();
 
     auto refRunner = herald::runner::Qwen35ModelRunner::loadFromBuffer(
         ggufBytes,
         cpu,
         herald::runner::Qwen35RunnerOptions {
-            .maxConcurrent = 1,
+            .maxConcurrent    = 1,
             .maxContextTokens = 64,
-            .enableThinking = false,
-            .enableMtp = false });
+            .enableThinking   = false,
+            .enableMtp        = false });
     expect(refRunner.has_value(), "load Qwen3.5 draftless baseline");
 
     const herald::types::ChatCompletionRequest req {
-        .model = "qwen3.5-tiny",
-        .messages = { herald::types::ChatMessage { .role = herald::types::MessageRole::User, .content = "hi hi hi hi hi", .toolCalls = { } } },
-        .stream = false,
-        .maxTokens = 8,
+        .model       = "qwen3.5-tiny",
+        .messages    = { herald::types::ChatMessage { .role = herald::types::MessageRole::User, .content = "hi hi hi hi hi", .toolCalls = { } } },
+        .stream      = false,
+        .maxTokens   = 8,
         .temperature = 0.0,
-        .topP = 1.0,
-        .stop = { }
+        .topP        = 1.0,
+        .stop        = { }
     };
     const auto refOut = (*refRunner)->generate(req);
     expect(refOut.has_value(), "Qwen3.5 draftless baseline succeeds");
@@ -620,16 +620,16 @@ void testDraftlessSpeculativeQwen35()
     for (const auto& ev : refOut->events)
         refText.append(ev.text);
 
-    for (const Speculative::NgramKind kind : { Speculative::NgramKind::Sam, Speculative::NgramKind::MapK, Speculative::NgramKind::Simple }) {
+    for (const speculative::NgramKind kind : { speculative::NgramKind::Sam, speculative::NgramKind::MapK, speculative::NgramKind::Simple }) {
         auto specRunner = herald::runner::Qwen35ModelRunner::loadFromBuffer(
             ggufBytes,
             cpu,
             herald::runner::Qwen35RunnerOptions {
-                .maxConcurrent = 1,
+                .maxConcurrent    = 1,
                 .maxContextTokens = 64,
-                .enableThinking = false,
-                .enableMtp = false,
-                .specConfig = Speculative::NgramConfig { .kind = kind, .n = 2, .m = 8, .minHits = 1, .specK = 4 } });
+                .enableThinking   = false,
+                .enableMtp        = false,
+                .specConfig       = speculative::NgramConfig { .kind = kind, .n = 2, .m = 8, .minHits = 1, .specK = 4 } });
         expect(specRunner.has_value(), "load Qwen3.5 draftless speculative runner");
         const auto specOut = (*specRunner)->generate(req);
         expect(specOut.has_value(), "Qwen3.5 draftless generation succeeds");
@@ -660,14 +660,14 @@ void testLiveQwen35PioneerIfAvailable()
     if (::access(std::string(pioneerPath).c_str(), R_OK) != 0)
         return;
 
-    auto ocl = OpenCL::OpenCLBackend::create();
+    auto ocl = opencl::OpenCLBackend::create();
     if (!ocl)
         return;
 
-    std::shared_ptr<Compute::Backend> backend(std::move(*ocl));
+    std::shared_ptr<compute::Backend> backend(std::move(*ocl));
     std::cout << "Loading live Qwen3.5-4B on OpenCL device: " << backend->info().deviceName << '\n';
     const auto t0 = std::chrono::steady_clock::now();
-    auto runner = herald::runner::Qwen35ModelRunner::loadFromFile(
+    auto runner   = herald::runner::Qwen35ModelRunner::loadFromFile(
         pioneerPath,
         backend,
         herald::runner::Qwen35RunnerOptions { .maxConcurrent = 1, .maxContextTokens = 256, .enableThinking = false });
@@ -678,19 +678,19 @@ void testLiveQwen35PioneerIfAvailable()
 
     herald::server::InferenceServer server(**runner);
     const std::string body = R"({"model":"qwen3.5-4b","messages":[{"role":"user","content":"What is the capital of France? Reply in one word."}],"temperature":0.0,"max_tokens":16})";
-    const auto g0 = std::chrono::steady_clock::now();
-    const auto resp = server.handleRawRequest(makePostRequest(body));
-    const auto g1 = std::chrono::steady_clock::now();
-    expect(resp.status == Http::StatusCode::Ok, "live Qwen3.5-4B HTTP 200");
+    const auto g0          = std::chrono::steady_clock::now();
+    const auto resp        = server.handleRawRequest(makePostRequest(body));
+    const auto g1          = std::chrono::steady_clock::now();
+    expect(resp.status == http::StatusCode::Ok, "live Qwen3.5-4B HTTP 200");
 
-    const auto parsed = Json::parse(extractBody(resp.wireBytes));
+    const auto parsed = json::parse(extractBody(resp.wireBytes));
     expect(parsed.has_value(), "live Qwen3.5-4B valid JSON");
-    expect(Json::validate(*parsed, herald::types::chatCompletionResponseSchema()).has_value(),
+    expect(json::validate(*parsed, herald::types::chatCompletionResponseSchema()).has_value(),
         "live Qwen3.5-4B matches response schema");
-    const auto* usage = parsed->find("usage");
+    const auto* usage    = parsed->find("usage");
     const auto promptTok = static_cast<std::uint64_t>(usage->find("prompt_tokens")->asNumber());
-    const auto compTok = static_cast<std::uint64_t>(usage->find("completion_tokens")->asNumber());
-    const auto totalTok = static_cast<std::uint64_t>(usage->find("total_tokens")->asNumber());
+    const auto compTok   = static_cast<std::uint64_t>(usage->find("completion_tokens")->asNumber());
+    const auto totalTok  = static_cast<std::uint64_t>(usage->find("total_tokens")->asNumber());
     expect(totalTok == promptTok + compTok, "live REQ-005-01 usage accounting");
 
     const auto& content = parsed->find("choices")->asArray()[0].find("message")->find("content")->asString();
@@ -701,15 +701,15 @@ void testLiveQwen35PioneerIfAvailable()
 
     // Measure live MTP acceptance rate on a longer greedy completion (REQ-009).
     const std::string longBody = R"({"model":"qwen3.5-4b","messages":[{"role":"user","content":"Explain in one concise paragraph why formal verification helps protocol servers avoid subtle bugs."}],"temperature":0.0,"max_tokens":64})";
-    const auto lg0 = std::chrono::steady_clock::now();
-    const auto lresp = server.handleRawRequest(makePostRequest(longBody));
-    const auto lg1 = std::chrono::steady_clock::now();
-    expect(lresp.status == Http::StatusCode::Ok, "live Qwen3.5-4B long HTTP 200");
-    const auto lparsed = Json::parse(extractBody(lresp.wireBytes));
+    const auto lg0             = std::chrono::steady_clock::now();
+    const auto lresp           = server.handleRawRequest(makePostRequest(longBody));
+    const auto lg1             = std::chrono::steady_clock::now();
+    expect(lresp.status == http::StatusCode::Ok, "live Qwen3.5-4B long HTTP 200");
+    const auto lparsed = json::parse(extractBody(lresp.wireBytes));
     expect(lparsed.has_value(), "live Qwen3.5-4B long valid JSON");
-    const auto lcomp = static_cast<std::uint64_t>(lparsed->find("usage")->find("completion_tokens")->asNumber());
-    const auto lms = std::chrono::duration_cast<std::chrono::milliseconds>(lg1 - lg0).count();
-    const auto stats = (*runner)->lastMtpStats();
+    const auto lcomp  = static_cast<std::uint64_t>(lparsed->find("usage")->find("completion_tokens")->asNumber());
+    const auto lms    = std::chrono::duration_cast<std::chrono::milliseconds>(lg1 - lg0).count();
+    const auto stats  = (*runner)->lastMtpStats();
     const double rate = stats.draftsProposed > 0
         ? (100.0 * static_cast<double>(stats.draftsAccepted) / static_cast<double>(stats.draftsProposed))
         : 0.0;
@@ -732,7 +732,7 @@ void testIncrementalSSESink()
     const auto resp = server.handleRawRequest(makePostRequest(body), [&](std::string_view chunk) {
         chunks.emplace_back(chunk);
     });
-    expect(resp.status == Http::StatusCode::Ok, "incremental SSE HTTP 200");
+    expect(resp.status == http::StatusCode::Ok, "incremental SSE HTTP 200");
     expect(resp.headersCommitted, "incremental SSE headers committed");
     expect(resp.doneEmitted, "incremental SSE DONE emitted");
     expect(resp.finalState == herald::types::RequestState::Done, "incremental SSE final state Done");
@@ -751,7 +751,7 @@ int connectLoopback(std::uint16_t port)
     expect(fd >= 0, "create loopback socket");
     sockaddr_in addr { };
     addr.sin_family = AF_INET;
-    addr.sin_port = htons(port);
+    addr.sin_port   = htons(port);
     expect(::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr) == 1, "inet_pton loopback");
     expect(::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0, "connect loopback");
     return fd;
@@ -884,26 +884,26 @@ void testTcpServerHardening()
     BlockingTestRunner runner;
     herald::server::InferenceServer server(runner);
     herald::server::TcpServerConfig cfg;
-    cfg.host = "127.0.0.1";
-    cfg.port = 0; // Ephemeral port avoids collisions.
-    cfg.maxConnections = 4;
-    cfg.maxBodyBytes = 256 * 1024;
-    cfg.readTimeoutMs = 300;
+    cfg.host                 = "127.0.0.1";
+    cfg.port                 = 0; // Ephemeral port avoids collisions.
+    cfg.maxConnections       = 4;
+    cfg.maxBodyBytes         = 256 * 1024;
+    cfg.readTimeoutMs        = 300;
     cfg.maxKeepAliveRequests = 1;
 
     auto bound = herald::server::TcpServer::bind(server, cfg);
     expect(bound.has_value(), "TcpServer::bind ephemeral loopback port");
     herald::server::TcpServer* tcp = bound->get();
-    const std::uint16_t port = tcp->boundPort();
+    const std::uint16_t port       = tcp->boundPort();
     std::thread serverThread([tcp]() { tcp->serve(); });
 
     // 1. Split-packet TCP delivery (headers, then body in two delayed fragments).
     {
-        const std::string body = R"({"model":"qwen3.5","messages":[{"role":"user","content":"split packet test"}]})";
-        const std::string req = makePostRequest(body);
+        const std::string body      = R"({"model":"qwen3.5","messages":[{"role":"user","content":"split packet test"}]})";
+        const std::string req       = makePostRequest(body);
         const std::size_t headerEnd = req.find("\r\n\r\n") + 4;
-        const std::size_t bodyMid = headerEnd + (req.size() - headerEnd) / 2;
-        const int fd = connectLoopback(port);
+        const std::size_t bodyMid   = headerEnd + (req.size() - headerEnd) / 2;
+        const int fd                = connectLoopback(port);
         sendAllLoopback(fd, std::string_view(req).substr(0, headerEnd));
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
         sendAllLoopback(fd, std::string_view(req).substr(headerEnd, bodyMid - headerEnd));
@@ -918,7 +918,7 @@ void testTcpServerHardening()
     {
         const std::string bigPrompt(100 * 1024, 'a');
         const std::string body = R"({"model":"qwen3.5","messages":[{"role":"user","content":")" + bigPrompt + R"("}]})";
-        const int fd = connectLoopback(port);
+        const int fd           = connectLoopback(port);
         sendAllLoopback(fd, makePostRequest(body));
         const std::string resp = readAllLoopback(fd);
         ::close(fd);
@@ -929,13 +929,13 @@ void testTcpServerHardening()
     {
         const std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
                                 "Content-Type: application/json\r\nContent-Length: 5242880\r\n\r\n";
-        const int fd = connectLoopback(port);
+        const int fd          = connectLoopback(port);
         sendAllLoopback(fd, req);
         const std::string resp = readAllLoopback(fd);
         ::close(fd);
         expect(resp.starts_with("HTTP/1.1 400 Bad Request\r\n"), "oversized Content-Length rejected with 400");
-        const auto parsed = Json::parse(extractBody(resp));
-        expect(parsed.has_value() && Json::validate(*parsed, herald::types::apiErrorSchema()).has_value(),
+        const auto parsed = json::parse(extractBody(resp));
+        expect(parsed.has_value() && json::validate(*parsed, herald::types::apiErrorSchema()).has_value(),
             "oversized Content-Length 400 matches api_error.schema.json");
     }
 
@@ -943,7 +943,7 @@ void testTcpServerHardening()
     {
         runner.armBlockOnce();
         const std::string body = R"({"model":"qwen3.5","messages":[{"role":"user","content":"concurrent"}]})";
-        const std::string req = makePostRequest(body);
+        const std::string req  = makePostRequest(body);
 
         std::string resp1;
         std::thread t1([&]() {
@@ -963,8 +963,8 @@ void testTcpServerHardening()
         t1.join();
 
         expect(resp2.starts_with("HTTP/1.1 429 Too Many Requests\r\n"), "concurrent overload returns 429");
-        const auto parsed2 = Json::parse(extractBody(resp2));
-        expect(parsed2.has_value() && Json::validate(*parsed2, herald::types::apiErrorSchema()).has_value(),
+        const auto parsed2 = json::parse(extractBody(resp2));
+        expect(parsed2.has_value() && json::validate(*parsed2, herald::types::apiErrorSchema()).has_value(),
             "concurrent 429 matches api_error.schema.json");
         expect(resp1.starts_with("HTTP/1.1 200 OK\r\n"), "first concurrent request completes with 200 OK");
     }
@@ -972,7 +972,7 @@ void testTcpServerHardening()
     // 5. Mid-stream SSE disconnect stops generation early and leaves server healthy.
     {
         const std::string streamBody = R"({"model":"qwen3.5","messages":[{"role":"user","content":"stream"}],"stream":true})";
-        const int fd = connectLoopback(port);
+        const int fd                 = connectLoopback(port);
         sendAllLoopback(fd, makePostRequest(streamBody));
         char buf[1024];
         const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
@@ -994,7 +994,7 @@ void testTcpServerHardening()
     // 6. Slowloris read timeout returns 400 promptly without blocking subsequent requests.
     {
         const auto t0 = std::chrono::steady_clock::now();
-        const int fd = connectLoopback(port);
+        const int fd  = connectLoopback(port);
         sendAllLoopback(fd, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n");
         const std::string resp = readAllLoopback(fd);
         ::close(fd);
@@ -1018,23 +1018,23 @@ void testModelCardSamplingAndThinking()
 
     // 1. Per-request enable_thinking toggle and top_k=1 greedy equivalence.
     {
-        auto cpu = std::make_shared<Compute::CpuBackend>();
+        auto cpu = std::make_shared<compute::CpuBackend>();
         herald::runner::Qwen35RunnerOptions opts;
         opts.maxContextTokens = 64;
-        opts.enableThinking = false;
-        opts.enableMtp = false;
-        auto runner = herald::runner::Qwen35ModelRunner::loadFromBuffer(gguf, cpu, opts);
+        opts.enableThinking   = false;
+        opts.enableMtp        = false;
+        auto runner           = herald::runner::Qwen35ModelRunner::loadFromBuffer(gguf, cpu, opts);
         expect(runner.has_value(), "load synthetic runner for sampling tests");
         herald::server::InferenceServer server(**runner);
 
         const auto noThink = server.handleRawRequest(makePostRequest(
             R"({"model":"qwen3.5","messages":[{"role":"user","content":"hi"}],"max_tokens":4,"temperature":0.0,"enable_thinking":false})"));
-        const auto think = server.handleRawRequest(makePostRequest(
+        const auto think   = server.handleRawRequest(makePostRequest(
             R"({"model":"qwen3.5","messages":[{"role":"user","content":"hi"}],"max_tokens":4,"temperature":0.0,"enable_thinking":true})"));
-        expect(noThink.status == Http::StatusCode::Ok && think.status == Http::StatusCode::Ok,
+        expect(noThink.status == http::StatusCode::Ok && think.status == http::StatusCode::Ok,
             "enable_thinking true/false return 200 OK");
-        const auto ntJson = Json::parse(extractBody(noThink.wireBytes));
-        const auto thJson = Json::parse(extractBody(think.wireBytes));
+        const auto ntJson = json::parse(extractBody(noThink.wireBytes));
+        const auto thJson = json::parse(extractBody(think.wireBytes));
         expect(ntJson.has_value() && thJson.has_value(), "enable_thinking JSON valid");
         const auto ntPrompt = static_cast<std::uint64_t>(ntJson->find("usage")->find("prompt_tokens")->asNumber());
         const auto thPrompt = static_cast<std::uint64_t>(thJson->find("usage")->find("prompt_tokens")->asNumber());
@@ -1042,32 +1042,32 @@ void testModelCardSamplingAndThinking()
 
         const auto topK1 = server.handleRawRequest(makePostRequest(
             R"({"model":"qwen3.5","messages":[{"role":"user","content":"hi"}],"max_tokens":4,"temperature":1.0,"top_k":1,"top_p":0.95})"));
-        expect(topK1.status == Http::StatusCode::Ok, "top_k=1 request returns 200 OK");
-        const auto tkJson = Json::parse(extractBody(topK1.wireBytes));
+        expect(topK1.status == http::StatusCode::Ok, "top_k=1 request returns 200 OK");
+        const auto tkJson = json::parse(extractBody(topK1.wireBytes));
         expect(tkJson.has_value(), "top_k=1 JSON valid");
         const auto& greedyText = ntJson->find("choices")->asArray()[0].find("message")->find("content")->asString();
-        const auto& topK1Text = tkJson->find("choices")->asArray()[0].find("message")->find("content")->asString();
+        const auto& topK1Text  = tkJson->find("choices")->asArray()[0].find("message")->find("content")->asString();
         expect(topK1Text == greedyText, "top_k=1 with temperature=1.0 matches greedy output");
 
         // Verify harness-compatible request with min_p, repetition_penalty, and reasoning_effort.
         const auto harnessReq = server.handleRawRequest(makePostRequest(
             R"({"model":"qwen3.5","messages":[{"role":"user","content":"hi"}],"max_tokens":4,"min_p":0.05,"repetition_penalty":1.1,"reasoning_effort":"none","stream":false,"tool_choice":"auto","tools":[],"top_k":20,"top_p":0.95})"));
-        expect(harnessReq.status == Http::StatusCode::Ok, "harness request with min_p/repetition_penalty/reasoning_effort returns 200 OK");
+        expect(harnessReq.status == http::StatusCode::Ok, "harness request with min_p/repetition_penalty/reasoning_effort returns 200 OK");
         const auto badMinP = server.handleRawRequest(makePostRequest(
             R"({"model":"qwen3.5","messages":[{"role":"user","content":"hi"}],"min_p":1.5})"));
-        expect(badMinP.status == Http::StatusCode::BadRequest, "out-of-range min_p returns 400");
+        expect(badMinP.status == http::StatusCode::BadRequest, "out-of-range min_p returns 400");
     }
 
     // 2. Exact MTP vs non-MTP equivalence under presence_penalty and top_k.
     {
-        auto cpuRef = std::make_shared<Compute::CpuBackend>();
-        auto cpuMtp = std::make_shared<Compute::CpuBackend>();
+        auto cpuRef = std::make_shared<compute::CpuBackend>();
+        auto cpuMtp = std::make_shared<compute::CpuBackend>();
         herald::runner::Qwen35RunnerOptions refOpts;
-        refOpts.maxContextTokens = 64;
-        refOpts.enableMtp = false;
+        refOpts.maxContextTokens                    = 64;
+        refOpts.enableMtp                           = false;
         herald::runner::Qwen35RunnerOptions mtpOpts = refOpts;
-        mtpOpts.enableMtp = true;
-        mtpOpts.mtpDraftTokens = 2;
+        mtpOpts.enableMtp                           = true;
+        mtpOpts.mtpDraftTokens                      = 2;
 
         auto refRunner = herald::runner::Qwen35ModelRunner::loadFromBuffer(gguf, cpuRef, refOpts);
         auto mtpRunner = herald::runner::Qwen35ModelRunner::loadFromBuffer(gguf, cpuMtp, mtpOpts);
@@ -1080,36 +1080,36 @@ void testModelCardSamplingAndThinking()
                 + std::string(penalty) + "}";
             const auto rRef = refServer.handleRawRequest(makePostRequest(body));
             const auto rMtp = mtpServer.handleRawRequest(makePostRequest(body));
-            expect(rRef.status == Http::StatusCode::Ok && rMtp.status == Http::StatusCode::Ok,
+            expect(rRef.status == http::StatusCode::Ok && rMtp.status == http::StatusCode::Ok,
                 "presence_penalty MTP equivalence HTTP 200");
-            const auto jRef = Json::parse(extractBody(rRef.wireBytes));
-            const auto jMtp = Json::parse(extractBody(rMtp.wireBytes));
+            const auto jRef = json::parse(extractBody(rRef.wireBytes));
+            const auto jMtp = json::parse(extractBody(rMtp.wireBytes));
             expect(jRef.has_value() && jMtp.has_value(), "presence_penalty JSON valid");
             const auto& textRef = jRef->find("choices")->asArray()[0].find("message")->find("content")->asString();
             const auto& textMtp = jMtp->find("choices")->asArray()[0].find("message")->find("content")->asString();
-            const auto compRef = static_cast<std::uint64_t>(jRef->find("usage")->find("completion_tokens")->asNumber());
-            const auto compMtp = static_cast<std::uint64_t>(jMtp->find("usage")->find("completion_tokens")->asNumber());
+            const auto compRef  = static_cast<std::uint64_t>(jRef->find("usage")->find("completion_tokens")->asNumber());
+            const auto compMtp  = static_cast<std::uint64_t>(jMtp->find("usage")->find("completion_tokens")->asNumber());
             expect(textRef == textMtp && compRef == compMtp, "MTP matches non-MTP exactly with presence_penalty");
         }
     }
 
     // 3. Custom maxContextTokens enforcement.
     {
-        auto cpu = std::make_shared<Compute::CpuBackend>();
+        auto cpu = std::make_shared<compute::CpuBackend>();
         herald::runner::Qwen35RunnerOptions opts;
         opts.maxContextTokens = 20;
-        opts.enableMtp = false;
-        auto runner = herald::runner::Qwen35ModelRunner::loadFromBuffer(gguf, cpu, opts);
+        opts.enableMtp        = false;
+        auto runner           = herald::runner::Qwen35ModelRunner::loadFromBuffer(gguf, cpu, opts);
         expect(runner.has_value(), "load runner with small maxContextTokens=20");
         herald::server::InferenceServer server(**runner);
 
         const auto okResp = server.handleRawRequest(makePostRequest(
             R"({"model":"qwen3.5","messages":[{"role":"user","content":"hi"}],"max_tokens":1,"temperature":0.0})"));
-        expect(okResp.status == Http::StatusCode::Ok, "short prompt fits within maxContextTokens=20");
+        expect(okResp.status == http::StatusCode::Ok, "short prompt fits within maxContextTokens=20");
 
         const auto tooLong = server.handleRawRequest(makePostRequest(
             R"({"model":"qwen3.5","messages":[{"role":"user","content":"hello world hello world hello world hello world"}],"max_tokens":1,"temperature":0.0})"));
-        expectApiError(tooLong, Http::StatusCode::BadRequest, "prompt exceeding maxContextTokens returns 400");
+        expectApiError(tooLong, http::StatusCode::BadRequest, "prompt exceeding maxContextTokens returns 400");
     }
 }
 
@@ -1119,13 +1119,13 @@ void testPrefixStateCaching()
 {
     const auto gguf = buildSyntheticQwen35Gguf(true);
 
-    const std::string turn1 = R"({"model":"qwen3.5","messages":[{"role":"system","content":"be brief"},{"role":"user","content":"hi"}],"max_tokens":5,"temperature":0.0})";
-    const std::string turn2 = R"({"model":"qwen3.5","messages":[{"role":"system","content":"be brief"},{"role":"user","content":"hi"},{"role":"assistant","content":"ok"},{"role":"user","content":"bye"}],"max_tokens":5,"temperature":0.0})";
+    const std::string turn1   = R"({"model":"qwen3.5","messages":[{"role":"system","content":"be brief"},{"role":"user","content":"hi"}],"max_tokens":5,"temperature":0.0})";
+    const std::string turn2   = R"({"model":"qwen3.5","messages":[{"role":"system","content":"be brief"},{"role":"user","content":"hi"},{"role":"assistant","content":"ok"},{"role":"user","content":"bye"}],"max_tokens":5,"temperature":0.0})";
     const std::string altUser = R"({"model":"qwen3.5","messages":[{"role":"system","content":"be brief"},{"role":"user","content":"next"}],"max_tokens":5,"temperature":0.0})";
 
     auto extractReply = [](const herald::server::HandledResponse& r) -> std::tuple<std::string, std::uint64_t, std::uint64_t> {
-        expect(r.status == Http::StatusCode::Ok, "prefix cache request returns 200 OK");
-        const auto j = Json::parse(extractBody(r.wireBytes));
+        expect(r.status == http::StatusCode::Ok, "prefix cache request returns 200 OK");
+        const auto j = json::parse(extractBody(r.wireBytes));
         expect(j.has_value(), "prefix cache JSON valid");
         return {
             j->find("choices")->asArray()[0].find("message")->find("content")->asString(),
@@ -1136,20 +1136,20 @@ void testPrefixStateCaching()
 
     // 1. Bit-exact F32 parity with both MTP disabled and MTP enabled.
     for (const bool withMtp : { false, true }) {
-        auto cpuRef = std::make_shared<Compute::CpuBackend>();
-        auto cpuCached = std::make_shared<Compute::CpuBackend>();
+        auto cpuRef    = std::make_shared<compute::CpuBackend>();
+        auto cpuCached = std::make_shared<compute::CpuBackend>();
         herald::runner::Qwen35RunnerOptions refOpts;
         refOpts.maxContextTokens = 64;
-        refOpts.enableMtp = withMtp;
-        refOpts.mtpDraftTokens = 2;
+        refOpts.enableMtp        = withMtp;
+        refOpts.mtpDraftTokens   = 2;
         refOpts.prefixCacheSlots = 0;
-        refOpts.kvCacheType = Compute::KvCacheType::F32;
+        refOpts.kvCacheType      = compute::KvCacheType::F32;
 
         herald::runner::Qwen35RunnerOptions cacheOpts = refOpts;
-        cacheOpts.prefixCacheSlots = 8;
-        cacheOpts.prefixCachePrecision = herald::types::PrefixCachePrecision::F32;
+        cacheOpts.prefixCacheSlots                    = 8;
+        cacheOpts.prefixCachePrecision                = herald::types::PrefixCachePrecision::F32;
 
-        auto refRunner = herald::runner::Qwen35ModelRunner::loadFromBuffer(gguf, cpuRef, refOpts);
+        auto refRunner   = herald::runner::Qwen35ModelRunner::loadFromBuffer(gguf, cpuRef, refOpts);
         auto cacheRunner = herald::runner::Qwen35ModelRunner::loadFromBuffer(gguf, cpuCached, cacheOpts);
         expect(refRunner.has_value() && cacheRunner.has_value(), "load ref and F32 prefix-cached runners");
 
@@ -1157,7 +1157,7 @@ void testPrefixStateCaching()
         herald::server::InferenceServer cacheServer(**cacheRunner);
 
         for (const std::string& reqBody : { turn1, turn2, altUser, turn1 }) {
-            const auto rRef = extractReply(refServer.handleRawRequest(makePostRequest(reqBody)));
+            const auto rRef   = extractReply(refServer.handleRawRequest(makePostRequest(reqBody)));
             const auto rCache = extractReply(cacheServer.handleRawRequest(makePostRequest(reqBody)));
             expect(rRef == rCache, "F32 prefix cache matches cold prefill verbatim");
         }
@@ -1178,20 +1178,20 @@ void testPrefixStateCaching()
         herald::types::PrefixCachePrecision::Q4_0
     };
     for (std::size_t i = 0; i < modes.size(); ++i) {
-        auto cpu = std::make_shared<Compute::CpuBackend>();
+        auto cpu = std::make_shared<compute::CpuBackend>();
         herald::runner::Qwen35RunnerOptions opts;
-        opts.maxContextTokens = 64;
-        opts.enableMtp = true;
-        opts.mtpDraftTokens = 2;
-        opts.prefixCacheSlots = 8;
+        opts.maxContextTokens     = 64;
+        opts.enableMtp            = true;
+        opts.mtpDraftTokens       = 2;
+        opts.prefixCacheSlots     = 8;
         opts.prefixCachePrecision = modes[i];
-        auto runner = herald::runner::Qwen35ModelRunner::loadFromBuffer(gguf, cpu, opts);
+        auto runner               = herald::runner::Qwen35ModelRunner::loadFromBuffer(gguf, cpu, opts);
         expect(runner.has_value(), "load prefix cache precision runner");
         herald::server::InferenceServer server(**runner);
 
         const auto coldResp = server.handleRawRequest(makePostRequest(turn1));
-        expect(coldResp.status == Http::StatusCode::Ok, "cold prefix cache request succeeds");
-        const auto coldJson = Json::parse(extractBody(coldResp.wireBytes));
+        expect(coldResp.status == http::StatusCode::Ok, "cold prefix cache request succeeds");
+        const auto coldJson = json::parse(extractBody(coldResp.wireBytes));
         expect(coldJson.has_value(), "cold prefix cache response JSON parses");
         const auto* coldUsage = coldJson->find("usage");
         const auto coldCached = static_cast<std::uint64_t>(
@@ -1199,8 +1199,8 @@ void testPrefixStateCaching()
         expect(coldCached == 0U, "cold request reports cached_tokens == 0");
 
         const auto warmResp = server.handleRawRequest(makePostRequest(turn1));
-        expect(warmResp.status == Http::StatusCode::Ok, "warm prefix cache request succeeds");
-        const auto warmJson = Json::parse(extractBody(warmResp.wireBytes));
+        expect(warmResp.status == http::StatusCode::Ok, "warm prefix cache request succeeds");
+        const auto warmJson = json::parse(extractBody(warmResp.wireBytes));
         expect(warmJson.has_value(), "warm prefix cache response JSON parses");
         const auto* warmUsage = warmJson->find("usage");
         const auto warmPrompt = static_cast<std::uint64_t>(warmUsage->find("prompt_tokens")->asNumber());
@@ -1217,13 +1217,13 @@ void testPrefixStateCaching()
 
     // 3. LRU capacity cap (prefixCacheSlots = 1).
     {
-        auto cpu = std::make_shared<Compute::CpuBackend>();
+        auto cpu = std::make_shared<compute::CpuBackend>();
         herald::runner::Qwen35RunnerOptions opts;
-        opts.maxContextTokens = 64;
-        opts.enableMtp = false;
-        opts.prefixCacheSlots = 1;
+        opts.maxContextTokens     = 64;
+        opts.enableMtp            = false;
+        opts.prefixCacheSlots     = 1;
         opts.prefixCachePrecision = herald::types::PrefixCachePrecision::F16;
-        auto runner = herald::runner::Qwen35ModelRunner::loadFromBuffer(gguf, cpu, opts);
+        auto runner               = herald::runner::Qwen35ModelRunner::loadFromBuffer(gguf, cpu, opts);
         expect(runner.has_value(), "load LRU=1 prefix cache runner");
         herald::server::InferenceServer server(**runner);
         (void)extractReply(server.handleRawRequest(makePostRequest(turn1)));
@@ -1233,20 +1233,20 @@ void testPrefixStateCaching()
 
     // 4. Active KV cache alignment validation on synthetic headDim=8 model.
     {
-        auto cpu = std::make_shared<Compute::CpuBackend>();
-        for (const auto badType : { Compute::KvCacheType::Q8_0, Compute::KvCacheType::Q4_0 }) {
+        auto cpu = std::make_shared<compute::CpuBackend>();
+        for (const auto badType : { compute::KvCacheType::Q8_0, compute::KvCacheType::Q4_0 }) {
             herald::runner::Qwen35RunnerOptions opts;
             opts.maxContextTokens = 64;
-            opts.kvCacheType = badType;
-            const auto res = herald::runner::Qwen35ModelRunner::loadFromBuffer(gguf, cpu, opts);
+            opts.kvCacheType      = badType;
+            const auto res        = herald::runner::Qwen35ModelRunner::loadFromBuffer(gguf, cpu, opts);
             expect(!res.has_value() && res.error().code == "invalid_kv_cache_type",
                 "quantized active KV cache rejects non-32-aligned headDim=8");
         }
-        for (const auto goodType : { Compute::KvCacheType::F16, Compute::KvCacheType::F32 }) {
+        for (const auto goodType : { compute::KvCacheType::F16, compute::KvCacheType::F32 }) {
             herald::runner::Qwen35RunnerOptions opts;
             opts.maxContextTokens = 64;
-            opts.kvCacheType = goodType;
-            const auto res = herald::runner::Qwen35ModelRunner::loadFromBuffer(gguf, cpu, opts);
+            opts.kvCacheType      = goodType;
+            const auto res        = herald::runner::Qwen35ModelRunner::loadFromBuffer(gguf, cpu, opts);
             expect(res.has_value(), "F16/F32 active KV cache accepts headDim=8");
         }
     }
@@ -1274,27 +1274,27 @@ void testClientCompatibilityEndpoints()
         herald::runner::DeterministicModelRunner runner;
         herald::server::ServerConfig cfg;
         cfg.bearerToken = "secret-key";
-        cfg.modelId = "herald-test-model";
+        cfg.modelId     = "herald-test-model";
         herald::server::InferenceServer server(runner, cfg);
 
         const auto healthOk = server.handleRawRequest(makeRaw("GET", "/health"));
-        expect(healthOk.status == Http::StatusCode::Ok && healthOk.finalState == herald::types::RequestState::Done,
+        expect(healthOk.status == http::StatusCode::Ok && healthOk.finalState == herald::types::RequestState::Done,
             "GET /health returns 200 without auth");
-        const auto healthJson = Json::parse(extractBody(healthOk.wireBytes));
+        const auto healthJson = json::parse(extractBody(healthOk.wireBytes));
         expect(healthJson.has_value() && healthJson->find("status") != nullptr
                 && healthJson->find("status")->asString() == "ok",
             "GET /health body is {\"status\":\"ok\"}");
 
         const auto healthPost = server.handleRawRequest(makeRaw("POST", "/health"));
-        expectApiError(healthPost, Http::StatusCode::MethodNotAllowed, "POST /health returns 405");
+        expectApiError(healthPost, http::StatusCode::MethodNotAllowed, "POST /health returns 405");
 
         const auto modelsUnauth = server.handleRawRequest(makeRaw("GET", "/v1/models"));
-        expectApiError(modelsUnauth, Http::StatusCode::Unauthorized, "GET /v1/models without auth returns 401");
+        expectApiError(modelsUnauth, http::StatusCode::Unauthorized, "GET /v1/models without auth returns 401");
 
         const auto modelsOk = server.handleRawRequest(makeRaw("GET", "/v1/models", "Bearer secret-key"));
-        expect(modelsOk.status == Http::StatusCode::Ok && modelsOk.finalState == herald::types::RequestState::Done,
+        expect(modelsOk.status == http::StatusCode::Ok && modelsOk.finalState == herald::types::RequestState::Done,
             "GET /v1/models with valid Bearer returns 200");
-        const auto modelsJson = Json::parse(extractBody(modelsOk.wireBytes));
+        const auto modelsJson = json::parse(extractBody(modelsOk.wireBytes));
         expect(modelsJson.has_value()
                 && modelsJson->find("object")->asString() == "list"
                 && modelsJson->find("data")->asArray().size() == 1
@@ -1302,35 +1302,35 @@ void testClientCompatibilityEndpoints()
             "GET /v1/models returns configured model id");
 
         const auto modelsPost = server.handleRawRequest(makeRaw("POST", "/v1/models", "Bearer secret-key"));
-        expectApiError(modelsPost, Http::StatusCode::MethodNotAllowed, "POST /v1/models returns 405");
+        expectApiError(modelsPost, http::StatusCode::MethodNotAllowed, "POST /v1/models returns 405");
 
         // 2. Streaming with stream_options.include_usage=true emits trailing choices: [] usage chunk + [DONE].
         const auto sseResp = server.handleRawRequest(makePostRequest(
             R"({"model":"herald-test-model","messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":true},"max_completion_tokens":8,"seed":42,"n":1,"user":"u1"})",
             "Bearer secret-key"));
-        expect(sseResp.status == Http::StatusCode::Ok && sseResp.doneEmitted,
+        expect(sseResp.status == http::StatusCode::Ok && sseResp.doneEmitted,
             "stream_options.include_usage SSE completes with [DONE]");
         const std::string body = std::string(extractBody(sseResp.wireBytes));
         expect(body.ends_with("data: [DONE]\n\n"), "SSE usage stream ends with data: [DONE]\\n\\n");
         const auto lastDataPos = body.rfind("data: {", body.size() - 15);
         expect(lastDataPos != std::string::npos, "trailing usage chunk frame present");
-        const auto frameEnd = body.find("\n\n", lastDataPos);
-        const auto usageChunkJson = Json::parse(std::string_view(body).substr(lastDataPos + 6, frameEnd - (lastDataPos + 6)));
+        const auto frameEnd       = body.find("\n\n", lastDataPos);
+        const auto usageChunkJson = json::parse(std::string_view(body).substr(lastDataPos + 6, frameEnd - (lastDataPos + 6)));
         expect(usageChunkJson.has_value()
                 && usageChunkJson->find("choices")->asArray().empty()
                 && usageChunkJson->find("usage") != nullptr,
             "trailing stream chunk has empty choices and usage object");
         const auto* u = usageChunkJson->find("usage");
-        const auto p = static_cast<std::uint64_t>(u->find("prompt_tokens")->asNumber());
-        const auto c = static_cast<std::uint64_t>(u->find("completion_tokens")->asNumber());
-        const auto t = static_cast<std::uint64_t>(u->find("total_tokens")->asNumber());
+        const auto p  = static_cast<std::uint64_t>(u->find("prompt_tokens")->asNumber());
+        const auto c  = static_cast<std::uint64_t>(u->find("completion_tokens")->asNumber());
+        const auto t  = static_cast<std::uint64_t>(u->find("total_tokens")->asNumber());
         expect(t == p + c, "trailing stream usage satisfies REQ-005-01");
 
         // 2b. Explicit stream_options.include_usage=false omits the trailing usage chunk while preserving [DONE].
         const auto noUsageResp = server.handleRawRequest(makePostRequest(
             R"({"model":"herald-test-model","messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":false},"max_completion_tokens":8})",
             "Bearer secret-key"));
-        expect(noUsageResp.status == Http::StatusCode::Ok && noUsageResp.doneEmitted,
+        expect(noUsageResp.status == http::StatusCode::Ok && noUsageResp.doneEmitted,
             "stream_options.include_usage=false SSE completes with [DONE]");
         const std::string noUsageBody = std::string(extractBody(noUsageResp.wireBytes));
         expect(noUsageBody.ends_with("data: [DONE]\n\n"), "include_usage=false SSE ends with data: [DONE]\\n\\n");
@@ -1341,40 +1341,40 @@ void testClientCompatibilityEndpoints()
             server.handleRawRequest(makePostRequest(
                 R"({"model":"m","messages":[{"role":"user","content":"x"}],"n":2})",
                 "Bearer secret-key")),
-            Http::StatusCode::BadRequest,
+            http::StatusCode::BadRequest,
             "n=2 returns 400");
         expectApiError(
             server.handleRawRequest(makePostRequest(
                 R"({"model":"m","messages":[{"role":"user","content":"x"}],"seed":1.5})",
                 "Bearer secret-key")),
-            Http::StatusCode::BadRequest,
+            http::StatusCode::BadRequest,
             "fractional seed returns 400");
         expectApiError(
             server.handleRawRequest(makePostRequest(
                 R"({"model":"m","messages":[{"role":"user","content":"x"}],"stream_options":{"extra":true}})",
                 "Bearer secret-key")),
-            Http::StatusCode::BadRequest,
+            http::StatusCode::BadRequest,
             "unknown stream_options field returns 400");
     }
 
     // 4. Per-request reproducible seed on synthetic Qwen35ModelRunner.
     {
         const auto gguf = buildSyntheticQwen35Gguf(false);
-        auto cpu = std::make_shared<Compute::CpuBackend>();
+        auto cpu        = std::make_shared<compute::CpuBackend>();
         herald::runner::Qwen35RunnerOptions opts;
         opts.maxContextTokens = 64;
-        opts.enableMtp = false;
-        auto runner = herald::runner::Qwen35ModelRunner::loadFromBuffer(gguf, cpu, opts);
+        opts.enableMtp        = false;
+        auto runner           = herald::runner::Qwen35ModelRunner::loadFromBuffer(gguf, cpu, opts);
         expect(runner.has_value(), "load synthetic runner for seed test");
         herald::server::InferenceServer server(**runner);
 
         const std::string req = R"({"model":"qwen3.5","messages":[{"role":"user","content":"hi"}],"max_completion_tokens":6,"temperature":0.9,"seed":12345})";
-        const auto r1 = server.handleRawRequest(makePostRequest(req));
-        const auto r2 = server.handleRawRequest(makePostRequest(req));
-        expect(r1.status == Http::StatusCode::Ok && r2.status == Http::StatusCode::Ok,
+        const auto r1         = server.handleRawRequest(makePostRequest(req));
+        const auto r2         = server.handleRawRequest(makePostRequest(req));
+        expect(r1.status == http::StatusCode::Ok && r2.status == http::StatusCode::Ok,
             "seeded requests return 200 OK");
-        const auto j1 = Json::parse(extractBody(r1.wireBytes));
-        const auto j2 = Json::parse(extractBody(r2.wireBytes));
+        const auto j1 = json::parse(extractBody(r1.wireBytes));
+        const auto j2 = json::parse(extractBody(r2.wireBytes));
         expect(j1.has_value() && j2.has_value()
                 && j1->find("choices")->asArray()[0].find("message")->find("content")->asString()
                     == j2->find("choices")->asArray()[0].find("message")->find("content")->asString(),
@@ -1392,7 +1392,7 @@ void testToolCallingEndToEnd()
     // 1. Prompt formatting: <tools>, assistant <tool_call>, grouped <tool_response>, tool_choice hints.
     {
         herald::types::ToolDefinition def;
-        def.type = "function";
+        def.type          = "function";
         def.function.name = "get_weather";
         def.function.parameterTypes.emplace("location", "string");
         def.function.parameterTypes.emplace("days", "integer");
@@ -1406,18 +1406,18 @@ void testToolCallingEndToEnd()
         req.messages.push_back(herald::types::ChatMessage { .role = herald::types::MessageRole::System, .content = "Be concise." });
         req.messages.push_back(herald::types::ChatMessage { .role = herald::types::MessageRole::User, .content = "Weather?" });
         herald::types::ChatMessage assistantTc;
-        assistantTc.role = herald::types::MessageRole::Assistant;
+        assistantTc.role          = herald::types::MessageRole::Assistant;
         assistantTc.contentIsNull = true;
         assistantTc.toolCalls.push_back(herald::types::ToolCall {
-            .id = "call_0",
-            .type = "function",
+            .id       = "call_0",
+            .type     = "function",
             .function = herald::types::ToolCallFunction {
-                .name = "get_weather",
+                .name      = "get_weather",
                 .arguments = R"({"location":"Tokyo","days":2,"metric":true})" } });
         req.messages.push_back(assistantTc);
         req.messages.push_back(herald::types::ChatMessage {
-            .role = herald::types::MessageRole::Tool,
-            .content = R"({"temp_c":18})",
+            .role       = herald::types::MessageRole::Tool,
+            .content    = R"({"temp_c":18})",
             .toolCallId = "call_0" });
 
         const auto formatted = herald::types::formatQwen35ChatPrompt(req, false);
@@ -1450,19 +1450,19 @@ void testToolCallingEndToEnd()
                 parsedCalls.push_back(*ev.toolCall);
         }
         expect(parsedCalls.size() == 2, "two ToolCall events emitted");
-        const auto args0 = Json::parse(parsedCalls[0].function.arguments);
+        const auto args0 = json::parse(parsedCalls[0].function.arguments);
         expect(args0.has_value()
                 && args0->find("location")->asString() == "Tokyo"
                 && args0->find("days")->isInteger() && static_cast<int>(args0->find("days")->asNumber()) == 3
                 && args0->find("metric")->isBool() && args0->find("metric")->asBool(),
             "XML parameter values coerced using schema parameterTypes");
-        const auto args1 = Json::parse(parsedCalls[1].function.arguments);
+        const auto args1 = json::parse(parsedCalls[1].function.arguments);
         expect(args1.has_value() && args1->find("location")->asString() == "Paris",
             "JSON fallback tool call parsed");
 
         // 2b. Truncated parameter XML must not parse as empty-arg tool call, and must not leak into content (REQ-013-01).
         herald::types::ToolDefinition shellDef;
-        shellDef.type = "function";
+        shellDef.type          = "function";
         shellDef.function.name = "shell";
         shellDef.function.parameterTypes.emplace("command", "string");
         const std::vector<herald::types::ToolDefinition> shellTools { shellDef };
@@ -1510,7 +1510,7 @@ void testToolCallingEndToEnd()
             }
             expect(recovered.size() == 1 && leaked.empty()
                     && recovered[0].function.name == "shell"
-                    && Json::parse(recovered[0].function.arguments)->find("command")->asString() == "ls -la",
+                    && json::parse(recovered[0].function.arguments)->find("command")->asString() == "ls -la",
                 "complete <function=...> missing </tool_call> recovered on flush");
         }
         {
@@ -1532,7 +1532,7 @@ void testToolCallingEndToEnd()
                     leaked.append(ev.text);
             }
             expect(recovered.size() == 1 && leaked.empty()
-                    && Json::parse(recovered[0].function.arguments)->find("command")->asString() == "pwd",
+                    && json::parse(recovered[0].function.arguments)->find("command")->asString() == "pwd",
                 "abandoned/restarted <tool_call> recovers final call without leaking");
         }
         {
@@ -1555,8 +1555,8 @@ void testToolCallingEndToEnd()
                     leaked.append(ev.text);
             }
             expect(recovered.size() == 2 && leaked.empty()
-                    && Json::parse(recovered[0].function.arguments)->find("command")->asString() == "a"
-                    && Json::parse(recovered[1].function.arguments)->find("command")->asString() == "b",
+                    && json::parse(recovered[0].function.arguments)->find("command")->asString() == "a"
+                    && json::parse(recovered[1].function.arguments)->find("command")->asString() == "b",
                 "consecutive tool calls missing first </tool_call> both emitted");
         }
         {
@@ -1578,7 +1578,7 @@ void testToolCallingEndToEnd()
                     leaked.append(ev.text);
             }
             expect(recovered.size() == 1 && leaked.empty()
-                    && Json::parse(recovered[0].function.arguments)->find("command")->asString() == "grep \"<tool_call>\" src",
+                    && json::parse(recovered[0].function.arguments)->find("command")->asString() == "grep \"<tool_call>\" src",
                 "literal <tool_call> inside parameter value preserved");
         }
         {
@@ -1599,8 +1599,8 @@ void testToolCallingEndToEnd()
             wsReq.messages.push_back(herald::types::ChatMessage { .role = herald::types::MessageRole::System, .content = "  sys indent\n" });
             wsReq.messages.push_back(herald::types::ChatMessage { .role = herald::types::MessageRole::User, .content = "  user indent\n" });
             wsReq.messages.push_back(herald::types::ChatMessage {
-                .role = herald::types::MessageRole::Assistant,
-                .content = "  trimmed reply  \n",
+                .role             = herald::types::MessageRole::Assistant,
+                .content          = "  trimmed reply  \n",
                 .reasoningContent = "  trimmed thought  \n" });
             wsReq.messages.push_back(herald::types::ChatMessage { .role = herald::types::MessageRole::Tool, .content = "    line1\n    line2\n" });
             const std::string wsPrompt = herald::types::formatQwen4ChatPrompt(wsReq, false).fullPrompt;
@@ -1624,8 +1624,8 @@ void testToolCallingEndToEnd()
         const std::string nonStreamReq = R"({"model":"qwen3.5","messages":[{"role":"user","content":"weather"}],"tools":)"
             + toolJson + R"(,"tool_choice":"auto"})";
         const auto nsResp = server.handleRawRequest(makePostRequest(nonStreamReq));
-        expect(nsResp.status == Http::StatusCode::Ok, "non-streaming tool_calls returns 200 OK");
-        const auto nsJson = Json::parse(extractBody(nsResp.wireBytes));
+        expect(nsResp.status == http::StatusCode::Ok, "non-streaming tool_calls returns 200 OK");
+        const auto nsJson = json::parse(extractBody(nsResp.wireBytes));
         expect(nsJson.has_value(), "non-streaming tool_calls JSON valid");
         const auto& c0 = nsJson->find("choices")->asArray()[0];
         expect(c0.find("finish_reason")->asString() == "tool_calls"
@@ -1638,7 +1638,7 @@ void testToolCallingEndToEnd()
         const std::string streamReq = R"({"model":"qwen3.5","messages":[{"role":"user","content":"weather"}],"tools":)"
             + toolJson + R"(,"stream":true,"stream_options":{"include_usage":true}})";
         const auto sResp = server.handleRawRequest(makePostRequest(streamReq));
-        expect(sResp.status == Http::StatusCode::Ok && sResp.doneEmitted, "streaming tool_calls completes with [DONE]");
+        expect(sResp.status == http::StatusCode::Ok && sResp.doneEmitted, "streaming tool_calls completes with [DONE]");
         const std::string sBody(extractBody(sResp.wireBytes));
         expect(sBody.find(R"("tool_calls":[)") != std::string::npos
                 && sBody.find(R"("finish_reason":"tool_calls")") != std::string::npos
@@ -1649,8 +1649,8 @@ void testToolCallingEndToEnd()
         const std::string noneReq = R"({"model":"qwen3.5","messages":[{"role":"user","content":"weather"}],"tools":)"
             + toolJson + R"(,"tool_choice":"none"})";
         const auto noneResp = server.handleRawRequest(makePostRequest(noneReq));
-        expect(noneResp.status == Http::StatusCode::Ok, "tool_choice=none returns 200 OK");
-        const auto noneJson = Json::parse(extractBody(noneResp.wireBytes));
+        expect(noneResp.status == http::StatusCode::Ok, "tool_choice=none returns 200 OK");
+        const auto noneJson = json::parse(extractBody(noneResp.wireBytes));
         expect(noneJson.has_value()
                 && noneJson->find("choices")->asArray()[0].find("finish_reason")->asString() == "stop"
                 && noneJson->find("choices")->asArray()[0].find("message")->find("tool_calls") == nullptr,
@@ -1660,13 +1660,13 @@ void testToolCallingEndToEnd()
         expectApiError(
             server.handleRawRequest(makePostRequest(
                 R"({"model":"qwen3.5","messages":[{"role":"user","content":"hi"}],"tool_choice":"required"})")),
-            Http::StatusCode::BadRequest,
+            http::StatusCode::BadRequest,
             "tool_choice=required without tools returns 400");
         expectApiError(
             server.handleRawRequest(makePostRequest(
                 R"({"model":"qwen3.5","messages":[{"role":"user","content":"hi"}],"tools":)" + toolJson
                 + R"(,"tool_choice":{"type":"function","function":{"name":"missing_fn"}}})")),
-            Http::StatusCode::BadRequest,
+            http::StatusCode::BadRequest,
             "tool_choice naming undeclared function returns 400");
     }
 }
@@ -1748,7 +1748,7 @@ void testBoundedAdmissionQueue()
         expect(runner.tryAcquireSlot(), "hold sole slot for timeout test");
         const auto resp = server.handleRawRequest(makePostRequest(
             R"({"model":"m","messages":[{"role":"user","content":"hi"}],"max_tokens":2})"));
-        expectApiError(resp, Http::StatusCode::TooManyRequests, "queued request times out with 429");
+        expectApiError(resp, http::StatusCode::TooManyRequests, "queued request times out with 429");
         expect(runner.admissionStats().rejectedTimeout == 1, "rejectedTimeout incremented");
         runner.releaseSlot();
     }
@@ -1760,12 +1760,12 @@ void testBoundedAdmissionQueue()
         expect(runner.tryAcquireSlot(), "hold sole slot before loopback queued request");
 
         herald::server::TcpServerConfig cfg;
-        cfg.host = "127.0.0.1";
-        cfg.port = 0;
-        cfg.maxConnections = 4;
-        cfg.readTimeoutMs = 5000;
+        cfg.host                 = "127.0.0.1";
+        cfg.port                 = 0;
+        cfg.maxConnections       = 4;
+        cfg.readTimeoutMs        = 5000;
         cfg.maxKeepAliveRequests = 1;
-        auto tcp = herald::server::TcpServer::bind(server, cfg);
+        auto tcp                 = herald::server::TcpServer::bind(server, cfg);
         expect(tcp.has_value(), "bind TcpServer for shutdown-wakeup test");
         const std::uint16_t port = (*tcp)->boundPort();
 
@@ -1812,44 +1812,44 @@ void testStructuredOutputs()
              R"({"model":"qwen3.5","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_schema","json_schema":{"name":"bad","schema":{"type":"integer","minimum":10,"maximum":2}}}})",
              R"({"model":"qwen3.5","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_schema","json_schema":{"name":"bad_ref","schema":{"$ref":"#/$defs/missing"}}}})" }) {
         const auto resp = server.handleRawRequest(makePostRequest(badBody));
-        expect(resp.status == Http::StatusCode::BadRequest, "invalid response_format returns 400");
+        expect(resp.status == http::StatusCode::BadRequest, "invalid response_format returns 400");
     }
 
     // 2. Accept text, json_object, and json_schema (non-streaming and streaming).
     const auto textResp = server.handleRawRequest(makePostRequest(
         R"({"model":"qwen3.5","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"text"}})"));
-    expect(textResp.status == Http::StatusCode::Ok, "response_format=text returns 200 OK");
+    expect(textResp.status == http::StatusCode::Ok, "response_format=text returns 200 OK");
 
     const auto objResp = server.handleRawRequest(makePostRequest(
         R"({"model":"qwen3.5","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_object"}})"));
-    expect(objResp.status == Http::StatusCode::Ok, "response_format=json_object returns 200 OK");
-    const auto objJson = Json::parse(extractBody(objResp.wireBytes));
+    expect(objResp.status == http::StatusCode::Ok, "response_format=json_object returns 200 OK");
+    const auto objJson = json::parse(extractBody(objResp.wireBytes));
     expect(objJson.has_value(), "json_object envelope parses");
     const std::string objContent = objJson->find("choices")->asArray()[0].find("message")->find("content")->asString();
-    const auto parsedObjContent = Json::parse(objContent);
+    const auto parsedObjContent  = json::parse(objContent);
     expect(parsedObjContent.has_value() && parsedObjContent->isObject(), "json_object content is valid JSON object");
 
     const std::string schemaStr = R"({"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false})";
-    const auto schemaResp = server.handleRawRequest(makePostRequest(
+    const auto schemaResp       = server.handleRawRequest(makePostRequest(
         R"({"model":"qwen3.5","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_schema","json_schema":{"name":"status","schema":)"
         + schemaStr + R"(,"strict":true}}})"));
-    expect(schemaResp.status == Http::StatusCode::Ok, "response_format=json_schema returns 200 OK");
-    const auto schemaEnv = Json::parse(extractBody(schemaResp.wireBytes));
+    expect(schemaResp.status == http::StatusCode::Ok, "response_format=json_schema returns 200 OK");
+    const auto schemaEnv = json::parse(extractBody(schemaResp.wireBytes));
     expect(schemaEnv.has_value(), "json_schema envelope parses");
     const std::string schemaContent = schemaEnv->find("choices")->asArray()[0].find("message")->find("content")->asString();
-    const auto parsedSchemaContent = Json::parse(schemaContent);
-    const auto parsedSchemaDoc = Json::parse(schemaStr);
+    const auto parsedSchemaContent  = json::parse(schemaContent);
+    const auto parsedSchemaDoc      = json::parse(schemaStr);
     expect(parsedSchemaContent.has_value() && parsedSchemaDoc.has_value(), "json_schema content and schema parse");
-    expect(Json::validate(*parsedSchemaContent, *parsedSchemaDoc).has_value(), "json_schema output validates against schema");
+    expect(json::validate(*parsedSchemaContent, *parsedSchemaDoc).has_value(), "json_schema output validates against schema");
 
     // 3. Prompt formatter injects schema instruction when json_schema is requested without tools.
     herald::types::ChatCompletionRequest promptReq;
     promptReq.model = "qwen3.5";
     promptReq.messages.push_back(herald::types::ChatMessage { .role = herald::types::MessageRole::User, .content = "Return status" });
-    promptReq.responseFormat.type = herald::types::ResponseFormatType::JsonSchema;
+    promptReq.responseFormat.type       = herald::types::ResponseFormatType::JsonSchema;
     promptReq.responseFormat.schemaName = "status";
     promptReq.responseFormat.schemaJson = schemaStr;
-    const auto formatted = herald::types::formatQwen35ChatPrompt(promptReq, false);
+    const auto formatted                = herald::types::formatQwen35ChatPrompt(promptReq, false);
     expect(formatted.fullPrompt.find("Respond ONLY with valid JSON conforming to the following JSON Schema:") != std::string::npos
             && formatted.fullPrompt.find(schemaStr) != std::string::npos,
         "formatQwen35ChatPrompt injects JSON schema instruction");
@@ -1913,8 +1913,8 @@ void testReasoningContentExtraction()
 
         const auto ns = server.handleRawRequest(makePostRequest(
             R"({"model":"qwen3.5","messages":[{"role":"user","content":"hi"}]})"));
-        expect(ns.status == Http::StatusCode::Ok, "non-streaming reasoning returns 200 OK");
-        const auto nsJson = Json::parse(extractBody(ns.wireBytes));
+        expect(ns.status == http::StatusCode::Ok, "non-streaming reasoning returns 200 OK");
+        const auto nsJson = json::parse(extractBody(ns.wireBytes));
         expect(nsJson.has_value(), "non-streaming reasoning JSON valid");
         const auto* msg = nsJson->find("choices")->asArray()[0].find("message");
         expect(msg->find("reasoning_content")->asString() == "plan", "non-streaming reasoning_content extracted");
@@ -1922,17 +1922,17 @@ void testReasoningContentExtraction()
 
         const auto st = server.handleRawRequest(makePostRequest(
             R"({"model":"qwen3.5","messages":[{"role":"user","content":"hi"}],"stream":true})"));
-        expect(st.status == Http::StatusCode::Ok && st.doneEmitted, "streaming reasoning returns 200 + [DONE]");
+        expect(st.status == http::StatusCode::Ok && st.doneEmitted, "streaming reasoning returns 200 + [DONE]");
         std::string stReasoning;
         std::string stContent;
         const std::string_view body = extractBody(st.wireBytes);
-        std::size_t pos = 0;
+        std::size_t pos             = 0;
         while (pos < body.size()) {
-            const std::size_t nl = body.find('\n', pos);
+            const std::size_t nl        = body.find('\n', pos);
             const std::string_view line = (nl == std::string::npos) ? std::string_view(body).substr(pos) : std::string_view(body).substr(pos, nl - pos);
-            pos = (nl == std::string::npos) ? body.size() : nl + 1;
+            pos                         = (nl == std::string::npos) ? body.size() : nl + 1;
             if (line.starts_with("data: ") && line != "data: [DONE]") {
-                const auto ev = Json::parse(line.substr(6));
+                const auto ev = json::parse(line.substr(6));
                 expect(ev.has_value(), "reasoning SSE chunk valid JSON");
                 const auto& ch = ev->find("choices")->asArray();
                 if (!ch.empty()) {
@@ -1956,8 +1956,8 @@ void testReasoningContentExtraction()
 
         const auto resp = server.handleRawRequest(makePostRequest(
             R"({"model":"qwen3.5","messages":[{"role":"user","content":"weather?"},{"role":"assistant","content":"hi","reasoning_content":"greeting"},{"role":"user","content":"Paris"}],"tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}],"tool_choice":"auto"})"));
-        expect(resp.status == Http::StatusCode::Ok, "thinking + tool_calls + replay returns 200 OK");
-        const auto json = Json::parse(extractBody(resp.wireBytes));
+        expect(resp.status == http::StatusCode::Ok, "thinking + tool_calls + replay returns 200 OK");
+        const auto json = json::parse(extractBody(resp.wireBytes));
         expect(json.has_value(), "thinking + tool_calls JSON valid");
         const auto& c0 = json->find("choices")->asArray()[0];
         expect(c0.find("finish_reason")->asString() == "tool_calls", "finish_reason is tool_calls");
@@ -1978,7 +1978,7 @@ void testHttpTransportErgonomics()
         herald::server::InferenceServer server(runner);
         const auto optResp = server.handleRawRequest(
             "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\r\n");
-        expect(optResp.status == Http::StatusCode::MethodNotAllowed, "OPTIONS returns 405 when CORS disabled");
+        expect(optResp.status == http::StatusCode::MethodNotAllowed, "OPTIONS returns 405 when CORS disabled");
         expect(optResp.wireBytes.find("Access-Control-Allow-Origin:") == std::string::npos,
             "no CORS header when CORS disabled");
     }
@@ -1988,12 +1988,12 @@ void testHttpTransportErgonomics()
         herald::runner::DeterministicModelRunner runner(2, "hello");
         herald::server::ServerConfig scfg;
         scfg.bearerToken = "secret";
-        scfg.corsOrigin = "https://ui.example.com";
+        scfg.corsOrigin  = "https://ui.example.com";
         herald::server::InferenceServer server(runner, scfg);
 
         const auto optResp = server.handleRawRequest(
             "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\r\n");
-        expect(optResp.status == Http::StatusCode::NoContent
+        expect(optResp.status == http::StatusCode::NoContent
                 && optResp.wireBytes.starts_with("HTTP/1.1 204 No Content\r\n")
                 && optResp.wireBytes.find("Access-Control-Allow-Origin: https://ui.example.com\r\n") != std::string::npos
                 && optResp.wireBytes.find("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n") != std::string::npos
@@ -2003,14 +2003,14 @@ void testHttpTransportErgonomics()
 
         const auto unauth = server.handleRawRequest(makePostRequest(
             R"({"model":"m","messages":[{"role":"user","content":"hi"}]})"));
-        expect(unauth.status == Http::StatusCode::Unauthorized
+        expect(unauth.status == http::StatusCode::Unauthorized
                 && unauth.wireBytes.find("Access-Control-Allow-Origin: https://ui.example.com\r\n") != std::string::npos,
             "401 error response includes CORS header");
 
         const auto sse = server.handleRawRequest(makePostRequest(
             R"({"model":"m","messages":[{"role":"user","content":"hi"}],"stream":true})",
             "Bearer secret"));
-        expect(sse.status == Http::StatusCode::Ok
+        expect(sse.status == http::StatusCode::Ok
                 && sse.doneEmitted
                 && sse.wireBytes.find("Access-Control-Allow-Origin: https://ui.example.com\r\n") != std::string::npos,
             "SSE stream headers include CORS header");
@@ -2024,20 +2024,20 @@ void testHttpTransportErgonomics()
         herald::server::InferenceServer server(runner, scfg);
 
         herald::server::TcpServerConfig cfg;
-        cfg.host = "127.0.0.1";
-        cfg.port = 0;
-        cfg.maxConnections = 2;
-        cfg.readTimeoutMs = 2000;
-        cfg.keepAliveTimeoutMs = 2000;
+        cfg.host                 = "127.0.0.1";
+        cfg.port                 = 0;
+        cfg.maxConnections       = 2;
+        cfg.readTimeoutMs        = 2000;
+        cfg.keepAliveTimeoutMs   = 2000;
         cfg.maxKeepAliveRequests = 8;
 
         auto bound = herald::server::TcpServer::bind(server, cfg);
         expect(bound.has_value(), "bind TcpServer for keep-alive + chunked test");
         herald::server::TcpServer* tcp = bound->get();
-        const std::uint16_t port = tcp->boundPort();
+        const std::uint16_t port       = tcp->boundPort();
         std::thread serverThread([tcp]() { tcp->serve(); });
 
-        const int fd = connectLoopback(port);
+        const int fd             = connectLoopback(port);
         auto readOneHttpResponse = [fd]() -> std::string {
             std::string buf;
             char tmp[4096];
@@ -2079,7 +2079,7 @@ void testHttpTransportErgonomics()
 
         // Request 3: chunked POST with Connection: close.
         const std::string jsonBody = R"({"model":"qwen3.5","messages":[{"role":"user","content":"hi"}]})";
-        const std::size_t mid = jsonBody.size() / 2;
+        const std::size_t mid      = jsonBody.size() / 2;
         std::ostringstream hex1;
         hex1 << std::hex << mid;
         std::ostringstream hex2;
@@ -2163,41 +2163,41 @@ void testOperationalTelemetry()
     std::vector<std::string> logs;
     herald::runner::DeterministicModelRunner runner(2, "hello world");
     herald::server::ServerConfig cfg;
-    cfg.bearerToken = "secret";
+    cfg.bearerToken   = "secret";
     cfg.accessLogSink = [&logs](std::string_view line) { logs.emplace_back(line); };
     herald::server::InferenceServer server(runner, cfg);
 
     // 1. POST /metrics returns 405 Method Not Allowed.
     const auto badVerb = server.handleRawRequest("POST /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
-    expect(badVerb.status == Http::StatusCode::MethodNotAllowed, "POST /metrics returns 405");
+    expect(badVerb.status == http::StatusCode::MethodNotAllowed, "POST /metrics returns 405");
 
     // 2. Execute unauth 401, health 200, non-streaming 200, and streaming 200.
     const auto unauth = server.handleRawRequest(makePostRequest(
         R"({"model":"m","messages":[{"role":"user","content":"hi"}]})"));
-    expect(unauth.status == Http::StatusCode::Unauthorized, "unauth chat returns 401");
+    expect(unauth.status == http::StatusCode::Unauthorized, "unauth chat returns 401");
 
     const auto health = server.handleRawRequest("GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
-    expect(health.status == Http::StatusCode::Ok, "GET /health returns 200");
+    expect(health.status == http::StatusCode::Ok, "GET /health returns 200");
 
     const auto ns = server.handleRawRequest(makePostRequest(
         R"({"model":"m","messages":[{"role":"user","content":"one two"}]})",
         "Bearer secret"));
-    expect(ns.status == Http::StatusCode::Ok, "non-streaming completion returns 200");
+    expect(ns.status == http::StatusCode::Ok, "non-streaming completion returns 200");
 
     const auto st = server.handleRawRequest(makePostRequest(
         R"({"model":"m","messages":[{"role":"user","content":"three"}],"stream":true})",
         "Bearer secret"));
-    expect(st.status == Http::StatusCode::Ok && st.doneEmitted, "streaming completion returns 200 + [DONE]");
+    expect(st.status == http::StatusCode::Ok && st.doneEmitted, "streaming completion returns 200 + [DONE]");
 
     // 2b. Verify structured 400 diagnostic log captures stage, schema detail, body size, and keys.
     const auto badSchema = server.handleRawRequest(makePostRequest(
         R"({"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}],"stream_options":{"include_usage":true}})",
         "Bearer secret"));
-    expect(badSchema.status == Http::StatusCode::BadRequest, "non-string content returns 400");
+    expect(badSchema.status == http::StatusCode::BadRequest, "non-string content returns 400");
 
     // 3. Scrape unauthenticated GET /metrics and verify exact Prometheus exposition and counters.
     const auto metricsResp = server.handleRawRequest("GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
-    expect(metricsResp.status == Http::StatusCode::Ok, "GET /metrics succeeds unauthenticated");
+    expect(metricsResp.status == http::StatusCode::Ok, "GET /metrics succeeds unauthenticated");
     expect(metricsResp.wireBytes.find("Content-Type: text/plain; version=0.0.4; charset=utf-8\r\n") != std::string::npos,
         "GET /metrics advertises Prometheus 0.0.4 content type");
     const std::string_view mBody = extractBody(metricsResp.wireBytes);
@@ -2217,7 +2217,7 @@ void testOperationalTelemetry()
     expect(logs.size() == 7, "one access log record emitted per request");
     for (const auto& line : logs) {
         expect(line.find('\n') == std::string::npos, "access log is single-line compact JSON");
-        const auto parsed = Json::parse(line);
+        const auto parsed = json::parse(line);
         expect(parsed.has_value() && parsed->isObject(), "access log parses as RFC 8259 JSON object");
         expect(parsed->find("method") && parsed->find("path") && parsed->find("status")
                 && parsed->find("duration_ms") && parsed->find("ttft_ms")
@@ -2226,7 +2226,7 @@ void testOperationalTelemetry()
                 && parsed->find("decode_tokens_per_sec") && parsed->find("tokens_per_sec"),
             "access log contains required telemetry fields");
     }
-    const auto nsLog = Json::parse(logs[3]);
+    const auto nsLog = json::parse(logs[3]);
     expect(nsLog.has_value()
             && nsLog->find("method")->asString() == "POST"
             && nsLog->find("path")->asString() == "/v1/chat/completions"
@@ -2234,7 +2234,7 @@ void testOperationalTelemetry()
             && static_cast<int>(nsLog->find("prompt_tokens")->asNumber()) == 2
             && static_cast<int>(nsLog->find("completion_tokens")->asNumber()) == 2,
         "access log matches non-streaming completion telemetry");
-    const auto badLog = Json::parse(logs[5]);
+    const auto badLog = json::parse(logs[5]);
     expect(badLog.has_value()
             && static_cast<int>(badLog->find("status")->asNumber()) == 400
             && badLog->find("error_stage")->asString() == "ValidateSchema"
@@ -2249,7 +2249,7 @@ void testOperationalTelemetry()
         return std::abs(actual - expected) < 1e-4;
     };
 
-    auto runTimedCase = [&](herald::types::TokenUsage usage, bool stream, std::uint64_t delayMs) -> Json::Value {
+    auto runTimedCase = [&](herald::types::TokenUsage usage, bool stream, std::uint64_t delayMs) -> json::Value {
         std::vector<std::string> caseLogs;
         TimedTelemetryTestRunner timedRunner(usage, delayMs);
         herald::server::ServerConfig caseCfg;
@@ -2258,16 +2258,16 @@ void testOperationalTelemetry()
         const std::string body = stream
             ? R"({"model":"m","messages":[{"role":"user","content":"hi"}],"stream":true})"
             : R"({"model":"m","messages":[{"role":"user","content":"hi"}],"stream":false})";
-        const auto resp = caseServer.handleRawRequest(makePostRequest(body));
-        expect(resp.status == Http::StatusCode::Ok, "timed telemetry request returns 200");
+        const auto resp        = caseServer.handleRawRequest(makePostRequest(body));
+        expect(resp.status == http::StatusCode::Ok, "timed telemetry request returns 200");
         if (!stream) {
-            const auto wireJson = Json::parse(extractBody(resp.wireBytes));
+            const auto wireJson = json::parse(extractBody(resp.wireBytes));
             expect(wireJson.has_value() && !wireJson->find("usage")->find("prefill_us")
                     && !wireJson->find("usage")->find("decode_us"),
                 "internal prefillUs/decodeUs fields never leak onto OpenAI JSON wire");
         }
         expect(caseLogs.size() == 1, "timed telemetry emits one access log");
-        const auto parsed = Json::parse(caseLogs[0]);
+        const auto parsed = json::parse(caseLogs[0]);
         expect(parsed.has_value() && parsed->isObject(), "timed telemetry log parses as JSON");
         return *parsed;
     };
@@ -2276,12 +2276,12 @@ void testOperationalTelemetry()
     {
         const auto log = runTimedCase(
             herald::types::TokenUsage {
-                .promptTokens = 10000,
+                .promptTokens     = 10000,
                 .completionTokens = 81,
-                .totalTokens = 10081,
-                .cachedTokens = 9000,
-                .prefillUs = 5000000ULL,
-                .decodeUs = 4000000ULL },
+                .totalTokens      = 10081,
+                .cachedTokens     = 9000,
+                .prefillUs        = 5000000ULL,
+                .decodeUs         = 4000000ULL },
             true,
             0);
         expect(near(log.find("prefill_ms")->asNumber(), 5000.0)
@@ -2296,12 +2296,12 @@ void testOperationalTelemetry()
     {
         const auto log = runTimedCase(
             herald::types::TokenUsage {
-                .promptTokens = 18105,
+                .promptTokens     = 18105,
                 .completionTokens = 143,
-                .totalTokens = 18248,
-                .cachedTokens = 17712,
-                .prefillUs = 2000000ULL,
-                .decodeUs = 6000000ULL },
+                .totalTokens      = 18248,
+                .cachedTokens     = 17712,
+                .prefillUs        = 2000000ULL,
+                .decodeUs         = 6000000ULL },
             true,
             30);
         expect(near(log.find("prefill_tokens_per_sec")->asNumber(), 393.0 / 2.0)
@@ -2314,12 +2314,12 @@ void testOperationalTelemetry()
     {
         const auto log = runTimedCase(
             herald::types::TokenUsage {
-                .promptTokens = 10000,
+                .promptTokens     = 10000,
                 .completionTokens = 81,
-                .totalTokens = 10081,
-                .cachedTokens = 9000,
-                .prefillUs = 5000000ULL,
-                .decodeUs = 4000000ULL },
+                .totalTokens      = 10081,
+                .cachedTokens     = 9000,
+                .prefillUs        = 5000000ULL,
+                .decodeUs         = 4000000ULL },
             false,
             0);
         expect(near(log.find("prefill_ms")->asNumber(), 5000.0)
@@ -2333,12 +2333,12 @@ void testOperationalTelemetry()
     {
         const auto log = runTimedCase(
             herald::types::TokenUsage {
-                .promptTokens = 100,
+                .promptTokens     = 100,
                 .completionTokens = 1,
-                .totalTokens = 101,
-                .cachedTokens = 0,
-                .prefillUs = 500000ULL,
-                .decodeUs = 0ULL },
+                .totalTokens      = 101,
+                .cachedTokens     = 0,
+                .prefillUs        = 500000ULL,
+                .decodeUs         = 0ULL },
             true,
             0);
         expect(near(log.find("decode_ms")->asNumber(), 0.0)
@@ -2350,12 +2350,12 @@ void testOperationalTelemetry()
     {
         const auto log = runTimedCase(
             herald::types::TokenUsage {
-                .promptTokens = 500,
+                .promptTokens     = 500,
                 .completionTokens = 11,
-                .totalTokens = 511,
-                .cachedTokens = 500,
-                .prefillUs = 100000ULL,
-                .decodeUs = 500000ULL },
+                .totalTokens      = 511,
+                .cachedTokens     = 500,
+                .prefillUs        = 100000ULL,
+                .decodeUs         = 500000ULL },
             true,
             0);
         expect(near(log.find("prefill_tokens_per_sec")->asNumber(), 0.0)
@@ -2367,10 +2367,10 @@ void testOperationalTelemetry()
     {
         const auto log = runTimedCase(
             herald::types::TokenUsage {
-                .promptTokens = 500,
+                .promptTokens     = 500,
                 .completionTokens = 10,
-                .totalTokens = 510,
-                .cachedTokens = 500 },
+                .totalTokens      = 510,
+                .cachedTokens     = 500 },
             true,
             0);
         expect(log.find("prefill_ms")->isNull()
@@ -2387,24 +2387,24 @@ void testOperationalTelemetry()
 /// @throws std::bad_alloc if buffer allocation fails.
 std::vector<std::byte> buildSyntheticQwen4ExpGguf(std::uint32_t qHeads = 2, std::uint32_t kvHeads = 1, std::uint32_t ssmRank = 2, bool withMtp = false, bool withQsa = false)
 {
-    constexpr std::uint32_t layers = 2;
-    constexpr std::uint32_t hidden = 8;
-    constexpr std::uint32_t hc = 2;
-    constexpr std::uint32_t hcDim = hc * hidden; // 16
-    constexpr std::uint32_t hcLo = 4;
-    constexpr std::uint32_t headDim = 4;
-    constexpr std::uint32_t ropeDim = 4;
-    constexpr std::uint32_t ssmConv = 4;
-    constexpr std::uint32_t ssmState = 4;
-    constexpr std::uint32_t ssmGroups = 2;
-    const std::uint32_t ssmInner = ssmRank * ssmState;
-    constexpr std::uint32_t keyDim = ssmGroups * ssmState;
-    const std::uint32_t valDim = ssmRank * ssmState;
-    const std::uint32_t convDim = 2 * keyDim + valDim;
-    constexpr std::uint32_t experts = 2;
+    constexpr std::uint32_t layers      = 2;
+    constexpr std::uint32_t hidden      = 8;
+    constexpr std::uint32_t hc          = 2;
+    constexpr std::uint32_t hcDim       = hc * hidden; // 16
+    constexpr std::uint32_t hcLo        = 4;
+    constexpr std::uint32_t headDim     = 4;
+    constexpr std::uint32_t ropeDim     = 4;
+    constexpr std::uint32_t ssmConv     = 4;
+    constexpr std::uint32_t ssmState    = 4;
+    constexpr std::uint32_t ssmGroups   = 2;
+    const std::uint32_t ssmInner        = ssmRank * ssmState;
+    constexpr std::uint32_t keyDim      = ssmGroups * ssmState;
+    const std::uint32_t valDim          = ssmRank * ssmState;
+    const std::uint32_t convDim         = 2 * keyDim + valDim;
+    constexpr std::uint32_t experts     = 2;
     constexpr std::uint32_t expertsUsed = 1;
-    constexpr std::uint32_t expFf = 8;
-    constexpr std::uint32_t vocab = 8;
+    constexpr std::uint32_t expFf       = 8;
+    constexpr std::uint32_t vocab       = 8;
 
     struct TensorSpec {
         std::string name;
@@ -2415,7 +2415,7 @@ std::vector<std::byte> buildSyntheticQwen4ExpGguf(std::uint32_t qHeads = 2, std:
 
     std::vector<TensorSpec> specs;
     std::uint64_t curOff = 0;
-    auto addTensor = [&](std::string name, std::vector<std::uint64_t> dims, float fillVal) {
+    auto addTensor       = [&](std::string name, std::vector<std::uint64_t> dims, float fillVal) {
         std::uint64_t count = 1;
         for (const auto d : dims)
             count *= d;
@@ -2425,10 +2425,10 @@ std::vector<std::byte> buildSyntheticQwen4ExpGguf(std::uint32_t qHeads = 2, std:
         std::vector<std::byte> raw(count * sizeof(float));
         std::memcpy(raw.data(), vals.data(), raw.size());
         specs.push_back(TensorSpec {
-            .name = std::move(name),
-            .dims = std::move(dims),
+            .name   = std::move(name),
+            .dims   = std::move(dims),
             .offset = curOff,
-            .bytes = std::move(raw) });
+            .bytes  = std::move(raw) });
         curOff += count * sizeof(float);
     };
 
@@ -2640,7 +2640,7 @@ std::vector<std::byte> buildSyntheticQwen4ExpGguf(std::uint32_t qHeads = 2, std:
         pushU32(static_cast<std::uint32_t>(t.dims.size()));
         for (const auto d : t.dims)
             pushU64(d);
-        pushU32(static_cast<std::uint32_t>(Gguf::TensorType::F32));
+        pushU32(static_cast<std::uint32_t>(gguf::TensorType::F32));
         pushU64(t.offset);
     }
 
@@ -2659,15 +2659,15 @@ std::vector<std::byte> buildSyntheticQwen4ExpGguf(std::uint32_t qHeads = 2, std:
 void testQwen4ExpSyntheticForward()
 {
     const auto ggufBytes = buildSyntheticQwen4ExpGguf();
-    auto cpu = std::make_shared<Compute::CpuBackend>();
-    auto runner = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(
+    auto cpu             = std::make_shared<compute::CpuBackend>();
+    auto runner          = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(
         ggufBytes,
         cpu,
         herald::runner::Qwen4ExpRunnerOptions {
-            .maxConcurrent = 1,
+            .maxConcurrent    = 1,
             .maxContextTokens = 128,
-            .enableThinking = false,
-            .moeThreads = 1 });
+            .enableThinking   = false,
+            .moeThreads       = 1 });
     expect(runner.has_value(), "load synthetic qwen4exp GGUF");
     expect((*runner)->config().numLayers == 2U, "synthetic qwen4exp has 2 layers");
     expect((*runner)->config().hcCount == 2U, "synthetic qwen4exp has hcCount=2");
@@ -2676,56 +2676,56 @@ void testQwen4ExpSyntheticForward()
 
     herald::server::InferenceServer server(**runner);
     const std::string body = R"({"model":"qwen4exp-tiny","messages":[{"role":"user","content":"hi"}],"temperature":0.0,"max_tokens":4})";
-    const auto resp = server.handleRawRequest(makePostRequest(body));
-    expect(resp.status == Http::StatusCode::Ok, "synthetic qwen4exp HTTP 200");
-    const auto parsed = Json::parse(extractBody(resp.wireBytes));
+    const auto resp        = server.handleRawRequest(makePostRequest(body));
+    expect(resp.status == http::StatusCode::Ok, "synthetic qwen4exp HTTP 200");
+    const auto parsed = json::parse(extractBody(resp.wireBytes));
     expect(parsed.has_value(), "synthetic qwen4exp valid JSON");
-    expect(Json::validate(*parsed, herald::types::chatCompletionResponseSchema()).has_value(),
+    expect(json::validate(*parsed, herald::types::chatCompletionResponseSchema()).has_value(),
         "synthetic qwen4exp matches response schema");
     // Follow-up turn sharing the first turn prefix must hit the prefix state cache and match uncached output (m_liveTokens sync).
     const std::string body2 = R"({"model":"qwen4exp-tiny","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"ok"},{"role":"user","content":"hi"}],"temperature":0.0,"max_tokens":4})";
-    const auto resp2 = server.handleRawRequest(makePostRequest(body2));
-    expect(resp2.status == Http::StatusCode::Ok, "synthetic qwen4exp follow-up HTTP 200");
+    const auto resp2        = server.handleRawRequest(makePostRequest(body2));
+    expect(resp2.status == http::StatusCode::Ok, "synthetic qwen4exp follow-up HTTP 200");
     const auto tel = (*runner)->telemetrySnapshot();
     expect(tel.prefixCacheHits >= 1 && tel.prefixCacheTokensReused > 0, "synthetic qwen4exp prefix cache hit");
     // Verify Qwen4ExpModelRunner populates prefillUs/decodeUs and reports decodeUs == 0 for max_tokens=1 (REQ-018-01).
     {
         const herald::types::ChatCompletionRequest q4TimingReq {
-            .model = "qwen4exp-tiny",
-            .messages = { herald::types::ChatMessage { .role = herald::types::MessageRole::User, .content = "hi", .toolCalls = { } } },
-            .stream = false,
-            .maxTokens = 3,
+            .model       = "qwen4exp-tiny",
+            .messages    = { herald::types::ChatMessage { .role = herald::types::MessageRole::User, .content = "hi", .toolCalls = { } } },
+            .stream      = false,
+            .maxTokens   = 3,
             .temperature = 0.0,
-            .topP = 1.0,
-            .stop = { }
+            .topP        = 1.0,
+            .stop        = { }
         };
         const auto multiOut = (*runner)->generate(q4TimingReq);
         expect(multiOut.has_value() && multiOut->usage.prefillUs.has_value() && multiOut->usage.decodeUs.has_value(),
             "Qwen4ExpModelRunner reports prefillUs and decodeUs");
         herald::types::ChatCompletionRequest q4OneReq = q4TimingReq;
-        q4OneReq.maxTokens = 1;
-        const auto oneOut = (*runner)->generate(q4OneReq);
+        q4OneReq.maxTokens                            = 1;
+        const auto oneOut                             = (*runner)->generate(q4OneReq);
         expect(oneOut.has_value() && oneOut->usage.prefillUs.has_value()
                 && oneOut->usage.decodeUs.has_value() && *oneOut->usage.decodeUs == 0,
             "Qwen4ExpModelRunner reports zero decodeUs for max_tokens=1");
     }
     {
-        auto cpuNoCache = std::make_shared<Compute::CpuBackend>();
+        auto cpuNoCache    = std::make_shared<compute::CpuBackend>();
         auto noCacheRunner = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(
             ggufBytes,
             cpuNoCache,
             herald::runner::Qwen4ExpRunnerOptions {
-                .maxConcurrent = 1,
+                .maxConcurrent    = 1,
                 .maxContextTokens = 128,
-                .enableThinking = false,
+                .enableThinking   = false,
                 .prefixCacheSlots = 0,
-                .moeThreads = 1 });
+                .moeThreads       = 1 });
         expect(noCacheRunner.has_value(), "load synthetic qwen4exp uncached");
         herald::server::InferenceServer noCacheServer(**noCacheRunner);
         const auto noCacheResp2 = noCacheServer.handleRawRequest(makePostRequest(body2));
-        expect(noCacheResp2.status == Http::StatusCode::Ok, "uncached qwen4exp follow-up HTTP 200");
-        const auto cachedJson2 = Json::parse(extractBody(resp2.wireBytes));
-        const auto uncachedJson2 = Json::parse(extractBody(noCacheResp2.wireBytes));
+        expect(noCacheResp2.status == http::StatusCode::Ok, "uncached qwen4exp follow-up HTTP 200");
+        const auto cachedJson2   = json::parse(extractBody(resp2.wireBytes));
+        const auto uncachedJson2 = json::parse(extractBody(noCacheResp2.wireBytes));
         expect(cachedJson2.has_value() && uncachedJson2.has_value()
                 && cachedJson2->find("choices")->asArray()[0].find("message")->find("content")->asString()
                     == uncachedJson2->find("choices")->asArray()[0].find("message")->find("content")->asString(),
@@ -2735,24 +2735,24 @@ void testQwen4ExpSyntheticForward()
     }
     // Omitting max_tokens must not silently truncate at 256 tokens (REQ-013-01, REQ-019-01).
     {
-        auto cpuLong = std::make_shared<Compute::CpuBackend>();
+        auto cpuLong    = std::make_shared<compute::CpuBackend>();
         auto longRunner = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(
             ggufBytes,
             cpuLong,
             herald::runner::Qwen4ExpRunnerOptions {
-                .maxConcurrent = 1,
+                .maxConcurrent    = 1,
                 .maxContextTokens = 320,
-                .enableThinking = false,
+                .enableThinking   = false,
                 .prefixCacheSlots = 0,
-                .moeThreads = 1 });
+                .moeThreads       = 1 });
         expect(longRunner.has_value(), "load synthetic qwen4exp for omitted max_tokens");
         herald::server::InferenceServer longServer(**longRunner);
         const std::string noMaxBody = R"({"model":"qwen4exp-tiny","messages":[{"role":"user","content":"hi"}],"temperature":0.0})";
-        const auto longResp = longServer.handleRawRequest(makePostRequest(noMaxBody));
-        expect(longResp.status == Http::StatusCode::Ok, "omitted max_tokens HTTP 200");
-        const auto longJson = Json::parse(extractBody(longResp.wireBytes));
+        const auto longResp         = longServer.handleRawRequest(makePostRequest(noMaxBody));
+        expect(longResp.status == http::StatusCode::Ok, "omitted max_tokens HTTP 200");
+        const auto longJson = json::parse(extractBody(longResp.wireBytes));
         expect(longJson.has_value(), "omitted max_tokens JSON valid");
-        const auto compTokens = static_cast<std::uint64_t>(longJson->find("usage")->find("completion_tokens")->asNumber());
+        const auto compTokens   = static_cast<std::uint64_t>(longJson->find("usage")->find("completion_tokens")->asNumber());
         const auto finishReason = longJson->find("choices")->asArray()[0].find("finish_reason")->asString();
         expect(compTokens > 256 || finishReason == "stop",
             "omitted max_tokens is not artificially capped at 256");
@@ -2764,22 +2764,22 @@ void testQwen4ExpSyntheticForward()
 
     // Verify batched prefill (maxPrefillBatch=64) matches token-by-token (maxPrefillBatch=1) greedy output (REQ-008, REQ-019-01).
     {
-        auto cpuUnbatched = std::make_shared<Compute::CpuBackend>();
+        auto cpuUnbatched    = std::make_shared<compute::CpuBackend>();
         auto unbatchedRunner = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(
             ggufBytes,
             cpuUnbatched,
             herald::runner::Qwen4ExpRunnerOptions {
-                .maxConcurrent = 1,
+                .maxConcurrent    = 1,
                 .maxContextTokens = 128,
-                .enableThinking = false,
-                .maxPrefillBatch = 1,
-                .moeThreads = 1 });
+                .enableThinking   = false,
+                .maxPrefillBatch  = 1,
+                .moeThreads       = 1 });
         expect(unbatchedRunner.has_value(), "load synthetic qwen4exp unbatched");
         herald::server::InferenceServer unbatchedServer(**unbatchedRunner);
         const auto unbatchedResp = unbatchedServer.handleRawRequest(makePostRequest(body));
-        expect(unbatchedResp.status == Http::StatusCode::Ok, "unbatched qwen4exp HTTP 200");
-        const auto batchedJson = Json::parse(extractBody(resp.wireBytes));
-        const auto unbatchedJson = Json::parse(extractBody(unbatchedResp.wireBytes));
+        expect(unbatchedResp.status == http::StatusCode::Ok, "unbatched qwen4exp HTTP 200");
+        const auto batchedJson   = json::parse(extractBody(resp.wireBytes));
+        const auto unbatchedJson = json::parse(extractBody(unbatchedResp.wireBytes));
         expect(batchedJson.has_value() && unbatchedJson.has_value(), "batched/unbatched JSON parse");
         const auto& bContent = batchedJson->find("choices")->asArray()[0].find("message")->find("content")->asString();
         const auto& uContent = unbatchedJson->find("choices")->asArray()[0].find("message")->find("content")->asString();
@@ -2791,17 +2791,17 @@ void testQwen4ExpSyntheticForward()
     // Verify 2-device pipeline-parallel execution matches single-device greedy output (REQ-008, REQ-019-01).
     const std::string_view singleBody = extractBody(resp.wireBytes);
     for (const std::size_t moeOpt : { std::size_t { 0 }, std::size_t { 2 } }) {
-        auto cpu0 = std::make_shared<Compute::CpuBackend>();
-        auto cpu1 = std::make_shared<Compute::CpuBackend>();
+        auto cpu0       = std::make_shared<compute::CpuBackend>();
+        auto cpu1       = std::make_shared<compute::CpuBackend>();
         auto dualRunner = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(
             ggufBytes,
-            std::vector<std::shared_ptr<Compute::Backend>> { cpu0, cpu1 },
+            std::vector<std::shared_ptr<compute::Backend>> { cpu0, cpu1 },
             herald::runner::Qwen4ExpRunnerOptions {
-                .maxConcurrent = 1,
+                .maxConcurrent    = 1,
                 .maxContextTokens = 128,
-                .enableThinking = false,
-                .gpuMoeLayers = moeOpt,
-                .moeThreads = 1 });
+                .enableThinking   = false,
+                .gpuMoeLayers     = moeOpt,
+                .moeThreads       = 1 });
         expect(dualRunner.has_value(), "load synthetic qwen4exp across 2 devices");
         expect((*dualRunner)->deviceCount() == 2U, "dual runner reports 2 devices");
         const auto& counts = (*dualRunner)->perDeviceLayerCounts();
@@ -2809,9 +2809,9 @@ void testQwen4ExpSyntheticForward()
 
         herald::server::InferenceServer dualServer(**dualRunner);
         const auto dualResp = dualServer.handleRawRequest(makePostRequest(body));
-        expect(dualResp.status == Http::StatusCode::Ok, "dual-device qwen4exp HTTP 200");
-        const auto singleJson = Json::parse(singleBody);
-        const auto dualJson = Json::parse(extractBody(dualResp.wireBytes));
+        expect(dualResp.status == http::StatusCode::Ok, "dual-device qwen4exp HTTP 200");
+        const auto singleJson = json::parse(singleBody);
+        const auto dualJson   = json::parse(extractBody(dualResp.wireBytes));
         expect(singleJson.has_value() && dualJson.has_value(), "dual-device JSON parse");
         const auto* sChoices = singleJson->find("choices");
         const auto* dChoices = dualJson->find("choices");
@@ -2825,37 +2825,37 @@ void testQwen4ExpSyntheticForward()
 
     // Verify dual-device tensor-parallel (TP=2) rejects indivisible kvHeads=1 and matches single-device on kvHeads=2/ssmRatio=2 (REQ-008, REQ-019-01).
     {
-        auto bad0 = std::make_shared<Compute::CpuBackend>();
-        auto bad1 = std::make_shared<Compute::CpuBackend>();
+        auto bad0 = std::make_shared<compute::CpuBackend>();
+        auto bad1 = std::make_shared<compute::CpuBackend>();
         herald::runner::Qwen4ExpRunnerOptions badOpts;
         badOpts.maxContextTokens = 128;
-        badOpts.gpuMoeLayers = 2;
-        badOpts.tensorParallel = true;
-        auto badRes = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(
-            ggufBytes, std::vector<std::shared_ptr<Compute::Backend>> { bad0, bad1 }, badOpts);
+        badOpts.gpuMoeLayers     = 2;
+        badOpts.tensorParallel   = true;
+        auto badRes              = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(
+            ggufBytes, std::vector<std::shared_ptr<compute::Backend>> { bad0, bad1 }, badOpts);
         expect(!badRes.has_value(), "TP=2 rejects indivisible kvHeads=1");
 
         const auto tpGguf = buildSyntheticQwen4ExpGguf(4U, 2U, 4U);
-        auto refCpu = std::make_shared<Compute::CpuBackend>();
+        auto refCpu       = std::make_shared<compute::CpuBackend>();
         herald::runner::Qwen4ExpRunnerOptions refOpts;
-        refOpts.maxConcurrent = 1;
+        refOpts.maxConcurrent    = 1;
         refOpts.maxContextTokens = 128;
-        refOpts.enableThinking = false;
-        refOpts.maxPrefillBatch = 16;
-        refOpts.gpuMoeLayers = 2;
-        refOpts.moeThreads = 1;
-        auto refRunner = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(tpGguf, refCpu, refOpts);
+        refOpts.enableThinking   = false;
+        refOpts.maxPrefillBatch  = 16;
+        refOpts.gpuMoeLayers     = 2;
+        refOpts.moeThreads       = 1;
+        auto refRunner           = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(tpGguf, refCpu, refOpts);
         expect(refRunner.has_value(), "load TP reference single-device qwen4exp");
         herald::server::InferenceServer refServer(**refRunner);
         const auto refResp = refServer.handleRawRequest(makePostRequest(body));
-        expect(refResp.status == Http::StatusCode::Ok, "TP reference single-device HTTP 200");
+        expect(refResp.status == http::StatusCode::Ok, "TP reference single-device HTTP 200");
 
-        auto tp0 = std::make_shared<Compute::CpuBackend>();
-        auto tp1 = std::make_shared<Compute::CpuBackend>();
+        auto tp0                                     = std::make_shared<compute::CpuBackend>();
+        auto tp1                                     = std::make_shared<compute::CpuBackend>();
         herald::runner::Qwen4ExpRunnerOptions tpOpts = refOpts;
-        tpOpts.tensorParallel = true;
-        auto tpRunner = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(
-            tpGguf, std::vector<std::shared_ptr<Compute::Backend>> { tp0, tp1 }, tpOpts);
+        tpOpts.tensorParallel                        = true;
+        auto tpRunner                                = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(
+            tpGguf, std::vector<std::shared_ptr<compute::Backend>> { tp0, tp1 }, tpOpts);
         expect(tpRunner.has_value(), "load TP=2 qwen4exp");
         expect((*tpRunner)->tensorParallelActive(), "TP=2 mode active");
         expect((*tpRunner)->deviceCount() == 2 && (*tpRunner)->perDeviceLayerCounts().size() == 2
@@ -2864,11 +2864,11 @@ void testQwen4ExpSyntheticForward()
         expect((*tpRunner)->gpuMoeLayerCount() == 2, "TP=2 offloads MoE shards to both devices");
         herald::server::InferenceServer tpServer(**tpRunner);
         const auto tpResp = tpServer.handleRawRequest(makePostRequest(body));
-        expect(tpResp.status == Http::StatusCode::Ok, "TP=2 qwen4exp non-stream 200");
-        const auto refJson = Json::parse(extractBody(refResp.wireBytes));
-        const auto tpParsed = Json::parse(extractBody(tpResp.wireBytes));
+        expect(tpResp.status == http::StatusCode::Ok, "TP=2 qwen4exp non-stream 200");
+        const auto refJson  = json::parse(extractBody(refResp.wireBytes));
+        const auto tpParsed = json::parse(extractBody(tpResp.wireBytes));
         expect(refJson.has_value() && tpParsed.has_value(), "TP=2 JSON parse");
-        const auto* rChoices = refJson->find("choices");
+        const auto* rChoices  = refJson->find("choices");
         const auto* tpChoices = tpParsed->find("choices");
         expect(rChoices != nullptr && tpChoices != nullptr, "TP=2 choices present");
         const auto& tpContent = tpChoices->asArray()[0].find("message")->find("content")->asString();
@@ -2876,15 +2876,15 @@ void testQwen4ExpSyntheticForward()
             "TP=2 qwen4exp matches single-device greedy output");
         // Verify TP=2 prefix cache hit path as well.
         const auto tpResp2 = tpServer.handleRawRequest(makePostRequest(body2));
-        expect(tpResp2.status == Http::StatusCode::Ok, "TP=2 qwen4exp warm prefix cache 200");
+        expect(tpResp2.status == http::StatusCode::Ok, "TP=2 qwen4exp warm prefix cache 200");
         // Verify seeded stochastic sampling with on-device penalties + topKSelect matches between PP and TP=2.
         const std::string stochBody = R"({"model":"qwen4exp-tiny","messages":[{"role":"user","content":"hi"}],"temperature":0.7,"top_k":20,"top_p":0.95,"min_p":0.05,"repetition_penalty":1.1,"presence_penalty":0.2,"seed":42,"max_tokens":6})";
-        const auto refStoch = refServer.handleRawRequest(makePostRequest(stochBody));
-        const auto tpStoch = tpServer.handleRawRequest(makePostRequest(stochBody));
-        expect(refStoch.status == Http::StatusCode::Ok && tpStoch.status == Http::StatusCode::Ok,
+        const auto refStoch         = refServer.handleRawRequest(makePostRequest(stochBody));
+        const auto tpStoch          = tpServer.handleRawRequest(makePostRequest(stochBody));
+        expect(refStoch.status == http::StatusCode::Ok && tpStoch.status == http::StatusCode::Ok,
             "TP=2 and PP stochastic penalty sampling HTTP 200");
-        const auto refStochJ = Json::parse(extractBody(refStoch.wireBytes));
-        const auto tpStochJ = Json::parse(extractBody(tpStoch.wireBytes));
+        const auto refStochJ = json::parse(extractBody(refStoch.wireBytes));
+        const auto tpStochJ  = json::parse(extractBody(tpStoch.wireBytes));
         expect(refStochJ.has_value() && tpStochJ.has_value()
                 && refStochJ->find("choices")->asArray()[0].find("message")->find("content")->asString()
                     == tpStochJ->find("choices")->asArray()[0].find("message")->find("content")->asString(),
@@ -2897,23 +2897,23 @@ void testQwen4ExpSyntheticForward()
 
     // Verify draftless SAM/PLD speculative decoding matches greedy baseline verbatim on qwen4exp (PP and TP=2, REQ-020-01).
     {
-        const auto specGguf = buildSyntheticQwen4ExpGguf(4U, 2U, 4U);
-        const std::string specBody = R"({"model":"qwen4exp-tiny","messages":[{"role":"user","content":"hi hi hi hi hi"}],"temperature":0.0,"max_tokens":10})";
+        const auto specGguf         = buildSyntheticQwen4ExpGguf(4U, 2U, 4U);
+        const std::string specBody  = R"({"model":"qwen4exp-tiny","messages":[{"role":"user","content":"hi hi hi hi hi"}],"temperature":0.0,"max_tokens":10})";
         const std::string specBody2 = R"({"model":"qwen4exp-tiny","messages":[{"role":"user","content":"hi hi hi hi hi"},{"role":"assistant","content":"ok"},{"role":"user","content":"hi hi hi hi hi"}],"temperature":0.0,"max_tokens":6})";
 
-        auto ppCpu = std::make_shared<Compute::CpuBackend>();
+        auto ppCpu = std::make_shared<compute::CpuBackend>();
         herald::runner::Qwen4ExpRunnerOptions ppRefOpts;
         ppRefOpts.maxContextTokens = 128;
-        ppRefOpts.enableThinking = false;
-        ppRefOpts.maxPrefillBatch = 16;
-        ppRefOpts.gpuMoeLayers = 2;
-        ppRefOpts.moeThreads = 1;
-        auto ppRef = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(specGguf, ppCpu, ppRefOpts);
+        ppRefOpts.enableThinking   = false;
+        ppRefOpts.maxPrefillBatch  = 16;
+        ppRefOpts.gpuMoeLayers     = 2;
+        ppRefOpts.moeThreads       = 1;
+        auto ppRef                 = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(specGguf, ppCpu, ppRefOpts);
         expect(ppRef.has_value(), "load qwen4exp PP draftless reference");
         herald::server::InferenceServer ppRefServer(**ppRef);
         const auto ppRefResp = ppRefServer.handleRawRequest(makePostRequest(specBody));
-        expect(ppRefResp.status == Http::StatusCode::Ok, "qwen4exp PP reference HTTP 200");
-        const std::string refText = Json::parse(extractBody(ppRefResp.wireBytes))
+        expect(ppRefResp.status == http::StatusCode::Ok, "qwen4exp PP reference HTTP 200");
+        const std::string refText = json::parse(extractBody(ppRefResp.wireBytes))
                                         ->find("choices")
                                         ->asArray()[0]
                                         .find("message")
@@ -2921,13 +2921,13 @@ void testQwen4ExpSyntheticForward()
                                         ->asString();
 
         herald::runner::Qwen4ExpRunnerOptions ppSpecOpts = ppRefOpts;
-        ppSpecOpts.specConfig = Speculative::NgramConfig { .kind = Speculative::NgramKind::Sam, .n = 2, .m = 8, .minHits = 1, .specK = 4 };
-        auto ppSpec = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(specGguf, ppCpu, ppSpecOpts);
+        ppSpecOpts.specConfig                            = speculative::NgramConfig { .kind = speculative::NgramKind::Sam, .n = 2, .m = 8, .minHits = 1, .specK = 4 };
+        auto ppSpec                                      = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(specGguf, ppCpu, ppSpecOpts);
         expect(ppSpec.has_value(), "load qwen4exp PP SAM/PLD runner");
         herald::server::InferenceServer ppSpecServer(**ppSpec);
         const auto ppSpecResp = ppSpecServer.handleRawRequest(makePostRequest(specBody));
-        expect(ppSpecResp.status == Http::StatusCode::Ok, "qwen4exp PP SAM/PLD HTTP 200");
-        const std::string ppSpecText = Json::parse(extractBody(ppSpecResp.wireBytes))
+        expect(ppSpecResp.status == http::StatusCode::Ok, "qwen4exp PP SAM/PLD HTTP 200");
+        const std::string ppSpecText = json::parse(extractBody(ppSpecResp.wireBytes))
                                            ->find("choices")
                                            ->asArray()[0]
                                            .find("message")
@@ -2935,25 +2935,25 @@ void testQwen4ExpSyntheticForward()
                                            ->asString();
         expect(ppSpecText == refText, "qwen4exp PP SAM/PLD matches greedy baseline verbatim");
         const auto ppSpecResp2 = ppSpecServer.handleRawRequest(makePostRequest(specBody2));
-        expect(ppSpecResp2.status == Http::StatusCode::Ok, "qwen4exp PP SAM/PLD warm prefix cache HTTP 200");
+        expect(ppSpecResp2.status == http::StatusCode::Ok, "qwen4exp PP SAM/PLD warm prefix cache HTTP 200");
         const auto metricsResp = ppSpecServer.handleRawRequest("GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
-        expect(metricsResp.status == Http::StatusCode::Ok
+        expect(metricsResp.status == http::StatusCode::Ok
                 && extractBody(metricsResp.wireBytes).find("herald_spec_drafts_proposed_total") != std::string::npos
                 && extractBody(metricsResp.wireBytes).find("herald_spec_drafts_accepted_total") != std::string::npos
                 && extractBody(metricsResp.wireBytes).find("herald_spec_drafts_examined_total") != std::string::npos,
             "Prometheus /metrics exposes herald_spec_drafts_* counters");
 
-        auto sTp0 = std::make_shared<Compute::CpuBackend>();
-        auto sTp1 = std::make_shared<Compute::CpuBackend>();
+        auto sTp0                                        = std::make_shared<compute::CpuBackend>();
+        auto sTp1                                        = std::make_shared<compute::CpuBackend>();
         herald::runner::Qwen4ExpRunnerOptions tpSpecOpts = ppSpecOpts;
-        tpSpecOpts.tensorParallel = true;
-        auto tpSpec = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(
-            specGguf, std::vector<std::shared_ptr<Compute::Backend>> { sTp0, sTp1 }, tpSpecOpts);
+        tpSpecOpts.tensorParallel                        = true;
+        auto tpSpec                                      = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(
+            specGguf, std::vector<std::shared_ptr<compute::Backend>> { sTp0, sTp1 }, tpSpecOpts);
         expect(tpSpec.has_value(), "load qwen4exp TP=2 SAM/PLD runner");
         herald::server::InferenceServer tpSpecServer(**tpSpec);
         const auto tpSpecResp = tpSpecServer.handleRawRequest(makePostRequest(specBody));
-        expect(tpSpecResp.status == Http::StatusCode::Ok, "qwen4exp TP=2 SAM/PLD HTTP 200");
-        const std::string tpSpecText = Json::parse(extractBody(tpSpecResp.wireBytes))
+        expect(tpSpecResp.status == http::StatusCode::Ok, "qwen4exp TP=2 SAM/PLD HTTP 200");
+        const std::string tpSpecText = json::parse(extractBody(tpSpecResp.wireBytes))
                                            ->find("choices")
                                            ->asArray()[0]
                                            .find("message")
@@ -2961,7 +2961,7 @@ void testQwen4ExpSyntheticForward()
                                            ->asString();
         expect(tpSpecText == refText, "qwen4exp TP=2 SAM/PLD matches greedy baseline verbatim");
         const auto tpSpecResp2 = tpSpecServer.handleRawRequest(makePostRequest(specBody2));
-        expect(tpSpecResp2.status == Http::StatusCode::Ok, "qwen4exp TP=2 SAM/PLD warm prefix cache HTTP 200");
+        expect(tpSpecResp2.status == http::StatusCode::Ok, "qwen4exp TP=2 SAM/PLD warm prefix cache HTTP 200");
 
         ppRef->reset();
         ppSpec->reset();
@@ -2972,18 +2972,18 @@ void testQwen4ExpSyntheticForward()
 
     // Verify Qwen4 native chat template formatting (reasoning effort + <tools> + assistant thinking history).
     herald::types::ChatCompletionRequest q4Req;
-    q4Req.model = "qwen4exp-tiny";
+    q4Req.model           = "qwen4exp-tiny";
     q4Req.reasoningEffort = "low";
     herald::types::ToolDefinition tool;
-    tool.type = "function";
+    tool.type          = "function";
     tool.function.name = "get_weather";
-    tool.rawJson = R"({"type":"function","function":{"name":"get_weather"}})";
+    tool.rawJson       = R"({"type":"function","function":{"name":"get_weather"}})";
     q4Req.tools.push_back(std::move(tool));
     q4Req.messages.push_back(herald::types::ChatMessage { .role = herald::types::MessageRole::User, .content = "hi", .toolCalls = { } });
     herald::types::ChatMessage asst;
-    asst.role = herald::types::MessageRole::Assistant;
+    asst.role             = herald::types::MessageRole::Assistant;
     asst.reasoningContent = "checking weather";
-    asst.content = "Sunny";
+    asst.content          = "Sunny";
     q4Req.messages.push_back(std::move(asst));
     q4Req.messages.push_back(herald::types::ChatMessage { .role = herald::types::MessageRole::Tool, .content = "20C", .toolCalls = { } });
     const auto formattedLow = herald::types::formatQwen4ChatPrompt(q4Req, true);
@@ -2993,7 +2993,7 @@ void testQwen4ExpSyntheticForward()
             && formattedLow.fullPrompt.find("<|im_start|>tool\n20C\n<|im_end|>\n") != std::string::npos
             && formattedLow.fullPrompt.ends_with("<|im_start|>assistant\n<think>"),
         "formatQwen4ChatPrompt matches Qwen4 chat_template with reasoning_effort=low");
-    q4Req.reasoningEffort = "off";
+    q4Req.reasoningEffort   = "off";
     const auto formattedOff = herald::types::formatQwen4ChatPrompt(q4Req, false);
     expect(formattedOff.fullPrompt.find("Reasoning effort is set to off.") != std::string::npos
             && formattedOff.fullPrompt.ends_with("<|im_start|>assistant\n<think></think>"),
@@ -3004,30 +3004,30 @@ void testQwen4ExpSyntheticForward()
 /// @throws None (aborts via `expect` on assertion failure).
 void testQwen4ExpMtpEquivalence()
 {
-    const auto mtpGguf = buildSyntheticQwen4ExpGguf(4U, 2U, 4U, true);
+    const auto mtpGguf           = buildSyntheticQwen4ExpGguf(4U, 2U, 4U, true);
     const std::string bodyGreedy = R"({"model":"qwen4exp-mtp","messages":[{"role":"user","content":"hi ok"}],"max_tokens":8,"temperature":0.0})";
-    const std::string bodyWarm = R"({"model":"qwen4exp-mtp","messages":[{"role":"user","content":"hi ok hi"}],"max_tokens":6,"temperature":0.0})";
-    const std::string bodyStoch = R"({"model":"qwen4exp-mtp","messages":[{"role":"user","content":"hi ok"}],"max_tokens":6,"temperature":0.7,"seed":42})";
+    const std::string bodyWarm   = R"({"model":"qwen4exp-mtp","messages":[{"role":"user","content":"hi ok hi"}],"max_tokens":6,"temperature":0.0})";
+    const std::string bodyStoch  = R"({"model":"qwen4exp-mtp","messages":[{"role":"user","content":"hi ok"}],"max_tokens":6,"temperature":0.7,"seed":42})";
 
-    auto refCpu = std::make_shared<Compute::CpuBackend>();
+    auto refCpu = std::make_shared<compute::CpuBackend>();
     herald::runner::Qwen4ExpRunnerOptions refOpts;
     refOpts.maxContextTokens = 64;
     refOpts.prefixCacheSlots = 0;
-    refOpts.enableMtp = false;
-    auto refRunner = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(mtpGguf, refCpu, refOpts);
+    refOpts.enableMtp        = false;
+    auto refRunner           = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(mtpGguf, refCpu, refOpts);
     expect(refRunner.has_value() && !(*refRunner)->mtpActive(), "load qwen4exp MTP ref runner (disabled)");
     herald::server::InferenceServer refServer(**refRunner);
     const auto refResp = refServer.handleRawRequest(makePostRequest(bodyGreedy));
-    expect(refResp.status == Http::StatusCode::Ok, "qwen4exp MTP ref HTTP 200");
-    const std::string refText = Json::parse(extractBody(refResp.wireBytes))
+    expect(refResp.status == http::StatusCode::Ok, "qwen4exp MTP ref HTTP 200");
+    const std::string refText = json::parse(extractBody(refResp.wireBytes))
                                     ->find("choices")
                                     ->asArray()[0]
                                     .find("message")
                                     ->find("content")
                                     ->asString();
-    const auto refWarmResp = refServer.handleRawRequest(makePostRequest(bodyWarm));
-    expect(refWarmResp.status == Http::StatusCode::Ok, "qwen4exp MTP ref warm HTTP 200");
-    const std::string refWarmText = Json::parse(extractBody(refWarmResp.wireBytes))
+    const auto refWarmResp    = refServer.handleRawRequest(makePostRequest(bodyWarm));
+    expect(refWarmResp.status == http::StatusCode::Ok, "qwen4exp MTP ref warm HTTP 200");
+    const std::string refWarmText = json::parse(extractBody(refWarmResp.wireBytes))
                                         ->find("choices")
                                         ->asArray()[0]
                                         .find("message")
@@ -3035,18 +3035,18 @@ void testQwen4ExpMtpEquivalence()
                                         ->asString();
 
     // 1. PP greedy + prefix cache + stochastic
-    auto ppCpu = std::make_shared<Compute::CpuBackend>();
+    auto ppCpu = std::make_shared<compute::CpuBackend>();
     herald::runner::Qwen4ExpRunnerOptions ppOpts;
     ppOpts.maxContextTokens = 64;
     ppOpts.prefixCacheSlots = 4;
-    ppOpts.enableMtp = true;
-    ppOpts.mtpDraftTokens = 2;
-    auto ppRunner = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(mtpGguf, ppCpu, ppOpts);
+    ppOpts.enableMtp        = true;
+    ppOpts.mtpDraftTokens   = 2;
+    auto ppRunner           = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(mtpGguf, ppCpu, ppOpts);
     expect(ppRunner.has_value() && (*ppRunner)->mtpActive(), "load qwen4exp PP MTP runner");
     herald::server::InferenceServer ppServer(**ppRunner);
     const auto ppResp = ppServer.handleRawRequest(makePostRequest(bodyGreedy));
-    expect(ppResp.status == Http::StatusCode::Ok, "qwen4exp PP MTP greedy HTTP 200");
-    const std::string ppText = Json::parse(extractBody(ppResp.wireBytes))
+    expect(ppResp.status == http::StatusCode::Ok, "qwen4exp PP MTP greedy HTTP 200");
+    const std::string ppText = json::parse(extractBody(ppResp.wireBytes))
                                    ->find("choices")
                                    ->asArray()[0]
                                    .find("message")
@@ -3056,19 +3056,19 @@ void testQwen4ExpMtpEquivalence()
     expect((*ppRunner)->lastMtpStats().draftsProposed > 0, "qwen4exp PP MTP proposed drafts > 0");
 
     // Regression: kvGrow with small step forces ensureKvCapacity() copyBuffer reallocations.
-    auto growCpu = std::make_shared<Compute::CpuBackend>();
+    auto growCpu = std::make_shared<compute::CpuBackend>();
     herald::runner::Qwen4ExpRunnerOptions growOpts;
     growOpts.maxContextTokens = 64;
-    growOpts.kvGrow = true;
-    growOpts.kvGrowStep = 4;
+    growOpts.kvGrow           = true;
+    growOpts.kvGrowStep       = 4;
     growOpts.prefixCacheSlots = 0;
-    growOpts.enableMtp = false;
-    auto growRunner = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(mtpGguf, growCpu, growOpts);
+    growOpts.enableMtp        = false;
+    auto growRunner           = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(mtpGguf, growCpu, growOpts);
     expect(growRunner.has_value(), "load qwen4exp kvGrow regression runner");
     herald::server::InferenceServer growServer(**growRunner);
     const auto growResp = growServer.handleRawRequest(makePostRequest(bodyGreedy));
-    expect(growResp.status == Http::StatusCode::Ok, "qwen4exp kvGrow regression HTTP 200");
-    const std::string growText = Json::parse(extractBody(growResp.wireBytes))
+    expect(growResp.status == http::StatusCode::Ok, "qwen4exp kvGrow regression HTTP 200");
+    const std::string growText = json::parse(extractBody(growResp.wireBytes))
                                      ->find("choices")
                                      ->asArray()[0]
                                      .find("message")
@@ -3076,8 +3076,8 @@ void testQwen4ExpMtpEquivalence()
                                      ->asString();
     expect(growText == refText, "qwen4exp kvGrow greedy matches non-growing baseline verbatim");
     const auto ppWarmResp = ppServer.handleRawRequest(makePostRequest(bodyWarm));
-    expect(ppWarmResp.status == Http::StatusCode::Ok, "qwen4exp PP MTP warm prefix HTTP 200");
-    const std::string ppWarmText = Json::parse(extractBody(ppWarmResp.wireBytes))
+    expect(ppWarmResp.status == http::StatusCode::Ok, "qwen4exp PP MTP warm prefix HTTP 200");
+    const std::string ppWarmText = json::parse(extractBody(ppWarmResp.wireBytes))
                                        ->find("choices")
                                        ->asArray()[0]
                                        .find("message")
@@ -3085,22 +3085,22 @@ void testQwen4ExpMtpEquivalence()
                                        ->asString();
     expect(ppWarmText == refWarmText, "qwen4exp PP MTP warm prefix matches baseline verbatim");
     const auto ppStochResp = ppServer.handleRawRequest(makePostRequest(bodyStoch));
-    expect(ppStochResp.status == Http::StatusCode::Ok, "qwen4exp PP MTP stochastic HTTP 200");
+    expect(ppStochResp.status == http::StatusCode::Ok, "qwen4exp PP MTP stochastic HTTP 200");
     expect((*ppRunner)->telemetrySnapshot().mtpDraftsProposedTotal > 0, "qwen4exp PP MTP telemetry proposed > 0");
 
     // 2. TP=2 greedy + prefix cache
-    auto tp0 = std::make_shared<Compute::CpuBackend>();
-    auto tp1 = std::make_shared<Compute::CpuBackend>();
+    auto tp0                                     = std::make_shared<compute::CpuBackend>();
+    auto tp1                                     = std::make_shared<compute::CpuBackend>();
     herald::runner::Qwen4ExpRunnerOptions tpOpts = ppOpts;
-    tpOpts.gpuMoeLayers = 2;
-    tpOpts.tensorParallel = true;
-    auto tpRunner = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(
-        mtpGguf, std::vector<std::shared_ptr<Compute::Backend>> { tp0, tp1 }, tpOpts);
+    tpOpts.gpuMoeLayers                          = 2;
+    tpOpts.tensorParallel                        = true;
+    auto tpRunner                                = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(
+        mtpGguf, std::vector<std::shared_ptr<compute::Backend>> { tp0, tp1 }, tpOpts);
     expect(tpRunner.has_value() && (*tpRunner)->mtpActive(), "load qwen4exp TP=2 MTP runner");
     herald::server::InferenceServer tpServer(**tpRunner);
     const auto tpResp = tpServer.handleRawRequest(makePostRequest(bodyGreedy));
-    expect(tpResp.status == Http::StatusCode::Ok, "qwen4exp TP=2 MTP greedy HTTP 200");
-    const std::string tpText = Json::parse(extractBody(tpResp.wireBytes))
+    expect(tpResp.status == http::StatusCode::Ok, "qwen4exp TP=2 MTP greedy HTTP 200");
+    const std::string tpText = json::parse(extractBody(tpResp.wireBytes))
                                    ->find("choices")
                                    ->asArray()[0]
                                    .find("message")
@@ -3109,8 +3109,8 @@ void testQwen4ExpMtpEquivalence()
     expect(tpText == refText, "qwen4exp TP=2 MTP greedy matches baseline verbatim");
     expect((*tpRunner)->lastMtpStats().draftsProposed > 0, "qwen4exp TP=2 MTP proposed drafts > 0");
     const auto tpWarmResp = tpServer.handleRawRequest(makePostRequest(bodyWarm));
-    expect(tpWarmResp.status == Http::StatusCode::Ok, "qwen4exp TP=2 MTP warm prefix HTTP 200");
-    const std::string tpWarmText = Json::parse(extractBody(tpWarmResp.wireBytes))
+    expect(tpWarmResp.status == http::StatusCode::Ok, "qwen4exp TP=2 MTP warm prefix HTTP 200");
+    const std::string tpWarmText = json::parse(extractBody(tpWarmResp.wireBytes))
                                        ->find("choices")
                                        ->asArray()[0]
                                        .find("message")
@@ -3130,42 +3130,42 @@ void testQwen4ExpMtpEquivalence()
 /// @throws None (aborts via `expect` on assertion failure).
 void testQwen4ExpQsaSparseAttention()
 {
-    const auto qsaGguf = buildSyntheticQwen4ExpGguf(4U, 2U, 4U, false, true);
-    const std::string body = R"({"model":"qwen4exp-qsa","messages":[{"role":"user","content":"hi ok hi ok hi ok"}],"max_tokens":6,"temperature":0.0})";
+    const auto qsaGguf      = buildSyntheticQwen4ExpGguf(4U, 2U, 4U, false, true);
+    const std::string body  = R"({"model":"qwen4exp-qsa","messages":[{"role":"user","content":"hi ok hi ok hi ok"}],"max_tokens":6,"temperature":0.0})";
     const std::string body2 = R"({"model":"qwen4exp-qsa","messages":[{"role":"user","content":"hi ok hi ok hi ok hi"}],"max_tokens":4,"temperature":0.0})";
 
-    auto ppCpu = std::make_shared<Compute::CpuBackend>();
+    auto ppCpu = std::make_shared<compute::CpuBackend>();
     herald::runner::Qwen4ExpRunnerOptions ppOpts;
     ppOpts.maxContextTokens = 128;
     ppOpts.prefixCacheSlots = 4;
-    ppOpts.enableQsa = true;
-    ppOpts.enableMtp = false;
-    auto ppRunner = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(qsaGguf, ppCpu, ppOpts);
+    ppOpts.enableQsa        = true;
+    ppOpts.enableMtp        = false;
+    auto ppRunner           = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(qsaGguf, ppCpu, ppOpts);
     expect(ppRunner.has_value() && (*ppRunner)->qsaActive(), "load qwen4exp PP QSA runner");
     herald::server::InferenceServer ppServer(**ppRunner);
     const auto ppResp = ppServer.handleRawRequest(makePostRequest(body));
-    expect(ppResp.status == Http::StatusCode::Ok, "qwen4exp PP QSA HTTP 200");
-    const std::string ppText = Json::parse(extractBody(ppResp.wireBytes))
+    expect(ppResp.status == http::StatusCode::Ok, "qwen4exp PP QSA HTTP 200");
+    const std::string ppText = json::parse(extractBody(ppResp.wireBytes))
                                    ->find("choices")
                                    ->asArray()[0]
                                    .find("message")
                                    ->find("content")
                                    ->asString();
-    const auto ppResp2 = ppServer.handleRawRequest(makePostRequest(body2));
-    expect(ppResp2.status == Http::StatusCode::Ok, "qwen4exp PP QSA warm prefix HTTP 200");
+    const auto ppResp2       = ppServer.handleRawRequest(makePostRequest(body2));
+    expect(ppResp2.status == http::StatusCode::Ok, "qwen4exp PP QSA warm prefix HTTP 200");
 
-    auto tp0 = std::make_shared<Compute::CpuBackend>();
-    auto tp1 = std::make_shared<Compute::CpuBackend>();
+    auto tp0                                     = std::make_shared<compute::CpuBackend>();
+    auto tp1                                     = std::make_shared<compute::CpuBackend>();
     herald::runner::Qwen4ExpRunnerOptions tpOpts = ppOpts;
-    tpOpts.gpuMoeLayers = 2;
-    tpOpts.tensorParallel = true;
-    auto tpRunner = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(
-        qsaGguf, std::vector<std::shared_ptr<Compute::Backend>> { tp0, tp1 }, tpOpts);
+    tpOpts.gpuMoeLayers                          = 2;
+    tpOpts.tensorParallel                        = true;
+    auto tpRunner                                = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(
+        qsaGguf, std::vector<std::shared_ptr<compute::Backend>> { tp0, tp1 }, tpOpts);
     expect(tpRunner.has_value() && (*tpRunner)->qsaActive(), "load qwen4exp TP=2 QSA runner");
     herald::server::InferenceServer tpServer(**tpRunner);
     const auto tpResp = tpServer.handleRawRequest(makePostRequest(body));
-    expect(tpResp.status == Http::StatusCode::Ok, "qwen4exp TP=2 QSA HTTP 200");
-    const std::string tpText = Json::parse(extractBody(tpResp.wireBytes))
+    expect(tpResp.status == http::StatusCode::Ok, "qwen4exp TP=2 QSA HTTP 200");
+    const std::string tpText = json::parse(extractBody(tpResp.wireBytes))
                                    ->find("choices")
                                    ->asArray()[0]
                                    .find("message")
@@ -3173,7 +3173,7 @@ void testQwen4ExpQsaSparseAttention()
                                    ->asString();
     expect(tpText == ppText, "qwen4exp TP=2 QSA matches PP greedy output verbatim");
     const auto tpResp2 = tpServer.handleRawRequest(makePostRequest(body2));
-    expect(tpResp2.status == Http::StatusCode::Ok, "qwen4exp TP=2 QSA warm prefix HTTP 200");
+    expect(tpResp2.status == http::StatusCode::Ok, "qwen4exp TP=2 QSA warm prefix HTTP 200");
 
     ppRunner->reset();
     tpRunner->reset();
@@ -3198,14 +3198,14 @@ void testPipelineLayerPlacementOverflow()
         const std::vector<std::size_t> moe(40, 450ULL * miB);
         const std::vector<bool> moeSupported(40, true);
         const std::size_t outputBytes = 1ULL * giB;
-        const auto plan = herald::runner::planPipelineLayerPlacement(herald::runner::PipelinePlacementInput {
-            .deviceBudgets = budgets,
-            .denseBytes = dense,
-            .moeBytes = moe,
-            .moeSupported = &moeSupported,
-            .outputBytes = outputBytes,
+        const auto plan               = herald::runner::planPipelineLayerPlacement(herald::runner::PipelinePlacementInput {
+            .deviceBudgets      = budgets,
+            .denseBytes         = dense,
+            .moeBytes           = moe,
+            .moeSupported       = &moeSupported,
+            .outputBytes        = outputBytes,
             .targetGpuMoeLayers = 40,
-            .explicitMoeCount = false });
+            .explicitMoeCount   = false });
 
         expect(plan.layerDevice.size() == 40 && plan.wantMoeOnDevice.size() == 40, "dual-GPU plan covers 40 layers");
         expect(plan.outputDeviceIdx == 1, "dual-GPU output resides on last GPU");
@@ -3236,14 +3236,14 @@ void testPipelineLayerPlacementOverflow()
         const std::vector<std::size_t> moe(40, 450ULL * miB);
         const std::vector<bool> moeSupported(40, true);
         const std::size_t outputBytes = 1ULL * giB;
-        const auto plan = herald::runner::planPipelineLayerPlacement(herald::runner::PipelinePlacementInput {
-            .deviceBudgets = budgets,
-            .denseBytes = dense,
-            .moeBytes = moe,
-            .moeSupported = &moeSupported,
-            .outputBytes = outputBytes,
+        const auto plan               = herald::runner::planPipelineLayerPlacement(herald::runner::PipelinePlacementInput {
+            .deviceBudgets      = budgets,
+            .denseBytes         = dense,
+            .moeBytes           = moe,
+            .moeSupported       = &moeSupported,
+            .outputBytes        = outputBytes,
             .targetGpuMoeLayers = 40,
-            .explicitMoeCount = false });
+            .explicitMoeCount   = false });
 
         expect(plan.outputDeviceIdx == 2, "tri-GPU output resides on last GPU");
         std::array<std::size_t, 3> counts { 0, 0, 0 };
@@ -3270,14 +3270,14 @@ void testPipelineLayerPlacementOverflow()
         const std::vector<std::size_t> moe(40, 800ULL * miB);
         const std::vector<bool> moeSupported(40, true);
         const std::size_t outputBytes = 1ULL * giB;
-        const auto plan = herald::runner::planPipelineLayerPlacement(herald::runner::PipelinePlacementInput {
-            .deviceBudgets = budgets,
-            .denseBytes = dense,
-            .moeBytes = moe,
-            .moeSupported = &moeSupported,
-            .outputBytes = outputBytes,
+        const auto plan               = herald::runner::planPipelineLayerPlacement(herald::runner::PipelinePlacementInput {
+            .deviceBudgets      = budgets,
+            .denseBytes         = dense,
+            .moeBytes           = moe,
+            .moeSupported       = &moeSupported,
+            .outputBytes        = outputBytes,
             .targetGpuMoeLayers = 40,
-            .explicitMoeCount = false });
+            .explicitMoeCount   = false });
 
         std::size_t count0 = 0;
         std::size_t count1 = 0;
@@ -3306,39 +3306,39 @@ void testPipelineLayerPlacementOverflow()
 /// @throws None (aborts via `expect` on assertion failure).
 void testQwen4ExpDualDevicePipelinedPrefill()
 {
-    const auto gguf = buildSyntheticQwen4ExpGguf();
+    const auto gguf        = buildSyntheticQwen4ExpGguf();
     const std::string body = R"({"model":"qwen4exp-synth","messages":[{"role":"user","content":"abcdefghijklmnopqrstuvwx"}],"max_tokens":4,"temperature":0.0,"seed":42,"stream":false})";
 
-    auto cpuRef = std::make_shared<Compute::CpuBackend>();
+    auto cpuRef = std::make_shared<compute::CpuBackend>();
     herald::runner::Qwen4ExpRunnerOptions refOpts;
     refOpts.maxContextTokens = 64;
-    refOpts.maxPrefillBatch = 4;
+    refOpts.maxPrefillBatch  = 4;
     refOpts.prefixCacheSlots = 0;
-    refOpts.gpuMoeLayers = 2;
-    refOpts.enableMtp = false;
-    auto refRunner = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(gguf, cpuRef, refOpts);
+    refOpts.gpuMoeLayers     = 2;
+    refOpts.enableMtp        = false;
+    auto refRunner           = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(gguf, cpuRef, refOpts);
     expect(refRunner.has_value(), "load single-device pipelined prefill baseline");
     herald::server::InferenceServer refServer(**refRunner);
     const auto refResp = refServer.handleRawRequest(makePostRequest(body));
-    expect(refResp.status == Http::StatusCode::Ok, "single-device baseline HTTP 200");
-    const std::string refText = Json::parse(extractBody(refResp.wireBytes))
+    expect(refResp.status == http::StatusCode::Ok, "single-device baseline HTTP 200");
+    const std::string refText = json::parse(extractBody(refResp.wireBytes))
                                     ->find("choices")
                                     ->asArray()[0]
                                     .find("message")
                                     ->find("content")
                                     ->asString();
 
-    auto d0 = std::make_shared<Compute::CpuBackend>();
-    auto d1 = std::make_shared<Compute::CpuBackend>();
+    auto d0                                      = std::make_shared<compute::CpuBackend>();
+    auto d1                                      = std::make_shared<compute::CpuBackend>();
     herald::runner::Qwen4ExpRunnerOptions ppOpts = refOpts;
-    ppOpts.tensorParallel = false;
-    auto ppRunner = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(
-        gguf, std::vector<std::shared_ptr<Compute::Backend>> { d0, d1 }, ppOpts);
+    ppOpts.tensorParallel                        = false;
+    auto ppRunner                                = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(
+        gguf, std::vector<std::shared_ptr<compute::Backend>> { d0, d1 }, ppOpts);
     expect(ppRunner.has_value() && (*ppRunner)->deviceCount() == 2, "load dual-device pipelined prefill runner");
     herald::server::InferenceServer ppServer(**ppRunner);
     const auto ppResp = ppServer.handleRawRequest(makePostRequest(body));
-    expect(ppResp.status == Http::StatusCode::Ok, "dual-device pipelined prefill HTTP 200");
-    const std::string ppText = Json::parse(extractBody(ppResp.wireBytes))
+    expect(ppResp.status == http::StatusCode::Ok, "dual-device pipelined prefill HTTP 200");
+    const std::string ppText = json::parse(extractBody(ppResp.wireBytes))
                                    ->find("choices")
                                    ->asArray()[0]
                                    .find("message")
@@ -3361,21 +3361,21 @@ void testQwen4ExpDualDevicePipelinedPrefill()
 /// @throws std::bad_alloc if buffer allocation fails.
 std::vector<std::byte> buildSyntheticDFlash2Gguf(std::uint32_t slidingWindow = 64U, std::uint32_t blockSize = 4U)
 {
-    constexpr std::uint32_t layers = 1;
-    constexpr std::uint32_t hidden = 8;
-    constexpr std::uint32_t ffn = 16;
-    constexpr std::uint32_t qHeads = 2;
-    constexpr std::uint32_t kvHeads = 1;
-    constexpr std::uint32_t headDim = 4;
-    constexpr std::uint32_t ropeDim = 4;
-    constexpr std::uint32_t convK = 2;
+    constexpr std::uint32_t layers    = 1;
+    constexpr std::uint32_t hidden    = 8;
+    constexpr std::uint32_t ffn       = 16;
+    constexpr std::uint32_t qHeads    = 2;
+    constexpr std::uint32_t kvHeads   = 1;
+    constexpr std::uint32_t headDim   = 4;
+    constexpr std::uint32_t ropeDim   = 4;
+    constexpr std::uint32_t convK     = 2;
     constexpr std::uint32_t convGroup = 4;
-    constexpr std::uint32_t nGroups = hidden / convGroup;
-    constexpr std::uint32_t convDyn = 2U * convK * nGroups;
-    constexpr std::uint32_t selRank = 4;
-    constexpr std::uint32_t selTopK = 2;
-    constexpr std::uint32_t vocab = 8;
-    constexpr std::uint32_t nTarget = 2;
+    constexpr std::uint32_t nGroups   = hidden / convGroup;
+    constexpr std::uint32_t convDyn   = 2U * convK * nGroups;
+    constexpr std::uint32_t selRank   = 4;
+    constexpr std::uint32_t selTopK   = 2;
+    constexpr std::uint32_t vocab     = 8;
+    constexpr std::uint32_t nTarget   = 2;
 
     struct TensorSpec {
         std::string name;
@@ -3386,7 +3386,7 @@ std::vector<std::byte> buildSyntheticDFlash2Gguf(std::uint32_t slidingWindow = 6
 
     std::vector<TensorSpec> specs;
     std::uint64_t curOff = 0;
-    auto addTensor = [&](std::string name, std::vector<std::uint64_t> dims, float fillVal) {
+    auto addTensor       = [&](std::string name, std::vector<std::uint64_t> dims, float fillVal) {
         std::uint64_t count = 1;
         for (const auto d : dims)
             count *= d;
@@ -3396,10 +3396,10 @@ std::vector<std::byte> buildSyntheticDFlash2Gguf(std::uint32_t slidingWindow = 6
         std::vector<std::byte> raw(count * sizeof(float));
         std::memcpy(raw.data(), vals.data(), raw.size());
         specs.push_back(TensorSpec {
-            .name = std::move(name),
-            .dims = std::move(dims),
+            .name   = std::move(name),
+            .dims   = std::move(dims),
             .offset = curOff,
-            .bytes = std::move(raw) });
+            .bytes  = std::move(raw) });
         curOff += count * sizeof(float);
     };
 
@@ -3505,7 +3505,7 @@ std::vector<std::byte> buildSyntheticDFlash2Gguf(std::uint32_t slidingWindow = 6
         pushU32(static_cast<std::uint32_t>(t.dims.size()));
         for (const auto d : t.dims)
             pushU64(d);
-        pushU32(static_cast<std::uint32_t>(Gguf::TensorType::F32));
+        pushU32(static_cast<std::uint32_t>(gguf::TensorType::F32));
         pushU64(t.offset);
     }
 
@@ -3526,8 +3526,8 @@ std::vector<std::byte> buildSyntheticDFlash2Gguf(std::uint32_t slidingWindow = 6
 /// @throws None (aborts via `expect` on assertion failure).
 void testDFlash2SyntheticDraftAndParity()
 {
-    const auto targetGguf = buildSyntheticQwen4ExpGguf();
-    const auto dflashGguf = buildSyntheticDFlash2Gguf(64U, 8U);
+    const auto targetGguf                  = buildSyntheticQwen4ExpGguf();
+    const auto dflashGguf                  = buildSyntheticDFlash2Gguf(64U, 8U);
     const std::filesystem::path dflashPath = "/tmp/herald_test_dflash2.gguf";
     {
         std::ofstream ofs(dflashPath, std::ios::binary | std::ios::trunc);
@@ -3538,30 +3538,30 @@ void testDFlash2SyntheticDraftAndParity()
 
     const std::string body = R"({"model":"qwen4exp-synth","messages":[{"role":"user","content":"hi ok"}],"max_tokens":12,"temperature":0.0,"seed":42,"stream":false})";
 
-    auto cpuBase = std::make_shared<Compute::CpuBackend>();
+    auto cpuBase = std::make_shared<compute::CpuBackend>();
     herald::runner::Qwen4ExpRunnerOptions baseOpts;
     baseOpts.maxContextTokens = 64;
-    baseOpts.maxPrefillBatch = 4;
+    baseOpts.maxPrefillBatch  = 4;
     baseOpts.prefixCacheSlots = 0;
-    baseOpts.gpuMoeLayers = 2;
-    baseOpts.enableMtp = false;
-    auto baseRunner = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(targetGguf, cpuBase, baseOpts);
+    baseOpts.gpuMoeLayers     = 2;
+    baseOpts.enableMtp        = false;
+    auto baseRunner           = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(targetGguf, cpuBase, baseOpts);
     expect(baseRunner.has_value(), "load dflash2 parity baseline runner");
     herald::server::InferenceServer baseServer(**baseRunner);
     const auto baseResp = baseServer.handleRawRequest(makePostRequest(body));
-    expect(baseResp.status == Http::StatusCode::Ok, "dflash2 baseline HTTP 200");
-    const std::string baseText = Json::parse(extractBody(baseResp.wireBytes))
+    expect(baseResp.status == http::StatusCode::Ok, "dflash2 baseline HTTP 200");
+    const std::string baseText = json::parse(extractBody(baseResp.wireBytes))
                                      ->find("choices")
                                      ->asArray()[0]
                                      .find("message")
                                      ->find("content")
                                      ->asString();
 
-    auto cpuDflash = std::make_shared<Compute::CpuBackend>();
+    auto cpuDflash                               = std::make_shared<compute::CpuBackend>();
     herald::runner::Qwen4ExpRunnerOptions dfOpts = baseOpts;
-    dfOpts.mtpPMin = 0.0;
-    dfOpts.dflashModelPath = dflashPath.string();
-    auto dfRunner = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(targetGguf, cpuDflash, dfOpts);
+    dfOpts.mtpPMin                               = 0.0;
+    dfOpts.dflashModelPath                       = dflashPath.string();
+    auto dfRunner                                = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(targetGguf, cpuDflash, dfOpts);
     std::error_code rmEc;
     std::filesystem::remove(dflashPath, rmEc);
     expect(dfRunner.has_value(), "load qwen4exp runner with synthetic DFlash2 drafter");
@@ -3570,8 +3570,8 @@ void testDFlash2SyntheticDraftAndParity()
 
     herald::server::InferenceServer dfServer(**dfRunner);
     const auto dfResp = dfServer.handleRawRequest(makePostRequest(body));
-    expect(dfResp.status == Http::StatusCode::Ok, "dflash2 HTTP 200");
-    const std::string dfText = Json::parse(extractBody(dfResp.wireBytes))
+    expect(dfResp.status == http::StatusCode::Ok, "dflash2 HTTP 200");
+    const std::string dfText = json::parse(extractBody(dfResp.wireBytes))
                                    ->find("choices")
                                    ->asArray()[0]
                                    .find("message")
@@ -3594,18 +3594,18 @@ void testDFlash2SyntheticDraftAndParity()
 /// @throws None (aborts via `expect` on assertion failure).
 void testDFlash2CompactionRopeParity()
 {
-    constexpr std::size_t hidden = 8;
-    constexpr std::size_t nTarget = 2;
-    constexpr std::size_t featDim = nTarget * hidden;
-    constexpr std::size_t vocab = 8;
+    constexpr std::size_t hidden      = 8;
+    constexpr std::size_t nTarget     = 2;
+    constexpr std::size_t featDim     = nTarget * hidden;
+    constexpr std::size_t vocab       = 8;
     constexpr std::size_t totalTokens = 10;
 
     const auto compactGguf = buildSyntheticDFlash2Gguf(8U);
-    const auto refGguf = buildSyntheticDFlash2Gguf(64U);
-    auto cpu = std::make_shared<Compute::CpuBackend>();
+    const auto refGguf     = buildSyntheticDFlash2Gguf(64U);
+    auto cpu               = std::make_shared<compute::CpuBackend>();
 
     auto compact = herald::runner::DFlash2Drafter::loadFromBuffer(compactGguf, cpu);
-    auto ref = herald::runner::DFlash2Drafter::loadFromBuffer(refGguf, cpu);
+    auto ref     = herald::runner::DFlash2Drafter::loadFromBuffer(refGguf, cpu);
     expect(compact.has_value() && ref.has_value(), "load compacting and reference DFlash2 drafters");
 
     std::vector<float> allFeatures(totalTokens * featDim);
@@ -3618,13 +3618,13 @@ void testDFlash2CompactionRopeParity()
     for (std::size_t v = 0; v < vocab; ++v) {
         for (std::size_t d = 0; d < hidden; ++d) {
             tokEmbdHost[v * hidden + d] = std::cos(static_cast<float>(v * 11U + d * 5U + 2U)) * 0.3F;
-            lmHeadHost[v * hidden + d] = std::sin(static_cast<float>(v * 13U + d * 7U + 3U)) * 0.4F;
+            lmHeadHost[v * hidden + d]  = std::sin(static_cast<float>(v * 13U + d * 7U + 3U)) * 0.4F;
         }
     }
 
-    auto featBuf0 = cpu->allocate(6 * featDim * sizeof(float));
-    auto featBuf1 = cpu->allocate(4 * featDim * sizeof(float));
-    auto refBuf = cpu->allocate(8 * featDim * sizeof(float));
+    auto featBuf0  = cpu->allocate(6 * featDim * sizeof(float));
+    auto featBuf1  = cpu->allocate(4 * featDim * sizeof(float));
+    auto refBuf    = cpu->allocate(8 * featDim * sizeof(float));
     auto lmHeadBuf = cpu->allocate(lmHeadHost.size() * sizeof(float));
     expect(featBuf0 && featBuf1 && refBuf && lmHeadBuf, "allocate DFlash2 compaction parity buffers");
     expect(cpu->upload(*featBuf0, std::as_bytes(std::span<const float>(allFeatures.data(), 6 * featDim)))
@@ -3643,25 +3643,25 @@ void testDFlash2CompactionRopeParity()
     expect((*ref)->kvLen() == 8, "reference DFlash2 holds 8 KV rows");
 
     const herald::runner::DFlash2TokEmbdView tokView {
-        .data = reinterpret_cast<const std::byte*>(tokEmbdHost.data()),
-        .type = Gguf::TensorType::F32,
-        .rowBytes = hidden * sizeof(float),
-        .cols = hidden,
+        .data      = reinterpret_cast<const std::byte*>(tokEmbdHost.data()),
+        .type      = gguf::TensorType::F32,
+        .rowBytes  = hidden * sizeof(float),
+        .cols      = hidden,
         .vocabSize = vocab
     };
 
     const herald::runner::DFlash2DraftRequest draftReq {
         .anchorToken = 1U,
-        .absPos = 10U,
-        .tokEmbd = &tokView,
-        .lmHeadId = *lmHeadBuf,
-        .lmHeadType = Gguf::TensorType::F32,
-        .vocabSize = vocab,
-        .pMin = 0.0,
-        .maxDrafts = 3U
+        .absPos      = 10U,
+        .tokEmbd     = &tokView,
+        .lmHeadId    = *lmHeadBuf,
+        .lmHeadType  = gguf::TensorType::F32,
+        .vocabSize   = vocab,
+        .pMin        = 0.0,
+        .maxDrafts   = 3U
     };
     const auto compactDraft = (*compact)->draftBlock(draftReq);
-    const auto refDraft = (*ref)->draftBlock(draftReq);
+    const auto refDraft     = (*ref)->draftBlock(draftReq);
     expect(compactDraft.has_value() && refDraft.has_value(), "draftBlock succeeds on compacting and reference drafters");
     expect(!compactDraft->empty() && *compactDraft == *refDraft, "DFlash2 compacted drafts match non-compacted reference verbatim");
 
@@ -3682,32 +3682,32 @@ void testQwen4ExpLongContextAndPrefixCacheOpts()
     // 1. Unit tests for selectKvCacheTier (REQ-008, REQ-019-01).
     constexpr std::size_t kGiB = 1024ULL * 1024ULL * 1024ULL;
     constexpr std::size_t kMiB = 1024ULL * 1024ULL;
-    expect(herald::runner::selectKvCacheTier(true, false, 4ULL * kGiB, 75ULL * kMiB) == Compute::MemoryTier::DeviceLocal,
+    expect(herald::runner::selectKvCacheTier(true, false, 4ULL * kGiB, 75ULL * kMiB) == compute::MemoryTier::DeviceLocal,
         "selectKvCacheTier keeps 131K q4_0 layer in DeviceLocal when 4 GiB VRAM is free");
-    expect(herald::runner::selectKvCacheTier(true, false, 400ULL * kMiB, 75ULL * kMiB) == Compute::MemoryTier::PinnedHostZeroCopy,
+    expect(herald::runner::selectKvCacheTier(true, false, 400ULL * kMiB, 75ULL * kMiB) == compute::MemoryTier::PinnedHostZeroCopy,
         "selectKvCacheTier spills to PinnedHostZeroCopy when free VRAM drops below 512 MiB guard");
-    expect(herald::runner::selectKvCacheTier(false, false, 400ULL * kMiB, 75ULL * kMiB) == Compute::MemoryTier::DeviceLocal,
+    expect(herald::runner::selectKvCacheTier(false, false, 400ULL * kMiB, 75ULL * kMiB) == compute::MemoryTier::DeviceLocal,
         "selectKvCacheTier respects --no-kv-streaming even when free VRAM is tight");
-    expect(herald::runner::selectKvCacheTier(true, true, 0ULL, 75ULL * kMiB) == Compute::MemoryTier::DeviceLocal,
+    expect(herald::runner::selectKvCacheTier(true, true, 0ULL, 75ULL * kMiB) == compute::MemoryTier::DeviceLocal,
         "selectKvCacheTier stays DeviceLocal on CPU reference backend");
-    expect(herald::runner::selectKvCacheTier(true, false, 0ULL, 75ULL * kMiB) == Compute::MemoryTier::DeviceLocal,
+    expect(herald::runner::selectKvCacheTier(true, false, 0ULL, 75ULL * kMiB) == compute::MemoryTier::DeviceLocal,
         "selectKvCacheTier stays DeviceLocal when free VRAM telemetry is unavailable");
-    expect(herald::runner::selectKvCacheTier(true, false, std::numeric_limits<std::size_t>::max(), std::numeric_limits<std::size_t>::max()) == Compute::MemoryTier::PinnedHostZeroCopy,
+    expect(herald::runner::selectKvCacheTier(true, false, std::numeric_limits<std::size_t>::max(), std::numeric_limits<std::size_t>::max()) == compute::MemoryTier::PinnedHostZeroCopy,
         "selectKvCacheTier handles extreme byte sizes without overflow");
 
     // 2. Parity tests for live post-decode prefix continuation, diverged-tail partial restore,
     //    and delta prefix snapshot extension across QSA off/on and single/dual-device PP.
     auto extractMsgContent = [](const std::string& wireBytes) -> std::string {
-        const auto parsed = Json::parse(extractBody(wireBytes));
+        const auto parsed = json::parse(extractBody(wireBytes));
         expect(parsed.has_value(), "prefix opt response parses as JSON");
         return parsed->find("choices")->asArray()[0].find("message")->find("content")->asString();
     };
     auto extractPromptAndCached = [](const std::string& wireBytes) -> std::pair<std::uint64_t, std::uint64_t> {
-        const auto parsed = Json::parse(extractBody(wireBytes));
+        const auto parsed = json::parse(extractBody(wireBytes));
         expect(parsed.has_value(), "prefix opt usage response parses as JSON");
-        const auto* usage = parsed->find("usage");
+        const auto* usage    = parsed->find("usage");
         const auto promptTok = static_cast<std::uint64_t>(usage->find("prompt_tokens")->asNumber());
-        const auto* details = usage->find("prompt_tokens_details");
+        const auto* details  = usage->find("prompt_tokens_details");
         const auto cachedTok = details ? static_cast<std::uint64_t>(details->find("cached_tokens")->asNumber()) : 0ULL;
         return { promptTok, cachedTok };
     };
@@ -3737,44 +3737,44 @@ void testQwen4ExpLongContextAndPrefixCacheOpts()
             : buildSyntheticQwen4ExpGguf();
 
         for (const bool dualDevice : { false, true }) {
-            std::vector<std::shared_ptr<Compute::CpuBackend>> cachedCpuBackends;
-            std::vector<std::shared_ptr<Compute::Backend>> cachedBackends;
-            auto cpu0 = std::make_shared<Compute::CpuBackend>();
+            std::vector<std::shared_ptr<compute::CpuBackend>> cachedCpuBackends;
+            std::vector<std::shared_ptr<compute::Backend>> cachedBackends;
+            auto cpu0 = std::make_shared<compute::CpuBackend>();
             cachedCpuBackends.push_back(cpu0);
             cachedBackends.push_back(cpu0);
             if (dualDevice) {
-                auto cpu1 = std::make_shared<Compute::CpuBackend>();
+                auto cpu1 = std::make_shared<compute::CpuBackend>();
                 cachedCpuBackends.push_back(cpu1);
                 cachedBackends.push_back(cpu1);
             }
 
             herald::runner::Qwen4ExpRunnerOptions cachedOpts;
-            cachedOpts.maxConcurrent = 1;
+            cachedOpts.maxConcurrent    = 1;
             cachedOpts.maxContextTokens = 128;
-            cachedOpts.enableThinking = false;
-            cachedOpts.enableMtp = false;
-            cachedOpts.enableQsa = withQsa;
+            cachedOpts.enableThinking   = false;
+            cachedOpts.enableMtp        = false;
+            cachedOpts.enableQsa        = withQsa;
             cachedOpts.prefixCacheSlots = 4;
-            cachedOpts.kvGrow = true;
-            cachedOpts.kvGrowStep = 8;
-            cachedOpts.moeThreads = 1;
+            cachedOpts.kvGrow           = true;
+            cachedOpts.kvGrowStep       = 8;
+            cachedOpts.moeThreads       = 1;
 
             auto cachedRunner = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(ggufBytes, cachedBackends, cachedOpts);
             expect(cachedRunner.has_value(), "load synthetic qwen4exp for prefix cache opt parity");
             herald::server::InferenceServer cachedServer(**cachedRunner);
 
-            auto cpuCold = std::make_shared<Compute::CpuBackend>();
+            auto cpuCold                                   = std::make_shared<compute::CpuBackend>();
             herald::runner::Qwen4ExpRunnerOptions coldOpts = cachedOpts;
-            coldOpts.prefixCacheSlots = 0;
-            auto coldRunner = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(ggufBytes, cpuCold, coldOpts);
+            coldOpts.prefixCacheSlots                      = 0;
+            auto coldRunner                                = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(ggufBytes, cpuCold, coldOpts);
             expect(coldRunner.has_value(), "load synthetic qwen4exp cold baseline");
             herald::server::InferenceServer coldServer(**coldRunner);
 
             // Turn 1: cold prompt prefill + 3-token decode (captures P1, leaves P1 + [t0,t1] live).
             const std::string turn1Body = R"({"model":"qwen4exp-tiny","messages":[{"role":"user","content":"hi"}],"temperature":0.0,"max_tokens":3})";
-            const auto resp1 = cachedServer.handleRawRequest(makePostRequest(turn1Body));
-            const auto cold1 = coldServer.handleRawRequest(makePostRequest(turn1Body));
-            expect(resp1.status == Http::StatusCode::Ok && cold1.status == Http::StatusCode::Ok, "turn1 HTTP 200");
+            const auto resp1            = cachedServer.handleRawRequest(makePostRequest(turn1Body));
+            const auto cold1            = coldServer.handleRawRequest(makePostRequest(turn1Body));
+            expect(resp1.status == http::StatusCode::Ok && cold1.status == http::StatusCode::Ok, "turn1 HTTP 200");
             const std::string reply1 = extractMsgContent(resp1.wireBytes);
             expect(reply1 == extractMsgContent(cold1.wireBytes), "turn1 matches cold baseline");
             const auto [p1Tok, c1Tok] = extractPromptAndCached(resp1.wireBytes);
@@ -3786,7 +3786,7 @@ void testQwen4ExpLongContextAndPrefixCacheOpts()
                 + R"("},{"role":"user","content":"next"}],"temperature":0.0,"max_tokens":3})";
             const auto resp2a = cachedServer.handleRawRequest(makePostRequest(turn2aBody));
             const auto cold2a = coldServer.handleRawRequest(makePostRequest(turn2aBody));
-            expect(resp2a.status == Http::StatusCode::Ok && cold2a.status == Http::StatusCode::Ok, "turn2a HTTP 200");
+            expect(resp2a.status == http::StatusCode::Ok && cold2a.status == http::StatusCode::Ok, "turn2a HTTP 200");
             expect(extractMsgContent(resp2a.wireBytes) == extractMsgContent(cold2a.wireBytes),
                 "live post-decode prefix continuation matches cold baseline verbatim");
             const auto [p2aTok, c2aTok] = extractPromptAndCached(resp2a.wireBytes);
@@ -3795,27 +3795,27 @@ void testQwen4ExpLongContextAndPrefixCacheOpts()
 
             // Turn 2b: shares prompt1 but diverges inside assistant tail (tests partial recurrent-only restore).
             const std::string turn2bBody = R"({"model":"qwen4exp-tiny","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"ZZ"},{"role":"user","content":"xyz"}],"temperature":0.0,"max_tokens":3})";
-            const auto resp2b = cachedServer.handleRawRequest(makePostRequest(turn2bBody));
-            const auto cold2b = coldServer.handleRawRequest(makePostRequest(turn2bBody));
-            expect(resp2b.status == Http::StatusCode::Ok && cold2b.status == Http::StatusCode::Ok, "turn2b HTTP 200");
+            const auto resp2b            = cachedServer.handleRawRequest(makePostRequest(turn2bBody));
+            const auto cold2b            = coldServer.handleRawRequest(makePostRequest(turn2bBody));
+            expect(resp2b.status == http::StatusCode::Ok && cold2b.status == http::StatusCode::Ok, "turn2b HTTP 200");
             expect(extractMsgContent(resp2b.wireBytes) == extractMsgContent(cold2b.wireBytes),
                 "diverged-tail partial recurrent restore matches cold baseline verbatim");
             expect((*cachedRunner)->telemetrySnapshot().prefixCacheHits == 2U, "turn2b records 2nd prefix cache hit");
 
             // Turn 3: extends turn2b (tests delta capturePrefixSnapshot extension).
             const std::string turn3Body = R"({"model":"qwen4exp-tiny","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"ZZ"},{"role":"user","content":"xyz"},{"role":"assistant","content":"WW"},{"role":"user","content":"end"}],"temperature":0.0,"max_tokens":3})";
-            const auto resp3 = cachedServer.handleRawRequest(makePostRequest(turn3Body));
-            const auto cold3 = coldServer.handleRawRequest(makePostRequest(turn3Body));
-            expect(resp3.status == Http::StatusCode::Ok && cold3.status == Http::StatusCode::Ok, "turn3 HTTP 200");
+            const auto resp3            = cachedServer.handleRawRequest(makePostRequest(turn3Body));
+            const auto cold3            = coldServer.handleRawRequest(makePostRequest(turn3Body));
+            expect(resp3.status == http::StatusCode::Ok && cold3.status == http::StatusCode::Ok, "turn3 HTTP 200");
             expect(extractMsgContent(resp3.wireBytes) == extractMsgContent(cold3.wireBytes),
                 "delta-extended prefix snapshot continuation matches cold baseline verbatim");
             expect((*cachedRunner)->telemetrySnapshot().prefixCacheHits == 3U, "turn3 records 3rd prefix cache hit");
 
             // Turn 4: hits turn2b's delta-captured snapshot with a diverged suffix.
             const std::string turn4Body = R"({"model":"qwen4exp-tiny","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"ZZ"},{"role":"user","content":"xyz"},{"role":"assistant","content":"DIFF"},{"role":"user","content":"end"}],"temperature":0.0,"max_tokens":3})";
-            const auto resp4 = cachedServer.handleRawRequest(makePostRequest(turn4Body));
-            const auto cold4 = coldServer.handleRawRequest(makePostRequest(turn4Body));
-            expect(resp4.status == Http::StatusCode::Ok && cold4.status == Http::StatusCode::Ok, "turn4 HTTP 200");
+            const auto resp4            = cachedServer.handleRawRequest(makePostRequest(turn4Body));
+            const auto cold4            = coldServer.handleRawRequest(makePostRequest(turn4Body));
+            expect(resp4.status == http::StatusCode::Ok && cold4.status == http::StatusCode::Ok, "turn4 HTTP 200");
             expect(extractMsgContent(resp4.wireBytes) == extractMsgContent(cold4.wireBytes),
                 "delta snapshot restore after diverged suffix matches cold baseline verbatim");
             expect((*cachedRunner)->telemetrySnapshot().prefixCacheHits == 4U, "turn4 records 4th prefix cache hit");

@@ -24,8 +24,8 @@ struct TcpServerConfig {
     std::uint16_t port { 8080 }; ///< TCP listen port (`0` requests an ephemeral OS-assigned port).
     std::size_t maxConnections { 16 }; ///< Fixed worker thread count serving concurrent client sockets.
     std::size_t maxQueuedConnections { 64 }; ///< Maximum pending accepted sockets before immediate `429`.
-    std::size_t maxHeaderBytes { Http::maxHeaderBytes }; ///< Maximum HTTP/1.1 header section bytes (`REQ-001-03`).
-    std::size_t maxBodyBytes { Http::maxBodyBytes }; ///< Maximum HTTP/1.1 request body bytes (`REQ-001-03`).
+    std::size_t maxHeaderBytes { http::maxHeaderBytes }; ///< Maximum HTTP/1.1 header section bytes (`REQ-001-03`).
+    std::size_t maxBodyBytes { http::maxBodyBytes }; ///< Maximum HTTP/1.1 request body bytes (`REQ-001-03`).
     int readTimeoutMs { 30000 }; ///< Per-socket `SO_RCVTIMEO` and `SO_SNDTIMEO` timeout in milliseconds.
     std::size_t maxKeepAliveRequests { 64 }; ///< Maximum sequential HTTP/1.1 requests per TCP connection (`REQ-017-01`).
     int keepAliveTimeoutMs { 5000 }; ///< Idle wait timeout between keep-alive requests in milliseconds (`REQ-017-01`).
@@ -51,7 +51,7 @@ namespace detail {
 } // namespace detail
 
 /// @brief Concurrent, disconnect-safe POSIX.1-2024 HTTP/1.1 TCP server (`REQ-001-03`, `REQ-003-03`, `REQ-004-01`, `REQ-007-01`, `REQ-008`).
-/// @details Uses `Http::inspectRequestFraming` to read requests cleanly across arbitrary TCP segment
+/// @details Uses `http::inspectRequestFraming` to read requests cleanly across arbitrary TCP segment
 ///          boundaries, dispatches sockets to a bounded worker pool so overload yields immediate
 ///          HTTP `429 Too Many Requests` instead of stalling in the listen backlog, writes with
 ///          `MSG_NOSIGNAL` so mid-stream SSE disconnects cannot crash the process, and exposes an

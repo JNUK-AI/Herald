@@ -70,7 +70,7 @@ namespace detail {
     /// @param[out] out Output float pointer of length `count`.
     /// @return `true` if `type` is supported, `false` otherwise.
     /// @throws None (noexcept).
-    [[nodiscard]] bool dequantizeRow(const std::byte* src, Gguf::TensorType type, std::size_t count, float* out) noexcept;
+    [[nodiscard]] bool dequantizeRow(const std::byte* src, gguf::TensorType type, std::size_t count, float* out) noexcept;
 
     /// @brief Computes grouped RMSNorm over `shape.groups` independent vectors (`REQ-019-01`).
     /// @param[in] x Input buffer `[groups * groupSize]`.
@@ -84,13 +84,13 @@ namespace detail {
     /// @param[in,out] backend Compute backend owning `id`.
     /// @param[in,out] id Buffer handle to release.
     /// @throws None (noexcept).
-    void releaseComputeBuffer(Compute::Backend& backend, Compute::BufferId& id) noexcept;
+    void releaseComputeBuffer(compute::Backend& backend, compute::BufferId& id) noexcept;
 
     /// @brief Releases a compute backend buffer handle by value without resetting the caller's copy (`REQ-008`, `REQ-019-01`).
     /// @param[in,out] backend Compute backend owning `id`.
     /// @param[in] id Buffer handle to release.
     /// @throws None (noexcept).
-    void releaseComputeBufferId(Compute::Backend& backend, Compute::BufferId id) noexcept;
+    void releaseComputeBufferId(compute::Backend& backend, compute::BufferId id) noexcept;
 
     /// @brief Clamps MoE worker thread count into `[1, 16]` (`REQ-019-01`).
     /// @param[in] requested Requested thread count (`0` uses hardware concurrency).
@@ -98,17 +98,17 @@ namespace detail {
     /// @throws None (noexcept).
     [[nodiscard]] std::size_t resolveMoeThreads(std::size_t requested) noexcept;
 
-    /// @brief Converts a `Compute::ErrorCode` expected into an `APIError` expected (`REQ-008`, `REQ-019-01`).
+    /// @brief Converts a `compute::ErrorCode` expected into an `APIError` expected (`REQ-008`, `REQ-019-01`).
     /// @param[in] res Compute backend result.
     /// @param[in] code Optional machine-readable error code.
     /// @return Empty expected on success, or HTTP 500 `APIError`.
     /// @throws std::bad_alloc if string copying fails.
     [[nodiscard]] inline std::expected<void, herald::types::APIError> wrapCompute(
-        std::expected<void, Compute::ErrorCode> res,
+        std::expected<void, compute::ErrorCode> res,
         std::string code = "qwen4exp_error")
     {
         if (!res) {
-            return std::unexpected(runnerError(std::string(Compute::describeError(res.error())), std::move(code)));
+            return std::unexpected(runnerError(std::string(compute::describeError(res.error())), std::move(code)));
         }
         return { };
     }
@@ -166,7 +166,7 @@ struct Qwen4ExpRunnerOptions {
     std::size_t kvGrowStep { 8192 }; ///< Token increment used when growing KV caches (`--kv-grow`, `REQ-019-01`).
     bool kvStreaming { true }; ///< Stream overflow sparse Q4_0 KV from `PinnedHostZeroCopy` above VRAM cap (`REQ-019-01`).
     bool enableThinking { false }; ///< Leaves `<think>` open when `true`; closes `<think></think>` when `false`.
-    Compute::KvCacheType kvCacheType { Compute::KvCacheType::F16 }; ///< Active KV cache format (`F16`, `Q8_0`, `Q4_0`, `F32`).
+    compute::KvCacheType kvCacheType { compute::KvCacheType::F16 }; ///< Active KV cache format (`F16`, `Q8_0`, `Q4_0`, `F32`).
     std::size_t prefixCacheSlots { 4 }; ///< Maximum cached prefix snapshots (`0` disables prefix caching, `REQ-019-01`).
     herald::types::PrefixCachePrecision prefixCachePrecision { herald::types::PrefixCachePrecision::F16 }; ///< Storage precision for cached recurrent state (`REQ-019-01`).
     std::optional<std::size_t> gpuMoeLayers { std::nullopt }; ///< MoE layers offloaded to GPU (`std::nullopt` = auto-size from VRAM, `0` = all CPU, `REQ-008`, `REQ-019-01`).
@@ -183,7 +183,7 @@ struct Qwen4ExpRunnerOptions {
     std::size_t pipelineWindows { 1 }; ///< Speculative pipeline windows (`1` or `2`, `REQ-019-01`).
     std::string dflashModelPath { }; ///< Optional DFlash2 draft GGUF v3 path (`REQ-021-02`; overrides `blk.40` MTP).
     bool enableQsa { true }; ///< Enables QSA sparse FlashAttention when indexer weights exist (`REQ-008`, `REQ-019-01`).
-    Speculative::NgramConfig specConfig { }; ///< Optional draftless SAM/PLD or n-gram speculative decoding (`REQ-020-02`).
+    speculative::NgramConfig specConfig { }; ///< Optional draftless SAM/PLD or n-gram speculative decoding (`REQ-020-02`).
 };
 
 /// @brief Multi-GPU pipeline-parallel trunk layer placement plan (`REQ-008`, `REQ-019-01`).
@@ -221,13 +221,13 @@ struct PipelinePlacementInput {
 ///          peak (`tempPeakLayerKvBytes`) fits within `freeVramBytes` while keeping
 ///          `safetyReserveBytes` free.
 /// @param[in] kvStreaming Enables `PinnedHostZeroCopy` spillover when VRAM headroom is exhausted.
-/// @param[in] isCpuBackend `true` when the owning backend is `Compute::BackendKind::CpuReference`.
+/// @param[in] isCpuBackend `true` when the owning backend is `compute::BackendKind::CpuReference`.
 /// @param[in] freeVramBytes Reported free VRAM in bytes (`0` when unknown).
 /// @param[in] tempPeakLayerKvBytes Peak temporary byte footprint while old and new K+V buffers coexist.
 /// @param[in] safetyReserveBytes Minimum VRAM headroom preserved after growth (default `512 MiB`).
-/// @return Selected `Compute::MemoryTier`.
+/// @return Selected `compute::MemoryTier`.
 /// @throws None (noexcept).
-[[nodiscard]] Compute::MemoryTier selectKvCacheTier(
+[[nodiscard]] compute::MemoryTier selectKvCacheTier(
     bool kvStreaming,
     bool isCpuBackend,
     std::size_t freeVramBytes,
@@ -235,7 +235,7 @@ struct PipelinePlacementInput {
     std::size_t safetyReserveBytes = 512ULL * 1024ULL * 1024ULL) noexcept;
 
 /// @brief Multi-shard `qwen4exp` `ModelRunner` with Hyper-Connections, PLE n-gram table, and Sparse MoE (`REQ-019-01`).
-/// @details Keeps dense weights (`~2.95 GB`) on the supplied `Compute::Backend` (e.g., OpenCL `gfx1200`)
+/// @details Keeps dense weights (`~2.95 GB`) on the supplied `compute::Backend` (e.g., OpenCL `gfx1200`)
 ///          and executes 256-expert MoE FFNs and `IQ4_NL` PLE lookups directly from zero-copy POSIX
 ///          `mmap` shard views on the host CPU thread pool.
 class Qwen4ExpModelRunner final : public ModelRunner {
@@ -248,10 +248,10 @@ public:
     /// @throws std::bad_alloc if internal tables or scratch buffers fail to allocate.
     [[nodiscard]] static std::expected<std::unique_ptr<Qwen4ExpModelRunner>, herald::types::APIError> loadFromFile(
         std::string_view firstShardPath,
-        std::shared_ptr<Compute::Backend> backend,
+        std::shared_ptr<compute::Backend> backend,
         Qwen4ExpRunnerOptions options = { })
     {
-        return loadFromFile(firstShardPath, std::vector<std::shared_ptr<Compute::Backend>> { std::move(backend) }, std::move(options));
+        return loadFromFile(firstShardPath, std::vector<std::shared_ptr<compute::Backend>> { std::move(backend) }, std::move(options));
     }
 
     /// @brief Opens a single-file or multi-shard `qwen4exp` GGUF v3 model across multiple backends (`REQ-008`, `REQ-019-01`, `GGUF-005`).
@@ -262,14 +262,14 @@ public:
     /// @throws std::bad_alloc if internal tables or scratch buffers fail to allocate.
     [[nodiscard]] static std::expected<std::unique_ptr<Qwen4ExpModelRunner>, herald::types::APIError> loadFromFile(
         std::string_view firstShardPath,
-        std::vector<std::shared_ptr<Compute::Backend>> backends,
+        std::vector<std::shared_ptr<compute::Backend>> backends,
         Qwen4ExpRunnerOptions options = { })
     {
-        std::expected<Gguf::ShardedModel, Gguf::ErrorCode> sharded = Gguf::ShardedModel::open(firstShardPath);
+        std::expected<gguf::ShardedModel, gguf::ErrorCode> sharded = gguf::ShardedModel::open(firstShardPath);
         if (!sharded) {
-            return std::unexpected(detail::runnerError(std::string(Gguf::describeError(sharded.error())), "gguf_load_failed"));
+            return std::unexpected(detail::runnerError(std::string(gguf::describeError(sharded.error())), "gguf_load_failed"));
         }
-        return initialize(std::make_unique<Gguf::ShardedModel>(std::move(*sharded)), std::move(backends), std::move(options));
+        return initialize(std::make_unique<gguf::ShardedModel>(std::move(*sharded)), std::move(backends), std::move(options));
     }
 
     /// @brief Loads a `qwen4exp` model from a single in-memory GGUF v3 buffer on one backend (used by synthetic tests).
@@ -280,10 +280,10 @@ public:
     /// @throws std::bad_alloc if internal tables or scratch buffers fail to allocate.
     [[nodiscard]] static std::expected<std::unique_ptr<Qwen4ExpModelRunner>, herald::types::APIError> loadFromBuffer(
         std::span<const std::byte> buffer,
-        std::shared_ptr<Compute::Backend> backend,
+        std::shared_ptr<compute::Backend> backend,
         Qwen4ExpRunnerOptions options = { })
     {
-        return loadFromBuffer(buffer, std::vector<std::shared_ptr<Compute::Backend>> { std::move(backend) }, std::move(options));
+        return loadFromBuffer(buffer, std::vector<std::shared_ptr<compute::Backend>> { std::move(backend) }, std::move(options));
     }
 
     /// @brief Loads a `qwen4exp` model from an in-memory GGUF v3 buffer across multiple backends (used by synthetic tests).
@@ -294,14 +294,14 @@ public:
     /// @throws std::bad_alloc if internal tables or scratch buffers fail to allocate.
     [[nodiscard]] static std::expected<std::unique_ptr<Qwen4ExpModelRunner>, herald::types::APIError> loadFromBuffer(
         std::span<const std::byte> buffer,
-        std::vector<std::shared_ptr<Compute::Backend>> backends,
+        std::vector<std::shared_ptr<compute::Backend>> backends,
         Qwen4ExpRunnerOptions options = { })
     {
-        std::expected<Gguf::ShardedModel, Gguf::ErrorCode> sharded = Gguf::ShardedModel::fromSingleBuffer(buffer);
+        std::expected<gguf::ShardedModel, gguf::ErrorCode> sharded = gguf::ShardedModel::fromSingleBuffer(buffer);
         if (!sharded) {
-            return std::unexpected(detail::runnerError(std::string(Gguf::describeError(sharded.error())), "gguf_parse_failed"));
+            return std::unexpected(detail::runnerError(std::string(gguf::describeError(sharded.error())), "gguf_parse_failed"));
         }
-        return initialize(std::make_unique<Gguf::ShardedModel>(std::move(*sharded)), std::move(backends), std::move(options));
+        return initialize(std::make_unique<gguf::ShardedModel>(std::move(*sharded)), std::move(backends), std::move(options));
     }
 
     /// @brief Stops worker pools and frees all backend buffers deterministically (`OCL-003`).
@@ -357,6 +357,11 @@ public:
     /// @throws None (noexcept).
     [[nodiscard]] bool dflashActive() const noexcept { return m_dflash != nullptr; }
 
+    /// @brief Returns `true` when PLE n-gram lookups use `pread()` against OpenZFS ARC (`REQ-019-01`).
+    /// @return `true` if `m_pleTable` resides on OpenZFS and uses `pread()`, else `false` (`mmap`).
+    /// @throws None (noexcept).
+    [[nodiscard]] bool pleUsesPread() const noexcept { return m_pleUsePread; }
+
     /// @brief Returns `true` when QSA sparse FlashAttention indexer weights are loaded and active (`REQ-019-01`).
     /// @return `true` if QSA sparse attention is active.
     /// @throws None (noexcept).
@@ -368,9 +373,9 @@ public:
     [[nodiscard]] MtpStats lastMtpStats() const noexcept { return m_lastMtpStats; }
 
     /// @brief Returns draftless speculative counters from the most recent `generate`/`generateStreaming` call (`REQ-020-02`).
-    /// @return `Speculative::ProposerStats` record.
+    /// @return `speculative::ProposerStats` record.
     /// @throws None (noexcept).
-    [[nodiscard]] Speculative::ProposerStats lastSpecStats() const noexcept { return m_lastSpecStats; }
+    [[nodiscard]] speculative::ProposerStats lastSpecStats() const noexcept { return m_lastSpecStats; }
 
     /// @copydoc ModelRunner::tryAcquireSlot
     [[nodiscard]] bool tryAcquireSlot() noexcept override;
@@ -411,17 +416,17 @@ private:
     /// @brief Returns a speculative snapshot buffer array initialized to `invalidBufferId`.
     /// @return Array of `kMaxSpecBatch - 1` invalid buffer handles.
     /// @throws None (noexcept).
-    static constexpr std::array<Compute::BufferId, kMaxSpecBatch - 1> makeInvalidSnaps() noexcept
+    static constexpr std::array<compute::BufferId, kMaxSpecBatch - 1> makeInvalidSnaps() noexcept
     {
-        std::array<Compute::BufferId, kMaxSpecBatch - 1> arr { };
-        arr.fill(Compute::invalidBufferId);
+        std::array<compute::BufferId, kMaxSpecBatch - 1> arr { };
+        arr.fill(compute::invalidBufferId);
         return arr;
     }
 
-    /// @brief Descriptor for a dense weight matrix uploaded to `Compute::Backend`.
+    /// @brief Descriptor for a dense weight matrix uploaded to `compute::Backend`.
     struct DeviceWeight {
-        Compute::BufferId id { Compute::invalidBufferId }; ///< Backend buffer handle.
-        Gguf::TensorType type { Gguf::TensorType::F32 }; ///< Uploaded quantization format (`F32`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`).
+        compute::BufferId id { compute::invalidBufferId }; ///< Backend buffer handle.
+        gguf::TensorType type { gguf::TensorType::F32 }; ///< Uploaded quantization format (`F32`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`).
         std::size_t rows { 0 }; ///< Output row count (`ne[1]`).
         std::size_t cols { 0 }; ///< Inner dimension (`ne[0]`).
     };
@@ -429,7 +434,7 @@ private:
     /// @brief Non-owning host `mmap` reference to a quantized 2D/3D tensor.
     struct HostTensor {
         const std::byte* data { nullptr }; ///< Pointer into owning shard mapping.
-        Gguf::TensorType type { Gguf::TensorType::F32 }; ///< Quantization format.
+        gguf::TensorType type { gguf::TensorType::F32 }; ///< Quantization format.
         std::size_t ne0 { 0 }; ///< Innermost extent.
         std::size_t ne1 { 0 }; ///< Middle extent (rows per expert or vocab size).
         std::size_t ne2 { 0 }; ///< Outer extent (expert count, or `1` for 2D).
@@ -439,11 +444,11 @@ private:
     /// @brief Per-rank tensor-parallel weights and states for one layer (`REQ-008`, `REQ-019-01`).
     struct LayerShard {
         std::size_t deviceIdx { 0 }; ///< Owning device slot index in `m_devices`.
-        Compute::BufferId hcAttnNormDev { Compute::invalidBufferId }; ///< Replicated `hc_attn_norm`.
+        compute::BufferId hcAttnNormDev { compute::invalidBufferId }; ///< Replicated `hc_attn_norm`.
         std::size_t hcAttnNormElems { 0 }; ///< Element count of `hcAttnNormDev`.
         DeviceWeight hcAttnDownInject; ///< Replicated `hc_attn_down_inject`.
         DeviceWeight hcAttnUp; ///< Replicated `hc_attn_up`.
-        Compute::BufferId hcFfnNormDev { Compute::invalidBufferId }; ///< Replicated `hc_ffn_norm`.
+        compute::BufferId hcFfnNormDev { compute::invalidBufferId }; ///< Replicated `hc_ffn_norm`.
         std::size_t hcFfnNormElems { 0 }; ///< Element count of `hcFfnNormDev`.
         DeviceWeight hcFfnDownInject; ///< Replicated `hc_ffn_down_inject`.
         DeviceWeight hcFfnUp; ///< Replicated `hc_ffn_up`.
@@ -454,31 +459,31 @@ private:
         DeviceWeight ssmA; ///< Sharded DeltaNet `ssm_a [localValHeads]`.
         DeviceWeight ssmNorm; ///< Replicated per-head RMSNorm `[stateDim]`.
         DeviceWeight ssmOut; ///< Column-sharded DeltaNet output `[hiddenDim, localValDim]`.
-        Compute::BufferId convState { Compute::invalidBufferId }; ///< Sharded conv1d history.
-        Compute::BufferId ssmState { Compute::invalidBufferId }; ///< Sharded DeltaNet state.
-        std::array<Compute::BufferId, kMaxSpecBatch - 1> convStateSnaps { makeInvalidSnaps() }; ///< Speculative rollback snapshots for `convState` (`REQ-020-02`, `REQ-021-02`).
-        std::array<Compute::BufferId, kMaxSpecBatch - 1> ssmStateSnaps { makeInvalidSnaps() }; ///< Speculative rollback snapshots for `ssmState` (`REQ-020-02`, `REQ-021-02`).
+        compute::BufferId convState { compute::invalidBufferId }; ///< Sharded conv1d history.
+        compute::BufferId ssmState { compute::invalidBufferId }; ///< Sharded DeltaNet state.
+        std::array<compute::BufferId, kMaxSpecBatch - 1> convStateSnaps { makeInvalidSnaps() }; ///< Speculative rollback snapshots for `convState` (`REQ-020-02`, `REQ-021-02`).
+        std::array<compute::BufferId, kMaxSpecBatch - 1> ssmStateSnaps { makeInvalidSnaps() }; ///< Speculative rollback snapshots for `ssmState` (`REQ-020-02`, `REQ-021-02`).
         DeviceWeight attnQ; ///< Row-sharded Q+gate `[localQDim * 2, hiddenDim]`.
         DeviceWeight attnK; ///< Row-sharded K `[localKvDim, hiddenDim]`.
         DeviceWeight attnV; ///< Row-sharded V `[localKvDim, hiddenDim]`.
         DeviceWeight attnOutput; ///< Column-sharded O `[hiddenDim, localQDim]`.
         DeviceWeight attnQNorm; ///< Replicated Q norm `[headDim]`.
         DeviceWeight attnKNorm; ///< Replicated K norm `[headDim]`.
-        Compute::BufferId kCache { Compute::invalidBufferId }; ///< Sharded key cache.
-        Compute::BufferId vCache { Compute::invalidBufferId }; ///< Sharded value cache.
+        compute::BufferId kCache { compute::invalidBufferId }; ///< Sharded key cache.
+        compute::BufferId vCache { compute::invalidBufferId }; ///< Sharded value cache.
         bool hasQsa { false }; ///< `true` when QSA sparse indexer weights & caches are active on this shard (`REQ-019-01`).
         DeviceWeight indexKProj; ///< Replicated QSA `indexer.k_proj` `[idxDim, hiddenDim]` (`F32`).
         DeviceWeight indexQProj; ///< Replicated QSA `indexer.q_proj` `[idxHeads * idxDim, hiddenDim]` (`F32`).
         DeviceWeight indexKNorm; ///< Replicated QSA `indexer.k_norm` `[idxDim]` (`F32`).
         DeviceWeight indexQNorm; ///< Replicated QSA `indexer.q_norm` `[idxDim]` (`F32`).
-        Compute::BufferId idxKRawRing { Compute::invalidBufferId }; ///< Raw QSA key ring `[16, idxDim]` (`F32`).
-        Compute::BufferId idxKPoolCache { Compute::invalidBufferId }; ///< Pooled QSA key cache `[maxPools, idxDim]` (`F16`).
+        compute::BufferId idxKRawRing { compute::invalidBufferId }; ///< Raw QSA key ring `[16, idxDim]` (`F32`).
+        compute::BufferId idxKPoolCache { compute::invalidBufferId }; ///< Pooled QSA key cache `[maxPools, idxDim]` (`F16`).
         bool moeOnDevice { false }; ///< `true` when this rank's MoE expert shard is in VRAM.
         DeviceWeight routerWeightDev; ///< Replicated router `[expertCount, hiddenDim]`.
         DeviceWeight sharedGateWeightDev; ///< Replicated shared gate `[1, hiddenDim]`.
-        Compute::BufferId gateExpsDev { Compute::invalidBufferId }; ///< Row-sharded 3D gate experts.
-        Compute::BufferId upExpsDev { Compute::invalidBufferId }; ///< Row-sharded 3D up experts.
-        Compute::BufferId downExpsDev { Compute::invalidBufferId }; ///< Column-sharded 3D down experts.
+        compute::BufferId gateExpsDev { compute::invalidBufferId }; ///< Row-sharded 3D gate experts.
+        compute::BufferId upExpsDev { compute::invalidBufferId }; ///< Row-sharded 3D up experts.
+        compute::BufferId downExpsDev { compute::invalidBufferId }; ///< Column-sharded 3D down experts.
         DeviceWeight gateShexp; ///< Row-sharded shared expert gate `[localShFfn, hiddenDim]`.
         DeviceWeight upShexp; ///< Row-sharded shared expert up `[localShFfn, hiddenDim]`.
         DeviceWeight downShexp; ///< Column-sharded shared expert down `[hiddenDim, localShFfn]`.
@@ -493,12 +498,12 @@ private:
 
         // Hyper-Connection parameters (attention and FFN mixers).
         std::vector<float> hcAttnNorm; ///< Grouped RMSNorm gamma `[hiddenDim]` (or `[hcDim]`).
-        Compute::BufferId hcAttnNormDev { Compute::invalidBufferId }; ///< Device copy of `hcAttnNorm`.
+        compute::BufferId hcAttnNormDev { compute::invalidBufferId }; ///< Device copy of `hcAttnNorm`.
         std::size_t hcAttnNormElems { 0 }; ///< Logical element count of `hcAttnNorm`.
         DeviceWeight hcAttnDownInject; ///< Merged `[hcLowRank + hcCount, hcDim]` matrix.
         DeviceWeight hcAttnUp; ///< `[hcDim, hcLowRank]` matrix.
         std::vector<float> hcFfnNorm; ///< Grouped RMSNorm gamma `[hiddenDim]` (or `[hcDim]`).
-        Compute::BufferId hcFfnNormDev { Compute::invalidBufferId }; ///< Device copy of `hcFfnNorm`.
+        compute::BufferId hcFfnNormDev { compute::invalidBufferId }; ///< Device copy of `hcFfnNorm`.
         std::size_t hcFfnNormElems { 0 }; ///< Logical element count of `hcFfnNorm`.
         DeviceWeight hcFfnDownInject; ///< Merged `[hcLowRank + hcCount, hcDim]` matrix.
         DeviceWeight hcFfnUp; ///< `[hcDim, hcLowRank]` matrix.
@@ -510,11 +515,11 @@ private:
         std::vector<float> pleNormQuery; ///< Grouped RMSNorm gamma `[hcDim]`.
         std::vector<float> pleNormConv; ///< Grouped RMSNorm gamma `[hcDim]`.
         std::vector<float> pleConv1d; ///< Dilated depthwise kernel `[hcDim * kernelSize]`, `F32`.
-        Compute::BufferId pleNormKeyDev { Compute::invalidBufferId }; ///< Device copy of `pleNormKey` (`REQ-019-01`).
-        Compute::BufferId pleNormQueryDev { Compute::invalidBufferId }; ///< Device copy of `pleNormQuery` (`REQ-019-01`).
-        Compute::BufferId pleNormConvDev { Compute::invalidBufferId }; ///< Device copy of `pleNormConv` (`REQ-019-01`).
-        Compute::BufferId pleConv1dDev { Compute::invalidBufferId }; ///< Device copy of `pleConv1d` (`REQ-019-01`).
-        Compute::BufferId pleConvRingDev { Compute::invalidBufferId }; ///< Circular device conv1d ring `[histLen * hcDim]`.
+        compute::BufferId pleNormKeyDev { compute::invalidBufferId }; ///< Device copy of `pleNormKey` (`REQ-019-01`).
+        compute::BufferId pleNormQueryDev { compute::invalidBufferId }; ///< Device copy of `pleNormQuery` (`REQ-019-01`).
+        compute::BufferId pleNormConvDev { compute::invalidBufferId }; ///< Device copy of `pleNormConv` (`REQ-019-01`).
+        compute::BufferId pleConv1dDev { compute::invalidBufferId }; ///< Device copy of `pleConv1d` (`REQ-019-01`).
+        compute::BufferId pleConvRingDev { compute::invalidBufferId }; ///< Circular device conv1d ring `[histLen * hcDim]`.
         std::size_t pleHistLen { 0 }; ///< Logical circular ring length `(convKernel - 1) * ngramSize`.
         std::size_t pleRingHead { 0 }; ///< Ring index pointing to the oldest history frame.
         bool pleRingOnDevice { false }; ///< `true` when `pleConvRingDev` holds the canonical PLE history.
@@ -529,10 +534,10 @@ private:
         DeviceWeight ssmA; ///< Per-head negative log-decay multiplier.
         DeviceWeight ssmNorm; ///< Per-head RMSNorm gamma (`[stateDim]`).
         DeviceWeight ssmOut; ///< Output projection `[hiddenDim, innerSize]`.
-        Compute::BufferId convState { Compute::invalidBufferId }; ///< Device conv1d history buffer.
-        Compute::BufferId ssmState { Compute::invalidBufferId }; ///< Device recurrent DeltaNet state buffer.
-        std::array<Compute::BufferId, kMaxSpecBatch - 1> convStateSnaps { makeInvalidSnaps() }; ///< Speculative rollback snapshots for `convState` (`REQ-020-02`, `REQ-021-02`).
-        std::array<Compute::BufferId, kMaxSpecBatch - 1> ssmStateSnaps { makeInvalidSnaps() }; ///< Speculative rollback snapshots for `ssmState` (`REQ-020-02`, `REQ-021-02`).
+        compute::BufferId convState { compute::invalidBufferId }; ///< Device conv1d history buffer.
+        compute::BufferId ssmState { compute::invalidBufferId }; ///< Device recurrent DeltaNet state buffer.
+        std::array<compute::BufferId, kMaxSpecBatch - 1> convStateSnaps { makeInvalidSnaps() }; ///< Speculative rollback snapshots for `convState` (`REQ-020-02`, `REQ-021-02`).
+        std::array<compute::BufferId, kMaxSpecBatch - 1> ssmStateSnaps { makeInvalidSnaps() }; ///< Speculative rollback snapshots for `ssmState` (`REQ-020-02`, `REQ-021-02`).
 
         // Full attention weights & KV cache.
         DeviceWeight attnQ; ///< `[numQHeads * headDim * 2, hiddenDim]`.
@@ -541,8 +546,8 @@ private:
         DeviceWeight attnOutput; ///< `[hiddenDim, numQHeads * headDim]`.
         DeviceWeight attnQNorm; ///< Per-head Q RMSNorm gamma.
         DeviceWeight attnKNorm; ///< Per-head K RMSNorm gamma.
-        Compute::BufferId kCache { Compute::invalidBufferId }; ///< Device key cache.
-        Compute::BufferId vCache { Compute::invalidBufferId }; ///< Device value cache.
+        compute::BufferId kCache { compute::invalidBufferId }; ///< Device key cache.
+        compute::BufferId vCache { compute::invalidBufferId }; ///< Device value cache.
         std::size_t kvCapacity { 0 }; ///< Currently allocated token capacity of `kCache`/`vCache` (`--kv-grow`).
         bool kvInHost { false }; ///< `true` when `kCache`/`vCache` live in `PinnedHostZeroCopy` (`--kv-streaming`).
         bool hasQsa { false }; ///< `true` when QSA sparse indexer weights & caches are active on this layer (`REQ-019-01`).
@@ -550,8 +555,8 @@ private:
         DeviceWeight indexQProj; ///< QSA `indexer.q_proj` `[idxHeads * idxDim, hiddenDim]` (`F32`).
         DeviceWeight indexKNorm; ///< QSA `indexer.k_norm` `[idxDim]` (`F32`).
         DeviceWeight indexQNorm; ///< QSA `indexer.q_norm` `[idxDim]` (`F32`).
-        Compute::BufferId idxKRawRing { Compute::invalidBufferId }; ///< Raw QSA key ring `[16, idxDim]` (`F32`).
-        Compute::BufferId idxKPoolCache { Compute::invalidBufferId }; ///< Pooled QSA key cache `[maxPools, idxDim]` (`F16`).
+        compute::BufferId idxKRawRing { compute::invalidBufferId }; ///< Raw QSA key ring `[16, idxDim]` (`F32`).
+        compute::BufferId idxKPoolCache { compute::invalidBufferId }; ///< Pooled QSA key cache `[maxPools, idxDim]` (`F16`).
 
         // Sparse MoE router & zero-copy mmap expert tensors + optional GPU offload + device shared expert.
         bool moeOnDevice { false }; ///< `true` when routed expert tensors live in backend VRAM (`REQ-008`, `REQ-019-01`).
@@ -562,13 +567,13 @@ private:
         HostTensor gateExps; ///< Zero-copy `[hiddenDim, expertFfnDim, expertCount]`.
         HostTensor upExps; ///< Zero-copy `[hiddenDim, expertFfnDim, expertCount]`.
         HostTensor downExps; ///< Zero-copy `[expertFfnDim, hiddenDim, expertCount]`.
-        Compute::BufferId gateExpsDev { Compute::invalidBufferId }; ///< Device 3D hot gate experts when `moeOnDevice`.
-        Compute::BufferId upExpsDev { Compute::invalidBufferId }; ///< Device 3D hot up experts when `moeOnDevice`.
-        Compute::BufferId downExpsDev { Compute::invalidBufferId }; ///< Device 3D hot down experts when `moeOnDevice`.
-        Compute::BufferId gateExpsHost { Compute::invalidBufferId }; ///< Pinned-host zero-copy cold gate experts (`REQ-008`, `REQ-019-01`).
-        Compute::BufferId upExpsHost { Compute::invalidBufferId }; ///< Pinned-host zero-copy cold up experts (`REQ-008`, `REQ-019-01`).
-        Compute::BufferId downExpsHost { Compute::invalidBufferId }; ///< Pinned-host zero-copy cold down experts (`REQ-008`, `REQ-019-01`).
-        Compute::BufferId expertRemapDev { Compute::invalidBufferId }; ///< Device `int32_t[expertCount]` hot/cold remap (`invalidBufferId` when all in VRAM).
+        compute::BufferId gateExpsDev { compute::invalidBufferId }; ///< Device 3D hot gate experts when `moeOnDevice`.
+        compute::BufferId upExpsDev { compute::invalidBufferId }; ///< Device 3D hot up experts when `moeOnDevice`.
+        compute::BufferId downExpsDev { compute::invalidBufferId }; ///< Device 3D hot down experts when `moeOnDevice`.
+        compute::BufferId gateExpsHost { compute::invalidBufferId }; ///< Pinned-host zero-copy cold gate experts (`REQ-008`, `REQ-019-01`).
+        compute::BufferId upExpsHost { compute::invalidBufferId }; ///< Pinned-host zero-copy cold up experts (`REQ-008`, `REQ-019-01`).
+        compute::BufferId downExpsHost { compute::invalidBufferId }; ///< Pinned-host zero-copy cold down experts (`REQ-008`, `REQ-019-01`).
+        compute::BufferId expertRemapDev { compute::invalidBufferId }; ///< Device `int32_t[expertCount]` hot/cold remap (`invalidBufferId` when all in VRAM).
         std::size_t vramExpertCount { 0 }; ///< Number of experts resident in `DeviceLocal` VRAM.
         std::size_t coldExpertCount { 0 }; ///< Number of experts resident in `PinnedHostZeroCopy` RAM.
         DeviceWeight gateShexp; ///< Device shared expert gate `[expertFfnDim, hiddenDim]`.
@@ -629,134 +634,134 @@ private:
 
     /// @brief Compute backend handle and per-device scratch buffers for pipeline parallelism (`REQ-008`, `REQ-019-01`).
     struct DeviceSlot {
-        std::shared_ptr<Compute::Backend> backend; ///< Owned compute backend handle for this device.
-        Compute::BufferId bufResHc { Compute::invalidBufferId }; ///< Resident multi-stream residual `[hcDim]`.
-        Compute::BufferId bufHcIn { Compute::invalidBufferId }; ///< Grouped-normed HC input `[hcDim]`.
-        Compute::BufferId bufHcLo { Compute::invalidBufferId }; ///< HC low-rank (+ inject) output `[hcLowRank + hcCount]`.
-        Compute::BufferId bufHcGate { Compute::invalidBufferId }; ///< HC gate output `[hcDim]`.
-        Compute::BufferId bufMixed { Compute::invalidBufferId }; ///< Mixed vector `[hiddenDim]`.
-        Compute::BufferId bufBlockOut { Compute::invalidBufferId }; ///< Sublayer output `[hiddenDim]`.
-        Compute::BufferId bufRouterLogits { Compute::invalidBufferId }; ///< Device router logits `[expertCount]`.
-        Compute::BufferId bufExpIds { Compute::invalidBufferId }; ///< Device top-K expert IDs `[topK]` uint32.
-        Compute::BufferId bufExpWeights { Compute::invalidBufferId }; ///< Device top-K normalized weights `[topK]` float.
-        Compute::BufferId bufShGateScalar { Compute::invalidBufferId }; ///< Device shared expert gate logit `[1]`.
-        Compute::BufferId bufMoeGate { Compute::invalidBufferId }; ///< Device active expert gate projections `[topK * expertFfnDim]`.
-        Compute::BufferId bufMoeUp { Compute::invalidBufferId }; ///< Device active expert up projections `[topK * expertFfnDim]`.
-        Compute::BufferId bufMoeOut { Compute::invalidBufferId }; ///< Device active expert outputs `[topK * hiddenDim]`.
-        Compute::BufferId bufQkvGate { Compute::invalidBufferId }; ///< Recurrent fused QKV+Z `[8192 + 4096]`.
-        Compute::BufferId bufQkv { Compute::invalidBufferId }; ///< Recurrent QKV slice `[8192]`.
-        Compute::BufferId bufZGate { Compute::invalidBufferId }; ///< Recurrent Z gate slice `[4096]`.
-        Compute::BufferId bufBetaAlpha { Compute::invalidBufferId }; ///< Recurrent fused beta+alpha `[64]`.
-        Compute::BufferId bufBetaRaw { Compute::invalidBufferId }; ///< Recurrent beta slice `[32]`.
-        Compute::BufferId bufAlphaRaw { Compute::invalidBufferId }; ///< Recurrent alpha slice `[32]`.
-        Compute::BufferId bufConvOut { Compute::invalidBufferId }; ///< Recurrent conv1d output `[8192]`.
-        Compute::BufferId bufGdnQ { Compute::invalidBufferId }; ///< DeltaNet Q `[4096]`.
-        Compute::BufferId bufGdnK { Compute::invalidBufferId }; ///< DeltaNet K `[4096]`.
-        Compute::BufferId bufGdnV { Compute::invalidBufferId }; ///< DeltaNet V `[4096]`.
-        Compute::BufferId bufDecay { Compute::invalidBufferId }; ///< DeltaNet decay `[32]`.
-        Compute::BufferId bufBeta { Compute::invalidBufferId }; ///< DeltaNet beta `[32]`.
-        Compute::BufferId bufGdnOut { Compute::invalidBufferId }; ///< DeltaNet output `[4096]`.
-        Compute::BufferId bufQFull { Compute::invalidBufferId }; ///< Full-attn Q+gate `[numQHeads * headDim * 2]`.
-        Compute::BufferId bufQ { Compute::invalidBufferId }; ///< Full-attn Q `[numQHeads * headDim]`.
-        Compute::BufferId bufQGate { Compute::invalidBufferId }; ///< Full-attn gate `[numQHeads * headDim]`.
-        Compute::BufferId bufK { Compute::invalidBufferId }; ///< Full-attn K `[kvDim]`.
-        Compute::BufferId bufV { Compute::invalidBufferId }; ///< Full-attn V `[kvDim]`.
-        Compute::BufferId bufAttnOut { Compute::invalidBufferId }; ///< Full-attn output `[numQHeads * headDim]`.
-        Compute::BufferId bufShGate { Compute::invalidBufferId }; ///< Shared expert gate `[expertFfnDim]`.
-        Compute::BufferId bufShUp { Compute::invalidBufferId }; ///< Shared expert up `[expertFfnDim]`.
-        Compute::BufferId bufPleEmb { Compute::invalidBufferId }; ///< PLE gathered embedding `[pleTotalDim]`.
-        Compute::BufferId bufPleKey { Compute::invalidBufferId }; ///< PLE key output `[hcDim]`.
-        Compute::BufferId bufPleVal { Compute::invalidBufferId }; ///< PLE value output `[hiddenDim]`.
-        Compute::BufferId bufPleGated { Compute::invalidBufferId }; ///< On-device PLE gated value `[hcDim]`.
-        Compute::BufferId bufPleConvIn { Compute::invalidBufferId }; ///< On-device PLE grouped-normed conv input `[hcDim]`.
-        Compute::BufferId bufLogits { Compute::invalidBufferId }; ///< LM head output logits `[vocabSize]` (output device only).
-        Compute::BufferId bufArgmaxVal { Compute::invalidBufferId }; ///< On-device argmax value `[1]` (output device only).
-        Compute::BufferId bufArgmaxIdx { Compute::invalidBufferId }; ///< On-device argmax index `[1]` (output device only).
-        Compute::BufferId bufTopKVals { Compute::invalidBufferId }; ///< On-device top-K candidate values `[256]` (output/TP devices).
-        Compute::BufferId bufTopKIds { Compute::invalidBufferId }; ///< On-device top-K candidate IDs `[256]` (output/TP devices).
-        Compute::BufferId bufSeenTokens { Compute::invalidBufferId }; ///< Unique generated token IDs for on-device penalties.
+        std::shared_ptr<compute::Backend> backend; ///< Owned compute backend handle for this device.
+        compute::BufferId bufResHc { compute::invalidBufferId }; ///< Resident multi-stream residual `[hcDim]`.
+        compute::BufferId bufHcIn { compute::invalidBufferId }; ///< Grouped-normed HC input `[hcDim]`.
+        compute::BufferId bufHcLo { compute::invalidBufferId }; ///< HC low-rank (+ inject) output `[hcLowRank + hcCount]`.
+        compute::BufferId bufHcGate { compute::invalidBufferId }; ///< HC gate output `[hcDim]`.
+        compute::BufferId bufMixed { compute::invalidBufferId }; ///< Mixed vector `[hiddenDim]`.
+        compute::BufferId bufBlockOut { compute::invalidBufferId }; ///< Sublayer output `[hiddenDim]`.
+        compute::BufferId bufRouterLogits { compute::invalidBufferId }; ///< Device router logits `[expertCount]`.
+        compute::BufferId bufExpIds { compute::invalidBufferId }; ///< Device top-K expert IDs `[topK]` uint32.
+        compute::BufferId bufExpWeights { compute::invalidBufferId }; ///< Device top-K normalized weights `[topK]` float.
+        compute::BufferId bufShGateScalar { compute::invalidBufferId }; ///< Device shared expert gate logit `[1]`.
+        compute::BufferId bufMoeGate { compute::invalidBufferId }; ///< Device active expert gate projections `[topK * expertFfnDim]`.
+        compute::BufferId bufMoeUp { compute::invalidBufferId }; ///< Device active expert up projections `[topK * expertFfnDim]`.
+        compute::BufferId bufMoeOut { compute::invalidBufferId }; ///< Device active expert outputs `[topK * hiddenDim]`.
+        compute::BufferId bufQkvGate { compute::invalidBufferId }; ///< Recurrent fused QKV+Z `[8192 + 4096]`.
+        compute::BufferId bufQkv { compute::invalidBufferId }; ///< Recurrent QKV slice `[8192]`.
+        compute::BufferId bufZGate { compute::invalidBufferId }; ///< Recurrent Z gate slice `[4096]`.
+        compute::BufferId bufBetaAlpha { compute::invalidBufferId }; ///< Recurrent fused beta+alpha `[64]`.
+        compute::BufferId bufBetaRaw { compute::invalidBufferId }; ///< Recurrent beta slice `[32]`.
+        compute::BufferId bufAlphaRaw { compute::invalidBufferId }; ///< Recurrent alpha slice `[32]`.
+        compute::BufferId bufConvOut { compute::invalidBufferId }; ///< Recurrent conv1d output `[8192]`.
+        compute::BufferId bufGdnQ { compute::invalidBufferId }; ///< DeltaNet Q `[4096]`.
+        compute::BufferId bufGdnK { compute::invalidBufferId }; ///< DeltaNet K `[4096]`.
+        compute::BufferId bufGdnV { compute::invalidBufferId }; ///< DeltaNet V `[4096]`.
+        compute::BufferId bufDecay { compute::invalidBufferId }; ///< DeltaNet decay `[32]`.
+        compute::BufferId bufBeta { compute::invalidBufferId }; ///< DeltaNet beta `[32]`.
+        compute::BufferId bufGdnOut { compute::invalidBufferId }; ///< DeltaNet output `[4096]`.
+        compute::BufferId bufQFull { compute::invalidBufferId }; ///< Full-attn Q+gate `[numQHeads * headDim * 2]`.
+        compute::BufferId bufQ { compute::invalidBufferId }; ///< Full-attn Q `[numQHeads * headDim]`.
+        compute::BufferId bufQGate { compute::invalidBufferId }; ///< Full-attn gate `[numQHeads * headDim]`.
+        compute::BufferId bufK { compute::invalidBufferId }; ///< Full-attn K `[kvDim]`.
+        compute::BufferId bufV { compute::invalidBufferId }; ///< Full-attn V `[kvDim]`.
+        compute::BufferId bufAttnOut { compute::invalidBufferId }; ///< Full-attn output `[numQHeads * headDim]`.
+        compute::BufferId bufShGate { compute::invalidBufferId }; ///< Shared expert gate `[expertFfnDim]`.
+        compute::BufferId bufShUp { compute::invalidBufferId }; ///< Shared expert up `[expertFfnDim]`.
+        compute::BufferId bufPleEmb { compute::invalidBufferId }; ///< PLE gathered embedding `[pleTotalDim]`.
+        compute::BufferId bufPleKey { compute::invalidBufferId }; ///< PLE key output `[hcDim]`.
+        compute::BufferId bufPleVal { compute::invalidBufferId }; ///< PLE value output `[hiddenDim]`.
+        compute::BufferId bufPleGated { compute::invalidBufferId }; ///< On-device PLE gated value `[hcDim]`.
+        compute::BufferId bufPleConvIn { compute::invalidBufferId }; ///< On-device PLE grouped-normed conv input `[hcDim]`.
+        compute::BufferId bufLogits { compute::invalidBufferId }; ///< LM head output logits `[vocabSize]` (output device only).
+        compute::BufferId bufArgmaxVal { compute::invalidBufferId }; ///< On-device argmax value `[1]` (output device only).
+        compute::BufferId bufArgmaxIdx { compute::invalidBufferId }; ///< On-device argmax index `[1]` (output device only).
+        compute::BufferId bufTopKVals { compute::invalidBufferId }; ///< On-device top-K candidate values `[256]` (output/TP devices).
+        compute::BufferId bufTopKIds { compute::invalidBufferId }; ///< On-device top-K candidate IDs `[256]` (output/TP devices).
+        compute::BufferId bufSeenTokens { compute::invalidBufferId }; ///< Unique generated token IDs for on-device penalties.
         std::size_t seenTokensCap { 0 }; ///< Capacity of `bufSeenTokens` in `std::uint32_t` entries.
         std::size_t uploadedSeenCount { 0 }; ///< Number of unique seen IDs already uploaded for the active request.
 
         // Lazily allocated batched prefill scratch buffers (`kMaxPrefillBatch = 512`, REQ-008, REQ-019-01).
         bool batchAllocated { false }; ///< `true` once batched prefill buffers are allocated on this device.
-        Compute::BufferId bufBatchResHc { Compute::invalidBufferId }; ///< `[B, hcDim]`.
-        Compute::BufferId bufBatchHcIn { Compute::invalidBufferId }; ///< `[B, hcDim]`.
-        Compute::BufferId bufBatchHcLo { Compute::invalidBufferId }; ///< `[B, hcLowRank + hcCount]`.
-        Compute::BufferId bufBatchHcLoOnly { Compute::invalidBufferId }; ///< Tightly packed `[B, hcLowRank]` slice for `hc_*_up`.
-        Compute::BufferId bufBatchHcGate { Compute::invalidBufferId }; ///< `[B, hcDim]`.
-        Compute::BufferId bufBatchMixed { Compute::invalidBufferId }; ///< `[B, hiddenDim]`.
-        Compute::BufferId bufBatchBlockOut { Compute::invalidBufferId }; ///< `[B, hiddenDim]`.
-        Compute::BufferId bufBatchRouterLogits { Compute::invalidBufferId }; ///< `[B, expertCount]`.
-        Compute::BufferId bufBatchExpIds { Compute::invalidBufferId }; ///< `[B, topK]` uint32.
-        Compute::BufferId bufBatchExpOffsets { Compute::invalidBufferId }; ///< CSR expert offsets `[expertCount + 1]` uint32.
-        Compute::BufferId bufBatchSortedSlots { Compute::invalidBufferId }; ///< CSR sorted active slots `[B * topK]` uint32.
-        Compute::BufferId bufBatchExpWeights { Compute::invalidBufferId }; ///< `[B, topK]` float.
-        Compute::BufferId bufBatchShGateScalar { Compute::invalidBufferId }; ///< `[B]` float.
-        Compute::BufferId bufBatchMoeGate { Compute::invalidBufferId }; ///< `[B * topK, expertFfnDim]`.
-        Compute::BufferId bufBatchMoeUp { Compute::invalidBufferId }; ///< `[B * topK, expertFfnDim]`.
-        Compute::BufferId bufBatchMoeOut { Compute::invalidBufferId }; ///< `[B * topK, hiddenDim]`.
-        Compute::BufferId bufBatchQkvGate { Compute::invalidBufferId }; ///< `[B, convDim + valDim]`.
-        Compute::BufferId bufBatchQkv { Compute::invalidBufferId }; ///< `[B, convDim]`.
-        Compute::BufferId bufBatchZGate { Compute::invalidBufferId }; ///< `[B, valDim]`.
-        Compute::BufferId bufBatchBetaAlpha { Compute::invalidBufferId }; ///< `[B, ssmTimeStepRank * 2]`.
-        Compute::BufferId bufBatchBetaRaw { Compute::invalidBufferId }; ///< `[B, ssmTimeStepRank]`.
-        Compute::BufferId bufBatchAlphaRaw { Compute::invalidBufferId }; ///< `[B, ssmTimeStepRank]`.
-        Compute::BufferId bufBatchConvOut { Compute::invalidBufferId }; ///< `[B, convDim]`.
-        Compute::BufferId bufBatchGdnQ { Compute::invalidBufferId }; ///< `[B, valDim]`.
-        Compute::BufferId bufBatchGdnK { Compute::invalidBufferId }; ///< `[B, valDim]`.
-        Compute::BufferId bufBatchGdnV { Compute::invalidBufferId }; ///< `[B, valDim]`.
-        Compute::BufferId bufBatchDecay { Compute::invalidBufferId }; ///< `[B, ssmTimeStepRank]`.
-        Compute::BufferId bufBatchBeta { Compute::invalidBufferId }; ///< `[B, ssmTimeStepRank]`.
-        Compute::BufferId bufBatchGdnOut { Compute::invalidBufferId }; ///< `[B, valDim]`.
-        Compute::BufferId bufBatchQFull { Compute::invalidBufferId }; ///< `[B, qDim * 2]`.
-        Compute::BufferId bufBatchQ { Compute::invalidBufferId }; ///< `[B, qDim]`.
-        Compute::BufferId bufBatchQGate { Compute::invalidBufferId }; ///< `[B, qDim]`.
-        Compute::BufferId bufBatchK { Compute::invalidBufferId }; ///< `[B, kvDim]`.
-        Compute::BufferId bufBatchV { Compute::invalidBufferId }; ///< `[B, kvDim]`.
-        Compute::BufferId bufBatchAttnOut { Compute::invalidBufferId }; ///< `[B, qDim]`.
-        Compute::BufferId bufBatchShGate { Compute::invalidBufferId }; ///< `[B, sharedExpertFfnDim]`.
-        Compute::BufferId bufBatchShUp { Compute::invalidBufferId }; ///< `[B, sharedExpertFfnDim]`.
-        Compute::BufferId bufBatchPleEmb { Compute::invalidBufferId }; ///< `[B, pleTotalDim]`.
+        compute::BufferId bufBatchResHc { compute::invalidBufferId }; ///< `[B, hcDim]`.
+        compute::BufferId bufBatchHcIn { compute::invalidBufferId }; ///< `[B, hcDim]`.
+        compute::BufferId bufBatchHcLo { compute::invalidBufferId }; ///< `[B, hcLowRank + hcCount]`.
+        compute::BufferId bufBatchHcLoOnly { compute::invalidBufferId }; ///< Tightly packed `[B, hcLowRank]` slice for `hc_*_up`.
+        compute::BufferId bufBatchHcGate { compute::invalidBufferId }; ///< `[B, hcDim]`.
+        compute::BufferId bufBatchMixed { compute::invalidBufferId }; ///< `[B, hiddenDim]`.
+        compute::BufferId bufBatchBlockOut { compute::invalidBufferId }; ///< `[B, hiddenDim]`.
+        compute::BufferId bufBatchRouterLogits { compute::invalidBufferId }; ///< `[B, expertCount]`.
+        compute::BufferId bufBatchExpIds { compute::invalidBufferId }; ///< `[B, topK]` uint32.
+        compute::BufferId bufBatchExpOffsets { compute::invalidBufferId }; ///< CSR expert offsets `[expertCount + 1]` uint32.
+        compute::BufferId bufBatchSortedSlots { compute::invalidBufferId }; ///< CSR sorted active slots `[B * topK]` uint32.
+        compute::BufferId bufBatchExpWeights { compute::invalidBufferId }; ///< `[B, topK]` float.
+        compute::BufferId bufBatchShGateScalar { compute::invalidBufferId }; ///< `[B]` float.
+        compute::BufferId bufBatchMoeGate { compute::invalidBufferId }; ///< `[B * topK, expertFfnDim]`.
+        compute::BufferId bufBatchMoeUp { compute::invalidBufferId }; ///< `[B * topK, expertFfnDim]`.
+        compute::BufferId bufBatchMoeOut { compute::invalidBufferId }; ///< `[B * topK, hiddenDim]`.
+        compute::BufferId bufBatchQkvGate { compute::invalidBufferId }; ///< `[B, convDim + valDim]`.
+        compute::BufferId bufBatchQkv { compute::invalidBufferId }; ///< `[B, convDim]`.
+        compute::BufferId bufBatchZGate { compute::invalidBufferId }; ///< `[B, valDim]`.
+        compute::BufferId bufBatchBetaAlpha { compute::invalidBufferId }; ///< `[B, ssmTimeStepRank * 2]`.
+        compute::BufferId bufBatchBetaRaw { compute::invalidBufferId }; ///< `[B, ssmTimeStepRank]`.
+        compute::BufferId bufBatchAlphaRaw { compute::invalidBufferId }; ///< `[B, ssmTimeStepRank]`.
+        compute::BufferId bufBatchConvOut { compute::invalidBufferId }; ///< `[B, convDim]`.
+        compute::BufferId bufBatchGdnQ { compute::invalidBufferId }; ///< `[B, valDim]`.
+        compute::BufferId bufBatchGdnK { compute::invalidBufferId }; ///< `[B, valDim]`.
+        compute::BufferId bufBatchGdnV { compute::invalidBufferId }; ///< `[B, valDim]`.
+        compute::BufferId bufBatchDecay { compute::invalidBufferId }; ///< `[B, ssmTimeStepRank]`.
+        compute::BufferId bufBatchBeta { compute::invalidBufferId }; ///< `[B, ssmTimeStepRank]`.
+        compute::BufferId bufBatchGdnOut { compute::invalidBufferId }; ///< `[B, valDim]`.
+        compute::BufferId bufBatchQFull { compute::invalidBufferId }; ///< `[B, qDim * 2]`.
+        compute::BufferId bufBatchQ { compute::invalidBufferId }; ///< `[B, qDim]`.
+        compute::BufferId bufBatchQGate { compute::invalidBufferId }; ///< `[B, qDim]`.
+        compute::BufferId bufBatchK { compute::invalidBufferId }; ///< `[B, kvDim]`.
+        compute::BufferId bufBatchV { compute::invalidBufferId }; ///< `[B, kvDim]`.
+        compute::BufferId bufBatchAttnOut { compute::invalidBufferId }; ///< `[B, qDim]`.
+        compute::BufferId bufBatchShGate { compute::invalidBufferId }; ///< `[B, sharedExpertFfnDim]`.
+        compute::BufferId bufBatchShUp { compute::invalidBufferId }; ///< `[B, sharedExpertFfnDim]`.
+        compute::BufferId bufBatchPleEmb { compute::invalidBufferId }; ///< `[B, pleTotalDim]`.
         std::vector<float> hBatchPleEmb; ///< Reusable per-device host staging for batched PLE pre-upload (`REQ-008`, `REQ-019-01`).
-        Compute::BufferId bufBatchPleKey { Compute::invalidBufferId }; ///< `[B, hcDim]`.
-        Compute::BufferId bufBatchPleVal { Compute::invalidBufferId }; ///< `[B, hiddenDim]`.
-        Compute::BufferId bufBatchPleGated { Compute::invalidBufferId }; ///< On-device batched PLE gated value `[B, hcDim]`.
-        Compute::BufferId bufBatchPleConvIn { Compute::invalidBufferId }; ///< On-device batched PLE conv input `[B, hcDim]`.
-        Compute::BufferId bufBatchAllReduceF16 { Compute::invalidBufferId }; ///< Packed FP16 staging `[B * hiddenDim]` for TP All-Reduce (`REQ-008`, `REQ-019-01`).
-        Compute::BufferId bufSsmSnapF16 { Compute::invalidBufferId }; ///< Reusable on-GPU FP16 snapshot scratch for `ssmState` (`REQ-019-01`).
+        compute::BufferId bufBatchPleKey { compute::invalidBufferId }; ///< `[B, hcDim]`.
+        compute::BufferId bufBatchPleVal { compute::invalidBufferId }; ///< `[B, hiddenDim]`.
+        compute::BufferId bufBatchPleGated { compute::invalidBufferId }; ///< On-device batched PLE gated value `[B, hcDim]`.
+        compute::BufferId bufBatchPleConvIn { compute::invalidBufferId }; ///< On-device batched PLE conv input `[B, hcDim]`.
+        compute::BufferId bufBatchAllReduceF16 { compute::invalidBufferId }; ///< Packed FP16 staging `[B * hiddenDim]` for TP All-Reduce (`REQ-008`, `REQ-019-01`).
+        compute::BufferId bufSsmSnapF16 { compute::invalidBufferId }; ///< Reusable on-GPU FP16 snapshot scratch for `ssmState` (`REQ-019-01`).
         std::size_t ssmSnapF16Elems { 0 }; ///< Capacity of `bufSsmSnapF16` in `uint16_t` elements.
-        Compute::BufferId bufVerifyLogits { Compute::invalidBufferId }; ///< Batched verification logits `[kMaxSpecBatch * shardVocab]` (`REQ-020-02`).
+        compute::BufferId bufVerifyLogits { compute::invalidBufferId }; ///< Batched verification logits `[kMaxSpecBatch * shardVocab]` (`REQ-020-02`).
 
         // 2-slot VRAM cold-expert staging ring for async H2D overlap during prefill (REQ-008, REQ-019-01).
-        std::array<Compute::BufferId, 2> stageGate { Compute::invalidBufferId, Compute::invalidBufferId }; ///< Ping-pong VRAM gate staging slots.
-        std::array<Compute::BufferId, 2> stageUp { Compute::invalidBufferId, Compute::invalidBufferId }; ///< Ping-pong VRAM up staging slots.
-        std::array<Compute::BufferId, 2> stageDown { Compute::invalidBufferId, Compute::invalidBufferId }; ///< Ping-pong VRAM down staging slots.
+        std::array<compute::BufferId, 2> stageGate { compute::invalidBufferId, compute::invalidBufferId }; ///< Ping-pong VRAM gate staging slots.
+        std::array<compute::BufferId, 2> stageUp { compute::invalidBufferId, compute::invalidBufferId }; ///< Ping-pong VRAM up staging slots.
+        std::array<compute::BufferId, 2> stageDown { compute::invalidBufferId, compute::invalidBufferId }; ///< Ping-pong VRAM down staging slots.
         std::size_t stageGateBytes { 0 }; ///< Capacity of each `stageGate` slot in bytes.
         std::size_t stageUpBytes { 0 }; ///< Capacity of each `stageUp` slot in bytes.
         std::size_t stageDownBytes { 0 }; ///< Capacity of each `stageDown` slot in bytes.
 
         // Native Qwen4 MTP (`blk.40`) scratch buffers (allocated only when `m_mtpActive`, REQ-019-01).
-        Compute::BufferId bufMtpLastHidden { Compute::invalidBufferId }; ///< Latest trunk `res_hc` `[hcDim]` carried across chunks & snapshots.
-        Compute::BufferId bufMtpChainHidden { Compute::invalidBufferId }; ///< MTP output `res_hc` `[hcDim]` for chained draft steps.
-        Compute::BufferId bufMtpBatchH { Compute::invalidBufferId }; ///< Pending decode hidden states `[kMaxSpecBatch, hcDim]`.
-        Compute::BufferId bufMtpENorm { Compute::invalidBufferId }; ///< Single-token MTP embedding norm scratch `[hiddenDim]`.
-        Compute::BufferId bufMtpEhIn { Compute::invalidBufferId }; ///< Single-token MTP `[e_norm; h_norm]` concat `[hcCount * 2 * hiddenDim]`.
-        Compute::BufferId bufBatchMtpENorm { Compute::invalidBufferId }; ///< Batched MTP embedding norm scratch `[B, hiddenDim]`.
-        Compute::BufferId bufBatchMtpEhIn { Compute::invalidBufferId }; ///< Batched MTP `[e_norm; h_norm]` concat `[B, hcCount * 2 * hiddenDim]`.
-        Compute::BufferId bufDflashMeanTmp { Compute::invalidBufferId }; ///< Scratch `[maxBatch, hiddenDim]` for DFlash2 tap (`REQ-021-02`).
-        Compute::BufferId bufDflashConcat { Compute::invalidBufferId }; ///< Concatenated `[maxBatch, nTarget * hiddenDim]` (`REQ-021-02`).
+        compute::BufferId bufMtpLastHidden { compute::invalidBufferId }; ///< Latest trunk `res_hc` `[hcDim]` carried across chunks & snapshots.
+        compute::BufferId bufMtpChainHidden { compute::invalidBufferId }; ///< MTP output `res_hc` `[hcDim]` for chained draft steps.
+        compute::BufferId bufMtpBatchH { compute::invalidBufferId }; ///< Pending decode hidden states `[kMaxSpecBatch, hcDim]`.
+        compute::BufferId bufMtpENorm { compute::invalidBufferId }; ///< Single-token MTP embedding norm scratch `[hiddenDim]`.
+        compute::BufferId bufMtpEhIn { compute::invalidBufferId }; ///< Single-token MTP `[e_norm; h_norm]` concat `[hcCount * 2 * hiddenDim]`.
+        compute::BufferId bufBatchMtpENorm { compute::invalidBufferId }; ///< Batched MTP embedding norm scratch `[B, hiddenDim]`.
+        compute::BufferId bufBatchMtpEhIn { compute::invalidBufferId }; ///< Batched MTP `[e_norm; h_norm]` concat `[B, hcCount * 2 * hiddenDim]`.
+        compute::BufferId bufDflashMeanTmp { compute::invalidBufferId }; ///< Scratch `[maxBatch, hiddenDim]` for DFlash2 tap (`REQ-021-02`).
+        compute::BufferId bufDflashConcat { compute::invalidBufferId }; ///< Concatenated `[maxBatch, nTarget * hiddenDim]` (`REQ-021-02`).
         std::size_t dflashBufBatchCap { 0 }; ///< Allocated batch capacity of DFlash2 tap buffers.
 
         // QSA sparse indexer scratch buffers (allocated only when `m_qsaActive`, REQ-019-01).
-        Compute::BufferId bufIdxKRaw { Compute::invalidBufferId }; ///< Single-token raw indexer key `[idxDim]`.
-        Compute::BufferId bufIdxQ { Compute::invalidBufferId }; ///< Single-token indexer query `[idxHeads * idxDim]`.
-        Compute::BufferId bufQsaSelIdx { Compute::invalidBufferId }; ///< Single-token selected KV indices `[maxSelected]`.
-        Compute::BufferId bufQsaSelCnt { Compute::invalidBufferId }; ///< Single-token selected KV count `[1]`.
-        Compute::BufferId bufBatchIdxKRaw { Compute::invalidBufferId }; ///< Batched raw indexer keys `[B, idxDim]`.
-        Compute::BufferId bufBatchIdxQ { Compute::invalidBufferId }; ///< Batched indexer queries `[B, idxHeads * idxDim]`.
-        Compute::BufferId bufBatchQsaSelIdx { Compute::invalidBufferId }; ///< Batched selected KV indices `[B, maxSelected]`.
-        Compute::BufferId bufBatchQsaSelCnt { Compute::invalidBufferId }; ///< Batched selected KV counts `[B]`.
+        compute::BufferId bufIdxKRaw { compute::invalidBufferId }; ///< Single-token raw indexer key `[idxDim]`.
+        compute::BufferId bufIdxQ { compute::invalidBufferId }; ///< Single-token indexer query `[idxHeads * idxDim]`.
+        compute::BufferId bufQsaSelIdx { compute::invalidBufferId }; ///< Single-token selected KV indices `[maxSelected]`.
+        compute::BufferId bufQsaSelCnt { compute::invalidBufferId }; ///< Single-token selected KV count `[1]`.
+        compute::BufferId bufBatchIdxKRaw { compute::invalidBufferId }; ///< Batched raw indexer keys `[B, idxDim]`.
+        compute::BufferId bufBatchIdxQ { compute::invalidBufferId }; ///< Batched indexer queries `[B, idxHeads * idxDim]`.
+        compute::BufferId bufBatchQsaSelIdx { compute::invalidBufferId }; ///< Batched selected KV indices `[B, maxSelected]`.
+        compute::BufferId bufBatchQsaSelCnt { compute::invalidBufferId }; ///< Batched selected KV counts `[B]`.
     };
 
     /// @brief Native Qwen4 NextN/MTP (`blk.<numLayers>`) head weights and decoder block (`REQ-019-01`).
@@ -764,16 +769,16 @@ private:
         std::size_t eNormElems { 0 }; ///< Element count of `nextn.enorm`.
         std::size_t hNormElems { 0 }; ///< Element count of `nextn.hnorm`.
         std::size_t hcHeadNormElems { 0 }; ///< Element count of `nextn.hc_head_norm`.
-        Compute::BufferId eNormDev { Compute::invalidBufferId }; ///< PP `nextn.enorm` `[hiddenDim]`.
-        Compute::BufferId hNormDev { Compute::invalidBufferId }; ///< PP `nextn.hnorm` `[hcDim]` or `[hiddenDim]`.
+        compute::BufferId eNormDev { compute::invalidBufferId }; ///< PP `nextn.enorm` `[hiddenDim]`.
+        compute::BufferId hNormDev { compute::invalidBufferId }; ///< PP `nextn.hnorm` `[hcDim]` or `[hiddenDim]`.
         DeviceWeight ehProj; ///< PP `nextn.eh_proj` `[hiddenDim, 2 * hiddenDim]`.
-        Compute::BufferId hcHeadNormDev { Compute::invalidBufferId }; ///< PP `nextn.hc_head_norm`.
+        compute::BufferId hcHeadNormDev { compute::invalidBufferId }; ///< PP `nextn.hc_head_norm`.
         DeviceWeight hcHeadDown; ///< PP `nextn.hc_head_down` `[hcLowRank, hcDim]`.
         DeviceWeight hcHeadUp; ///< PP `nextn.hc_head_up` `[hcDim, hcLowRank]`.
-        std::vector<Compute::BufferId> eNormShards; ///< TP replicated `nextn.enorm` per rank.
-        std::vector<Compute::BufferId> hNormShards; ///< TP replicated `nextn.hnorm` per rank.
+        std::vector<compute::BufferId> eNormShards; ///< TP replicated `nextn.enorm` per rank.
+        std::vector<compute::BufferId> hNormShards; ///< TP replicated `nextn.hnorm` per rank.
         std::vector<DeviceWeight> ehProjShards; ///< TP replicated `nextn.eh_proj` per rank.
-        std::vector<Compute::BufferId> hcHeadNormShards; ///< TP replicated `nextn.hc_head_norm` per rank.
+        std::vector<compute::BufferId> hcHeadNormShards; ///< TP replicated `nextn.hc_head_norm` per rank.
         std::vector<DeviceWeight> hcHeadDownShards; ///< TP replicated `nextn.hc_head_down` per rank.
         std::vector<DeviceWeight> hcHeadUpShards; ///< TP replicated `nextn.hc_head_up` per rank.
         LayerWeights layer; ///< Full-attention + Sparse MoE decoder block (`isRecurrent = false`, `hasPle = false`).
@@ -788,9 +793,9 @@ private:
 
     /// @brief Parameter bundle passed to the `Qwen4ExpModelRunner` constructor (`REQ-019-01`).
     struct Qwen4ExpInitArgs {
-        std::unique_ptr<Gguf::ShardedModel> model; ///< Owning `ShardedModel`.
-        Tokenizer::BpeTokenizer tokenizer; ///< Loaded BPE tokenizer.
-        std::vector<std::shared_ptr<Compute::Backend>> backends; ///< Ordered compute backend handles.
+        std::unique_ptr<gguf::ShardedModel> model; ///< Owning `ShardedModel`.
+        tokenizer::BpeTokenizer tokenizer; ///< Loaded BPE tokenizer.
+        std::vector<std::shared_ptr<compute::Backend>> backends; ///< Ordered compute backend handles.
         Qwen4ExpConfig config; ///< Parsed hyperparameters.
         Qwen4ExpRunnerOptions options; ///< Runtime options.
     };
@@ -800,7 +805,7 @@ private:
 
     /// @brief Weight bundle for Hyper-Connection stream mixing (`REQ-019-04`, `REQ-019-05`).
     struct HcMixWeights {
-        Compute::BufferId normWeightDev { Compute::invalidBufferId }; ///< Device grouped RMSNorm gamma buffer.
+        compute::BufferId normWeightDev { compute::invalidBufferId }; ///< Device grouped RMSNorm gamma buffer.
         std::size_t normElems { 0 }; ///< Element count of `normWeightDev`.
         const DeviceWeight* downInject { nullptr }; ///< Down+inject matrix `[hcLowRank + hcCount, hcDim]`.
         const DeviceWeight* up { nullptr }; ///< Up-projection matrix `[hcDim, hcLowRank]`.
@@ -845,8 +850,8 @@ private:
     /// @return Initialized `Qwen4ExpModelRunner`, or pre-commit `500` `APIError`.
     /// @throws std::bad_alloc if allocations fail.
     [[nodiscard]] static std::expected<std::unique_ptr<Qwen4ExpModelRunner>, herald::types::APIError> initialize(
-        std::unique_ptr<Gguf::ShardedModel> model,
-        std::vector<std::shared_ptr<Compute::Backend>> backends,
+        std::unique_ptr<gguf::ShardedModel> model,
+        std::vector<std::shared_ptr<compute::Backend>> backends,
         Qwen4ExpRunnerOptions options);
 
     /// @brief Releases all allocated backend buffers across all device slots.
@@ -866,9 +871,9 @@ private:
     /// @throws None (noexcept).
     [[nodiscard]] std::expected<void, herald::types::APIError> matVec(
         DeviceSlot& dev,
-        Compute::BufferId dst,
+        compute::BufferId dst,
         const DeviceWeight& w,
-        Compute::BufferId vec) const noexcept;
+        compute::BufferId vec) const noexcept;
 
     /// @brief Dispatches a batched matrix-matrix product on `dev.backend` according to `w.type` (`REQ-008`, `REQ-019-01`).
     /// @param[in,out] dev Owning device slot.
@@ -880,9 +885,9 @@ private:
     /// @throws None (noexcept).
     [[nodiscard]] std::expected<void, herald::types::APIError> matMat(
         DeviceSlot& dev,
-        Compute::BufferId dst,
+        compute::BufferId dst,
         const DeviceWeight& w,
-        Compute::BufferId mat,
+        compute::BufferId mat,
         std::size_t batch) const noexcept;
 
     /// @brief Ensures all full-attention KV caches hold at least `requiredTokens` (`--kv-grow`, `--kv-streaming`, `REQ-019-01`).
@@ -920,7 +925,7 @@ private:
     [[nodiscard]] std::expected<void, herald::types::APIError> runHcMixBatch(
         DeviceSlot& dev,
         const HcMixWeights& weights,
-        std::size_t batch) noexcept;
+        std::size_t batch) const noexcept;
 
     /// @brief Runs the post-norm portion of batched Hyper-Connection stream mixing (`REQ-008`, `REQ-019-01`).
     /// @details Skips `groupedRmsNorm` because `dev.bufBatchHcIn` was already populated by a fused
@@ -935,7 +940,7 @@ private:
         DeviceSlot& dev,
         const DeviceWeight& downInject,
         const DeviceWeight& up,
-        std::size_t batch) noexcept;
+        std::size_t batch) const noexcept;
 
     /// @brief Executes batched PLE n-gram lookup/projection and sequential dilated conv1d updates (`REQ-019-01`, `REQ-020-02`).
     /// @param[in,out] dev Device slot owning `layer`.
@@ -971,6 +976,14 @@ private:
     /// @return Empty expected on success, or `500` `APIError`.
     /// @throws None (noexcept).
     [[nodiscard]] std::expected<void, herald::types::APIError> preparePleEmbeddingHost(std::uint32_t tokenId) noexcept;
+
+    /// @brief Reads and dequantizes one row of `m_pleTable`, using `pread()` when backed by OpenZFS (`REQ-019-01`).
+    /// @param[in] row Zero-based row index in `[0, m_pleTable.ne1)`.
+    /// @param[in] headDim Element count per PLE head.
+    /// @param[out] out Destination float buffer of length `headDim`.
+    /// @return `true` on success, `false` on I/O or unsupported quantization format.
+    /// @throws None (noexcept).
+    [[nodiscard]] bool dequantizePleRow(std::uint64_t row, std::size_t headDim, float* out) const noexcept;
 
     /// @brief Prepares batched n-gram PLE embeddings into `outEmb`, parallelizing large chunks (`REQ-008`, `REQ-019-01`).
     /// @param[in] tokens Batch of token IDs.
@@ -1083,10 +1096,10 @@ private:
     /// @throws None (noexcept).
     [[nodiscard]] std::expected<void, herald::types::APIError> runHcMixDevice(
         DeviceSlot& dev,
-        Compute::BufferId normWeightDev,
+        compute::BufferId normWeightDev,
         std::size_t normElems,
         const DeviceWeight& downInject,
-        const DeviceWeight& up) noexcept;
+        const DeviceWeight& up) const noexcept;
 
     /// @brief Runs the post-norm portion of single-token Hyper-Connection stream mixing (`REQ-008`, `REQ-019-01`).
     /// @details Skips `groupedRmsNorm` because `dev.bufHcIn` was already populated by a fused
@@ -1099,7 +1112,7 @@ private:
     [[nodiscard]] std::expected<void, herald::types::APIError> runHcMixPostNormDevice(
         DeviceSlot& dev,
         const DeviceWeight& downInject,
-        const DeviceWeight& up) noexcept;
+        const DeviceWeight& up) const noexcept;
 
     /// @brief Executes the PLE n-gram lookup, gating, and dilated depthwise conv1d on `resHc`.
     /// @param[in,out] dev Device slot owning `layer`.
@@ -1169,7 +1182,7 @@ private:
     [[nodiscard]] std::expected<void, herald::types::APIError> runMoeFfnShard(
         DeviceSlot& dev,
         const LayerWeights& layer,
-        const LayerShard& shard) noexcept;
+        const LayerShard& shard) const noexcept;
 
     /// @brief Executes one rank's batched tensor-sharded Sparse MoE FFN (`REQ-008`, `REQ-019-01`).
     /// @param[in,out] dev Rank device slot.
@@ -1182,7 +1195,7 @@ private:
         DeviceSlot& dev,
         const LayerWeights& layer,
         const LayerShard& shard,
-        std::size_t batch) noexcept;
+        std::size_t batch) const noexcept;
 
     /// @brief Applies repetition and presence penalties on-device across PP or TP ranks (`REQ-019-07`).
     /// @param[in] request Active request parameters.
@@ -1229,7 +1242,7 @@ private:
     /// @throws std::bad_alloc if host staging buffers fail to resize.
     [[nodiscard]] std::expected<void, herald::types::APIError> forwardMtpToken(
         std::uint32_t tokenId,
-        Compute::BufferId hBuf,
+        compute::BufferId hBuf,
         std::size_t kvPos,
         std::size_t ropePos,
         bool computeLogits);
@@ -1246,7 +1259,7 @@ private:
     /// @throws std::bad_alloc if host staging buffers fail to resize.
     [[nodiscard]] std::expected<void, herald::types::APIError> forwardMtpBatch(
         std::span<const std::uint32_t> tokens,
-        Compute::BufferId hBuf,
+        compute::BufferId hBuf,
         std::size_t kvPosStart,
         std::size_t ropePosStart,
         bool computeLogits);
@@ -1257,8 +1270,8 @@ private:
     /// @throws std::bad_alloc if host staging buffers fail to resize.
     [[nodiscard]] std::expected<void, herald::types::APIError> runMtpForward(const MtpForwardArgs& args);
 
-    std::unique_ptr<Gguf::ShardedModel> m_model; ///< Owned multi-shard GGUF v3 mappings.
-    Tokenizer::BpeTokenizer m_tokenizer; ///< Loaded GPT-2 BPE tokenizer.
+    std::unique_ptr<gguf::ShardedModel> m_model; ///< Owned multi-shard GGUF v3 mappings.
+    tokenizer::BpeTokenizer m_tokenizer; ///< Loaded GPT-2 BPE tokenizer.
     std::vector<DeviceSlot> m_devices; ///< Ordered pipeline-parallel device slots (`REQ-008`, `REQ-019-01`).
     std::vector<std::size_t> m_perDeviceLayerCounts; ///< Layer counts assigned to each device slot.
     std::size_t m_outputDeviceIdx { 0 }; ///< Device slot owning `output_hc_*`, `lmHead`, and logit buffers.
@@ -1272,7 +1285,7 @@ private:
     std::size_t m_tpLocalShFfn { 0 }; ///< Per-rank shared expert intermediate width in TP mode.
     std::vector<DeviceWeight> m_lmHeadShards; ///< Per-rank row-sharded LM head weights in TP mode.
     std::vector<std::size_t> m_lmHeadRowOffsets; ///< Per-rank starting vocab row index in TP mode.
-    std::vector<Compute::BufferId> m_outputHcNormShards; ///< Replicated output HC norm per rank in TP mode.
+    std::vector<compute::BufferId> m_outputHcNormShards; ///< Replicated output HC norm per rank in TP mode.
     std::vector<DeviceWeight> m_outputHcDownShards; ///< Replicated output HC down per rank in TP mode.
     std::vector<DeviceWeight> m_outputHcUpShards; ///< Replicated output HC up per rank in TP mode.
     std::vector<std::vector<float>> m_hTpPartials; ///< Host FP32 staging buffers per TP rank.
@@ -1293,9 +1306,11 @@ private:
 
     // Model-level tensors.
     HostTensor m_tokEmbd; ///< Zero-copy `token_embd.weight`.
-    HostTensor m_pleTable; ///< Zero-copy shard-2 `per_layer_token_embd.weight`.
+    HostTensor m_pleTable; ///< Shard-2 `per_layer_token_embd.weight`.
+    std::size_t m_pleShardIndex { 0 }; ///< Shard index owning `m_pleTable`.
+    bool m_pleUsePread { false }; ///< `true` when `m_pleTable` resides on OpenZFS (use `pread` for ARC).
     std::vector<float> m_outputHcNorm; ///< Final HC mixer norm gamma `[hiddenDim]` (or `[hcDim]`).
-    Compute::BufferId m_outputHcNormDev { Compute::invalidBufferId }; ///< Device copy of `m_outputHcNorm`.
+    compute::BufferId m_outputHcNormDev { compute::invalidBufferId }; ///< Device copy of `m_outputHcNorm`.
     std::size_t m_outputHcNormElems { 0 }; ///< Logical element count of `m_outputHcNorm`.
     DeviceWeight m_outputHcDown; ///< Final HC down projection `[hcLowRank, hcDim]`.
     DeviceWeight m_outputHcUp; ///< Final HC up projection `[hcDim, hcLowRank]`.
@@ -1376,7 +1391,7 @@ private:
     std::atomic<std::size_t> m_prefixCacheBytesAtomic { 0 }; ///< Lock-free resident snapshot byte gauge (`REQ-018-05`).
     std::atomic<std::uint64_t> m_nextToolCallBatchId { 0 }; ///< Monotonic counter ensuring unique multi-turn tool call IDs (`REQ-013-05`).
     bool m_specAllocated { false }; ///< `true` once speculative rollback and verify-logit buffers are allocated (`REQ-020-02`).
-    Speculative::ProposerStats m_lastSpecStats { }; ///< Draftless speculative counters from the last request (`REQ-020-02`).
+    speculative::ProposerStats m_lastSpecStats { }; ///< Draftless speculative counters from the last request (`REQ-020-02`).
     std::atomic<std::uint64_t> m_specDraftsProposedTotal { 0 }; ///< Lock-free cumulative draftless proposed drafts (`REQ-018-05`, `REQ-020-02`).
     std::atomic<std::uint64_t> m_specDraftsAcceptedTotal { 0 }; ///< Lock-free cumulative draftless accepted drafts (`REQ-018-05`, `REQ-020-02`).
     std::atomic<std::uint64_t> m_specDraftsExaminedTotal { 0 }; ///< Lock-free cumulative draftless examined drafts (`REQ-018-05`, `REQ-020-02`).
@@ -1401,7 +1416,7 @@ private:
     [[nodiscard]] std::expected<void, herald::types::APIError> tapDflashLayer(
         DeviceSlot& dev,
         std::size_t il,
-        Compute::BufferId resHcBuf,
+        compute::BufferId resHcBuf,
         std::size_t batch);
 
     /// @brief Uploads committed tapped features from `m_dflashTapHost` into DFlash2 KV cache (`REQ-021-02`).

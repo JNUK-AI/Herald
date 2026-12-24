@@ -79,8 +79,8 @@ int main()
     expect(stateToString(RequestState::SendError) == "SendError", "state SendError");
     expect(stateToString(RequestState::Done) == "Done", "state Done");
 
-    const auto err = makeApiError(Http::StatusCode::BadRequest, "bad", "invalid_request_error", "bad_code", "param");
-    expect(err.httpStatus == Http::StatusCode::BadRequest && err.message == "bad", "makeApiError");
+    const auto err = makeApiError(http::StatusCode::BadRequest, "bad", "invalid_request_error", "bad_code", "param");
+    expect(err.httpStatus == http::StatusCode::BadRequest && err.message == "bad", "makeApiError");
 
     std::cout << "TypesCoverageTest PASSED\n";
     return EXIT_SUCCESS;

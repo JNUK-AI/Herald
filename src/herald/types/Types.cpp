@@ -30,7 +30,7 @@ namespace {
 
 } // namespace
 
-std::expected<TokenUsage, Http::StatusCode> makeTokenUsage(
+std::expected<TokenUsage, http::StatusCode> makeTokenUsage(
     std::uint64_t prompt,
     std::uint64_t completion,
     std::uint64_t cached,
@@ -38,17 +38,17 @@ std::expected<TokenUsage, Http::StatusCode> makeTokenUsage(
     std::optional<std::uint64_t> decodeUs) noexcept
 {
     // REQ-005-01 / REQ005_UsageAccountingInv: reject unsigned wraparound or cached > prompt.
-    if (prompt > std::numeric_limits<std::uint64_t>::max() - completion || cached > prompt) {
-        return std::unexpected(Http::StatusCode::InternalServerError);
+    if ((prompt > std::numeric_limits<std::uint64_t>::max() - completion) || (cached > prompt)) {
+        return std::unexpected(http::StatusCode::InternalServerError);
     }
 
     return TokenUsage {
-        .promptTokens = prompt,
+        .promptTokens     = prompt,
         .completionTokens = completion,
-        .totalTokens = prompt + completion,
-        .cachedTokens = cached,
-        .prefillUs = prefillUs,
-        .decodeUs = decodeUs
+        .totalTokens      = prompt + completion,
+        .cachedTokens     = cached,
+        .prefillUs        = prefillUs,
+        .decodeUs         = decodeUs
     };
 }
 
@@ -64,7 +64,7 @@ std::string_view roleToString(MessageRole role) noexcept
     case MessageRole::Tool:
         return "tool";
     default:
-        std::unreachable();
+        return "";
     }
 }
 
@@ -99,7 +99,7 @@ std::string_view finishReasonToString(FinishReason reason) noexcept
     case FinishReason::FunctionCall:
         return "function_call";
     default:
-        std::unreachable();
+        return "";
     }
 }
 
@@ -113,17 +113,17 @@ std::string_view stateToString(RequestState state) noexcept
 }
 
 APIError makeApiError(
-    Http::StatusCode status,
+    http::StatusCode status,
     std::string message,
     std::string type,
     std::optional<std::string> code,
     std::optional<std::string> param)
 {
     return APIError {
-        .message = std::move(message),
-        .type = std::move(type),
-        .code = std::move(code),
-        .param = std::move(param),
+        .message    = std::move(message),
+        .type       = std::move(type),
+        .code       = std::move(code),
+        .param      = std::move(param),
         .httpStatus = status
     };
 }

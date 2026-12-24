@@ -30,7 +30,7 @@ struct ServerConfig {
 
 /// @brief Outcome of handling a single raw HTTP/1.1 request (`HeraldServer.tla`, `TerminalCleanInv`).
 struct HandledResponse {
-    Http::StatusCode status { Http::StatusCode::Ok }; ///< Final HTTP status code (`200/204/400/401/404/405/429/500`).
+    http::StatusCode status { http::StatusCode::Ok }; ///< Final HTTP status code (`200/204/400/401/404/405/429/500`).
     std::string wireBytes; ///< Complete serialized HTTP/1.1 wire bytes.
     herald::types::RequestState finalState { herald::types::RequestState::Done }; ///< Final `HandleChatCompletion` state (always `Done`).
     bool headersCommitted { false }; ///< `true` once response headers were committed.
@@ -39,8 +39,8 @@ struct HandledResponse {
 };
 
 /// @brief Top-level `InferenceServer` executing the 13-state `HandleChatCompletion` state machine (`REQ-001-02`..`REQ-011`).
-/// @details Composes `RequestHandler`, `ResponseSerializer`, `ModelRunner`, `Http::ResponseWriter`,
-///          and `SSE::StreamEncoder`. Enforces `NoErrorAfterSSECommitInv`, `REQ005_UsageAccountingInv`,
+/// @details Composes `RequestHandler`, `ResponseSerializer`, `ModelRunner`, `http::ResponseWriter`,
+///          and `sse::StreamEncoder`. Enforces `NoErrorAfterSSECommitInv`, `REQ005_UsageAccountingInv`,
 ///          and `TerminalCleanInv` structurally via an exhaustive `switch` with no `default:`.
 class InferenceServer {
 public:
@@ -84,7 +84,7 @@ public:
 
     /// @brief Cancels and wakes any requests waiting in the runner's admission queue (`REQ-014-01`).
     /// @throws None (noexcept).
-    void cancelPendingRequests() noexcept { m_modelRunner.cancelQueuedSlots(); }
+    void cancelPendingRequests() noexcept { this->m_modelRunner.cancelQueuedSlots(); }
 
     /// @brief Renders all server and runner metrics in Prometheus text exposition format 0.0.4 (`REQ-018-03`).
     /// @return Formatted Prometheus metrics payload.
@@ -94,7 +94,7 @@ public:
 private:
     /// @brief Compact telemetry payload passed to `recordTelemetry` (`REQ-018-03`).
     struct TelemetryEvent {
-        Http::StatusCode status { Http::StatusCode::Ok }; ///< Final HTTP status code.
+        http::StatusCode status { http::StatusCode::Ok }; ///< Final HTTP status code.
         std::string_view route; ///< Matched route label.
         std::uint64_t durationUs { 0 }; ///< Total request wall-clock duration in microseconds.
         std::optional<std::uint64_t> ttftUs { }; ///< Optional time-to-first-token duration in microseconds.

@@ -27,17 +27,17 @@ namespace {
     /// @throws std::bad_alloc if string copying fails.
     [[nodiscard]] herald::types::APIError runnerError(std::string message, std::string code = "model_execution_error")
     {
-        return herald::types::makeApiError(Http::StatusCode::InternalServerError, std::move(message), "server_error", std::move(code));
+        return herald::types::makeApiError(http::StatusCode::InternalServerError, std::move(message), "server_error", std::move(code));
     }
 
-    /// @brief Converts a `Compute::ErrorCode` into a `500` `APIError`.
+    /// @brief Converts a `compute::ErrorCode` into a `500` `APIError`.
     /// @param[in] err Compute backend error code.
     /// @param[in] code Machine-readable error code.
     /// @return Populated `APIError`.
     /// @throws std::bad_alloc if string copying fails.
-    [[nodiscard]] herald::types::APIError computeErr(Compute::ErrorCode err, std::string code = "model_execution_error")
+    [[nodiscard]] herald::types::APIError computeErr(compute::ErrorCode err, std::string code = "model_execution_error")
     {
-        return runnerError(std::string(Compute::describeError(err)), std::move(code));
+        return runnerError(std::string(compute::describeError(err)), std::move(code));
     }
 
     /// @brief Returns whether `id` has already appeared in `seenTokens` or speculative `extraSeen` (`REQ-009`).
@@ -84,7 +84,7 @@ namespace {
     template <typename Fn>
     void parallelRange(std::size_t count, std::size_t numThreads, Fn&& fn)
     {
-        if (numThreads <= 1 || count <= 1) {
+        if ((numThreads <= 1) || (count <= 1)) {
             fn(0, count);
             return;
         }
@@ -114,8 +114,8 @@ namespace {
         outBytes.resize(src.size() * sizeof(std::uint16_t));
         parallelRange(src.size(), numThreads, [&](std::size_t begin, std::size_t end) noexcept {
             for (std::size_t i = begin; i < end; ++i) {
-                const float clamped = std::isfinite(src[i]) ? std::clamp(src[i], -65504.0F, 65504.0F) : 0.0F;
-                const std::uint16_t h = Gguf::float32ToFp16(clamped);
+                const float clamped   = std::isfinite(src[i]) ? std::clamp(src[i], -65504.0F, 65504.0F) : 0.0F;
+                const std::uint16_t h = gguf::float32ToFp16(clamped);
                 std::memcpy(outBytes.data() + i * sizeof(std::uint16_t), &h, sizeof(h));
             }
         });
@@ -128,18 +128,18 @@ namespace {
     /// @throws std::bad_alloc if resizing `outBytes` fails.
     void packQ80(std::span<const float> src, std::size_t numThreads, std::vector<std::byte>& outBytes)
     {
-        const std::size_t n = src.size();
-        const std::size_t blocks = (n + Gguf::q80BlockElements - 1) / Gguf::q80BlockElements;
-        outBytes.resize(blocks * sizeof(Gguf::BlockQ80));
+        const std::size_t n      = src.size();
+        const std::size_t blocks = (n + gguf::q80BlockElements - 1) / gguf::q80BlockElements;
+        outBytes.resize(blocks * sizeof(gguf::BlockQ80));
         parallelRange(blocks, numThreads, [&](std::size_t begin, std::size_t end) noexcept {
-            std::array<float, Gguf::q80BlockElements> tile { };
+            std::array<float, gguf::q80BlockElements> tile { };
             for (std::size_t b = begin; b < end; ++b) {
                 tile.fill(0.0F);
-                const std::size_t start = b * Gguf::q80BlockElements;
-                const std::size_t take = std::min(Gguf::q80BlockElements, n - start);
+                const std::size_t start = b * gguf::q80BlockElements;
+                const std::size_t take  = std::min(gguf::q80BlockElements, n - start);
                 std::copy_n(src.data() + start, take, tile.data());
-                Gguf::BlockQ80 blk { };
-                Gguf::quantizeQ80(tile, blk);
+                gguf::BlockQ80 blk { };
+                gguf::quantizeQ80(tile, blk);
                 std::memcpy(outBytes.data() + b * sizeof(blk), &blk, sizeof(blk));
             }
         });
@@ -152,21 +152,33 @@ namespace {
     /// @throws std::bad_alloc if resizing `outBytes` fails.
     void packQ40(std::span<const float> src, std::size_t numThreads, std::vector<std::byte>& outBytes)
     {
-        const std::size_t n = src.size();
-        const std::size_t blocks = (n + Gguf::q40BlockElements - 1) / Gguf::q40BlockElements;
-        outBytes.resize(blocks * sizeof(Gguf::BlockQ40));
+        const std::size_t n      = src.size();
+        const std::size_t blocks = (n + gguf::q40BlockElements - 1) / gguf::q40BlockElements;
+        outBytes.resize(blocks * sizeof(gguf::BlockQ40));
         parallelRange(blocks, numThreads, [&](std::size_t begin, std::size_t end) noexcept {
-            std::array<float, Gguf::q40BlockElements> tile { };
+            std::array<float, gguf::q40BlockElements> tile { };
             for (std::size_t b = begin; b < end; ++b) {
                 tile.fill(0.0F);
-                const std::size_t start = b * Gguf::q40BlockElements;
-                const std::size_t take = std::min(Gguf::q40BlockElements, n - start);
+                const std::size_t start = b * gguf::q40BlockElements;
+                const std::size_t take  = std::min(gguf::q40BlockElements, n - start);
                 std::copy_n(src.data() + start, take, tile.data());
-                Gguf::BlockQ40 blk { };
-                Gguf::quantizeQ40(tile, blk);
+                gguf::BlockQ40 blk { };
+                gguf::quantizeQ40(tile, blk);
                 std::memcpy(outBytes.data() + b * sizeof(blk), &blk, sizeof(blk));
             }
         });
+    }
+
+    /// @brief Packs a float buffer into raw IEEE-754 `F32` host bytes (`REQ-009`, `GGUF-003`).
+    /// @param[in] src Input float span.
+    /// @param[out] outBytes Destination byte vector (resized/overwritten).
+    /// @throws std::bad_alloc if resizing `outBytes` fails.
+    void packF32(std::span<const float> src, std::vector<std::byte>& outBytes)
+    {
+        outBytes.resize(src.size() * sizeof(float));
+        if (!src.empty()) {
+            std::memcpy(outBytes.data(), src.data(), outBytes.size());
+        }
     }
 
     /// @brief Packs a float buffer into `F32`, `F16`, `Q8_0`, or `Q4_0` host storage (`REQ-009`, `GGUF-003`).
@@ -182,23 +194,20 @@ namespace {
         const std::size_t numThreads = prefixPackThreads(src.size());
         switch (precision) {
         case herald::types::PrefixCachePrecision::F32:
-            outBytes.resize(src.size() * sizeof(float));
-            if (!src.empty()) {
-                std::memcpy(outBytes.data(), src.data(), outBytes.size());
-            }
-            return;
+            packF32(src, outBytes);
+            break;
         case herald::types::PrefixCachePrecision::F16:
             packF16(src, numThreads, outBytes);
-            return;
+            break;
         case herald::types::PrefixCachePrecision::Q8_0:
             packQ80(src, numThreads, outBytes);
-            return;
+            break;
         case herald::types::PrefixCachePrecision::Q4_0:
             packQ40(src, numThreads, outBytes);
-            return;
+            break;
         default:
             outBytes.clear();
-            return;
+            break;
         }
     }
 
@@ -213,7 +222,7 @@ namespace {
             for (std::size_t i = begin; i < end; ++i) {
                 std::uint16_t h = 0;
                 std::memcpy(&h, bytes.data() + i * sizeof(std::uint16_t), sizeof(h));
-                dst[i] = Gguf::fp16ToFloat32(h);
+                dst[i] = gguf::fp16ToFloat32(h);
             }
         });
     }
@@ -225,16 +234,16 @@ namespace {
     /// @throws None (noexcept).
     void unpackQ80(std::span<const std::byte> bytes, std::size_t numThreads, std::vector<float>& dst) noexcept
     {
-        const std::size_t n = dst.size();
-        const std::size_t blocks = (n + Gguf::q80BlockElements - 1) / Gguf::q80BlockElements;
+        const std::size_t n      = dst.size();
+        const std::size_t blocks = (n + gguf::q80BlockElements - 1) / gguf::q80BlockElements;
         parallelRange(blocks, numThreads, [&](std::size_t begin, std::size_t end) noexcept {
-            std::array<float, Gguf::q80BlockElements> tile { };
+            std::array<float, gguf::q80BlockElements> tile { };
             for (std::size_t b = begin; b < end; ++b) {
-                Gguf::BlockQ80 blk { };
+                gguf::BlockQ80 blk { };
                 std::memcpy(&blk, bytes.data() + b * sizeof(blk), sizeof(blk));
-                Gguf::dequantizeQ80(blk, tile);
-                const std::size_t start = b * Gguf::q80BlockElements;
-                std::copy_n(tile.data(), std::min(Gguf::q80BlockElements, n - start), dst.data() + start);
+                gguf::dequantizeQ80(blk, tile);
+                const std::size_t start = b * gguf::q80BlockElements;
+                std::copy_n(tile.data(), std::min(gguf::q80BlockElements, n - start), dst.data() + start);
             }
         });
     }
@@ -246,18 +255,30 @@ namespace {
     /// @throws None (noexcept).
     void unpackQ40(std::span<const std::byte> bytes, std::size_t numThreads, std::vector<float>& dst) noexcept
     {
-        const std::size_t n = dst.size();
-        const std::size_t blocks = (n + Gguf::q40BlockElements - 1) / Gguf::q40BlockElements;
+        const std::size_t n      = dst.size();
+        const std::size_t blocks = (n + gguf::q40BlockElements - 1) / gguf::q40BlockElements;
         parallelRange(blocks, numThreads, [&](std::size_t begin, std::size_t end) noexcept {
-            std::array<float, Gguf::q40BlockElements> tile { };
+            std::array<float, gguf::q40BlockElements> tile { };
             for (std::size_t b = begin; b < end; ++b) {
-                Gguf::BlockQ40 blk { };
+                gguf::BlockQ40 blk { };
                 std::memcpy(&blk, bytes.data() + b * sizeof(blk), sizeof(blk));
-                Gguf::dequantizeQ40(blk, tile);
-                const std::size_t start = b * Gguf::q40BlockElements;
-                std::copy_n(tile.data(), std::min(Gguf::q40BlockElements, n - start), dst.data() + start);
+                gguf::dequantizeQ40(blk, tile);
+                const std::size_t start = b * gguf::q40BlockElements;
+                std::copy_n(tile.data(), std::min(gguf::q40BlockElements, n - start), dst.data() + start);
             }
         });
+    }
+
+    /// @brief Unpacks raw IEEE-754 `F32` host bytes into a float destination vector (`REQ-009`, `GGUF-003`).
+    /// @param[in] elementCount Logical float count to restore.
+    /// @param[in] bytes Packed byte slice.
+    /// @param[out] dst Output float vector (already resized to `elementCount`).
+    /// @throws None (noexcept).
+    void unpackF32(std::size_t elementCount, std::span<const std::byte> bytes, std::vector<float>& dst) noexcept
+    {
+        if (elementCount > 0) {
+            std::memcpy(dst.data(), bytes.data(), elementCount * sizeof(float));
+        }
     }
 
     /// @brief Unpacks a host-stored `F32`, `F16`, `Q8_0`, or `Q4_0` payload into `dst` (`REQ-009`, `GGUF-003`).
@@ -276,21 +297,19 @@ namespace {
         const std::size_t numThreads = prefixPackThreads(elementCount);
         switch (precision) {
         case herald::types::PrefixCachePrecision::F32:
-            if (elementCount > 0) {
-                std::memcpy(dst.data(), bytes.data(), elementCount * sizeof(float));
-            }
-            return;
+            unpackF32(elementCount, bytes, dst);
+            break;
         case herald::types::PrefixCachePrecision::F16:
             unpackF16(bytes, numThreads, dst);
-            return;
+            break;
         case herald::types::PrefixCachePrecision::Q8_0:
             unpackQ80(bytes, numThreads, dst);
-            return;
+            break;
         case herald::types::PrefixCachePrecision::Q4_0:
             unpackQ40(bytes, numThreads, dst);
-            return;
+            break;
         default:
-            return;
+            break;
         }
     }
 
@@ -303,7 +322,7 @@ namespace {
         std::span<const std::uint32_t> prefix,
         std::span<const std::uint32_t> full) noexcept
     {
-        return !prefix.empty() && prefix.size() < full.size()
+        return !prefix.empty() && (prefix.size() < full.size())
             && std::equal(prefix.begin(), prefix.end(), full.begin());
     }
 
@@ -330,7 +349,7 @@ namespace {
     {
         std::uniform_real_distribution<double> u(0.0, 1.0);
         const double target = u(rng);
-        double acc = 0.0;
+        double acc          = 0.0;
         for (const std::pair<std::uint32_t, double>& entry : dist) {
             acc += entry.second;
             if (acc >= target) {
@@ -391,12 +410,12 @@ namespace {
     /// @throws None (noexcept).
     void applyMinPTruncation(double minP, std::vector<std::pair<std::uint32_t, double>>& distOut) noexcept
     {
-        if (minP <= 0.0 || distOut.empty()) {
+        if ((minP <= 0.0) || distOut.empty()) {
             return;
         }
         const double threshold = minP * distOut[0].second;
-        std::size_t keep = 1;
-        while (keep < distOut.size() && distOut[keep].second >= threshold) {
+        std::size_t keep       = 1;
+        while ((keep < distOut.size()) && (distOut[keep].second >= threshold)) {
             ++keep;
         }
         distOut.resize(keep);
@@ -418,7 +437,7 @@ namespace {
     void applyTopPTruncation(double topP, std::vector<std::pair<std::uint32_t, double>>& distOut) noexcept
     {
         double cumulative = 0.0;
-        std::size_t keep = 0;
+        std::size_t keep  = 0;
         for (const std::pair<std::uint32_t, double>& entry : distOut) {
             cumulative += entry.second;
             ++keep;
@@ -436,11 +455,11 @@ namespace {
     /// @param[in] type GGUF tensor quantization type.
     /// @return `true` if supported.
     /// @throws None (noexcept).
-    [[nodiscard]] bool isSupportedWeightType(Gguf::TensorType type) noexcept
+    [[nodiscard]] bool isSupportedWeightType(gguf::TensorType type) noexcept
     {
-        return type == Gguf::TensorType::F32 || type == Gguf::TensorType::Q4_K
-            || type == Gguf::TensorType::Q5_K || type == Gguf::TensorType::Q6_K
-            || type == Gguf::TensorType::Q8_0;
+        return (type == gguf::TensorType::F32) || (type == gguf::TensorType::Q4_K)
+            || (type == gguf::TensorType::Q5_K) || (type == gguf::TensorType::Q6_K)
+            || (type == gguf::TensorType::Q8_0);
     }
 
     /// @brief Collects unique IDs from `seenTokens` followed by `extraSeen` (`REQ-009`).
@@ -459,7 +478,7 @@ namespace {
         }
         const std::size_t baseSize = seenTokens.size();
         for (const std::uint32_t id : extraSeen) {
-            if (!seenTokens.contains(id) && std::find(uniqueIds.begin() + static_cast<std::ptrdiff_t>(baseSize), uniqueIds.end(), id) == uniqueIds.end()) {
+            if (!seenTokens.contains(id) && (std::find(uniqueIds.begin() + static_cast<std::ptrdiff_t>(baseSize), uniqueIds.end(), id) == uniqueIds.end())) {
                 uniqueIds.push_back(id);
             }
         }
@@ -502,13 +521,14 @@ namespace {
     [[nodiscard]] bool tokenPassesConstraintMask(
         std::string_view piece,
         const std::array<std::uint64_t, 4>& firstByteMask,
-        const Json::JsonConstraint& constraint) noexcept
+        const json::JsonConstraint& constraint) noexcept
     {
         if (piece.empty()) {
             return false;
         }
-        const unsigned char first = static_cast<unsigned char>(piece.front());
-        return ((firstByteMask[first >> 6] & (std::uint64_t { 1 } << (first & 63U))) != 0)
+        const unsigned char first  = static_cast<unsigned char>(piece.front());
+        const std::uint32_t firstU = static_cast<std::uint32_t>(first);
+        return ((firstByteMask[firstU >> 6U] & (std::uint64_t { 1 } << (firstU & 63U))) != 0)
             && constraint.canFeed(piece);
     }
 
@@ -516,11 +536,11 @@ namespace {
     /// @param[in] view Parsed GGUF v3 file view.
     /// @return `true` if all required hyperparameters exist and `blockCount > nextn`.
     /// @throws None (noexcept).
-    [[nodiscard]] bool hasRequiredQwen35Meta(const Gguf::FileView& view) noexcept
+    [[nodiscard]] bool hasRequiredQwen35Meta(const gguf::FileView& view) noexcept
     {
-        const std::uint32_t nextn = view.getUInt32("qwen35.nextn_predict_layers").value_or(0U);
+        const std::uint32_t nextn                 = view.getUInt32("qwen35.nextn_predict_layers").value_or(0U);
         const std::optional<std::uint32_t> blocks = view.getUInt32("qwen35.block_count");
-        if (!blocks || *blocks <= nextn) {
+        if (!blocks || (*blocks <= nextn)) {
             return false;
         }
         static constexpr std::array<const char*, 10> keys {
@@ -557,7 +577,7 @@ namespace {
     {
         if (applyRep) {
             const float rep = static_cast<float>(repPenalty);
-            val = (val > 0.0F) ? (val / rep) : (val * rep);
+            val             = (val > 0.0F) ? (val / rep) : (val * rep);
         }
         if (applyPres) {
             val -= static_cast<float>(presPenalty);
@@ -578,7 +598,7 @@ namespace {
         std::string_view piece,
         const std::array<std::uint64_t, 4>& mask,
         bool canStop,
-        const Json::JsonConstraint& constraint) noexcept
+        const json::JsonConstraint& constraint) noexcept
     {
         if ((flags & 1U) != 0) {
             return canStop;
@@ -595,9 +615,9 @@ namespace {
     void sortCandidatesDesc(std::vector<Candidate>& cands, std::size_t keep) noexcept
     {
         const auto cmp = [](const Candidate& a, const Candidate& b) noexcept {
-            return a.logit > b.logit || (a.logit == b.logit && a.id < b.id);
+            return (a.logit > b.logit) || ((a.logit == b.logit) && (a.id < b.id));
         };
-        if (keep == 0 || keep >= cands.size()) {
+        if ((keep == 0) || (keep >= cands.size())) {
             std::sort(cands.begin(), cands.end(), cmp);
             return;
         }
@@ -616,7 +636,7 @@ namespace {
         const ModelRunner::TokenCallback& onToken,
         std::optional<herald::types::StreamingToolCallParser>& toolParser)
     {
-        if (!tev.isReasoning && toolParser) {
+        if (!tev.isReasoning && toolParser.has_value()) {
             for (const herald::types::TokenEvent& ev : toolParser->feed(tev.text)) {
                 if (!onToken(ev)) {
                     return false;
@@ -633,7 +653,7 @@ namespace {
     /// @throws None (noexcept).
     [[nodiscard]] bool isControlTagPiece(std::string_view raw) noexcept
     {
-        return raw == "<think>" || raw == "</think>" || raw == "<tool_call>" || raw == "</tool_call>";
+        return (raw == "<think>") || (raw == "</think>") || (raw == "<tool_call>") || (raw == "</tool_call>");
     }
 
     /// @brief Uploads raw prefix cache bytes when non-empty (`REQ-009`).
@@ -643,9 +663,9 @@ namespace {
     /// @return `true` if empty or upload succeeds.
     /// @throws None (noexcept).
     [[nodiscard]] bool uploadRawPrefixBytes(
-        Compute::Backend& backend,
+        compute::Backend& backend,
         const std::vector<std::byte>& bytes,
-        Compute::BufferId dst) noexcept
+        compute::BufferId dst) noexcept
     {
         return bytes.empty() || backend.upload(dst, std::span<const std::byte>(bytes)).has_value();
     }
@@ -667,11 +687,11 @@ namespace {
     };
 
     [[nodiscard]] bool uploadPackedPrefixFloats(
-        Compute::Backend& backend,
-        Compute::BufferId dst,
+        compute::Backend& backend,
+        compute::BufferId dst,
         const PrefixUnpackArgs& args)
     {
-        if (args.elementCount == 0 || !args.bytes) {
+        if ((args.elementCount == 0) || !(args.bytes != nullptr)) {
             return true;
         }
         unpackFloatBuffer(args.elementCount, *args.bytes, args.precision, *args.scratch);
@@ -685,16 +705,16 @@ namespace {
     /// @param[in] outputNorm Model output norm buffer.
     /// @return Buffer handle to fuse, or `invalidBufferId`.
     /// @throws None (noexcept).
-    [[nodiscard]] Compute::BufferId resolveBatchNextNormId(
+    [[nodiscard]] compute::BufferId resolveBatchNextNormId(
         bool hasNextLayer,
         bool needFinalNorm,
-        Compute::BufferId nextNorm,
-        Compute::BufferId outputNorm) noexcept
+        compute::BufferId nextNorm,
+        compute::BufferId outputNorm) noexcept
     {
         if (hasNextLayer) {
             return nextNorm;
         }
-        return needFinalNorm ? outputNorm : Compute::invalidBufferId;
+        return needFinalNorm ? outputNorm : compute::invalidBufferId;
     }
 
     /// @brief Computes the initial RMSNorm gate for a batch pass when layers exist (`REQ-009`).
@@ -708,19 +728,19 @@ namespace {
     /// @return `true` if no layers exist or RMSNorm succeeds.
     /// @throws None (noexcept).
     struct InitBatchNormArgs {
-        Compute::BufferId normOut { Compute::invalidBufferId };
-        Compute::BufferId xIn { Compute::invalidBufferId };
-        Compute::BufferId firstNorm { Compute::invalidBufferId };
+        compute::BufferId normOut { compute::invalidBufferId };
+        compute::BufferId xIn { compute::invalidBufferId };
+        compute::BufferId firstNorm { compute::invalidBufferId };
         std::uint32_t hidden { 0 };
         std::size_t batch { 0 };
     };
 
-    [[nodiscard]] bool runInitBatchNorm(Compute::Backend& backend, const InitBatchNormArgs& args, float eps) noexcept
+    [[nodiscard]] bool runInitBatchNorm(compute::Backend& backend, const InitBatchNormArgs& args, float eps) noexcept
     {
-        if (args.firstNorm == Compute::invalidBufferId) {
+        if (args.firstNorm == compute::invalidBufferId) {
             return true;
         }
-        return backend.rmsNormBatch(args.normOut, args.xIn, args.firstNorm, args.hidden, args.batch, eps).has_value();
+        return backend.rmsNormBatch({ args.normOut, args.xIn, args.firstNorm, args.hidden, args.batch, eps }).has_value();
     }
 
     /// @brief Computes the GPU logit filter margin for tier-1 sampling (`REQ-009`).
@@ -739,8 +759,8 @@ namespace {
         bool hasConstraint) noexcept
     {
         const float tempMargin = isGreedy ? 0.0F : (16.0F * static_cast<float>(temperature));
-        const float penMargin = hasPenalty ? (static_cast<float>(std::abs(presencePenalty)) + 1e-3F) : 0.0F;
-        const float total = tempMargin + penMargin;
+        const float penMargin  = hasPenalty ? (static_cast<float>(std::abs(presencePenalty)) + 1e-3F) : 0.0F;
+        const float total      = tempMargin + penMargin;
         return hasConstraint ? std::max(total, 16.0F) : total;
     }
 
@@ -754,8 +774,8 @@ namespace {
     /// @return `true` when both downloads succeed.
     /// @throws None (noexcept).
     [[nodiscard]] bool downloadFilteredPair(
-        Compute::Backend& backend,
-        std::pair<Compute::BufferId, Compute::BufferId> bufs,
+        compute::Backend& backend,
+        std::pair<compute::BufferId, compute::BufferId> bufs,
         std::span<float> vals,
         std::span<std::uint32_t> ids) noexcept
     {
@@ -802,7 +822,7 @@ namespace {
     /// @throws None (noexcept).
     [[nodiscard]] bool hasEmitBudget(bool stopLoop, std::uint64_t completionTokens, std::uint64_t maxGen) noexcept
     {
-        return !stopLoop && completionTokens < maxGen;
+        return !stopLoop && (completionTokens < maxGen);
     }
 
     /// @brief Computes the remaining draftless speculation count for the current step (`REQ-009`).
@@ -820,8 +840,8 @@ namespace {
         std::uint64_t completionTokens,
         std::size_t specK) noexcept
     {
-        const std::size_t remCtx = (maxContext > pos + 1) ? (maxContext - pos - 1) : 0;
-        const std::size_t remGen = (maxGen > completionTokens + 1) ? static_cast<std::size_t>(maxGen - completionTokens - 1) : 0;
+        const std::size_t remCtx    = (maxContext > pos + 1) ? (maxContext - pos - 1) : 0;
+        const std::size_t remGen    = (maxGen > completionTokens + 1) ? static_cast<std::size_t>(maxGen - completionTokens - 1) : 0;
         const std::size_t maxDrafts = (specK > 1) ? (specK - 1) : 0;
         return std::min(maxDrafts, std::min(remGen, remCtx));
     }
@@ -834,7 +854,7 @@ namespace {
     /// @param[in] events Emitted thinking parser events.
     /// @throws std::bad_alloc if constraint buffers grow.
     void feedJsonConstraintEvents(
-        std::optional<Json::JsonConstraint>& constraint,
+        std::optional<json::JsonConstraint>& constraint,
         bool& active,
         bool thinkingEnded,
         std::string_view rawPiece,
@@ -874,10 +894,10 @@ namespace {
     /// @throws None (noexcept).
     [[nodiscard]] DecodeMode selectDecodeMode(bool mtpLoaded, bool hasConstraint, std::uint64_t maxGen, bool draftlessEnabled) noexcept
     {
-        if (mtpLoaded && !hasConstraint && maxGen > 0) {
+        if (mtpLoaded && !hasConstraint && (maxGen > 0)) {
             return DecodeMode::Mtp;
         }
-        if (draftlessEnabled && maxGen > 1) {
+        if (draftlessEnabled && (maxGen > 1)) {
             return DecodeMode::Draftless;
         }
         return DecodeMode::Standard;
@@ -889,7 +909,7 @@ namespace {
     /// @param[in] b Value when `false`.
     /// @return Selected `BufferId`.
     /// @throws None (noexcept).
-    [[nodiscard]] Compute::BufferId pickBufferId(bool cond, Compute::BufferId a, Compute::BufferId b) noexcept
+    [[nodiscard]] compute::BufferId pickBufferId(bool cond, compute::BufferId a, compute::BufferId b) noexcept
     {
         return cond ? a : b;
     }
@@ -914,9 +934,9 @@ namespace {
     /// @param[in] constraint Optional JSON grammar constraint.
     /// @return Populated `HostConstraintState`.
     /// @throws None (noexcept).
-    [[nodiscard]] HostConstraintState buildHostConstraintState(const Json::JsonConstraint* constraint) noexcept
+    [[nodiscard]] HostConstraintState buildHostConstraintState(const json::JsonConstraint* constraint) noexcept
     {
-        if (!constraint) {
+        if (!(constraint != nullptr)) {
             return HostConstraintState { };
         }
         return HostConstraintState { .mask = constraint->allowedFirstBytes(), .canStop = constraint->isComplete() };
@@ -962,13 +982,13 @@ namespace {
         bool hasAnySeen,
         std::size_t vocabSize) noexcept
     {
-        const bool isGreedy = (raw.temperature <= 1e-6);
+        const bool isGreedy         = (raw.temperature <= 1e-6);
         const std::size_t targetCap = isGreedy ? 1U : std::min<std::size_t>(vocabSize, raw.topK.value_or(256U));
         return CandidateQueryFlags {
-            .targetCap = targetCap,
-            .hasPenalty = hasAnySeen && std::abs(raw.presencePenalty) > 1e-6,
-            .hasRepPenalty = hasAnySeen && std::abs(raw.repetitionPenalty - 1.0) > 1e-6,
-            .isGreedy = isGreedy
+            .targetCap     = targetCap,
+            .hasPenalty    = hasAnySeen && (std::abs(raw.presencePenalty) > 1e-6),
+            .hasRepPenalty = hasAnySeen && (std::abs(raw.repetitionPenalty - 1.0) > 1e-6),
+            .isGreedy      = isGreedy
         };
     }
 
@@ -985,7 +1005,7 @@ namespace {
         std::uint32_t sampledId,
         const std::vector<std::uint32_t>& proposal) noexcept
     {
-        return step < draftCount && sampledId == proposal[step];
+        return (step < draftCount) && (sampledId == proposal[step]);
     }
 
     /// @brief Checks whether the draftless loop can execute another step (`REQ-009`).
@@ -1003,7 +1023,7 @@ namespace {
         std::size_t pos,
         std::size_t maxContext) noexcept
     {
-        return !stopLoop && completionTokens < maxGen && pos < maxContext;
+        return !stopLoop && (completionTokens < maxGen) && (pos < maxContext);
     }
 
     /// @brief Proposes draftless tokens only when `kReq > 0` (`REQ-009`).
@@ -1011,7 +1031,7 @@ namespace {
     /// @param[in] kReq Requested draft count.
     /// @return Proposed token vector (empty if `kReq == 0`).
     /// @throws std::bad_alloc if vector growth fails.
-    [[nodiscard]] std::vector<std::uint32_t> proposeIfPositive(Speculative::NgramProposer& proposer, std::size_t kReq)
+    [[nodiscard]] std::vector<std::uint32_t> proposeIfPositive(speculative::NgramProposer& proposer, std::size_t kReq)
     {
         return (kReq > 0) ? proposer.propose(kReq) : std::vector<std::uint32_t> { };
     }
@@ -1025,10 +1045,10 @@ namespace {
     /// @return `true` when skipped or copy succeeds.
     /// @throws None (noexcept).
     [[nodiscard]] bool syncMtpHiddenIfPending(
-        Compute::Backend& backend,
+        compute::Backend& backend,
         bool hasPending,
-        Compute::BufferId dst,
-        Compute::BufferId src,
+        compute::BufferId dst,
+        compute::BufferId src,
         std::size_t bytes) noexcept
     {
         return !hasPending || backend.copyBuffer(dst, src, bytes).has_value();
@@ -1041,15 +1061,15 @@ namespace {
     /// @param[in] accepted Count of accepted drafts.
     /// @return Pair of updated stats record and examined draft count.
     /// @throws None (noexcept).
-    [[nodiscard]] std::pair<Speculative::ProposerStats, std::size_t> recordProposerStats(
-        const Speculative::ProposerStats& prev,
-        Speculative::NgramProposer& proposer,
+    [[nodiscard]] std::pair<speculative::ProposerStats, std::size_t> recordProposerStats(
+        const speculative::ProposerStats& prev,
+        speculative::NgramProposer& proposer,
         std::size_t proposed,
         std::size_t accepted) noexcept
     {
         const std::size_t examined = std::min(accepted + 1, proposed);
         proposer.recordAccept(accepted, examined);
-        Speculative::ProposerStats next = prev;
+        speculative::ProposerStats next = prev;
         next.proposed += proposed;
         next.accepted += accepted;
         next.examined += examined;
@@ -1068,7 +1088,7 @@ namespace {
     [[nodiscard]] bool filterVectorInPlace(std::vector<T>& items, std::size_t cap, Pred&& pred) noexcept
     {
         std::size_t writeIdx = 0;
-        for (std::size_t readIdx = 0; readIdx < items.size() && writeIdx < cap; ++readIdx) {
+        for (std::size_t readIdx = 0; (readIdx < items.size()) && (writeIdx < cap); ++readIdx) {
             if (pred(items[readIdx])) {
                 items[writeIdx++] = items[readIdx];
             }
@@ -1123,7 +1143,7 @@ namespace {
     /// @param[in] accepted Count of accepted tokens.
     /// @throws None (noexcept).
     void observeAcceptedDrafts(
-        Speculative::NgramProposer& proposer,
+        speculative::NgramProposer& proposer,
         const std::vector<std::uint32_t>& proposal,
         std::size_t accepted) noexcept
     {
@@ -1139,12 +1159,12 @@ namespace {
     /// @throws None (noexcept).
     [[nodiscard]] bool isPromptLengthInvalid(std::size_t promptSize, std::size_t maxContext) noexcept
     {
-        return promptSize == 0 || promptSize >= maxContext;
+        return (promptSize == 0) || (promptSize >= maxContext);
     }
 
 } // namespace
 
-Qwen35ModelRunner::Qwen35ModelRunner(PassKey key, std::shared_ptr<Compute::Backend> backend, Qwen35RunnerOptions options)
+Qwen35ModelRunner::Qwen35ModelRunner(PassKey key, std::shared_ptr<compute::Backend> backend, Qwen35RunnerOptions options)
     : m_backend { std::move(backend) }
     , m_options { options }
     , m_admission { options.maxConcurrent, options.maxQueued, options.queueTimeoutMs }
@@ -1158,10 +1178,10 @@ void Qwen35ModelRunner::releaseBuffers() noexcept
         return;
     }
     releaseComputeBuffer(*m_backend, m_bufSeenTokens);
-    for (Compute::BufferId& id : m_ownedBuffers) {
+    for (compute::BufferId& id : m_ownedBuffers) {
         releaseComputeBuffer(*m_backend, id);
     }
-    m_ownedBuffers.clear();
+    this->m_ownedBuffers.clear();
 }
 
 Qwen35ModelRunner::~Qwen35ModelRunner() noexcept
@@ -1172,17 +1192,17 @@ Qwen35ModelRunner::~Qwen35ModelRunner() noexcept
 
 std::expected<void, herald::types::APIError> Qwen35ModelRunner::initializeFromFile(std::string_view path)
 {
-    std::expected<Gguf::MappedFile, Gguf::ErrorCode> mapped = Gguf::MappedFile::openReadOnly(path);
+    std::expected<gguf::MappedFile, gguf::ErrorCode> mapped = gguf::MappedFile::openReadOnly(path);
     if (!mapped) {
-        return std::unexpected(runnerError(std::string(Gguf::describeError(mapped.error())), "model_load_failed"));
+        return std::unexpected(runnerError(std::string(gguf::describeError(mapped.error())), "model_load_failed"));
     }
     m_mappedFile = std::move(*mapped);
-    return initialize(m_mappedFile->bytes());
+    return this->initialize(m_mappedFile->bytes());
 }
 
-std::expected<Compute::BufferId, herald::types::APIError> Qwen35ModelRunner::allocTracked(std::size_t byteSize)
+std::expected<compute::BufferId, herald::types::APIError> Qwen35ModelRunner::allocTracked(std::size_t byteSize)
 {
-    const std::expected<Compute::BufferId, Compute::ErrorCode> id = m_backend->allocate(byteSize);
+    const std::expected<compute::BufferId, compute::ErrorCode> id = this->m_backend->allocate(byteSize);
     if (!id) {
         return std::unexpected(computeErr(id.error(), "backend_alloc_failed"));
     }
@@ -1190,9 +1210,9 @@ std::expected<Compute::BufferId, herald::types::APIError> Qwen35ModelRunner::all
     return *id;
 }
 
-bool Qwen35ModelRunner::allocF32(std::size_t count, Compute::BufferId& dst)
+bool Qwen35ModelRunner::allocF32(std::size_t count, compute::BufferId& dst)
 {
-    const std::expected<Compute::BufferId, herald::types::APIError> id = allocTracked(count * sizeof(float));
+    const std::expected<compute::BufferId, herald::types::APIError> id = allocTracked(count * sizeof(float));
     if (!id) {
         return false;
     }
@@ -1205,8 +1225,8 @@ std::expected<Qwen35ModelRunner::WeightTensor, herald::types::APIError> Qwen35Mo
     std::size_t expectedRows,
     std::size_t expectedCols)
 {
-    const Gguf::TensorInfo* const info = m_ggufView->findTensor(name);
-    if (!info) {
+    const gguf::TensorInfo* const info = m_ggufView->findTensor(name);
+    if (!(info != nullptr)) {
         return std::unexpected(runnerError("Missing required tensor: " + std::string(name), "missing_tensor"));
     }
     if (!isSupportedWeightType(info->type)) {
@@ -1215,12 +1235,13 @@ std::expected<Qwen35ModelRunner::WeightTensor, herald::types::APIError> Qwen35Mo
     if (info->elementCount() != expectedRows * expectedCols) {
         return std::unexpected(runnerError("Unexpected tensor shape for: " + std::string(name), "invalid_tensor_shape"));
     }
-    const std::span<const std::byte> bytes = m_ggufView->tensorData(*info);
-    const std::expected<Compute::BufferId, herald::types::APIError> id = allocTracked(bytes.size());
+    const std::span<const std::byte> bytes                             = m_ggufView->tensorData(*info);
+    const std::expected<compute::BufferId, herald::types::APIError> id = this->allocTracked(bytes.size());
     if (!id) {
         return std::unexpected(id.error());
     }
-    if (const std::expected<void, Compute::ErrorCode> up = m_backend->upload(*id, bytes); !up) {
+    const std::expected<void, compute::ErrorCode> up = m_backend->upload(*id, bytes);
+    if (!up) {
         return std::unexpected(computeErr(up.error(), "backend_upload_failed"));
     }
     return WeightTensor { .id = *id, .type = info->type, .rows = expectedRows, .cols = expectedCols };
@@ -1228,28 +1249,28 @@ std::expected<Qwen35ModelRunner::WeightTensor, herald::types::APIError> Qwen35Mo
 
 bool Qwen35ModelRunner::validateKvCacheType() const noexcept
 {
-    const std::size_t kvDim = static_cast<std::size_t>(m_config.numKVHeads) * m_config.headDim;
-    const std::size_t kvRowBytes = Compute::kvCacheRowBytes(m_options.kvCacheType, kvDim);
-    const bool quantized = (m_options.kvCacheType == Compute::KvCacheType::Q8_0 || m_options.kvCacheType == Compute::KvCacheType::Q4_0);
-    return kvRowBytes != 0 && (!quantized || (m_config.headDim % 32) == 0);
+    const std::size_t kvDim      = static_cast<std::size_t>(m_config.numKVHeads) * m_config.headDim;
+    const std::size_t kvRowBytes = compute::kvCacheRowBytes(m_options.kvCacheType, kvDim);
+    const bool quantized         = ((m_options.kvCacheType == compute::KvCacheType::Q8_0) || (m_options.kvCacheType == compute::KvCacheType::Q4_0));
+    return (kvRowBytes != 0) && (!quantized || ((m_config.headDim % 32) == 0));
 }
 
 std::expected<void, herald::types::APIError> Qwen35ModelRunner::embeddingLookup(
-    Compute::BufferId dst,
+    compute::BufferId dst,
     std::uint32_t tokenId) noexcept
 {
-    std::expected<void, Compute::ErrorCode> res { };
+    std::expected<void, compute::ErrorCode> res { };
     switch (m_tokenEmbd.type) {
-    case Gguf::TensorType::F32:
-        res = m_backend->embeddingLookupF32(dst, m_tokenEmbd.id, tokenId, m_tokenEmbd.rows, m_tokenEmbd.cols);
+    case gguf::TensorType::F32:
+        res = this->m_backend->embeddingLookupF32(dst, m_tokenEmbd.id, tokenId, m_tokenEmbd.rows, m_tokenEmbd.cols);
         break;
-    case Gguf::TensorType::Q4_K:
+    case gguf::TensorType::Q4_K:
         res = m_backend->embeddingLookupQ4K(dst, m_tokenEmbd.id, tokenId, m_tokenEmbd.rows, m_tokenEmbd.cols);
         break;
-    case Gguf::TensorType::Q5_K:
+    case gguf::TensorType::Q5_K:
         res = m_backend->embeddingLookupQ5K(dst, m_tokenEmbd.id, tokenId, m_tokenEmbd.rows, m_tokenEmbd.cols);
         break;
-    case Gguf::TensorType::Q6_K:
+    case gguf::TensorType::Q6_K:
         res = m_backend->embeddingLookupQ6K(dst, m_tokenEmbd.id, tokenId, m_tokenEmbd.rows, m_tokenEmbd.cols);
         break;
     default:
@@ -1259,23 +1280,23 @@ std::expected<void, herald::types::APIError> Qwen35ModelRunner::embeddingLookup(
 }
 
 std::expected<void, herald::types::APIError> Qwen35ModelRunner::embeddingLookupBatch(
-    Compute::BufferId dst,
-    Compute::BufferId tokenIds,
+    compute::BufferId dst,
+    compute::BufferId tokenIds,
     std::size_t batch) noexcept
 {
-    std::expected<void, Compute::ErrorCode> res { };
+    std::expected<void, compute::ErrorCode> res { };
     switch (m_tokenEmbd.type) {
-    case Gguf::TensorType::F32:
-        res = m_backend->embeddingLookupBatchF32(dst, m_tokenEmbd.id, tokenIds, m_tokenEmbd.rows, m_tokenEmbd.cols, batch);
+    case gguf::TensorType::F32:
+        res = this->m_backend->embeddingLookupBatchF32({ dst, m_tokenEmbd.id, tokenIds, m_tokenEmbd.rows, m_tokenEmbd.cols, batch });
         break;
-    case Gguf::TensorType::Q4_K:
-        res = m_backend->embeddingLookupBatchQ4K(dst, m_tokenEmbd.id, tokenIds, m_tokenEmbd.rows, m_tokenEmbd.cols, batch);
+    case gguf::TensorType::Q4_K:
+        res = m_backend->embeddingLookupBatchQ4K({ dst, m_tokenEmbd.id, tokenIds, m_tokenEmbd.rows, m_tokenEmbd.cols, batch });
         break;
-    case Gguf::TensorType::Q5_K:
-        res = m_backend->embeddingLookupBatchQ5K(dst, m_tokenEmbd.id, tokenIds, m_tokenEmbd.rows, m_tokenEmbd.cols, batch);
+    case gguf::TensorType::Q5_K:
+        res = m_backend->embeddingLookupBatchQ5K({ dst, m_tokenEmbd.id, tokenIds, m_tokenEmbd.rows, m_tokenEmbd.cols, batch });
         break;
-    case Gguf::TensorType::Q6_K:
-        res = m_backend->embeddingLookupBatchQ6K(dst, m_tokenEmbd.id, tokenIds, m_tokenEmbd.rows, m_tokenEmbd.cols, batch);
+    case gguf::TensorType::Q6_K:
+        res = m_backend->embeddingLookupBatchQ6K({ dst, m_tokenEmbd.id, tokenIds, m_tokenEmbd.rows, m_tokenEmbd.cols, batch });
         break;
     default:
         return std::unexpected(runnerError("Unsupported embedding format", "unsupported_embedding"));
@@ -1284,25 +1305,25 @@ std::expected<void, herald::types::APIError> Qwen35ModelRunner::embeddingLookupB
 }
 
 std::expected<void, herald::types::APIError> Qwen35ModelRunner::matVec(
-    Compute::BufferId dst,
+    compute::BufferId dst,
     const WeightTensor& w,
-    Compute::BufferId vec) noexcept
+    compute::BufferId vec) noexcept
 {
-    std::expected<void, Compute::ErrorCode> res { };
+    std::expected<void, compute::ErrorCode> res { };
     switch (w.type) {
-    case Gguf::TensorType::F32:
-        res = m_backend->matVecF32(dst, w.id, vec, w.rows, w.cols);
+    case gguf::TensorType::F32:
+        res = this->m_backend->matVecF32(dst, w.id, vec, w.rows, w.cols);
         break;
-    case Gguf::TensorType::Q4_K:
+    case gguf::TensorType::Q4_K:
         res = m_backend->matVecQ4K(dst, w.id, vec, w.rows, w.cols);
         break;
-    case Gguf::TensorType::Q5_K:
+    case gguf::TensorType::Q5_K:
         res = m_backend->matVecQ5K(dst, w.id, vec, w.rows, w.cols);
         break;
-    case Gguf::TensorType::Q6_K:
+    case gguf::TensorType::Q6_K:
         res = m_backend->matVecQ6K(dst, w.id, vec, w.rows, w.cols);
         break;
-    case Gguf::TensorType::Q8_0:
+    case gguf::TensorType::Q8_0:
         res = m_backend->matVecQ80(dst, w.id, vec, w.rows, w.cols);
         break;
     default:
@@ -1312,27 +1333,27 @@ std::expected<void, herald::types::APIError> Qwen35ModelRunner::matVec(
 }
 
 std::expected<void, herald::types::APIError> Qwen35ModelRunner::matMat(
-    Compute::BufferId dst,
+    compute::BufferId dst,
     const WeightTensor& w,
-    Compute::BufferId mat,
+    compute::BufferId mat,
     std::size_t batch) noexcept
 {
-    std::expected<void, Compute::ErrorCode> res { };
+    std::expected<void, compute::ErrorCode> res { };
     switch (w.type) {
-    case Gguf::TensorType::F32:
-        res = m_backend->matMatF32(dst, w.id, mat, w.rows, w.cols, batch);
+    case gguf::TensorType::F32:
+        res = this->m_backend->matMatF32({ dst, w.id, mat, w.rows, w.cols, batch });
         break;
-    case Gguf::TensorType::Q4_K:
-        res = m_backend->matMatQ4K(dst, w.id, mat, w.rows, w.cols, batch);
+    case gguf::TensorType::Q4_K:
+        res = m_backend->matMatQ4K({ dst, w.id, mat, w.rows, w.cols, batch });
         break;
-    case Gguf::TensorType::Q5_K:
-        res = m_backend->matMatQ5K(dst, w.id, mat, w.rows, w.cols, batch);
+    case gguf::TensorType::Q5_K:
+        res = m_backend->matMatQ5K({ dst, w.id, mat, w.rows, w.cols, batch });
         break;
-    case Gguf::TensorType::Q6_K:
-        res = m_backend->matMatQ6K(dst, w.id, mat, w.rows, w.cols, batch);
+    case gguf::TensorType::Q6_K:
+        res = m_backend->matMatQ6K({ dst, w.id, mat, w.rows, w.cols, batch });
         break;
-    case Gguf::TensorType::Q8_0:
-        res = m_backend->matMatQ80(dst, w.id, mat, w.rows, w.cols, batch);
+    case gguf::TensorType::Q8_0:
+        res = m_backend->matMatQ80({ dst, w.id, mat, w.rows, w.cols, batch });
         break;
     default:
         return std::unexpected(runnerError("Unsupported weight format", "unsupported_weight"));
@@ -1345,32 +1366,32 @@ std::expected<void, herald::types::APIError> Qwen35ModelRunner::parseModelConfig
     if (!hasRequiredQwen35Meta(*m_ggufView)) {
         return std::unexpected(runnerError("Missing required qwen35.* hyperparameters in GGUF metadata", "missing_hparams"));
     }
-    const std::uint32_t nextn = m_ggufView->getUInt32("qwen35.nextn_predict_layers").value_or(0U);
+    const std::uint32_t nextn   = m_ggufView->getUInt32("qwen35.nextn_predict_layers").value_or(0U);
     const std::uint32_t headDim = *m_ggufView->getUInt32("qwen35.attention.key_length");
-    m_config = Qwen35Config {
-        .numLayers = *m_ggufView->getUInt32("qwen35.block_count") - nextn,
-        .numMtpLayers = nextn,
-        .hiddenDim = *m_ggufView->getUInt32("qwen35.embedding_length"),
-        .ffnDim = *m_ggufView->getUInt32("qwen35.feed_forward_length"),
-        .numQHeads = *m_ggufView->getUInt32("qwen35.attention.head_count"),
-        .numKVHeads = *m_ggufView->getUInt32("qwen35.attention.head_count_kv"),
-        .headDim = headDim,
-        .ropeDim = m_ggufView->getUInt32("qwen35.rope.dimension_count").value_or(headDim),
-        .ropeFreqBase = m_ggufView->getFloat32("qwen35.rope.freq_base").value_or(10000000.0F),
-        .rmsEps = m_ggufView->getFloat32("qwen35.attention.layer_norm_rms_epsilon").value_or(1e-6F),
+    this->m_config              = Qwen35Config {
+        .numLayers        = *m_ggufView->getUInt32("qwen35.block_count") - nextn,
+        .numMtpLayers     = nextn,
+        .hiddenDim        = *m_ggufView->getUInt32("qwen35.embedding_length"),
+        .ffnDim           = *m_ggufView->getUInt32("qwen35.feed_forward_length"),
+        .numQHeads        = *m_ggufView->getUInt32("qwen35.attention.head_count"),
+        .numKVHeads       = *m_ggufView->getUInt32("qwen35.attention.head_count_kv"),
+        .headDim          = headDim,
+        .ropeDim          = m_ggufView->getUInt32("qwen35.rope.dimension_count").value_or(headDim),
+        .ropeFreqBase     = m_ggufView->getFloat32("qwen35.rope.freq_base").value_or(10000000.0F),
+        .rmsEps           = m_ggufView->getFloat32("qwen35.attention.layer_norm_rms_epsilon").value_or(1e-6F),
         .fullAttnInterval = m_ggufView->getUInt32("qwen35.full_attention_interval").value_or(4U),
-        .ssmConvKernel = *m_ggufView->getUInt32("qwen35.ssm.conv_kernel"),
-        .ssmStateSize = *m_ggufView->getUInt32("qwen35.ssm.state_size"),
-        .ssmGroupCount = *m_ggufView->getUInt32("qwen35.ssm.group_count"),
-        .ssmTimeStepRank = *m_ggufView->getUInt32("qwen35.ssm.time_step_rank"),
-        .ssmInnerSize = *m_ggufView->getUInt32("qwen35.ssm.inner_size"),
-        .vocabSize = static_cast<std::uint32_t>(m_tokenizer->vocabSize()),
-        .contextLength = m_ggufView->getUInt32("qwen35.context_length").value_or(0U)
+        .ssmConvKernel    = *m_ggufView->getUInt32("qwen35.ssm.conv_kernel"),
+        .ssmStateSize     = *m_ggufView->getUInt32("qwen35.ssm.state_size"),
+        .ssmGroupCount    = *m_ggufView->getUInt32("qwen35.ssm.group_count"),
+        .ssmTimeStepRank  = *m_ggufView->getUInt32("qwen35.ssm.time_step_rank"),
+        .ssmInnerSize     = *m_ggufView->getUInt32("qwen35.ssm.inner_size"),
+        .vocabSize        = static_cast<std::uint32_t>(m_tokenizer->vocabSize()),
+        .contextLength    = m_ggufView->getUInt32("qwen35.context_length").value_or(0U)
     };
-    if (m_options.maxContextTokens == 0 || (m_config.contextLength > 0 && m_options.maxContextTokens > m_config.contextLength)) {
+    if ((m_options.maxContextTokens == 0) || ((m_config.contextLength > 0) && (m_options.maxContextTokens > m_config.contextLength))) {
         return std::unexpected(runnerError("Requested maxContextTokens exceeds model context_length", "invalid_context_length"));
     }
-    if ((m_config.ssmTimeStepRank % m_config.ssmGroupCount) != 0 || (m_config.numQHeads % m_config.numKVHeads) != 0) {
+    if (((m_config.ssmTimeStepRank % m_config.ssmGroupCount) != 0) || ((m_config.numQHeads % m_config.numKVHeads) != 0)) {
         return std::unexpected(runnerError("Invalid head divisibility in qwen35 metadata", "invalid_hparams"));
     }
     return { };
@@ -1378,13 +1399,13 @@ std::expected<void, herald::types::APIError> Qwen35ModelRunner::parseModelConfig
 
 std::expected<void, herald::types::APIError> Qwen35ModelRunner::loadHeaderWeights()
 {
-    const std::expected<WeightTensor, herald::types::APIError> outNorm = uploadWeight("output_norm.weight", m_config.hiddenDim, 1);
+    const std::expected<WeightTensor, herald::types::APIError> outNorm = this->uploadWeight("output_norm.weight", m_config.hiddenDim, 1);
     if (!outNorm) {
         return std::unexpected(outNorm.error());
     }
-    m_outputNorm = *outNorm;
-    const bool hasSeparateOutput = (m_ggufView->findTensor("output.weight") != nullptr);
-    const std::string_view headName = hasSeparateOutput ? "output.weight" : "token_embd.weight";
+    m_outputNorm                                                      = *outNorm;
+    const bool hasSeparateOutput                                      = (m_ggufView->findTensor("output.weight") != nullptr);
+    const std::string_view headName                                   = hasSeparateOutput ? "output.weight" : "token_embd.weight";
     const std::expected<WeightTensor, herald::types::APIError> lmHead = uploadWeight(headName, m_config.vocabSize, m_config.hiddenDim);
     if (!lmHead) {
         return std::unexpected(lmHead.error());
@@ -1419,21 +1440,21 @@ std::expected<void, herald::types::APIError> Qwen35ModelRunner::loadRecurrentLay
         { "ssm_out.weight", m_config.hiddenDim, dims.valDim, &layer.ssmOut },
     } };
     for (const std::tuple<const char*, std::size_t, std::size_t, WeightTensor*>& s : recSpecs) {
-        const std::expected<WeightTensor, herald::types::APIError> w = uploadWeight(prefix + std::get<0>(s), std::get<1>(s), std::get<2>(s));
+        const std::expected<WeightTensor, herald::types::APIError> w = this->uploadWeight(prefix + std::get<0>(s), std::get<1>(s), std::get<2>(s));
         if (!w) {
             return std::unexpected(w.error());
         }
         *std::get<3>(s) = *w;
     }
-    const std::size_t convBytes = dims.convDim * static_cast<std::size_t>(m_config.ssmConvKernel - 1) * sizeof(float);
-    const std::size_t stateBytes = static_cast<std::size_t>(m_config.ssmTimeStepRank) * m_config.ssmStateSize * m_config.ssmStateSize * sizeof(float);
-    const std::expected<Compute::BufferId, herald::types::APIError> csId = allocTracked(convBytes);
-    const std::expected<Compute::BufferId, herald::types::APIError> stId = allocTracked(stateBytes);
+    const std::size_t convBytes                                          = dims.convDim * static_cast<std::size_t>(m_config.ssmConvKernel - 1) * sizeof(float);
+    const std::size_t stateBytes                                         = static_cast<std::size_t>(m_config.ssmTimeStepRank) * m_config.ssmStateSize * m_config.ssmStateSize * sizeof(float);
+    const std::expected<compute::BufferId, herald::types::APIError> csId = allocTracked(convBytes);
+    const std::expected<compute::BufferId, herald::types::APIError> stId = allocTracked(stateBytes);
     if (!csId || !stId) {
         return std::unexpected(runnerError("Failed to allocate DeltaNet state for " + prefix, "state_alloc_failed"));
     }
     layer.convState = *csId;
-    layer.ssmState = *stId;
+    layer.ssmState  = *stId;
     return { };
 }
 
@@ -1451,14 +1472,14 @@ std::expected<void, herald::types::APIError> Qwen35ModelRunner::loadAttentionLay
         { "attn_output.weight", m_config.hiddenDim, dims.qDim, &layer.attnOutput },
     } };
     for (const std::tuple<const char*, std::size_t, std::size_t, WeightTensor*>& s : attnSpecs) {
-        const std::expected<WeightTensor, herald::types::APIError> w = uploadWeight(prefix + std::get<0>(s), std::get<1>(s), std::get<2>(s));
+        const std::expected<WeightTensor, herald::types::APIError> w = this->uploadWeight(prefix + std::get<0>(s), std::get<1>(s), std::get<2>(s));
         if (!w) {
             return std::unexpected(w.error());
         }
         *std::get<3>(s) = *w;
     }
-    const std::expected<Compute::BufferId, herald::types::APIError> kc = allocTracked(m_options.maxContextTokens * dims.kvRowBytes);
-    const std::expected<Compute::BufferId, herald::types::APIError> vc = allocTracked(m_options.maxContextTokens * dims.kvRowBytes);
+    const std::expected<compute::BufferId, herald::types::APIError> kc = allocTracked(m_options.maxContextTokens * dims.kvRowBytes);
+    const std::expected<compute::BufferId, herald::types::APIError> vc = allocTracked(m_options.maxContextTokens * dims.kvRowBytes);
     if (!kc || !vc) {
         return std::unexpected(runnerError("Failed to allocate KV cache for " + prefix, "kv_alloc_failed"));
     }
@@ -1471,7 +1492,7 @@ std::expected<void, herald::types::APIError> Qwen35ModelRunner::loadSingleLayer(
 {
     LayerData layer;
     const std::string prefix = "blk." + std::to_string(layerIdx) + ".";
-    layer.isRecurrent = ((layerIdx + 1) % m_config.fullAttnInterval) != 0;
+    layer.isRecurrent        = ((layerIdx + 1) % m_config.fullAttnInterval) != 0;
     const std::array<std::tuple<const char*, std::size_t, std::size_t, WeightTensor*>, 5> commonSpecs { {
         { "attn_norm.weight", m_config.hiddenDim, 1, &layer.attnNorm },
         { "post_attention_norm.weight", m_config.hiddenDim, 1, &layer.postAttnNorm },
@@ -1498,7 +1519,7 @@ std::expected<void, herald::types::APIError> Qwen35ModelRunner::loadSingleLayer(
 
 bool Qwen35ModelRunner::allocateBatchScratch(const LayerDims& dims)
 {
-    const std::array<std::pair<Compute::BufferId*, std::size_t>, 22> specs { {
+    const std::array<std::pair<compute::BufferId*, std::size_t>, 22> specs { {
         { &m_bufTokenIds, maxPrefillBatch },
         { &m_bufBX, maxPrefillBatch * m_config.hiddenDim },
         { &m_bufBNorm, maxPrefillBatch * m_config.hiddenDim },
@@ -1522,8 +1543,8 @@ bool Qwen35ModelRunner::allocateBatchScratch(const LayerDims& dims)
         { &m_bufBV, maxPrefillBatch * dims.kvDim },
         { &m_bufBAttnOut, maxPrefillBatch * dims.qDim },
     } };
-    for (const std::pair<Compute::BufferId*, std::size_t>& s : specs) {
-        if (!allocF32(s.second, *s.first)) {
+    for (const std::pair<compute::BufferId*, std::size_t>& s : specs) {
+        if (!this->allocF32(s.second, *s.first)) {
             return false;
         }
     }
@@ -1532,7 +1553,7 @@ bool Qwen35ModelRunner::allocateBatchScratch(const LayerDims& dims)
 
 std::expected<void, herald::types::APIError> Qwen35ModelRunner::allocateScratchBuffers(const LayerDims& dims)
 {
-    const std::array<std::pair<Compute::BufferId*, std::size_t>, 27> specs { {
+    const std::array<std::pair<compute::BufferId*, std::size_t>, 27> specs { {
         { &m_bufX, m_config.hiddenDim },
         { &m_bufNorm, m_config.hiddenDim },
         { &m_bufProj, m_config.hiddenDim },
@@ -1561,8 +1582,8 @@ std::expected<void, herald::types::APIError> Qwen35ModelRunner::allocateScratchB
         { &m_bufTopIds, 512 },
         { &m_bufTopCount, 1 },
     } };
-    for (const std::pair<Compute::BufferId*, std::size_t>& s : specs) {
-        if (!allocF32(s.second, *s.first)) {
+    for (const std::pair<compute::BufferId*, std::size_t>& s : specs) {
+        if (!this->allocF32(s.second, *s.first)) {
             return std::unexpected(runnerError("Failed to allocate runner scratch buffers", "scratch_alloc_failed"));
         }
     }
@@ -1574,9 +1595,9 @@ std::expected<void, herald::types::APIError> Qwen35ModelRunner::allocateScratchB
 
 std::expected<void, herald::types::APIError> Qwen35ModelRunner::loadMtpLayer(const LayerDims& dims)
 {
-    m_mtpDraftCount = std::clamp<std::size_t>(m_options.mtpDraftTokens, 1, maxMtpDrafts);
+    m_mtpDraftCount       = std::clamp<std::size_t>(m_options.mtpDraftTokens, 1, maxMtpDrafts);
     const std::string pfx = "blk." + std::to_string(m_config.numLayers) + ".";
-    if (!m_options.enableMtp || m_config.numMtpLayers < 1 || m_ggufView->findTensor(pfx + "nextn.eh_proj.weight") == nullptr) {
+    if (!m_options.enableMtp || (m_config.numMtpLayers < 1) || (m_ggufView->findTensor(pfx + "nextn.eh_proj.weight") == nullptr)) {
         return { };
     }
     const std::array<std::tuple<const char*, std::size_t, std::size_t, WeightTensor*>, 15> specs { {
@@ -1603,14 +1624,14 @@ std::expected<void, herald::types::APIError> Qwen35ModelRunner::loadMtpLayer(con
         }
         *std::get<3>(s) = *w;
     }
-    const std::expected<Compute::BufferId, herald::types::APIError> kc = allocTracked(m_options.maxContextTokens * dims.kvRowBytes);
-    const std::expected<Compute::BufferId, herald::types::APIError> vc = allocTracked(m_options.maxContextTokens * dims.kvRowBytes);
+    const std::expected<compute::BufferId, herald::types::APIError> kc = allocTracked(m_options.maxContextTokens * dims.kvRowBytes);
+    const std::expected<compute::BufferId, herald::types::APIError> vc = allocTracked(m_options.maxContextTokens * dims.kvRowBytes);
     if (!kc || !vc) {
         return std::unexpected(runnerError("Failed to allocate MTP KV cache", "mtp_kv_alloc_failed"));
     }
     m_mtp.kCache.value = kc->value;
     m_mtp.vCache.value = vc->value;
-    m_mtp.loaded = true;
+    m_mtp.loaded       = true;
     return { };
 }
 
@@ -1619,7 +1640,7 @@ std::expected<void, herald::types::APIError> Qwen35ModelRunner::allocateMtpScrat
     if (!m_mtp.loaded) {
         return { };
     }
-    const std::array<std::pair<Compute::BufferId*, std::size_t>, 7> mtpSpecs { {
+    const std::array<std::pair<compute::BufferId*, std::size_t>, 7> mtpSpecs { {
         { &m_bufMtpLastHidden, m_config.hiddenDim },
         { &m_bufMtpHidden, m_config.hiddenDim },
         { &m_bufMtpEmb, m_config.hiddenDim },
@@ -1628,8 +1649,8 @@ std::expected<void, herald::types::APIError> Qwen35ModelRunner::allocateMtpScrat
         { &m_bufMtpBConcat, maxPrefillBatch * m_config.hiddenDim * 2 },
         { &m_bufMtpBH, (maxMtpDrafts + 2) * m_config.hiddenDim },
     } };
-    for (const std::pair<Compute::BufferId*, std::size_t>& s : mtpSpecs) {
-        if (!allocF32(s.second, *s.first)) {
+    for (const std::pair<compute::BufferId*, std::size_t>& s : mtpSpecs) {
+        if (!this->allocF32(s.second, *s.first)) {
             return std::unexpected(runnerError("Failed to allocate MTP scratch buffers", "mtp_scratch_alloc_failed"));
         }
     }
@@ -1639,24 +1660,24 @@ std::expected<void, herald::types::APIError> Qwen35ModelRunner::allocateMtpScrat
 std::expected<void, herald::types::APIError> Qwen35ModelRunner::allocateSpecSnapshots(const LayerDims& dims)
 {
     const std::size_t specDraftCount = m_options.specConfig.enabled() ? (m_options.specConfig.validated().specK - 1) : 0;
-    const std::size_t snapSlotCount = std::max(m_mtp.loaded ? m_mtpDraftCount : 0U, specDraftCount);
+    const std::size_t snapSlotCount  = std::max(m_mtp.loaded ? m_mtpDraftCount : 0U, specDraftCount);
     if (snapSlotCount == 0) {
         return allocateMtpScratch();
     }
-    const std::size_t convBytes = dims.convDim * static_cast<std::size_t>(m_config.ssmConvKernel - 1) * sizeof(float);
+    const std::size_t convBytes  = dims.convDim * static_cast<std::size_t>(m_config.ssmConvKernel - 1) * sizeof(float);
     const std::size_t stateBytes = static_cast<std::size_t>(m_config.ssmTimeStepRank) * m_config.ssmStateSize * m_config.ssmStateSize * sizeof(float);
     for (LayerData& layer : m_layers) {
         if (!layer.isRecurrent) {
             continue;
         }
         for (std::size_t s = 0; s < snapSlotCount; ++s) {
-            const std::expected<Compute::BufferId, herald::types::APIError> cs = allocTracked(convBytes);
-            const std::expected<Compute::BufferId, herald::types::APIError> ss = allocTracked(stateBytes);
+            const std::expected<compute::BufferId, herald::types::APIError> cs = this->allocTracked(convBytes);
+            const std::expected<compute::BufferId, herald::types::APIError> ss = allocTracked(stateBytes);
             if (!cs || !ss) {
                 return std::unexpected(runnerError("Failed to allocate speculative recurrent snapshots", "mtp_snap_alloc_failed"));
             }
             layer.convStateSnaps[s] = *cs;
-            layer.ssmStateSnaps[s] = *ss;
+            layer.ssmStateSnaps[s]  = *ss;
         }
     }
     if (!allocF32((maxMtpDrafts + 1) * m_config.vocabSize, m_bufVerifyLogits)) {
@@ -1667,68 +1688,75 @@ std::expected<void, herald::types::APIError> Qwen35ModelRunner::allocateSpecSnap
 
 std::expected<void, herald::types::APIError> Qwen35ModelRunner::initialize(std::span<const std::byte> buffer)
 {
-    std::expected<Gguf::FileView, Gguf::ErrorCode> view = Gguf::FileView::parse(buffer);
+    std::expected<gguf::FileView, gguf::ErrorCode> view = gguf::FileView::parse(buffer);
     if (!view) {
-        return std::unexpected(runnerError(std::string(Gguf::describeError(view.error())), "model_parse_failed"));
+        return std::unexpected(runnerError(std::string(gguf::describeError(view.error())), "model_parse_failed"));
     }
-    m_ggufView = std::move(*view);
+    m_ggufView                                 = std::move(*view);
     const std::optional<std::string_view> arch = m_ggufView->getString("general.architecture");
-    if (!arch || *arch != "qwen35") {
+    if (!arch || (*arch != "qwen35")) {
         return std::unexpected(runnerError("Expected general.architecture == 'qwen35'", "unsupported_architecture"));
     }
-    std::expected<Tokenizer::BpeTokenizer, Tokenizer::ErrorCode> tok = Tokenizer::BpeTokenizer::fromGguf(*m_ggufView);
+    std::expected<tokenizer::BpeTokenizer, tokenizer::ErrorCode> tok = tokenizer::BpeTokenizer::fromGguf(*m_ggufView);
     if (!tok) {
-        return std::unexpected(runnerError(std::string(Tokenizer::describeError(tok.error())), "tokenizer_load_failed"));
+        return std::unexpected(runnerError(std::string(tokenizer::describeError(tok.error())), "tokenizer_load_failed"));
     }
-    m_tokenizer = std::move(*tok);
-    if (const std::expected<void, herald::types::APIError> ok = parseModelConfig(); !ok) {
-        return std::unexpected(ok.error());
+    m_tokenizer                                            = std::move(*tok);
+    const std::expected<void, herald::types::APIError> ok5 = this->parseModelConfig();
+    if (!ok5) {
+        return std::unexpected(ok5.error());
     }
     if (!validateKvCacheType()) {
         return std::unexpected(runnerError("Requested quantized KV cache format requires headDim to be a multiple of 32", "invalid_kv_cache_type"));
     }
-    if (const std::expected<void, herald::types::APIError> ok = loadHeaderWeights(); !ok) {
-        return std::unexpected(ok.error());
+    const std::expected<void, herald::types::APIError> ok4 = loadHeaderWeights();
+    if (!ok4) {
+        return std::unexpected(ok4.error());
     }
     const std::size_t keyDim = static_cast<std::size_t>(m_config.ssmGroupCount) * m_config.ssmStateSize;
     const std::size_t valDim = static_cast<std::size_t>(m_config.ssmTimeStepRank) * m_config.ssmStateSize;
-    const std::size_t kvDim = static_cast<std::size_t>(m_config.numKVHeads) * m_config.headDim;
+    const std::size_t kvDim  = static_cast<std::size_t>(m_config.numKVHeads) * m_config.headDim;
     const LayerDims dims {
-        .convDim = keyDim * 2 + valDim, .valDim = valDim, .qFullDim = static_cast<std::size_t>(m_config.numQHeads) * m_config.headDim * 2, .qDim = static_cast<std::size_t>(m_config.numQHeads) * m_config.headDim, .kvDim = kvDim, .kvRowBytes = Compute::kvCacheRowBytes(m_options.kvCacheType, kvDim)
+        .convDim = keyDim * 2 + valDim, .valDim = valDim, .qFullDim = static_cast<std::size_t>(m_config.numQHeads) * m_config.headDim * 2, .qDim = static_cast<std::size_t>(m_config.numQHeads) * m_config.headDim, .kvDim = kvDim, .kvRowBytes = compute::kvCacheRowBytes(m_options.kvCacheType, kvDim)
     };
     m_layers.reserve(m_config.numLayers);
-    for (std::uint32_t l = 0; l < m_config.numLayers; ++l) {
-        if (const std::expected<void, herald::types::APIError> ok = loadSingleLayer(l, dims); !ok) {
+    for (std::uint32_t layer = 0; layer < m_config.numLayers; ++layer) {
+        const std::expected<void, herald::types::APIError> ok = loadSingleLayer(layer, dims);
+        if (!ok) {
             return std::unexpected(ok.error());
         }
     }
-    if (const std::expected<void, herald::types::APIError> ok = allocateScratchBuffers(dims); !ok) {
-        return std::unexpected(ok.error());
+    const std::expected<void, herald::types::APIError> ok3 = allocateScratchBuffers(dims);
+    if (!ok3) {
+        return std::unexpected(ok3.error());
     }
-    if (const std::expected<void, herald::types::APIError> ok = loadMtpLayer(dims); !ok) {
-        return std::unexpected(ok.error());
+    const std::expected<void, herald::types::APIError> ok2 = loadMtpLayer(dims);
+    if (!ok2) {
+        return std::unexpected(ok2.error());
     }
     return allocateSpecSnapshots(dims);
 }
 
 std::expected<void, herald::types::APIError> Qwen35ModelRunner::resetStates()
 {
-    const std::size_t keyDim = static_cast<std::size_t>(m_config.ssmGroupCount) * m_config.ssmStateSize;
-    const std::size_t valDim = static_cast<std::size_t>(m_config.ssmTimeStepRank) * m_config.ssmStateSize;
-    const std::size_t convElems = (keyDim * 2 + valDim) * static_cast<std::size_t>(m_config.ssmConvKernel - 1);
+    const std::size_t keyDim     = static_cast<std::size_t>(m_config.ssmGroupCount) * m_config.ssmStateSize;
+    const std::size_t valDim     = static_cast<std::size_t>(m_config.ssmTimeStepRank) * m_config.ssmStateSize;
+    const std::size_t convElems  = (keyDim * 2 + valDim) * static_cast<std::size_t>(m_config.ssmConvKernel - 1);
     const std::size_t stateElems = static_cast<std::size_t>(m_config.ssmTimeStepRank) * m_config.ssmStateSize * m_config.ssmStateSize;
     std::vector<float> zeros(std::max(convElems, stateElems), 0.0F);
-    const std::span<const std::byte> convZeroBytes = std::as_bytes(std::span(zeros.data(), convElems));
+    const std::span<const std::byte> convZeroBytes  = std::as_bytes(std::span(zeros.data(), convElems));
     const std::span<const std::byte> stateZeroBytes = std::as_bytes(std::span(zeros.data(), stateElems));
     for (LayerData& layer : m_layers) {
         if (!layer.isRecurrent) {
             continue;
         }
-        if (const std::expected<void, Compute::ErrorCode> up = m_backend->upload(layer.convState, convZeroBytes); !up) {
-            return std::unexpected(computeErr(up.error(), "conv_reset_failed"));
+        const std::expected<void, compute::ErrorCode> up3 = this->m_backend->upload(layer.convState, convZeroBytes);
+        if (!up3) {
+            return std::unexpected(computeErr(up3.error(), "conv_reset_failed"));
         }
-        if (const std::expected<void, Compute::ErrorCode> up = m_backend->upload(layer.ssmState, stateZeroBytes); !up) {
-            return std::unexpected(computeErr(up.error(), "state_reset_failed"));
+        const std::expected<void, compute::ErrorCode> up2 = m_backend->upload(layer.ssmState, stateZeroBytes);
+        if (!up2) {
+            return std::unexpected(computeErr(up2.error(), "state_reset_failed"));
         }
     }
     return { };
@@ -1738,16 +1766,16 @@ void Qwen35ModelRunner::clearPrefixCache() noexcept
 {
     m_prefixCache.clear();
     m_prefixCacheStats.cachedEntries = 0;
-    m_prefixCacheStats.cachedBytes = 0;
+    m_prefixCacheStats.cachedBytes   = 0;
     m_prefixCacheEntriesAtomic.store(0, std::memory_order_relaxed);
     m_prefixCacheBytesAtomic.store(0, std::memory_order_relaxed);
 }
 
 std::expected<std::size_t, herald::types::APIError> Qwen35ModelRunner::downloadAndPackTensor(
-    Compute::BufferId buf,
+    compute::BufferId buf,
     std::size_t count,
     PackedTensor& dst,
-    std::vector<float>& scratch)
+    std::vector<float>& scratch) const
 {
     dst.elementCount = count;
     if (count == 0) {
@@ -1755,7 +1783,8 @@ std::expected<std::size_t, herald::types::APIError> Qwen35ModelRunner::downloadA
         return 0U;
     }
     scratch.resize(count);
-    if (const std::expected<void, Compute::ErrorCode> dl = m_backend->download(buf, std::as_writable_bytes(std::span(scratch))); !dl) {
+    const std::expected<void, compute::ErrorCode> dl = m_backend->download(buf, std::as_writable_bytes(std::span(scratch)));
+    if (!dl) {
         return std::unexpected(computeErr(dl.error(), "prefix_cache_download_failed"));
     }
     packFloatBuffer(scratch, m_options.prefixCachePrecision, dst.bytes);
@@ -1763,16 +1792,17 @@ std::expected<std::size_t, herald::types::APIError> Qwen35ModelRunner::downloadA
 }
 
 std::expected<std::size_t, herald::types::APIError> Qwen35ModelRunner::downloadRawKvTensor(
-    Compute::BufferId buf,
+    compute::BufferId buf,
     std::size_t byteCount,
-    PackedTensor& dst)
+    PackedTensor& dst) const
 {
     dst.elementCount = byteCount;
     dst.bytes.resize(byteCount);
     if (byteCount == 0) {
         return 0U;
     }
-    if (const std::expected<void, Compute::ErrorCode> dl = m_backend->download(buf, std::span<std::byte>(dst.bytes)); !dl) {
+    const std::expected<void, compute::ErrorCode> dl = m_backend->download(buf, std::span<std::byte>(dst.bytes));
+    if (!dl) {
         return std::unexpected(computeErr(dl.error(), "prefix_cache_download_failed"));
     }
     return dst.bytes.size();
@@ -1794,11 +1824,11 @@ void Qwen35ModelRunner::evictPrefixCacheIfFull() noexcept
 std::expected<void, herald::types::APIError> Qwen35ModelRunner::snapshotTrunkLayers(
     std::size_t kvBytes,
     PrefixSnapshot& snap,
-    std::vector<float>& scratch)
+    std::vector<float>& scratch) const
 {
-    const std::size_t keyDim = static_cast<std::size_t>(m_config.ssmGroupCount) * m_config.ssmStateSize;
-    const std::size_t valDim = static_cast<std::size_t>(m_config.ssmTimeStepRank) * m_config.ssmStateSize;
-    const std::size_t convElems = (keyDim * 2 + valDim) * static_cast<std::size_t>(m_config.ssmConvKernel - 1);
+    const std::size_t keyDim     = static_cast<std::size_t>(m_config.ssmGroupCount) * m_config.ssmStateSize;
+    const std::size_t valDim     = static_cast<std::size_t>(m_config.ssmTimeStepRank) * m_config.ssmStateSize;
+    const std::size_t convElems  = (keyDim * 2 + valDim) * static_cast<std::size_t>(m_config.ssmConvKernel - 1);
     const std::size_t stateElems = static_cast<std::size_t>(m_config.ssmTimeStepRank) * m_config.ssmStateSize * m_config.ssmStateSize;
     for (const LayerData& layer : m_layers) {
         PackedTensor first;
@@ -1827,27 +1857,28 @@ std::expected<void, herald::types::APIError> Qwen35ModelRunner::snapshotTrunkLay
 std::expected<void, herald::types::APIError> Qwen35ModelRunner::capturePrefixSnapshot(
     std::span<const std::uint32_t> prefixTokens)
 {
-    if (m_options.prefixCacheSlots == 0 || prefixTokens.empty()) {
+    if ((m_options.prefixCacheSlots == 0) || prefixTokens.empty()) {
         return { };
     }
     for (PrefixSnapshot& existing : m_prefixCache) {
-        if (existing.tokens.size() == prefixTokens.size()
+        if ((existing.tokens.size() == prefixTokens.size())
             && std::equal(existing.tokens.begin(), existing.tokens.end(), prefixTokens.begin())) {
             existing.lastUsedTick = ++m_prefixCacheTick;
             return { };
         }
     }
-    const std::size_t seqLen = prefixTokens.size();
-    const std::size_t kvRowBytes = Compute::kvCacheRowBytes(m_options.kvCacheType, static_cast<std::size_t>(m_config.numKVHeads) * m_config.headDim);
+    const std::size_t seqLen     = prefixTokens.size();
+    const std::size_t kvRowBytes = compute::kvCacheRowBytes(m_options.kvCacheType, static_cast<std::size_t>(m_config.numKVHeads) * m_config.headDim);
     PrefixSnapshot snap;
     snap.tokens.assign(prefixTokens.begin(), prefixTokens.end());
     snap.lastUsedTick = ++m_prefixCacheTick;
     std::vector<float> scratch;
-    if (const std::expected<void, herald::types::APIError> ok = snapshotTrunkLayers(seqLen * kvRowBytes, snap, scratch); !ok) {
+    const std::expected<void, herald::types::APIError> ok = snapshotTrunkLayers(seqLen * kvRowBytes, snap, scratch);
+    if (!ok) {
         return std::unexpected(ok.error());
     }
     if (m_mtp.loaded) {
-        const std::size_t mtpKvBytes = (seqLen > 0 ? seqLen - 1 : 0) * kvRowBytes;
+        const std::size_t mtpKvBytes                                 = (seqLen > 0 ? seqLen - 1 : 0) * kvRowBytes;
         const std::expected<std::size_t, herald::types::APIError> bK = downloadRawKvTensor(m_mtp.kCache, mtpKvBytes, snap.mtpKCache);
         const std::expected<std::size_t, herald::types::APIError> bV = downloadRawKvTensor(m_mtp.vCache, mtpKvBytes, snap.mtpVCache);
         const std::expected<std::size_t, herald::types::APIError> bH = downloadAndPackTensor(m_bufMtpLastHidden, m_config.hiddenDim, snap.mtpLastHidden, scratch);
@@ -1868,7 +1899,7 @@ std::expected<void, herald::types::APIError> Qwen35ModelRunner::capturePrefixSna
 std::expected<void, herald::types::APIError> Qwen35ModelRunner::restorePrefixSnapshot(const PrefixSnapshot& snap) const
 {
     std::vector<float> scratch;
-    std::size_t recIdx = 0;
+    std::size_t recIdx  = 0;
     std::size_t attnIdx = 0;
     for (const LayerData& layer : m_layers) {
         bool ok = false;
@@ -1896,48 +1927,48 @@ std::expected<void, herald::types::APIError> Qwen35ModelRunner::restorePrefixSna
 
 std::expected<void, herald::types::APIError> Qwen35ModelRunner::forwardTokenRecurrent(LayerData& layer) noexcept
 {
-    const std::size_t nKHeads = m_config.ssmGroupCount;
-    const std::size_t nVHeads = m_config.ssmTimeStepRank;
+    const std::size_t nKHeads  = m_config.ssmGroupCount;
+    const std::size_t nVHeads  = m_config.ssmTimeStepRank;
     const std::size_t stateDim = m_config.ssmStateSize;
-    const std::size_t convDim = (nKHeads * stateDim) * 2 + (nVHeads * stateDim);
-    const bool ok = matVec(m_bufQkv, layer.attnQkv, m_bufNorm).has_value()
+    const std::size_t convDim  = (nKHeads * stateDim) * 2 + (nVHeads * stateDim);
+    const bool ok              = this->matVec(m_bufQkv, layer.attnQkv, m_bufNorm).has_value()
         && matVec(m_bufZGate, layer.attnGate, m_bufNorm).has_value()
         && matVec(m_bufAlpha, layer.ssmAlpha, m_bufNorm).has_value()
         && matVec(m_bufBeta, layer.ssmBeta, m_bufNorm).has_value()
-        && m_backend->causalConv1dSilu(m_bufConvOut, layer.convState, m_bufQkv, layer.ssmConv1d.id, convDim, m_config.ssmConvKernel).has_value()
-        && m_backend->deltaNetPrepare(m_bufGdnQ, m_bufGdnK, m_bufGdnV, m_bufDecay, m_bufBeta, m_bufConvOut, m_bufAlpha, m_bufBeta, layer.ssmDtBias.id, layer.ssmA.id, nKHeads, nVHeads, stateDim, m_config.rmsEps).has_value()
-        && m_backend->gatedDeltaNetStep(m_bufGdnOut, layer.ssmState, m_bufGdnQ, m_bufGdnK, m_bufGdnV, m_bufDecay, m_bufBeta, nVHeads, stateDim).has_value()
-        && m_backend->gatedRmsNormSilu(m_bufGdnOut, m_bufGdnOut, layer.ssmNorm.id, m_bufZGate, nVHeads, stateDim, m_config.rmsEps).has_value()
+        && m_backend->causalConv1dSilu({ m_bufConvOut, layer.convState, m_bufQkv, layer.ssmConv1d.id, convDim, m_config.ssmConvKernel }).has_value()
+        && m_backend->deltaNetPrepare({ m_bufGdnQ, m_bufGdnK, m_bufGdnV, m_bufDecay, m_bufBeta, m_bufConvOut, m_bufAlpha, m_bufBeta, layer.ssmDtBias.id, layer.ssmA.id, nKHeads, nVHeads, stateDim, m_config.rmsEps }).has_value()
+        && m_backend->gatedDeltaNetStep({ m_bufGdnOut, layer.ssmState, m_bufGdnQ, m_bufGdnK, m_bufGdnV, m_bufDecay, m_bufBeta, nVHeads, stateDim }).has_value()
+        && m_backend->gatedRmsNormSilu({ m_bufGdnOut, m_bufGdnOut, layer.ssmNorm.id, m_bufZGate, nVHeads, stateDim, m_config.rmsEps }).has_value()
         && matVec(m_bufProj, layer.ssmOut, m_bufGdnOut).has_value();
     return ok ? std::expected<void, herald::types::APIError> { } : std::unexpected(runnerError("Recurrent DeltaNet forward step failed"));
 }
 
 std::expected<void, herald::types::APIError> Qwen35ModelRunner::forwardTokenAttention(LayerData& layer, std::size_t pos, float attnScale) noexcept
 {
-    const std::size_t hd = m_config.headDim;
+    const std::size_t hd   = m_config.headDim;
     const std::size_t qDim = static_cast<std::size_t>(m_config.numQHeads) * hd;
-    const bool ok = matVec(m_bufQFull, layer.attnQ, m_bufNorm).has_value()
+    const bool ok          = this->matVec(m_bufQFull, layer.attnQ, m_bufNorm).has_value()
         && matVec(m_bufK, layer.attnK, m_bufNorm).has_value()
         && matVec(m_bufV, layer.attnV, m_bufNorm).has_value()
         && m_backend->splitInterleaved(m_bufQ, m_bufQGate, m_bufQFull, m_config.numQHeads, hd).has_value()
-        && m_backend->headRmsNormRope(m_bufQ, m_bufQ, layer.attnQNorm.id, m_config.numQHeads, hd, pos, m_config.ropeFreqBase, m_config.ropeDim, 1, m_config.rmsEps).has_value()
-        && m_backend->kNormRopeKvStore(layer.kCache, layer.vCache, m_bufK, m_bufV, layer.attnKNorm.id, m_config.numKVHeads, hd, pos, m_config.ropeFreqBase, m_config.ropeDim, 1, m_config.rmsEps, m_options.kvCacheType).has_value()
-        && m_backend->gqaAttention(m_bufAttnOut, m_bufQ, layer.kCache, layer.vCache, m_config.numQHeads, m_config.numKVHeads, hd, pos + 1, attnScale, m_options.kvCacheType).has_value()
+        && m_backend->headRmsNormRope({ m_bufQ, m_bufQ, layer.attnQNorm.id, m_config.numQHeads, hd, pos, m_config.ropeFreqBase, m_config.ropeDim, 1, m_config.rmsEps }).has_value()
+        && m_backend->kNormRopeKvStore({ layer.kCache, layer.vCache, m_bufK, m_bufV, layer.attnKNorm.id, m_config.numKVHeads, hd, pos, m_config.ropeFreqBase, m_config.ropeDim, 1, m_config.rmsEps, m_options.kvCacheType }).has_value()
+        && m_backend->gqaAttention({ m_bufAttnOut, m_bufQ, layer.kCache, layer.vCache, m_config.numQHeads, m_config.numKVHeads, hd, pos + 1, attnScale, m_options.kvCacheType }).has_value()
         && m_backend->sigmoidMul(m_bufAttnOut, m_bufAttnOut, m_bufQGate, qDim).has_value()
         && matVec(m_bufProj, layer.attnOutput, m_bufAttnOut).has_value();
     return ok ? std::expected<void, herald::types::APIError> { } : std::unexpected(runnerError("GQA attention forward step failed"));
 }
 
-std::expected<void, herald::types::APIError> Qwen35ModelRunner::forwardTokenFfn(const LayerData& layer, Compute::BufferId nextNormId) noexcept
+std::expected<void, herald::types::APIError> Qwen35ModelRunner::forwardTokenFfn(const LayerData& layer, compute::BufferId nextNormId) noexcept
 {
     const std::size_t hidden = m_config.hiddenDim;
-    const float eps = m_config.rmsEps;
-    if (!m_backend->addRmsNorm(m_bufNorm, m_bufX, m_bufProj, layer.postAttnNorm.id, hidden, eps)) {
+    const float eps          = m_config.rmsEps;
+    if (!this->m_backend->addRmsNorm({ m_bufNorm, m_bufX, m_bufProj, layer.postAttnNorm.id, hidden, eps })) {
         return std::unexpected(runnerError("Post-attention RMSNorm failed"));
     }
     bool swigluOk = false;
-    if (layer.ffnGate.type == Gguf::TensorType::Q4_K && layer.ffnUp.type == Gguf::TensorType::Q4_K) {
-        swigluOk = m_backend->fusedSwiGluQ4K(m_bufFfnGate, layer.ffnGate.id, layer.ffnUp.id, m_bufNorm, m_config.ffnDim, hidden).has_value();
+    if ((layer.ffnGate.type == gguf::TensorType::Q4_K) && (layer.ffnUp.type == gguf::TensorType::Q4_K)) {
+        swigluOk = m_backend->fusedSwiGluQ4K({ m_bufFfnGate, layer.ffnGate.id, layer.ffnUp.id, m_bufNorm, m_config.ffnDim, hidden }).has_value();
     } else {
         swigluOk = matVec(m_bufFfnGate, layer.ffnGate, m_bufNorm).has_value()
             && matVec(m_bufFfnUp, layer.ffnUp, m_bufNorm).has_value()
@@ -1946,7 +1977,7 @@ std::expected<void, herald::types::APIError> Qwen35ModelRunner::forwardTokenFfn(
     if (!swigluOk || !matVec(m_bufProj, layer.ffnDown, m_bufFfnGate)) {
         return std::unexpected(runnerError("FFN forward step failed"));
     }
-    if (nextNormId != Compute::invalidBufferId && !m_backend->addRmsNorm(m_bufNorm, m_bufX, m_bufProj, nextNormId, hidden, eps)) {
+    if (nextNormId != compute::invalidBufferId && !m_backend->addRmsNorm({ m_bufNorm, m_bufX, m_bufProj, nextNormId, hidden, eps })) {
         return std::unexpected(runnerError("End-of-layer RMSNorm failed"));
     }
     return { };
@@ -1960,23 +1991,25 @@ std::expected<void, herald::types::APIError> Qwen35ModelRunner::forwardToken(
     if (!validateKvCacheType()) {
         return std::unexpected(runnerError("Requested quantized KV cache format requires headDim to be a multiple of 32", "invalid_kv_cache_type"));
     }
-    if (const std::expected<void, herald::types::APIError> ok = embeddingLookup(m_bufX, tokenId); !ok) {
+    const std::expected<void, herald::types::APIError> ok = embeddingLookup(m_bufX, tokenId);
+    if (!ok) {
         return std::unexpected(ok.error());
     }
     const float attnScale = 1.0F / std::sqrt(static_cast<float>(m_config.headDim));
-    if (!m_layers.empty() && !m_backend->rmsNorm(m_bufNorm, m_bufX, m_layers[0].attnNorm.id, m_config.hiddenDim, m_config.rmsEps)) {
+    if (!m_layers.empty() && !this->m_backend->rmsNorm(m_bufNorm, m_bufX, m_layers[0].attnNorm.id, m_config.hiddenDim, m_config.rmsEps)) {
         return std::unexpected(runnerError("Initial RMSNorm failed"));
     }
-    for (std::size_t l = 0; l < m_layers.size(); ++l) {
-        LayerData& layer = m_layers[l];
+    for (std::size_t layerIdx = 0; layerIdx < m_layers.size(); ++layerIdx) {
+        LayerData& layer                                       = m_layers[layerIdx];
         const std::expected<void, herald::types::APIError> sub = layer.isRecurrent
             ? forwardTokenRecurrent(layer)
             : forwardTokenAttention(layer, pos, attnScale);
         if (!sub) {
             return std::unexpected(sub.error());
         }
-        const Compute::BufferId nextNorm = (l + 1 < m_layers.size()) ? m_layers[l + 1].attnNorm.id : (computeLogits ? m_outputNorm.id : Compute::invalidBufferId);
-        if (const std::expected<void, herald::types::APIError> ffn = forwardTokenFfn(layer, nextNorm); !ffn) {
+        const compute::BufferId nextNorm                       = (layerIdx + 1 < m_layers.size()) ? m_layers[layerIdx + 1].attnNorm.id : (computeLogits ? m_outputNorm.id : compute::invalidBufferId);
+        const std::expected<void, herald::types::APIError> ffn = forwardTokenFfn(layer, nextNorm);
+        if (!ffn) {
             return std::unexpected(ffn.error());
         }
     }
@@ -1985,11 +2018,11 @@ std::expected<void, herald::types::APIError> Qwen35ModelRunner::forwardToken(
 
 std::expected<void, herald::types::APIError> Qwen35ModelRunner::forwardBatchRecurrent(LayerData& layer, std::size_t batch, bool captureSnaps) noexcept
 {
-    const std::size_t nKHeads = m_config.ssmGroupCount;
-    const std::size_t nVHeads = m_config.ssmTimeStepRank;
+    const std::size_t nKHeads  = m_config.ssmGroupCount;
+    const std::size_t nVHeads  = m_config.ssmTimeStepRank;
     const std::size_t stateDim = m_config.ssmStateSize;
-    const std::size_t convDim = (nKHeads * stateDim) * 2 + (nVHeads * stateDim);
-    const bool projOk = matMat(m_bufBQkv, layer.attnQkv, m_bufBNorm, batch).has_value()
+    const std::size_t convDim  = (nKHeads * stateDim) * 2 + (nVHeads * stateDim);
+    const bool projOk          = this->matMat(m_bufBQkv, layer.attnQkv, m_bufBNorm, batch).has_value()
         && matMat(m_bufBZGate, layer.attnGate, m_bufBNorm, batch).has_value()
         && matMat(m_bufBAlpha, layer.ssmAlpha, m_bufBNorm, batch).has_value()
         && matMat(m_bufBBeta, layer.ssmBeta, m_bufBNorm, batch).has_value();
@@ -1997,15 +2030,15 @@ std::expected<void, herald::types::APIError> Qwen35ModelRunner::forwardBatchRecu
         return std::unexpected(runnerError("Batched DeltaNet projections failed"));
     }
     const bool convOk = captureSnaps
-        ? m_backend->causalConv1dSiluBatchSnap(m_bufBConvOut, layer.convState, m_bufBQkv, layer.ssmConv1d.id, std::span<const Compute::BufferId>(layer.convStateSnaps.data(), batch - 1), convDim, m_config.ssmConvKernel, batch).has_value()
-        : m_backend->causalConv1dSiluBatch(m_bufBConvOut, layer.convState, m_bufBQkv, layer.ssmConv1d.id, convDim, m_config.ssmConvKernel, batch).has_value();
-    if (!convOk || !m_backend->deltaNetPrepareBatch(m_bufBGdnQ, m_bufBGdnK, m_bufBGdnV, m_bufBDecay, m_bufBBeta, m_bufBConvOut, m_bufBAlpha, m_bufBBeta, layer.ssmDtBias.id, layer.ssmA.id, nKHeads, nVHeads, stateDim, m_config.rmsEps, batch)) {
+        ? m_backend->causalConv1dSiluBatchSnap({ m_bufBConvOut, layer.convState, m_bufBQkv, layer.ssmConv1d.id, std::span<const compute::BufferId>(layer.convStateSnaps.data(), batch - 1), convDim, m_config.ssmConvKernel, batch }).has_value()
+        : m_backend->causalConv1dSiluBatch({ m_bufBConvOut, layer.convState, m_bufBQkv, layer.ssmConv1d.id, convDim, m_config.ssmConvKernel, batch }).has_value();
+    if (!convOk || !m_backend->deltaNetPrepareBatch({ m_bufBGdnQ, m_bufBGdnK, m_bufBGdnV, m_bufBDecay, m_bufBBeta, m_bufBConvOut, m_bufBAlpha, m_bufBBeta, layer.ssmDtBias.id, layer.ssmA.id, nKHeads, nVHeads, stateDim, m_config.rmsEps, batch })) {
         return std::unexpected(runnerError("Batched DeltaNet prep failed"));
     }
     const bool gdnOk = captureSnaps
-        ? m_backend->gatedDeltaNetBatchSnap(m_bufBGdnOut, layer.ssmState, m_bufBGdnQ, m_bufBGdnK, m_bufBGdnV, m_bufBDecay, m_bufBBeta, std::span<const Compute::BufferId>(layer.ssmStateSnaps.data(), batch - 1), nVHeads, stateDim, batch).has_value()
-        : m_backend->gatedDeltaNetBatch(m_bufBGdnOut, layer.ssmState, m_bufBGdnQ, m_bufBGdnK, m_bufBGdnV, m_bufBDecay, m_bufBBeta, nVHeads, stateDim, batch).has_value();
-    if (!gdnOk || !m_backend->gatedRmsNormSilu(m_bufBGdnOut, m_bufBGdnOut, layer.ssmNorm.id, m_bufBZGate, batch * nVHeads, stateDim, m_config.rmsEps) || !matMat(m_bufBProj, layer.ssmOut, m_bufBGdnOut, batch)) {
+        ? m_backend->gatedDeltaNetBatchSnap({ m_bufBGdnOut, layer.ssmState, m_bufBGdnQ, m_bufBGdnK, m_bufBGdnV, m_bufBDecay, m_bufBBeta, std::span<const compute::BufferId>(layer.ssmStateSnaps.data(), batch - 1), nVHeads, stateDim, batch }).has_value()
+        : m_backend->gatedDeltaNetBatch({ m_bufBGdnOut, layer.ssmState, m_bufBGdnQ, m_bufBGdnK, m_bufBGdnV, m_bufBDecay, m_bufBBeta, nVHeads, stateDim, batch }).has_value();
+    if (!gdnOk || !m_backend->gatedRmsNormSilu({ m_bufBGdnOut, m_bufBGdnOut, layer.ssmNorm.id, m_bufBZGate, batch * nVHeads, stateDim, m_config.rmsEps }) || !matMat(m_bufBProj, layer.ssmOut, m_bufBGdnOut, batch)) {
         return std::unexpected(runnerError("Batched DeltaNet recurrence failed"));
     }
     return { };
@@ -2013,25 +2046,25 @@ std::expected<void, herald::types::APIError> Qwen35ModelRunner::forwardBatchRecu
 
 std::expected<void, herald::types::APIError> Qwen35ModelRunner::forwardBatchAttention(LayerData& layer, std::size_t posStart, std::size_t batch, float attnScale) noexcept
 {
-    const std::size_t hd = m_config.headDim;
+    const std::size_t hd   = m_config.headDim;
     const std::size_t qDim = static_cast<std::size_t>(m_config.numQHeads) * hd;
-    const bool ok = matMat(m_bufBQFull, layer.attnQ, m_bufBNorm, batch).has_value()
+    const bool ok          = this->matMat(m_bufBQFull, layer.attnQ, m_bufBNorm, batch).has_value()
         && matMat(m_bufBK, layer.attnK, m_bufBNorm, batch).has_value()
         && matMat(m_bufBV, layer.attnV, m_bufBNorm, batch).has_value()
         && m_backend->splitInterleaved(m_bufBQ, m_bufBQGate, m_bufBQFull, batch * m_config.numQHeads, hd).has_value()
-        && m_backend->headRmsNormRope(m_bufBQ, m_bufBQ, layer.attnQNorm.id, m_config.numQHeads, hd, posStart, m_config.ropeFreqBase, m_config.ropeDim, batch, m_config.rmsEps).has_value()
-        && m_backend->kNormRopeKvStore(layer.kCache, layer.vCache, m_bufBK, m_bufBV, layer.attnKNorm.id, m_config.numKVHeads, hd, posStart, m_config.ropeFreqBase, m_config.ropeDim, batch, m_config.rmsEps, m_options.kvCacheType).has_value()
-        && m_backend->gqaAttentionBatch(m_bufBAttnOut, m_bufBQ, layer.kCache, layer.vCache, m_config.numQHeads, m_config.numKVHeads, hd, posStart, batch, attnScale, m_options.kvCacheType).has_value()
+        && m_backend->headRmsNormRope({ m_bufBQ, m_bufBQ, layer.attnQNorm.id, m_config.numQHeads, hd, posStart, m_config.ropeFreqBase, m_config.ropeDim, batch, m_config.rmsEps }).has_value()
+        && m_backend->kNormRopeKvStore({ layer.kCache, layer.vCache, m_bufBK, m_bufBV, layer.attnKNorm.id, m_config.numKVHeads, hd, posStart, m_config.ropeFreqBase, m_config.ropeDim, batch, m_config.rmsEps, m_options.kvCacheType }).has_value()
+        && m_backend->gqaAttentionBatch({ m_bufBAttnOut, m_bufBQ, layer.kCache, layer.vCache, m_config.numQHeads, m_config.numKVHeads, hd, posStart, batch, attnScale, m_options.kvCacheType }).has_value()
         && m_backend->sigmoidMul(m_bufBAttnOut, m_bufBAttnOut, m_bufBQGate, batch * qDim).has_value()
         && matMat(m_bufBProj, layer.attnOutput, m_bufBAttnOut, batch).has_value();
     return ok ? std::expected<void, herald::types::APIError> { } : std::unexpected(runnerError("Batched GQA attention failed"));
 }
 
-std::expected<void, herald::types::APIError> Qwen35ModelRunner::forwardBatchFfn(const LayerData& layer, std::size_t batch, Compute::BufferId nextNormId) noexcept
+std::expected<void, herald::types::APIError> Qwen35ModelRunner::forwardBatchFfn(const LayerData& layer, std::size_t batch, compute::BufferId nextNormId) noexcept
 {
     const std::size_t hidden = m_config.hiddenDim;
-    const float eps = m_config.rmsEps;
-    const bool ok = m_backend->addRmsNormBatch(m_bufBNorm, m_bufBX, m_bufBProj, layer.postAttnNorm.id, hidden, batch, eps).has_value()
+    const float eps          = m_config.rmsEps;
+    const bool ok            = this->m_backend->addRmsNormBatch({ m_bufBNorm, m_bufBX, m_bufBProj, layer.postAttnNorm.id, hidden, batch, eps }).has_value()
         && matMat(m_bufBFfnGate, layer.ffnGate, m_bufBNorm, batch).has_value()
         && matMat(m_bufBFfnUp, layer.ffnUp, m_bufBNorm, batch).has_value()
         && m_backend->siluMul(m_bufBFfnGate, m_bufBFfnGate, m_bufBFfnUp, batch * m_config.ffnDim).has_value()
@@ -2039,7 +2072,7 @@ std::expected<void, herald::types::APIError> Qwen35ModelRunner::forwardBatchFfn(
     if (!ok) {
         return std::unexpected(runnerError("Batched FFN failed"));
     }
-    if (nextNormId != Compute::invalidBufferId && !m_backend->addRmsNormBatch(m_bufBNorm, m_bufBX, m_bufBProj, nextNormId, hidden, batch, eps)) {
+    if (nextNormId != compute::invalidBufferId && !m_backend->addRmsNormBatch({ m_bufBNorm, m_bufBX, m_bufBProj, nextNormId, hidden, batch, eps })) {
         return std::unexpected(runnerError("Batched end-of-layer RMSNorm failed"));
     }
     return { };
@@ -2055,31 +2088,32 @@ std::expected<void, herald::types::APIError> Qwen35ModelRunner::forwardBatch(
         return std::unexpected(runnerError("Requested quantized KV cache format requires headDim to be a multiple of 32", "invalid_kv_cache_type"));
     }
     const std::size_t batch = tokenIds.size();
-    const float attnScale = 1.0F / std::sqrt(static_cast<float>(m_config.headDim));
-    if (!m_backend->upload(m_bufTokenIds, std::as_bytes(tokenIds))) {
+    const float attnScale   = 1.0F / std::sqrt(static_cast<float>(m_config.headDim));
+    if (!this->m_backend->upload(m_bufTokenIds, std::as_bytes(tokenIds))) {
         return std::unexpected(runnerError("Batch token ID upload failed"));
     }
     if (!embeddingLookupBatch(m_bufBX, m_bufTokenIds, batch)) {
         return std::unexpected(runnerError("Batch embedding lookup failed"));
     }
-    const Compute::BufferId firstNorm = pickBufferId(m_layers.empty(), Compute::invalidBufferId, m_layers[0].attnNorm.id);
+    const compute::BufferId firstNorm = pickBufferId(m_layers.empty(), compute::invalidBufferId, m_layers[0].attnNorm.id);
     const InitBatchNormArgs normArgs { m_bufBNorm, m_bufBX, firstNorm, m_config.hiddenDim, batch };
     if (!runInitBatchNorm(*m_backend, normArgs, m_config.rmsEps)) {
         return std::unexpected(runnerError("Initial batch RMSNorm failed"));
     }
     const bool needFinalNorm = eitherFlag(computeLastLogits, computeAllNorms);
-    for (std::size_t l = 0; l < m_layers.size(); ++l) {
-        LayerData& layer = m_layers[l];
+    for (std::size_t layerIdx = 0; layerIdx < m_layers.size(); ++layerIdx) {
+        LayerData& layer                                       = m_layers[layerIdx];
         const std::expected<void, herald::types::APIError> sub = layer.isRecurrent
             ? forwardBatchRecurrent(layer, batch, false)
             : forwardBatchAttention(layer, posStart, batch, attnScale);
         if (!sub) {
             return std::unexpected(sub.error());
         }
-        const bool hasNext = (l + 1 < m_layers.size());
-        const Compute::BufferId nextCandidate = pickBufferId(hasNext, m_layers[hasNext ? (l + 1) : 0].attnNorm.id, Compute::invalidBufferId);
-        const Compute::BufferId nextNormId = resolveBatchNextNormId(hasNext, needFinalNorm, nextCandidate, m_outputNorm.id);
-        if (const std::expected<void, herald::types::APIError> ffn = forwardBatchFfn(layer, batch, nextNormId); !ffn) {
+        const bool hasNext                                     = (layerIdx + 1 < m_layers.size());
+        const compute::BufferId nextCandidate                  = pickBufferId(hasNext, m_layers[hasNext ? (layerIdx + 1) : 0].attnNorm.id, compute::invalidBufferId);
+        const compute::BufferId nextNormId                     = resolveBatchNextNormId(hasNext, needFinalNorm, nextCandidate, m_outputNorm.id);
+        const std::expected<void, herald::types::APIError> ffn = forwardBatchFfn(layer, batch, nextNormId);
+        if (!ffn) {
             return std::unexpected(ffn.error());
         }
     }
@@ -2094,15 +2128,15 @@ std::expected<void, herald::types::APIError> Qwen35ModelRunner::forwardBatch(
 
 std::expected<void, herald::types::APIError> Qwen35ModelRunner::restoreRecurrentSnapshot(std::size_t snapSlot) noexcept
 {
-    const std::size_t keyDim = static_cast<std::size_t>(m_config.ssmGroupCount) * m_config.ssmStateSize;
-    const std::size_t valDim = static_cast<std::size_t>(m_config.ssmTimeStepRank) * m_config.ssmStateSize;
-    const std::size_t convBytes = (keyDim * 2 + valDim) * static_cast<std::size_t>(m_config.ssmConvKernel - 1) * sizeof(float);
+    const std::size_t keyDim     = static_cast<std::size_t>(m_config.ssmGroupCount) * m_config.ssmStateSize;
+    const std::size_t valDim     = static_cast<std::size_t>(m_config.ssmTimeStepRank) * m_config.ssmStateSize;
+    const std::size_t convBytes  = (keyDim * 2 + valDim) * static_cast<std::size_t>(m_config.ssmConvKernel - 1) * sizeof(float);
     const std::size_t stateBytes = static_cast<std::size_t>(m_config.ssmTimeStepRank) * m_config.ssmStateSize * m_config.ssmStateSize * sizeof(float);
     for (LayerData& layer : m_layers) {
         if (!layer.isRecurrent) {
             continue;
         }
-        if (!m_backend->copyBuffer(layer.convState, layer.convStateSnaps[snapSlot], convBytes)
+        if (!this->m_backend->copyBuffer(layer.convState, layer.convStateSnaps[snapSlot], convBytes)
             || !m_backend->copyBuffer(layer.ssmState, layer.ssmStateSnaps[snapSlot], stateBytes)) {
             return std::unexpected(runnerError("Failed to restore speculative snapshot", "mtp_restore_failed"));
         }
@@ -2112,18 +2146,18 @@ std::expected<void, herald::types::APIError> Qwen35ModelRunner::restoreRecurrent
 
 std::expected<void, herald::types::APIError> Qwen35ModelRunner::forwardMtpTokenAttn(std::size_t mtpPos, std::size_t ropePos, float attnScale) noexcept
 {
-    const std::size_t hd = m_config.headDim;
-    const std::size_t qDim = static_cast<std::size_t>(m_config.numQHeads) * hd;
+    const std::size_t hd    = m_config.headDim;
+    const std::size_t qDim  = static_cast<std::size_t>(m_config.numQHeads) * hd;
     const std::size_t kvDim = static_cast<std::size_t>(m_config.numKVHeads) * hd;
-    const bool ok = m_backend->rmsNorm(m_bufNorm, m_bufX, m_mtp.attnNorm.id, m_config.hiddenDim, m_config.rmsEps).has_value()
+    const bool ok           = this->m_backend->rmsNorm(m_bufNorm, m_bufX, m_mtp.attnNorm.id, m_config.hiddenDim, m_config.rmsEps).has_value()
         && matVec(m_bufQFull, m_mtp.attnQ, m_bufNorm).has_value()
         && matVec(m_bufK, m_mtp.attnK, m_bufNorm).has_value()
         && matVec(m_bufV, m_mtp.attnV, m_bufNorm).has_value()
         && m_backend->splitInterleaved(m_bufQ, m_bufQGate, m_bufQFull, m_config.numQHeads, hd).has_value()
-        && m_backend->headRmsNormRope(m_bufQ, m_bufQ, m_mtp.attnQNorm.id, m_config.numQHeads, hd, ropePos, m_config.ropeFreqBase, m_config.ropeDim, 1, m_config.rmsEps).has_value()
-        && m_backend->headRmsNormRope(m_bufK, m_bufK, m_mtp.attnKNorm.id, m_config.numKVHeads, hd, ropePos, m_config.ropeFreqBase, m_config.ropeDim, 1, m_config.rmsEps).has_value()
-        && m_backend->kvCacheAppend(m_mtp.kCache, m_mtp.vCache, m_bufK, m_bufV, mtpPos, kvDim, m_options.kvCacheType).has_value()
-        && m_backend->gqaAttention(m_bufAttnOut, m_bufQ, m_mtp.kCache, m_mtp.vCache, m_config.numQHeads, m_config.numKVHeads, hd, mtpPos + 1, attnScale, m_options.kvCacheType).has_value()
+        && m_backend->headRmsNormRope({ m_bufQ, m_bufQ, m_mtp.attnQNorm.id, m_config.numQHeads, hd, ropePos, m_config.ropeFreqBase, m_config.ropeDim, 1, m_config.rmsEps }).has_value()
+        && m_backend->headRmsNormRope({ m_bufK, m_bufK, m_mtp.attnKNorm.id, m_config.numKVHeads, hd, ropePos, m_config.ropeFreqBase, m_config.ropeDim, 1, m_config.rmsEps }).has_value()
+        && m_backend->kvCacheAppend({ m_mtp.kCache, m_mtp.vCache, m_bufK, m_bufV, mtpPos, kvDim, m_options.kvCacheType }).has_value()
+        && m_backend->gqaAttention({ m_bufAttnOut, m_bufQ, m_mtp.kCache, m_mtp.vCache, m_config.numQHeads, m_config.numKVHeads, hd, mtpPos + 1, attnScale, m_options.kvCacheType }).has_value()
         && m_backend->sigmoidMul(m_bufAttnOut, m_bufAttnOut, m_bufQGate, qDim).has_value()
         && matVec(m_bufProj, m_mtp.attnOutput, m_bufAttnOut).has_value();
     return ok ? std::expected<void, herald::types::APIError> { } : std::unexpected(runnerError("MTP attention failed"));
@@ -2131,46 +2165,48 @@ std::expected<void, herald::types::APIError> Qwen35ModelRunner::forwardMtpTokenA
 
 std::expected<void, herald::types::APIError> Qwen35ModelRunner::forwardMtpToken(
     std::uint32_t tokenId,
-    Compute::BufferId hPrevBuf,
+    compute::BufferId hPrevBuf,
     std::size_t mtpPos,
     std::size_t ropePos,
     bool computeLogits)
 {
     const std::size_t hidden = m_config.hiddenDim;
-    const float eps = m_config.rmsEps;
-    const bool fuseOk = embeddingLookup(m_bufMtpEmb, tokenId).has_value()
-        && m_backend->rmsNorm(m_bufMtpConcat, m_bufMtpEmb, m_mtp.enorm.id, hidden, eps).has_value()
+    const float eps          = m_config.rmsEps;
+    const bool fuseOk        = embeddingLookup(m_bufMtpEmb, tokenId).has_value()
+        && this->m_backend->rmsNorm(m_bufMtpConcat, m_bufMtpEmb, m_mtp.enorm.id, hidden, eps).has_value()
         && m_backend->rmsNorm(m_bufNorm, hPrevBuf, m_mtp.hnorm.id, hidden, eps).has_value()
         && m_backend->copyBuffer(m_bufMtpConcat, m_bufNorm, hidden * sizeof(float), hidden * sizeof(float), 0).has_value()
         && matVec(m_bufX, m_mtp.ehProj, m_bufMtpConcat).has_value();
     if (!fuseOk) {
         return std::unexpected(runnerError("MTP fusion failed"));
     }
-    if (const std::expected<void, herald::types::APIError> ok = forwardMtpTokenAttn(mtpPos, ropePos, 1.0F / std::sqrt(static_cast<float>(m_config.headDim))); !ok) {
-        return std::unexpected(ok.error());
+    const std::expected<void, herald::types::APIError> ok3 = forwardMtpTokenAttn(mtpPos, ropePos, 1.0F / std::sqrt(static_cast<float>(m_config.headDim)));
+    if (!ok3) {
+        return std::unexpected(ok3.error());
     }
     LayerData ffnView;
-    ffnView.postAttnNorm = m_mtp.postAttnNorm;
-    ffnView.ffnGate = m_mtp.ffnGate;
-    ffnView.ffnUp = m_mtp.ffnUp;
-    ffnView.ffnDown = m_mtp.ffnDown;
-    if (const std::expected<void, herald::types::APIError> ok = forwardTokenFfn(ffnView, m_mtp.sharedHeadNorm.id); !ok) {
-        return std::unexpected(ok.error());
+    ffnView.postAttnNorm                                   = m_mtp.postAttnNorm;
+    ffnView.ffnGate                                        = m_mtp.ffnGate;
+    ffnView.ffnUp                                          = m_mtp.ffnUp;
+    ffnView.ffnDown                                        = m_mtp.ffnDown;
+    const std::expected<void, herald::types::APIError> ok2 = forwardTokenFfn(ffnView, m_mtp.sharedHeadNorm.id);
+    if (!ok2) {
+        return std::unexpected(ok2.error());
     }
     return computeLogits ? matVec(m_bufLogits, m_lmHead, m_bufNorm) : std::expected<void, herald::types::APIError> { };
 }
 
 std::expected<void, herald::types::APIError> Qwen35ModelRunner::forwardMtpBatchFusion(
     std::span<const std::uint32_t> tokenIds,
-    Compute::BufferId hPrevBatchBuf) noexcept
+    compute::BufferId hPrevBatchBuf) noexcept
 {
-    const std::size_t batch = tokenIds.size();
-    const std::size_t hidden = m_config.hiddenDim;
+    const std::size_t batch       = tokenIds.size();
+    const std::size_t hidden      = m_config.hiddenDim;
     const std::size_t hiddenBytes = hidden * sizeof(float);
-    const bool prepOk = m_backend->upload(m_bufTokenIds, std::as_bytes(tokenIds)).has_value()
+    const bool prepOk             = this->m_backend->upload(m_bufTokenIds, std::as_bytes(tokenIds)).has_value()
         && embeddingLookupBatch(m_bufMtpBEmb, m_bufTokenIds, batch).has_value()
-        && m_backend->rmsNormBatch(m_bufMtpBEmb, m_bufMtpBEmb, m_mtp.enorm.id, hidden, batch, m_config.rmsEps).has_value()
-        && m_backend->rmsNormBatch(m_bufBNorm, hPrevBatchBuf, m_mtp.hnorm.id, hidden, batch, m_config.rmsEps).has_value();
+        && m_backend->rmsNormBatch({ m_bufMtpBEmb, m_bufMtpBEmb, m_mtp.enorm.id, hidden, batch, m_config.rmsEps }).has_value()
+        && m_backend->rmsNormBatch({ m_bufBNorm, hPrevBatchBuf, m_mtp.hnorm.id, hidden, batch, m_config.rmsEps }).has_value();
     if (!prepOk) {
         return std::unexpected(runnerError("MTP batch fusion prep failed"));
     }
@@ -2190,18 +2226,18 @@ std::expected<void, herald::types::APIError> Qwen35ModelRunner::forwardMtpBatchA
     std::size_t batch,
     float attnScale) noexcept
 {
-    const std::size_t hd = m_config.headDim;
-    const std::size_t qDim = static_cast<std::size_t>(m_config.numQHeads) * hd;
+    const std::size_t hd    = m_config.headDim;
+    const std::size_t qDim  = static_cast<std::size_t>(m_config.numQHeads) * hd;
     const std::size_t kvDim = static_cast<std::size_t>(m_config.numKVHeads) * hd;
-    const bool ok = m_backend->rmsNormBatch(m_bufBNorm, m_bufBX, m_mtp.attnNorm.id, m_config.hiddenDim, batch, m_config.rmsEps).has_value()
+    const bool ok           = this->m_backend->rmsNormBatch({ m_bufBNorm, m_bufBX, m_mtp.attnNorm.id, m_config.hiddenDim, batch, m_config.rmsEps }).has_value()
         && matMat(m_bufBQFull, m_mtp.attnQ, m_bufBNorm, batch).has_value()
         && matMat(m_bufBK, m_mtp.attnK, m_bufBNorm, batch).has_value()
         && matMat(m_bufBV, m_mtp.attnV, m_bufBNorm, batch).has_value()
         && m_backend->splitInterleaved(m_bufBQ, m_bufBQGate, m_bufBQFull, batch * m_config.numQHeads, hd).has_value()
-        && m_backend->headRmsNormRope(m_bufBQ, m_bufBQ, m_mtp.attnQNorm.id, m_config.numQHeads, hd, ropePosStart, m_config.ropeFreqBase, m_config.ropeDim, batch, m_config.rmsEps).has_value()
-        && m_backend->headRmsNormRope(m_bufBK, m_bufBK, m_mtp.attnKNorm.id, m_config.numKVHeads, hd, ropePosStart, m_config.ropeFreqBase, m_config.ropeDim, batch, m_config.rmsEps).has_value()
-        && m_backend->kvCacheAppendBatch(m_mtp.kCache, m_mtp.vCache, m_bufBK, m_bufBV, mtpPosStart, kvDim, batch, m_options.kvCacheType).has_value()
-        && m_backend->gqaAttentionBatch(m_bufBAttnOut, m_bufBQ, m_mtp.kCache, m_mtp.vCache, m_config.numQHeads, m_config.numKVHeads, hd, mtpPosStart, batch, attnScale, m_options.kvCacheType).has_value()
+        && m_backend->headRmsNormRope({ m_bufBQ, m_bufBQ, m_mtp.attnQNorm.id, m_config.numQHeads, hd, ropePosStart, m_config.ropeFreqBase, m_config.ropeDim, batch, m_config.rmsEps }).has_value()
+        && m_backend->headRmsNormRope({ m_bufBK, m_bufBK, m_mtp.attnKNorm.id, m_config.numKVHeads, hd, ropePosStart, m_config.ropeFreqBase, m_config.ropeDim, batch, m_config.rmsEps }).has_value()
+        && m_backend->kvCacheAppendBatch({ m_mtp.kCache, m_mtp.vCache, m_bufBK, m_bufBV, mtpPosStart, kvDim, batch, m_options.kvCacheType }).has_value()
+        && m_backend->gqaAttentionBatch({ m_bufBAttnOut, m_bufBQ, m_mtp.kCache, m_mtp.vCache, m_config.numQHeads, m_config.numKVHeads, hd, mtpPosStart, batch, attnScale, m_options.kvCacheType }).has_value()
         && m_backend->sigmoidMul(m_bufBAttnOut, m_bufBAttnOut, m_bufBQGate, batch * qDim).has_value()
         && matMat(m_bufBProj, m_mtp.attnOutput, m_bufBAttnOut, batch).has_value();
     return ok ? std::expected<void, herald::types::APIError> { } : std::unexpected(runnerError("MTP batch attention failed"));
@@ -2209,7 +2245,7 @@ std::expected<void, herald::types::APIError> Qwen35ModelRunner::forwardMtpBatchA
 
 std::expected<void, herald::types::APIError> Qwen35ModelRunner::forwardMtpBatch(
     std::span<const std::uint32_t> tokenIds,
-    Compute::BufferId hPrevBatchBuf,
+    compute::BufferId hPrevBatchBuf,
     std::size_t mtpPosStart,
     std::size_t ropePosStart,
     bool computeLastLogits)
@@ -2221,19 +2257,22 @@ std::expected<void, herald::types::APIError> Qwen35ModelRunner::forwardMtpBatch(
     if (batch == 1) {
         return forwardMtpToken(tokenIds[0], hPrevBatchBuf, mtpPosStart, ropePosStart, computeLastLogits);
     }
-    if (const std::expected<void, herald::types::APIError> ok = forwardMtpBatchFusion(tokenIds, hPrevBatchBuf); !ok) {
-        return std::unexpected(ok.error());
+    const std::expected<void, herald::types::APIError> ok4 = this->forwardMtpBatchFusion(tokenIds, hPrevBatchBuf);
+    if (!ok4) {
+        return std::unexpected(ok4.error());
     }
-    if (const std::expected<void, herald::types::APIError> ok = forwardMtpBatchAttn(mtpPosStart, ropePosStart, batch, 1.0F / std::sqrt(static_cast<float>(m_config.headDim))); !ok) {
-        return std::unexpected(ok.error());
+    const std::expected<void, herald::types::APIError> ok3 = forwardMtpBatchAttn(mtpPosStart, ropePosStart, batch, 1.0F / std::sqrt(static_cast<float>(m_config.headDim)));
+    if (!ok3) {
+        return std::unexpected(ok3.error());
     }
     LayerData ffnView;
-    ffnView.postAttnNorm = m_mtp.postAttnNorm;
-    ffnView.ffnGate = m_mtp.ffnGate;
-    ffnView.ffnUp = m_mtp.ffnUp;
-    ffnView.ffnDown = m_mtp.ffnDown;
-    if (const std::expected<void, herald::types::APIError> ok = forwardBatchFfn(ffnView, batch, m_mtp.sharedHeadNorm.id); !ok) {
-        return std::unexpected(ok.error());
+    ffnView.postAttnNorm                                   = m_mtp.postAttnNorm;
+    ffnView.ffnGate                                        = m_mtp.ffnGate;
+    ffnView.ffnUp                                          = m_mtp.ffnUp;
+    ffnView.ffnDown                                        = m_mtp.ffnDown;
+    const std::expected<void, herald::types::APIError> ok2 = forwardBatchFfn(ffnView, batch, m_mtp.sharedHeadNorm.id);
+    if (!ok2) {
+        return std::unexpected(ok2.error());
     }
     if (!computeLastLogits) {
         return { };
@@ -2252,23 +2291,24 @@ std::expected<void, herald::types::APIError> Qwen35ModelRunner::forwardBatchVeri
         return std::unexpected(runnerError("Requested quantized KV cache format requires headDim to be a multiple of 32", "invalid_kv_cache_type"));
     }
     const std::size_t batch = tokenIds.size();
-    const float attnScale = 1.0F / std::sqrt(static_cast<float>(m_config.headDim));
-    if (!m_backend->upload(m_bufTokenIds, std::as_bytes(tokenIds)) || !embeddingLookupBatch(m_bufBX, m_bufTokenIds, batch)) {
+    const float attnScale   = 1.0F / std::sqrt(static_cast<float>(m_config.headDim));
+    if (!this->m_backend->upload(m_bufTokenIds, std::as_bytes(tokenIds)) || !embeddingLookupBatch(m_bufBX, m_bufTokenIds, batch)) {
         return std::unexpected(runnerError("Verify batch embedding lookup failed"));
     }
-    if (!m_layers.empty() && !m_backend->rmsNormBatch(m_bufBNorm, m_bufBX, m_layers[0].attnNorm.id, m_config.hiddenDim, batch, m_config.rmsEps)) {
+    if (!m_layers.empty() && !m_backend->rmsNormBatch({ m_bufBNorm, m_bufBX, m_layers[0].attnNorm.id, m_config.hiddenDim, batch, m_config.rmsEps })) {
         return std::unexpected(runnerError("Initial verify RMSNorm failed"));
     }
-    for (std::size_t l = 0; l < m_layers.size(); ++l) {
-        LayerData& layer = m_layers[l];
+    for (std::size_t layerIdx = 0; layerIdx < m_layers.size(); ++layerIdx) {
+        LayerData& layer                                       = m_layers[layerIdx];
         const std::expected<void, herald::types::APIError> sub = layer.isRecurrent
             ? forwardBatchRecurrent(layer, batch, true)
             : forwardBatchAttention(layer, posStart, batch, attnScale);
         if (!sub) {
             return std::unexpected(sub.error());
         }
-        const Compute::BufferId nextNorm = (l + 1 < m_layers.size()) ? m_layers[l + 1].attnNorm.id : m_outputNorm.id;
-        if (const std::expected<void, herald::types::APIError> ffn = forwardBatchFfn(layer, batch, nextNorm); !ffn) {
+        const compute::BufferId nextNorm                       = (layerIdx + 1 < m_layers.size()) ? m_layers[layerIdx + 1].attnNorm.id : m_outputNorm.id;
+        const std::expected<void, herald::types::APIError> ffn = forwardBatchFfn(layer, batch, nextNorm);
+        if (!ffn) {
             return std::unexpected(ffn.error());
         }
     }
@@ -2289,7 +2329,7 @@ void Qwen35ModelRunner::ensureVocabPiecesCached()
             m_vocabFlags[id] |= 1U;
             continue;
         }
-        const std::expected<std::string, Tokenizer::ErrorCode> skipped = m_tokenizer->decodeToken(id, true);
+        const std::expected<std::string, tokenizer::ErrorCode> skipped = m_tokenizer->decodeToken(id, true);
         if (!skipped || skipped->empty()) {
             m_vocabFlags[id] |= 2U;
             continue;
@@ -2298,9 +2338,9 @@ void Qwen35ModelRunner::ensureVocabPiecesCached()
     }
 }
 
-bool Qwen35ModelRunner::isTokenAllowedByConstraint(std::uint32_t id, const Json::JsonConstraint* constraint) const noexcept
+bool Qwen35ModelRunner::isTokenAllowedByConstraint(std::uint32_t id, const json::JsonConstraint* constraint) const noexcept
 {
-    if (!constraint) {
+    if (!(constraint != nullptr)) {
         return true;
     }
     const std::uint8_t flags = m_vocabFlags[id];
@@ -2323,17 +2363,17 @@ std::expected<bool, herald::types::APIError> Qwen35ModelRunner::applyPenaltiesOn
         return false;
     }
     if (uniqueIds.size() > m_seenTokensCap) {
-        const std::size_t newCap = std::max<std::size_t>(1024, std::max(uniqueIds.size(), m_seenTokensCap * 2));
-        const std::expected<Compute::BufferId, Compute::ErrorCode> newBuf = m_backend->allocate(newCap * sizeof(std::uint32_t));
+        const std::size_t newCap                                          = std::max<std::size_t>(1024, std::max(uniqueIds.size(), m_seenTokensCap * 2));
+        const std::expected<compute::BufferId, compute::ErrorCode> newBuf = m_backend->allocate(newCap * sizeof(std::uint32_t));
         if (!newBuf) {
             return std::unexpected(runnerError("Failed to allocate seen-token buffer", "alloc_failed"));
         }
         releaseComputeBuffer(*m_backend, m_bufSeenTokens);
         m_bufSeenTokens.value = newBuf->value;
-        m_seenTokensCap = newCap;
+        m_seenTokensCap       = newCap;
     }
     if (!m_backend->upload(m_bufSeenTokens, std::as_bytes(std::span(uniqueIds)))
-        || !m_backend->applyTokenPenalties(m_bufLogits, m_config.vocabSize, m_bufSeenTokens, uniqueIds.size(), static_cast<float>(params.repetitionPenalty), static_cast<float>(params.presencePenalty))) {
+        || !m_backend->applyTokenPenalties({ m_bufLogits, m_config.vocabSize, m_bufSeenTokens, uniqueIds.size(), static_cast<float>(params.repetitionPenalty), static_cast<float>(params.presencePenalty) })) {
         return std::unexpected(runnerError("Failed to apply token penalties on-device"));
     }
     return true;
@@ -2347,7 +2387,7 @@ std::expected<bool, herald::types::APIError> Qwen35ModelRunner::selectUnconstrai
     const std::size_t vocab = m_config.vocabSize;
     if (isGreedy) {
         std::uint32_t bestId = 0;
-        if (!m_backend->argmax(m_bufArgmaxVal, m_bufArgmaxIdx, m_bufLogits, vocab)
+        if (!this->m_backend->argmax(m_bufArgmaxVal, m_bufArgmaxIdx, m_bufLogits, vocab)
             || !m_backend->download(m_bufArgmaxIdx, std::as_writable_bytes(std::span(&bestId, 1)))) {
             return std::unexpected(runnerError("Failed to execute on-device argmax"));
         }
@@ -2376,15 +2416,15 @@ std::expected<bool, herald::types::APIError> Qwen35ModelRunner::selectFilteredTi
     std::vector<SampleCandidate>& outCandidates)
 {
     constexpr std::size_t maxFiltered = 512;
-    const float margin = computeTier1FilterMargin(ctx.params->temperature, ctx.params->presencePenalty, ctx.isGreedy, ctx.hasPenalty, ctx.constraint != nullptr);
-    std::uint32_t count = 0;
-    if (!m_backend->filterLogitsAbove(m_bufTopVals, m_bufTopIds, m_bufTopCount, m_bufLogits, m_bufArgmaxVal, m_config.vocabSize, margin, maxFiltered)
+    const float margin                = computeTier1FilterMargin(ctx.params->temperature, ctx.params->presencePenalty, ctx.isGreedy, ctx.hasPenalty, ctx.constraint != nullptr);
+    std::uint32_t count               = 0;
+    if (!this->m_backend->filterLogitsAbove({ m_bufTopVals, m_bufTopIds, m_bufTopCount, m_bufLogits, m_bufArgmaxVal, m_config.vocabSize, margin, maxFiltered })
         || !m_backend->download(m_bufTopCount, std::as_writable_bytes(std::span(&count, 1)))) {
         return std::unexpected(runnerError("Failed to filter logits on-device"));
     }
     std::array<float, maxFiltered> vals { };
     std::array<std::uint32_t, maxFiltered> ids { };
-    if (count == 0 || count > maxFiltered) {
+    if ((count == 0) || (count > maxFiltered)) {
         return false;
     }
     if (!downloadFilteredPair(*m_backend, { m_bufTopVals, m_bufTopIds }, std::span(vals.data(), count), std::span(ids.data(), count))) {
@@ -2396,7 +2436,7 @@ std::expected<bool, herald::types::APIError> Qwen35ModelRunner::selectFilteredTi
         outCandidates.push_back(SampleCandidate { .logit = vals[i] - pen, .id = ids[i] });
     }
     sortCandidatesDesc(outCandidates, 0);
-    if (!ctx.constraint) {
+    if (!(ctx.constraint != nullptr)) {
         outCandidates.resize(std::min(outCandidates.size(), ctx.targetCap));
         return true;
     }
@@ -2409,14 +2449,14 @@ std::expected<void, herald::types::APIError> Qwen35ModelRunner::selectFullVocabH
 {
     const std::size_t vocab = m_config.vocabSize;
     std::vector<float> logits(vocab, 0.0F);
-    if (!m_backend->download(m_bufLogits, std::as_writable_bytes(std::span(logits)))) {
+    if (!this->m_backend->download(m_bufLogits, std::as_writable_bytes(std::span(logits)))) {
         return std::unexpected(runnerError("Failed to download fallback logits"));
     }
-    const bool applyHostPen = needsHostPenalty(ctx.penaltiesApplied, ctx.hasRepPenalty, ctx.hasPenalty);
+    const bool applyHostPen      = needsHostPenalty(ctx.penaltiesApplied, ctx.hasRepPenalty, ctx.hasPenalty);
     const HostConstraintState cs = buildHostConstraintState(ctx.constraint);
     for (std::size_t i = 0; i < vocab; ++i) {
         const std::uint32_t id = static_cast<std::uint32_t>(i);
-        if (ctx.constraint && !hostTokenAllowed(m_vocabFlags[id], m_vocabPieces[id], cs.mask, cs.canStop, *ctx.constraint)) {
+        if ((ctx.constraint != nullptr) && !hostTokenAllowed(m_vocabFlags[id], m_vocabPieces[id], cs.mask, cs.canStop, *ctx.constraint)) {
             continue;
         }
         const float val = (applyHostPen && isSeenToken(id, *ctx.seenTokens, ctx.extraSeen))
@@ -2426,7 +2466,7 @@ std::expected<void, herald::types::APIError> Qwen35ModelRunner::selectFullVocabH
     }
     if (outCandidates.empty()) {
         const std::optional<std::uint32_t> eosId = m_tokenizer ? m_tokenizer->eosTokenId() : std::nullopt;
-        const std::uint32_t fallbackId = pickEmptyVocabFallback(logits, cs.canStop, eosId);
+        const std::uint32_t fallbackId           = pickEmptyVocabFallback(logits, cs.canStop, eosId);
         outCandidates.push_back(SampleCandidate { .logit = logits[fallbackId], .id = fallbackId });
         return { };
     }
@@ -2439,7 +2479,7 @@ std::expected<void, herald::types::APIError> Qwen35ModelRunner::extractPenalized
     const std::unordered_set<std::uint32_t>& seenTokens,
     std::span<const std::uint32_t> extraSeen,
     std::vector<SampleCandidate>& outCandidates,
-    const Json::JsonConstraint* constraint)
+    const json::JsonConstraint* constraint)
 {
     outCandidates.clear();
     if (m_config.vocabSize == 0) {
@@ -2457,7 +2497,7 @@ std::expected<void, herald::types::APIError> Qwen35ModelRunner::extractPenalized
         }
         ctx.penaltiesApplied = *app;
     }
-    if (!constraint) {
+    if (!(constraint != nullptr)) {
         const std::expected<bool, herald::types::APIError> fast = selectUnconstrainedFast(q.targetCap, q.isGreedy, outCandidates);
         if (!fast) {
             return std::unexpected(fast.error());
@@ -2486,20 +2526,21 @@ std::expected<void, herald::types::APIError> Qwen35ModelRunner::buildSamplingDis
     const std::unordered_set<std::uint32_t>& seenTokens,
     std::span<const std::uint32_t> extraSeen,
     TokenProbList& distOut,
-    const Json::JsonConstraint* constraint)
+    const json::JsonConstraint* constraint)
 {
     distOut.clear();
     std::vector<SampleCandidate> candidates;
-    if (const std::expected<void, herald::types::APIError> ok = extractPenalizedCandidates(params, seenTokens, extraSeen, candidates, constraint); !ok) {
+    const std::expected<void, herald::types::APIError> ok = extractPenalizedCandidates(params, seenTokens, extraSeen, candidates, constraint);
+    if (!ok) {
         return std::unexpected(ok.error());
     }
-    if (params.temperature <= 1e-6 || candidates.size() == 1) {
+    if ((params.temperature <= 1e-6) || (candidates.size() == 1)) {
         distOut.emplace_back(candidates[0].id, 1.0);
         return { };
     }
-    const float invTemp = 1.0F / static_cast<float>(params.temperature);
+    const float invTemp  = 1.0F / static_cast<float>(params.temperature);
     const float maxLogit = candidates[0].logit * invTemp;
-    double total = 0.0;
+    double total         = 0.0;
     distOut.reserve(candidates.size());
     for (const SampleCandidate& c : candidates) {
         const double p = static_cast<double>(std::exp(c.logit * invTemp - maxLogit));
@@ -2519,10 +2560,11 @@ std::expected<std::uint32_t, herald::types::APIError> Qwen35ModelRunner::sampleN
     const std::unordered_set<std::uint32_t>& seenTokens,
     std::span<const std::uint32_t> extraSeen,
     std::mt19937_64& rng,
-    const Json::JsonConstraint* constraint)
+    const json::JsonConstraint* constraint)
 {
     TokenProbList dist;
-    if (const std::expected<void, herald::types::APIError> ok = buildSamplingDistribution(params, seenTokens, extraSeen, dist, constraint); !ok) {
+    const std::expected<void, herald::types::APIError> ok = this->buildSamplingDistribution(params, seenTokens, extraSeen, dist, constraint);
+    if (!ok) {
         return std::unexpected(ok.error());
     }
     return (dist.size() == 1) ? dist[0].first : sampleFromDist(dist, rng);
@@ -2551,14 +2593,14 @@ AdmissionStats Qwen35ModelRunner::admissionStats() const noexcept
 RunnerTelemetry Qwen35ModelRunner::telemetrySnapshot() const noexcept
 {
     return RunnerTelemetry {
-        .admission = m_admission.stats(),
-        .prefixCacheHits = m_prefixCacheHitsAtomic.load(std::memory_order_relaxed),
-        .prefixCacheMisses = m_prefixCacheMissesAtomic.load(std::memory_order_relaxed),
+        .admission               = m_admission.stats(),
+        .prefixCacheHits         = m_prefixCacheHitsAtomic.load(std::memory_order_relaxed),
+        .prefixCacheMisses       = m_prefixCacheMissesAtomic.load(std::memory_order_relaxed),
         .prefixCacheTokensReused = m_prefixCacheTokensReusedAtomic.load(std::memory_order_relaxed),
-        .prefixCacheEntries = m_prefixCacheEntriesAtomic.load(std::memory_order_relaxed),
-        .prefixCacheBytes = m_prefixCacheBytesAtomic.load(std::memory_order_relaxed),
-        .mtpDraftsProposedTotal = m_mtpDraftsProposedTotal.load(std::memory_order_relaxed),
-        .mtpDraftsAcceptedTotal = m_mtpDraftsAcceptedTotal.load(std::memory_order_relaxed),
+        .prefixCacheEntries      = m_prefixCacheEntriesAtomic.load(std::memory_order_relaxed),
+        .prefixCacheBytes        = m_prefixCacheBytesAtomic.load(std::memory_order_relaxed),
+        .mtpDraftsProposedTotal  = m_mtpDraftsProposedTotal.load(std::memory_order_relaxed),
+        .mtpDraftsAcceptedTotal  = m_mtpDraftsAcceptedTotal.load(std::memory_order_relaxed),
         .specDraftsProposedTotal = m_specDraftsProposedTotal.load(std::memory_order_relaxed),
         .specDraftsAcceptedTotal = m_specDraftsAcceptedTotal.load(std::memory_order_relaxed),
         .specDraftsExaminedTotal = m_specDraftsExaminedTotal.load(std::memory_order_relaxed)
@@ -2570,7 +2612,7 @@ std::vector<std::size_t> Qwen35ModelRunner::buildPrefixCheckpoints(
     std::span<const std::uint32_t> promptIds) const
 {
     std::vector<std::size_t> checkpoints;
-    if (m_options.prefixCacheSlots == 0 || promptIds.size() < 2) {
+    if ((m_options.prefixCacheSlots == 0) || (promptIds.size() < 2)) {
         return checkpoints;
     }
     const std::string_view promptView(formatted.fullPrompt);
@@ -2589,7 +2631,7 @@ std::vector<std::size_t> Qwen35ModelRunner::buildPrefixCheckpoints(
         }
     }
     const std::size_t endCkpt = promptIds.size() - 1;
-    if (historyPrefixLen == 0 || endCkpt > historyPrefixLen + 16) {
+    if ((historyPrefixLen == 0) || (endCkpt > historyPrefixLen + 16)) {
         checkpoints.push_back(endCkpt);
     }
     std::sort(checkpoints.begin(), checkpoints.end());
@@ -2602,27 +2644,29 @@ std::expected<std::size_t, herald::types::APIError> Qwen35ModelRunner::restoreOr
     PrefixSnapshot* bestSnap = nullptr;
     if (m_options.prefixCacheSlots > 0) {
         for (PrefixSnapshot& entry : m_prefixCache) {
-            if (isStrictPrefix(entry.tokens, ctx.promptIds) && (!bestSnap || entry.tokens.size() > bestSnap->tokens.size())) {
+            if (isStrictPrefix(entry.tokens, ctx.promptIds) && (!(bestSnap != nullptr) || (entry.tokens.size() > bestSnap->tokens.size()))) {
                 bestSnap = &entry;
             }
         }
     }
-    if (!bestSnap) {
-        if (const std::expected<void, herald::types::APIError> ok = resetStates(); !ok) {
+    if (!(bestSnap != nullptr)) {
+        const std::expected<void, herald::types::APIError> ok = resetStates();
+        if (!ok) {
             return std::unexpected(ok.error());
         }
         ++m_prefixCacheStats.misses;
         m_prefixCacheMissesAtomic.fetch_add(1, std::memory_order_relaxed);
         return 0U;
     }
-    if (const std::expected<void, herald::types::APIError> ok = restorePrefixSnapshot(*bestSnap); !ok) {
-        return std::unexpected(ok.error());
+    const std::expected<void, herald::types::APIError> ok2 = restorePrefixSnapshot(*bestSnap);
+    if (!ok2) {
+        return std::unexpected(ok2.error());
     }
-    bestSnap->lastUsedTick = ++m_prefixCacheTick;
+    bestSnap->lastUsedTick   = ++m_prefixCacheTick;
     const std::size_t offset = bestSnap->tokens.size();
-    ctx.pos = offset;
-    ctx.mtpPos = offset - 1;
-    ctx.cachedPromptTokens = static_cast<std::uint64_t>(offset);
+    ctx.pos                  = offset;
+    ctx.mtpPos               = offset - 1;
+    ctx.cachedPromptTokens   = static_cast<std::uint64_t>(offset);
     ++m_prefixCacheStats.hits;
     m_prefixCacheStats.tokensReused += offset;
     m_prefixCacheHitsAtomic.fetch_add(1, std::memory_order_relaxed);
@@ -2635,8 +2679,9 @@ std::expected<void, herald::types::APIError> Qwen35ModelRunner::prefillSingleSte
     std::size_t offset,
     bool isLast)
 {
-    const std::size_t hiddenBytes = static_cast<std::size_t>(m_config.hiddenDim) * sizeof(float);
-    if (const std::expected<void, herald::types::APIError> ok = forwardToken(ctx.promptIds[offset], ctx.pos, isLast || m_mtp.loaded); !ok) {
+    const std::size_t hiddenBytes                         = static_cast<std::size_t>(m_config.hiddenDim) * sizeof(float);
+    const std::expected<void, herald::types::APIError> ok = forwardToken(ctx.promptIds[offset], ctx.pos, isLast || m_mtp.loaded);
+    if (!ok) {
         return std::unexpected(ok.error());
     }
     if (!m_mtp.loaded) {
@@ -2662,7 +2707,8 @@ std::expected<void, herald::types::APIError> Qwen35ModelRunner::prefillBatchStep
 {
     const std::size_t hiddenBytes = static_cast<std::size_t>(m_config.hiddenDim) * sizeof(float);
     const std::span<const std::uint32_t> slice(ctx.promptIds.data() + offset, chunk);
-    if (const std::expected<void, herald::types::APIError> ok = forwardBatch(slice, ctx.pos, isLast, m_mtp.loaded); !ok) {
+    const std::expected<void, herald::types::APIError> ok = forwardBatch(slice, ctx.pos, isLast, m_mtp.loaded);
+    if (!ok) {
         return std::unexpected(ok.error());
     }
     if (!m_mtp.loaded) {
@@ -2688,17 +2734,17 @@ std::expected<void, herald::types::APIError> Qwen35ModelRunner::runPrefillLoop(
     std::span<const std::size_t> checkpoints)
 {
     std::size_t cpIdx = 0;
-    while (cpIdx < checkpoints.size() && checkpoints[cpIdx] <= offset) {
+    while ((cpIdx < checkpoints.size()) && (checkpoints[cpIdx] <= offset)) {
         ++cpIdx;
     }
     while (offset < ctx.promptIds.size()) {
-        std::size_t chunk = std::min(ctx.promptIds.size() - offset, maxPrefillBatch);
+        std::size_t chunk        = std::min(ctx.promptIds.size() - offset, maxPrefillBatch);
         const std::size_t nextCp = (cpIdx < checkpoints.size()) ? checkpoints[cpIdx] : 0;
-        if (nextCp > offset && offset + chunk > nextCp) {
+        if ((nextCp > offset) && (offset + chunk > nextCp)) {
             chunk = nextCp - offset;
         }
-        const bool hitCheckpoint = (nextCp > offset && offset + chunk == nextCp);
-        const bool isLast = (offset + chunk == ctx.promptIds.size());
+        const bool hitCheckpoint                              = ((nextCp > offset) && (offset + chunk == nextCp));
+        const bool isLast                                     = (offset + chunk == ctx.promptIds.size());
         const std::expected<void, herald::types::APIError> ok = (chunk == 1)
             ? prefillSingleStep(ctx, offset, isLast)
             : prefillBatchStep(ctx, offset, chunk, isLast);
@@ -2708,7 +2754,8 @@ std::expected<void, herald::types::APIError> Qwen35ModelRunner::runPrefillLoop(
         offset += chunk;
         ctx.pos += chunk;
         if (hitCheckpoint) {
-            if (const std::expected<void, herald::types::APIError> snap = capturePrefixSnapshot(std::span<const std::uint32_t>(ctx.promptIds.data(), offset)); !snap) {
+            const std::expected<void, herald::types::APIError> snap = capturePrefixSnapshot(std::span<const std::uint32_t>(ctx.promptIds.data(), offset));
+            if (!snap) {
                 return std::unexpected(snap.error());
             }
             ++cpIdx;
@@ -2722,20 +2769,20 @@ std::expected<void, herald::types::APIError> Qwen35ModelRunner::initGenerateCons
     bool toolsActive,
     bool effectiveThinking)
 {
-    if (toolsActive || ctx.request->responseFormat.type == herald::types::ResponseFormatType::Text) {
+    if (toolsActive || (ctx.request->responseFormat.type == herald::types::ResponseFormatType::Text)) {
         return { };
     }
     ensureVocabPiecesCached();
-    if (ctx.request->responseFormat.type == herald::types::ResponseFormatType::JsonObject || !ctx.request->responseFormat.schemaJson) {
-        ctx.jsonConstraint.emplace(Json::JsonConstraint::jsonObject());
+    if ((ctx.request->responseFormat.type == herald::types::ResponseFormatType::JsonObject) || !ctx.request->responseFormat.schemaJson) {
+        ctx.jsonConstraint.emplace(json::JsonConstraint::jsonObject());
     } else {
-        const std::expected<Json::Value, Json::ParseError> parsed = Json::parse(*ctx.request->responseFormat.schemaJson);
+        const std::expected<json::Value, json::ParseError> parsed = json::parse(*ctx.request->responseFormat.schemaJson);
         if (!parsed) {
-            return std::unexpected(herald::types::makeApiError(Http::StatusCode::BadRequest, "Failed to parse response_format schema", "invalid_request_error", "invalid_schema", "response_format"));
+            return std::unexpected(herald::types::makeApiError(http::StatusCode::BadRequest, "Failed to parse response_format schema", "invalid_request_error", "invalid_schema", "response_format"));
         }
-        std::expected<Json::JsonConstraint, Json::ConstraintError> compiled = Json::JsonConstraint::fromSchema(*parsed);
+        std::expected<json::JsonConstraint, json::ConstraintError> compiled = json::JsonConstraint::fromSchema(*parsed);
         if (!compiled) {
-            return std::unexpected(herald::types::makeApiError(Http::StatusCode::BadRequest, "Invalid response_format schema: " + compiled.error().detail, "invalid_request_error", "invalid_schema", "response_format"));
+            return std::unexpected(herald::types::makeApiError(http::StatusCode::BadRequest, "Invalid response_format schema: " + compiled.error().detail, "invalid_request_error", "invalid_schema", "response_format"));
         }
         ctx.jsonConstraint.emplace(std::move(*compiled));
     }
@@ -2753,7 +2800,7 @@ void Qwen35ModelRunner::dispatchThinkingEvents(
     for (const herald::types::TokenEvent& tev : thinkingEvents) {
         if (!emitOneEvent(tev, *ctx.onToken, ctx.toolParser)) {
             ctx.cancelled = true;
-            ctx.stopLoop = true;
+            ctx.stopLoop  = true;
             return;
         }
     }
@@ -2764,28 +2811,28 @@ std::expected<void, herald::types::APIError> Qwen35ModelRunner::emitDecodedToken
     ++ctx.completionTokens;
     ctx.seenTokens.insert(nextId);
     if (m_tokenizer->isStopToken(nextId)) {
-        ctx.reason = herald::types::FinishReason::Stop;
+        ctx.reason   = herald::types::FinishReason::Stop;
         ctx.stopLoop = true;
         return { };
     }
-    std::expected<std::string, Tokenizer::ErrorCode> piece = m_tokenizer->decodeToken(nextId, true);
+    std::expected<std::string, tokenizer::ErrorCode> piece = m_tokenizer->decodeToken(nextId, true);
     if (!piece) {
-        return std::unexpected(runnerError(std::string(Tokenizer::describeError(piece.error()))));
+        return std::unexpected(runnerError(std::string(tokenizer::describeError(piece.error()))));
     }
     if (piece->empty()) {
-        const std::expected<std::string, Tokenizer::ErrorCode> raw = m_tokenizer->decodeToken(nextId, false);
-        if (raw && isControlTagPiece(*raw)) {
+        const std::expected<std::string, tokenizer::ErrorCode> raw = m_tokenizer->decodeToken(nextId, false);
+        if (raw.has_value() && isControlTagPiece(*raw)) {
             piece = raw;
         }
     }
     std::string emit = *piece;
     ctx.accumulated.append(emit);
-    const bool hitStop = matchAndTrimStopSeq(ctx.request->stop, ctx.accumulated, emit);
+    const bool hitStop                                          = matchAndTrimStopSeq(ctx.request->stop, ctx.accumulated, emit);
     const std::vector<herald::types::TokenEvent> thinkingEvents = ctx.thinkingParser.feed(emit);
     feedJsonConstraintEvents(ctx.jsonConstraint, ctx.constraintActive, ctx.thinkingParser.thinkingEnded(), *piece, thinkingEvents);
     dispatchThinkingEvents(ctx, thinkingEvents);
     if (hitStop) {
-        ctx.reason = herald::types::FinishReason::Stop;
+        ctx.reason   = herald::types::FinishReason::Stop;
         ctx.stopLoop = true;
     }
     return { };
@@ -2795,15 +2842,16 @@ std::expected<std::uint32_t, herald::types::APIError> Qwen35ModelRunner::verifyD
     GenerateCtx& ctx,
     std::uint32_t t0,
     const std::vector<std::uint32_t>& proposal,
-    Speculative::NgramProposer& proposer)
+    speculative::NgramProposer& proposer)
 {
-    const std::size_t kVer = proposal.size();
-    std::array<std::uint32_t, maxMtpDrafts + 1> verifyIds = buildVerifyTokenArray<maxMtpDrafts + 1>(t0, proposal);
-    ctx.decodeStart = ctx.decodeStart.value_or(std::chrono::steady_clock::now());
-    if (const std::expected<void, herald::types::APIError> vOk = forwardBatchVerify(std::span<const std::uint32_t>(verifyIds.data(), kVer + 1), ctx.pos); !vOk) {
+    const std::size_t kVer                                 = proposal.size();
+    std::array<std::uint32_t, maxMtpDrafts + 1> verifyIds  = buildVerifyTokenArray<maxMtpDrafts + 1>(t0, proposal);
+    ctx.decodeStart                                        = ctx.decodeStart.value_or(std::chrono::steady_clock::now());
+    const std::expected<void, herald::types::APIError> vOk = forwardBatchVerify(std::span<const std::uint32_t>(verifyIds.data(), kVer + 1), ctx.pos);
+    if (!vOk) {
         return std::unexpected(vOk.error());
     }
-    std::size_t accepted = 0;
+    std::size_t accepted   = 0;
     std::uint32_t nextCorr = 0;
     for (std::size_t s = 0; s <= kVer; ++s) {
         if (!m_backend->copyFloatSlice(m_bufLogits, m_bufVerifyLogits, s * m_config.vocabSize, m_config.vocabSize)) {
@@ -2820,18 +2868,19 @@ std::expected<std::uint32_t, herald::types::APIError> Qwen35ModelRunner::verifyD
         nextCorr = *tId;
         break;
     }
-    const std::pair<Speculative::ProposerStats, std::size_t> updated = recordProposerStats(m_lastSpecStats, proposer, kVer, accepted);
-    m_lastSpecStats = updated.first;
+    const std::pair<speculative::ProposerStats, std::size_t> updated = recordProposerStats(m_lastSpecStats, proposer, kVer, accepted);
+    m_lastSpecStats                                                  = updated.first;
     m_specDraftsProposedTotal.fetch_add(kVer, std::memory_order_relaxed);
     m_specDraftsAcceptedTotal.fetch_add(accepted, std::memory_order_relaxed);
     m_specDraftsExaminedTotal.fetch_add(updated.second, std::memory_order_relaxed);
-    if (accepted < kVer && !restoreRecurrentSnapshot(accepted)) {
+    if ((accepted < kVer) && !restoreRecurrentSnapshot(accepted)) {
         return std::unexpected(runnerError("Failed to restore speculative snapshot"));
     }
     ctx.pos += (accepted + 1);
     observeAcceptedDrafts(proposer, proposal, accepted);
-    for (std::size_t s = 0; s <= accepted && hasEmitBudget(ctx.stopLoop, ctx.completionTokens, ctx.maxGen); ++s) {
-        if (const std::expected<void, herald::types::APIError> ok = emitDecodedToken(ctx, verifyIds[s]); !ok) {
+    for (std::size_t s = 0; (s <= accepted) && hasEmitBudget(ctx.stopLoop, ctx.completionTokens, ctx.maxGen); ++s) {
+        const std::expected<void, herald::types::APIError> ok = emitDecodedToken(ctx, verifyIds[s]);
+        if (!ok) {
             return std::unexpected(ok.error());
         }
     }
@@ -2840,8 +2889,8 @@ std::expected<std::uint32_t, herald::types::APIError> Qwen35ModelRunner::verifyD
 
 std::expected<void, herald::types::APIError> Qwen35ModelRunner::runDraftlessDecodeLoop(GenerateCtx& ctx)
 {
-    const Speculative::NgramConfig specCfg = m_options.specConfig.validated();
-    Speculative::NgramProposer proposer = Speculative::NgramProposer::seeded(specCfg, ctx.promptIds);
+    const speculative::NgramConfig specCfg = m_options.specConfig.validated();
+    speculative::NgramProposer proposer    = speculative::NgramProposer::seeded(specCfg, ctx.promptIds);
     std::optional<std::uint32_t> pendingTok;
     while (canRunLoopStep(ctx.stopLoop, ctx.completionTokens, ctx.maxGen, ctx.pos, m_options.maxContextTokens)) {
         std::uint32_t t0 = 0;
@@ -2860,7 +2909,7 @@ std::expected<void, herald::types::APIError> Qwen35ModelRunner::runDraftlessDeco
             break;
         }
         proposer.observe(std::span(&t0, 1));
-        const std::size_t kReq = computeSpecDraftRequest(m_options.maxContextTokens, ctx.pos, ctx.maxGen, ctx.completionTokens, specCfg.specK);
+        const std::size_t kReq                    = computeSpecDraftRequest(m_options.maxContextTokens, ctx.pos, ctx.maxGen, ctx.completionTokens, specCfg.specK);
         const std::vector<std::uint32_t> proposal = proposeIfPositive(proposer, kReq);
         if (!proposal.empty()) {
             const std::expected<std::uint32_t, herald::types::APIError> corr = verifyDraftlessProposal(ctx, t0, proposal, proposer);
@@ -2870,12 +2919,14 @@ std::expected<void, herald::types::APIError> Qwen35ModelRunner::runDraftlessDeco
             pendingTok = *corr;
             continue;
         }
-        if (const std::expected<void, herald::types::APIError> ok = emitDecodedToken(ctx, t0); !ok) {
-            return std::unexpected(ok.error());
+        const std::expected<void, herald::types::APIError> ok2 = emitDecodedToken(ctx, t0);
+        if (!ok2) {
+            return std::unexpected(ok2.error());
         }
         if (canRunLoopStep(ctx.stopLoop, ctx.completionTokens, ctx.maxGen, ctx.pos, m_options.maxContextTokens)) {
-            ctx.decodeStart = ctx.decodeStart.value_or(std::chrono::steady_clock::now());
-            if (const std::expected<void, herald::types::APIError> ok = forwardToken(t0, ctx.pos++, true); !ok) {
+            ctx.decodeStart                                       = ctx.decodeStart.value_or(std::chrono::steady_clock::now());
+            const std::expected<void, herald::types::APIError> ok = forwardToken(t0, ctx.pos++, true);
+            if (!ok) {
                 return std::unexpected(ok.error());
             }
         }
@@ -2885,21 +2936,23 @@ std::expected<void, herald::types::APIError> Qwen35ModelRunner::runDraftlessDeco
 
 std::expected<void, herald::types::APIError> Qwen35ModelRunner::runStandardDecodeLoop(GenerateCtx& ctx)
 {
-    for (std::uint64_t step = 0; step < ctx.maxGen && ctx.pos < m_options.maxContextTokens; ++step) {
-        const Json::JsonConstraint* activeConstraint = (ctx.jsonConstraint && ctx.constraintActive) ? &(*ctx.jsonConstraint) : nullptr;
+    for (std::uint64_t step = 0; (step < ctx.maxGen) && (ctx.pos < m_options.maxContextTokens); ++step) {
+        const json::JsonConstraint* activeConstraint                        = (ctx.jsonConstraint.has_value() && ctx.constraintActive) ? &(*ctx.jsonConstraint) : nullptr;
         const std::expected<std::uint32_t, herald::types::APIError> sampled = sampleNextTokenOnDevice(ctx.sampling, ctx.seenTokens, { }, ctx.rng, activeConstraint);
         if (!sampled) {
             return std::unexpected(sampled.error());
         }
-        if (const std::expected<void, herald::types::APIError> ok = emitDecodedToken(ctx, *sampled); !ok) {
-            return std::unexpected(ok.error());
+        const std::expected<void, herald::types::APIError> ok2 = emitDecodedToken(ctx, *sampled);
+        if (!ok2) {
+            return std::unexpected(ok2.error());
         }
         if (ctx.stopLoop) {
             break;
         }
-        if (step + 1 < ctx.maxGen && ctx.pos < m_options.maxContextTokens) {
-            ctx.decodeStart = ctx.decodeStart.value_or(std::chrono::steady_clock::now());
-            if (const std::expected<void, herald::types::APIError> ok = forwardToken(*sampled, ctx.pos++, true); !ok) {
+        if ((step + 1 < ctx.maxGen) && (ctx.pos < m_options.maxContextTokens)) {
+            ctx.decodeStart                                       = ctx.decodeStart.value_or(std::chrono::steady_clock::now());
+            const std::expected<void, herald::types::APIError> ok = forwardToken(*sampled, ctx.pos++, true);
+            if (!ok) {
                 return std::unexpected(ok.error());
             }
         }
@@ -2914,8 +2967,9 @@ std::expected<void, herald::types::APIError> Qwen35ModelRunner::draftMtpTokens(
     DraftTokenArray& drafts,
     DraftDistArray& draftDists)
 {
-    if (const std::expected<void, herald::types::APIError> ok = forwardMtpBatch(pendingTokens, m_bufMtpBH, ctx.mtpPos, ctx.mtpPos + 1, true); !ok) {
-        return std::unexpected(ok.error());
+    const std::expected<void, herald::types::APIError> ok2 = forwardMtpBatch(pendingTokens, m_bufMtpBH, ctx.mtpPos, ctx.mtpPos + 1, true);
+    if (!ok2) {
+        return std::unexpected(ok2.error());
     }
     ctx.mtpPos += pendingTokens.size();
     const std::size_t hiddenBytes = static_cast<std::size_t>(m_config.hiddenDim) * sizeof(float);
@@ -2934,7 +2988,8 @@ std::expected<void, herald::types::APIError> Qwen35ModelRunner::draftMtpTokens(
             }
             drafts[k] = *dk;
         } else {
-            if (const std::expected<void, herald::types::APIError> ok = buildSamplingDistribution(ctx.sampling, ctx.seenTokens, extraSeen, draftDists[k]); !ok) {
+            const std::expected<void, herald::types::APIError> ok = buildSamplingDistribution(ctx.sampling, ctx.seenTokens, extraSeen, draftDists[k]);
+            if (!ok) {
                 return std::unexpected(ok.error());
             }
             drafts[k] = sampleFromDist(draftDists[k], ctx.rng);
@@ -2950,11 +3005,11 @@ std::expected<Qwen35ModelRunner::VerifyResult, herald::types::APIError> Qwen35Mo
     const DraftDistArray& draftDists)
 {
     TokenProbList targetDist;
-    std::size_t accepted = 0;
+    std::size_t accepted     = 0;
     std::uint32_t bonusToken = 0;
     std::uniform_real_distribution<double> u(0.0, 1.0);
     for (std::size_t s = 0; s <= draftCount; ++s) {
-        if (!m_backend->copyFloatSlice(m_bufLogits, m_bufVerifyLogits, s * m_config.vocabSize, m_config.vocabSize)) {
+        if (!this->m_backend->copyFloatSlice(m_bufLogits, m_bufVerifyLogits, s * m_config.vocabSize, m_config.vocabSize)) {
             return std::unexpected(runnerError("MTP verify logit slice failed"));
         }
         const std::span<const std::uint32_t> extraSeen(drafts.data(), s);
@@ -2963,14 +3018,15 @@ std::expected<Qwen35ModelRunner::VerifyResult, herald::types::APIError> Qwen35Mo
             if (!tId) {
                 return std::unexpected(tId.error());
             }
-            if (s < draftCount && *tId == drafts[s]) {
+            if ((s < draftCount) && (*tId == drafts[s])) {
                 ++accepted;
                 continue;
             }
             bonusToken = *tId;
             break;
         }
-        if (const std::expected<void, herald::types::APIError> ok = buildSamplingDistribution(ctx.sampling, ctx.seenTokens, extraSeen, targetDist); !ok) {
+        const std::expected<void, herald::types::APIError> ok = buildSamplingDistribution(ctx.sampling, ctx.seenTokens, extraSeen, targetDist);
+        if (!ok) {
             return std::unexpected(ok.error());
         }
         if (s == draftCount) {
@@ -2978,7 +3034,7 @@ std::expected<Qwen35ModelRunner::VerifyResult, herald::types::APIError> Qwen35Mo
             break;
         }
         const double qD = lookupProb(draftDists[s], drafts[s]);
-        if (qD > 0.0 && u(ctx.rng) * qD < lookupProb(targetDist, drafts[s])) {
+        if ((qD > 0.0) && (u(ctx.rng) * qD < lookupProb(targetDist, drafts[s]))) {
             ++accepted;
             continue;
         }
@@ -2995,46 +3051,47 @@ std::expected<void, herald::types::APIError> Qwen35ModelRunner::runMtpVerifyCycl
 {
     DraftTokenArray drafts { };
     DraftDistArray draftDists;
-    if (const std::expected<void, herald::types::APIError> ok = draftMtpTokens(ctx, pendingTokens, draftCount, drafts, draftDists); !ok) {
-        return std::unexpected(ok.error());
+    const std::expected<void, herald::types::APIError> ok3 = draftMtpTokens(ctx, pendingTokens, draftCount, drafts, draftDists);
+    if (!ok3) {
+        return std::unexpected(ok3.error());
     }
     m_lastMtpStats.draftsProposed += draftCount;
     m_mtpDraftsProposedTotal.fetch_add(draftCount, std::memory_order_relaxed);
     std::array<std::uint32_t, maxMtpDrafts + 1> verifyIds { };
     verifyIds[0] = pendingTokens.back();
     std::copy_n(drafts.data(), draftCount, verifyIds.data() + 1);
-    if (const std::expected<void, herald::types::APIError> ok = forwardBatchVerify(std::span<const std::uint32_t>(verifyIds.data(), draftCount + 1), ctx.pos); !ok) {
-        return std::unexpected(ok.error());
+    const std::expected<void, herald::types::APIError> ok2 = forwardBatchVerify(std::span<const std::uint32_t>(verifyIds.data(), draftCount + 1), ctx.pos);
+    if (!ok2) {
+        return std::unexpected(ok2.error());
     }
     const std::expected<VerifyResult, herald::types::APIError> vr = verifyMtpDrafts(ctx, draftCount, drafts, draftDists);
     if (!vr) {
         return std::unexpected(vr.error());
     }
     const std::size_t accepted = vr->first;
-    m_lastMtpStats.draftsAccepted += accepted;
-    m_mtpDraftsAcceptedTotal.fetch_add(accepted, std::memory_order_relaxed);
+    this->m_lastMtpStats.draftsAccepted += accepted;
+    this->m_mtpDraftsAcceptedTotal.fetch_add(accepted, std::memory_order_relaxed);
     pendingTokens.clear();
-    for (std::size_t s = 0; s < accepted && hasEmitBudget(ctx.stopLoop, ctx.completionTokens, ctx.maxGen); ++s) {
+    for (std::size_t s = 0; (s < accepted) && hasEmitBudget(ctx.stopLoop, ctx.completionTokens, ctx.maxGen); ++s) {
         pendingTokens.push_back(drafts[s]);
-        if (const std::expected<void, herald::types::APIError> ok = emitDecodedToken(ctx, drafts[s]); !ok) {
+        const std::expected<void, herald::types::APIError> ok = emitDecodedToken(ctx, drafts[s]);
+        if (!ok) {
             return std::unexpected(ok.error());
         }
     }
     if (hasEmitBudget(ctx.stopLoop, ctx.completionTokens, ctx.maxGen)) {
         pendingTokens.push_back(vr->second);
-        if (const std::expected<void, herald::types::APIError> ok = emitDecodedToken(ctx, vr->second); !ok) {
+        const std::expected<void, herald::types::APIError> ok = emitDecodedToken(ctx, vr->second);
+        if (!ok) {
             return std::unexpected(ok.error());
         }
     }
-    if (accepted < draftCount && !restoreRecurrentSnapshot(accepted)) {
+    if ((accepted < draftCount) && !restoreRecurrentSnapshot(accepted)) {
         return std::unexpected(runnerError("MTP snapshot rollback failed"));
     }
     ctx.pos += (accepted + 1);
     const std::size_t hiddenBytes = static_cast<std::size_t>(m_config.hiddenDim) * sizeof(float);
-    if (!syncMtpHiddenIfPending(*m_backend, !pendingTokens.empty(), m_bufMtpBH, m_bufBNorm, (accepted + 1) * hiddenBytes)) {
-        return std::unexpected(runnerError("MTP hidden batch sync failed"));
-    }
-    return { };
+    return syncMtpHiddenIfPending(*m_backend, !pendingTokens.empty(), m_bufMtpBH, m_bufBNorm, (accepted + 1) * hiddenBytes) ? std::expected<void, herald::types::APIError> { } : std::unexpected(runnerError("MTP hidden batch sync failed"));
 }
 
 std::expected<void, herald::types::APIError> Qwen35ModelRunner::runMtpDecodeLoop(GenerateCtx& ctx)
@@ -3043,17 +3100,18 @@ std::expected<void, herald::types::APIError> Qwen35ModelRunner::runMtpDecodeLoop
     if (!firstTok) {
         return std::unexpected(firstTok.error());
     }
-    if (const std::expected<void, herald::types::APIError> ok = emitDecodedToken(ctx, *firstTok); !ok) {
-        return std::unexpected(ok.error());
+    const std::expected<void, herald::types::APIError> ok2 = emitDecodedToken(ctx, *firstTok);
+    if (!ok2) {
+        return std::unexpected(ok2.error());
     }
     const std::size_t hiddenBytes = static_cast<std::size_t>(m_config.hiddenDim) * sizeof(float);
     std::vector<std::uint32_t> pendingTokens { *firstTok };
     if (!m_backend->copyBuffer(m_bufMtpBH, m_bufMtpLastHidden, hiddenBytes)) {
         return std::unexpected(runnerError("MTP hidden copy failed"));
     }
-    while (!ctx.stopLoop && ctx.completionTokens < ctx.maxGen && ctx.pos < m_options.maxContextTokens) {
-        ctx.decodeStart = ctx.decodeStart.value_or(std::chrono::steady_clock::now());
-        const std::size_t remCtx = (m_options.maxContextTokens - ctx.pos > 1) ? (m_options.maxContextTokens - ctx.pos - 1) : 0;
+    while (!ctx.stopLoop && (ctx.completionTokens < ctx.maxGen) && (ctx.pos < m_options.maxContextTokens)) {
+        ctx.decodeStart              = ctx.decodeStart.value_or(std::chrono::steady_clock::now());
+        const std::size_t remCtx     = (m_options.maxContextTokens - ctx.pos > 1) ? (m_options.maxContextTokens - ctx.pos - 1) : 0;
         const std::size_t draftCount = std::min<std::size_t>(m_mtpDraftCount, std::min<std::size_t>(static_cast<std::size_t>(ctx.maxGen - ctx.completionTokens - 1), remCtx));
         if (draftCount == 0) {
             if (!forwardToken(pendingTokens.back(), ctx.pos++, true)) {
@@ -3062,7 +3120,8 @@ std::expected<void, herald::types::APIError> Qwen35ModelRunner::runMtpDecodeLoop
             const std::expected<std::uint32_t, herald::types::APIError> sampled = sampleNextTokenOnDevice(ctx.sampling, ctx.seenTokens, { }, ctx.rng);
             return sampled ? emitDecodedToken(ctx, *sampled) : std::unexpected(sampled.error());
         }
-        if (const std::expected<void, herald::types::APIError> ok = runMtpVerifyCycle(ctx, draftCount, pendingTokens); !ok) {
+        const std::expected<void, herald::types::APIError> ok = runMtpVerifyCycle(ctx, draftCount, pendingTokens);
+        if (!ok) {
             return std::unexpected(ok.error());
         }
     }
@@ -3071,10 +3130,10 @@ std::expected<void, herald::types::APIError> Qwen35ModelRunner::runMtpDecodeLoop
 
 void Qwen35ModelRunner::flushDecodeParsers(GenerateCtx& ctx) const
 {
-    if (!ctx.cancelled && *ctx.onToken) {
+    if (!ctx.cancelled && (*ctx.onToken != nullptr)) {
         dispatchThinkingEvents(ctx, ctx.thinkingParser.flush());
     }
-    if (ctx.toolParser && !ctx.cancelled) {
+    if (ctx.toolParser.has_value() && !ctx.cancelled) {
         if (*ctx.onToken) {
             for (const herald::types::TokenEvent& ev : ctx.toolParser->flush()) {
                 if (!(*ctx.onToken)(ev)) {
@@ -3083,11 +3142,11 @@ void Qwen35ModelRunner::flushDecodeParsers(GenerateCtx& ctx) const
                 }
             }
         }
-        if (ctx.toolParser->emittedToolCalls() > 0 && ctx.reason == herald::types::FinishReason::Stop) {
+        if ((ctx.toolParser->emittedToolCalls() > 0) && (ctx.reason == herald::types::FinishReason::Stop)) {
             ctx.reason = herald::types::FinishReason::ToolCalls;
         }
     }
-    if (!ctx.cancelled && *ctx.onToken) {
+    if (!ctx.cancelled && (*ctx.onToken != nullptr)) {
         (void)(*ctx.onToken)(herald::types::TokenEvent { .text = "", .isFinal = true, .finishReason = ctx.reason });
     }
 }
@@ -3095,13 +3154,13 @@ void Qwen35ModelRunner::flushDecodeParsers(GenerateCtx& ctx) const
 std::expected<void, herald::types::APIError> Qwen35ModelRunner::configureDecodeContext(GenerateCtx& ctx, bool effectiveThinking)
 {
     const herald::types::ChatCompletionRequest& request = *ctx.request;
-    const std::uint64_t remCtx = (m_options.maxContextTokens > ctx.promptIds.size()) ? static_cast<std::uint64_t>(m_options.maxContextTokens - ctx.promptIds.size()) : 1ULL;
-    ctx.maxGen = request.maxTokens ? std::min<std::uint64_t>(*request.maxTokens, remCtx) : remCtx;
-    ctx.sampling = SamplingParams { .temperature = request.temperature.value_or(0.0), .topP = request.topP.value_or(1.0), .minP = request.minP.value_or(0.0), .topK = request.topK, .presencePenalty = request.presencePenalty.value_or(0.0), .repetitionPenalty = request.repetitionPenalty.value_or(1.0) };
-    ctx.greedySampling = SamplingParams { .temperature = 0.0, .topP = 1.0, .minP = 0.0, .topK = ctx.sampling.topK, .presencePenalty = ctx.sampling.presencePenalty, .repetitionPenalty = ctx.sampling.repetitionPenalty };
-    ctx.isGreedy = (ctx.sampling.temperature <= 1e-6);
+    const std::uint64_t remCtx                          = (m_options.maxContextTokens > ctx.promptIds.size()) ? static_cast<std::uint64_t>(m_options.maxContextTokens - ctx.promptIds.size()) : 1ULL;
+    ctx.maxGen                                          = request.maxTokens ? std::min<std::uint64_t>(*request.maxTokens, remCtx) : remCtx;
+    ctx.sampling                                        = SamplingParams { .temperature = request.temperature.value_or(0.0), .topP = request.topP.value_or(1.0), .minP = request.minP.value_or(0.0), .topK = request.topK, .presencePenalty = request.presencePenalty.value_or(0.0), .repetitionPenalty = request.repetitionPenalty.value_or(1.0) };
+    ctx.greedySampling                                  = SamplingParams { .temperature = 0.0, .topP = 1.0, .minP = 0.0, .topK = ctx.sampling.topK, .presencePenalty = ctx.sampling.presencePenalty, .repetitionPenalty = ctx.sampling.repetitionPenalty };
+    ctx.isGreedy                                        = (ctx.sampling.temperature <= 1e-6);
     ctx.rng.seed(request.seed ? static_cast<std::uint64_t>(*request.seed) : m_options.seed.value_or(0x486572616C64ULL));
-    const bool toolsActive = !request.tools.empty() && request.toolChoiceMode != herald::types::ToolChoiceMode::None;
+    const bool toolsActive = !request.tools.empty() && (request.toolChoiceMode != herald::types::ToolChoiceMode::None);
     if (toolsActive) {
         ctx.toolParser.emplace(request.tools, std::to_string(request.seed ? static_cast<std::uint64_t>(*request.seed) : (m_nextToolCallBatchId.fetch_add(1, std::memory_order_relaxed) + 1)));
     }
@@ -3125,11 +3184,11 @@ std::expected<ModelRunner::GenerationOutput, herald::types::APIError> Qwen35Mode
 
 std::expected<void, herald::types::APIError> Qwen35ModelRunner::runActiveDecodeMode(GenerateCtx& ctx)
 {
-    const bool draftlessAllowed = m_options.specConfig.enabled() && Speculative::supportsDraftless(ctx.sampling.temperature, ctx.jsonConstraint.has_value());
-    const DecodeMode mode = selectDecodeMode(m_mtp.loaded, ctx.jsonConstraint.has_value(), ctx.maxGen, draftlessAllowed);
+    const bool draftlessAllowed = m_options.specConfig.enabled() && speculative::supportsDraftless(static_cast<float>(ctx.sampling.temperature), ctx.jsonConstraint.has_value());
+    const DecodeMode mode       = selectDecodeMode(m_mtp.loaded, ctx.jsonConstraint.has_value(), ctx.maxGen, draftlessAllowed);
     switch (mode) {
     case DecodeMode::Draftless:
-        return runDraftlessDecodeLoop(ctx);
+        return this->runDraftlessDecodeLoop(ctx);
     case DecodeMode::Mtp:
         return runMtpDecodeLoop(ctx);
     case DecodeMode::Standard:
@@ -3144,19 +3203,19 @@ std::expected<herald::types::TokenUsage, herald::types::APIError> Qwen35ModelRun
     const TokenCallback& onToken)
 {
     std::lock_guard<std::mutex> lock(m_execMutex);
-    const bool effectiveThinking = request.enableThinking.value_or(m_options.enableThinking);
+    const bool effectiveThinking                       = request.enableThinking.value_or(m_options.enableThinking);
     const herald::types::FormattedChatPrompt formatted = herald::types::formatQwen35ChatPrompt(request, effectiveThinking);
     GenerateCtx ctx;
-    ctx.request = &request;
-    ctx.onToken = &onToken;
-    ctx.promptIds = m_tokenizer->encode(formatted.fullPrompt);
+    ctx.request        = &request;
+    ctx.onToken        = &onToken;
+    ctx.promptIds      = m_tokenizer->encode(formatted.fullPrompt);
     ctx.thinkingParser = herald::types::StreamingThinkingParser(formatted.startsInThinking);
     if (isPromptLengthInvalid(ctx.promptIds.size(), m_options.maxContextTokens)) {
-        return std::unexpected(herald::types::makeApiError(Http::StatusCode::BadRequest, "Prompt token count exceeds configured context window", "invalid_request_error", "context_length_exceeded"));
+        return std::unexpected(herald::types::makeApiError(http::StatusCode::BadRequest, "Prompt token count exceeds configured context window", "invalid_request_error", "context_length_exceeded"));
     }
-    const std::chrono::steady_clock::time_point prefillStart = std::chrono::steady_clock::now();
-    m_lastMtpStats = MtpStats { };
-    m_lastSpecStats = { };
+    const std::chrono::steady_clock::time_point prefillStart         = std::chrono::steady_clock::now();
+    m_lastMtpStats                                                   = MtpStats { };
+    m_lastSpecStats                                                  = { };
     const std::expected<std::size_t, herald::types::APIError> offset = restoreOrResetPrefix(ctx);
     if (!offset) {
         return std::unexpected(offset.error());
@@ -3164,16 +3223,18 @@ std::expected<herald::types::TokenUsage, herald::types::APIError> Qwen35ModelRun
     if (!runPrefillLoop(ctx, *offset, buildPrefixCheckpoints(formatted, ctx.promptIds))) {
         return std::unexpected(runnerError("Prefill execution failed"));
     }
-    ctx.prefillUs = elapsedUsSince(prefillStart);
-    if (const std::expected<void, herald::types::APIError> ok = configureDecodeContext(ctx, effectiveThinking); !ok) {
-        return std::unexpected(ok.error());
+    ctx.prefillUs                                          = elapsedUsSince(prefillStart);
+    const std::expected<void, herald::types::APIError> ok2 = configureDecodeContext(ctx, effectiveThinking);
+    if (!ok2) {
+        return std::unexpected(ok2.error());
     }
-    if (const std::expected<void, herald::types::APIError> dec = runActiveDecodeMode(ctx); !dec) {
+    const std::expected<void, herald::types::APIError> dec = runActiveDecodeMode(ctx);
+    if (!dec) {
         return std::unexpected(dec.error());
     }
     const std::uint64_t decodeUs = ctx.decodeStart ? elapsedUsSince(*ctx.decodeStart) : 0ULL;
     flushDecodeParsers(ctx);
-    const std::expected<herald::types::TokenUsage, Http::StatusCode> usage = herald::types::makeTokenUsage(static_cast<std::uint64_t>(ctx.promptIds.size()), ctx.completionTokens, ctx.cachedPromptTokens, ctx.prefillUs, decodeUs);
+    const std::expected<herald::types::TokenUsage, http::StatusCode> usage = herald::types::makeTokenUsage(static_cast<std::uint64_t>(ctx.promptIds.size()), ctx.completionTokens, ctx.cachedPromptTokens, ctx.prefillUs, decodeUs);
     return usage ? std::expected<herald::types::TokenUsage, herald::types::APIError>(*usage) : std::unexpected(runnerError("Token usage accounting overflow", "usage_overflow"));
 }
 

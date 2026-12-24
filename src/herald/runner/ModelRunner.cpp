@@ -71,7 +71,7 @@ namespace {
         std::vector<herald::types::TokenEvent>& out)
     {
         for (herald::types::TokenEvent& thinkEv : events) {
-            if (!thinkEv.isReasoning && toolParser) {
+            if (!thinkEv.isReasoning && toolParser.has_value()) {
                 for (herald::types::TokenEvent& tcEv : toolParser->feed(thinkEv.text)) {
                     out.push_back(std::move(tcEv));
                 }
@@ -93,7 +93,7 @@ namespace {
         ModelRunner::GenerationOutput& output)
     {
         const std::uint64_t limit = request.maxTokens.value_or(static_cast<std::uint64_t>(fullTokens.size()));
-        const bool toolsActive = !request.tools.empty() && request.toolChoiceMode != herald::types::ToolChoiceMode::None;
+        const bool toolsActive    = !request.tools.empty() && (request.toolChoiceMode != herald::types::ToolChoiceMode::None);
         herald::types::StreamingThinkingParser thinkingParser(false);
         std::optional<herald::types::StreamingToolCallParser> toolParser;
         if (toolsActive) {
@@ -101,7 +101,7 @@ namespace {
         }
         std::string accumulated;
         herald::types::FinishReason reason = herald::types::FinishReason::Stop;
-        std::uint64_t completionTokens = 0;
+        std::uint64_t completionTokens     = 0;
         for (const std::string& tok : fullTokens) {
             if (completionTokens >= limit) {
                 reason = herald::types::FinishReason::Length;
@@ -124,7 +124,7 @@ namespace {
             for (herald::types::TokenEvent& ev : toolParser->flush()) {
                 output.events.push_back(std::move(ev));
             }
-            if (toolParser->emittedToolCalls() > 0 && reason == herald::types::FinishReason::Stop) {
+            if ((toolParser->emittedToolCalls() > 0) && (reason == herald::types::FinishReason::Stop)) {
                 reason = herald::types::FinishReason::ToolCalls;
             }
         }
@@ -165,7 +165,7 @@ namespace {
         std::uint64_t queueTimeoutMs,
         std::size_t queuedCount) noexcept
     {
-        return maxQueued == 0 || queueTimeoutMs == 0 || queuedCount >= maxQueued;
+        return (maxQueued == 0) || (queueTimeoutMs == 0) || (queuedCount >= maxQueued);
     }
 
 } // namespace
@@ -177,8 +177,8 @@ AdmissionQueue::AdmissionQueue(std::size_t maxConcurrent, std::size_t maxQueued,
 
 void AdmissionQueue::configure(std::size_t maxConcurrent, std::size_t maxQueued, std::uint64_t queueTimeoutMs)
 {
-    m_maxConcurrent = std::max<std::size_t>(1, maxConcurrent);
-    m_maxQueued = maxQueued;
+    m_maxConcurrent  = std::max<std::size_t>(1, maxConcurrent);
+    m_maxQueued      = maxQueued;
     m_queueTimeoutMs = queueTimeoutMs;
     m_waitQueue.reserve(m_maxQueued);
 }
@@ -191,7 +191,7 @@ bool AdmissionQueue::acquire() noexcept
         return false;
     }
     // Fast path: admit immediately only when no earlier ticket is already waiting (strict FIFO).
-    if (m_inFlight < m_maxConcurrent && m_waitQueue.empty()) {
+    if ((m_inFlight < m_maxConcurrent) && m_waitQueue.empty()) {
         ++m_inFlight;
         ++m_stats.admittedImmediate;
         return true;
@@ -203,13 +203,13 @@ bool AdmissionQueue::acquire() noexcept
     const std::uint64_t ticket = m_nextTicket++;
     m_waitQueue.push_back(ticket);
     const std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(m_queueTimeoutMs);
-    const auto canAdmit = [&]() noexcept {
-        return !m_shuttingDown && m_inFlight < m_maxConcurrent && !m_waitQueue.empty() && m_waitQueue.front() == ticket;
+    const auto canAdmit                                  = [&]() noexcept {
+        return !m_shuttingDown && (m_inFlight < m_maxConcurrent) && !m_waitQueue.empty() && (m_waitQueue.front() == ticket);
     };
     const bool ready = m_cv.wait_until(lock, deadline, [&]() noexcept {
-        return m_shuttingDown || canAdmit();
+        return m_shuttingDown || (canAdmit());
     });
-    if (ready && canAdmit()) {
+    if (ready && (canAdmit())) {
         m_waitQueue.erase(m_waitQueue.begin());
         ++m_inFlight;
         ++m_stats.admittedQueued;
@@ -245,8 +245,8 @@ AdmissionStats AdmissionQueue::stats() const noexcept
 {
     std::lock_guard<std::mutex> lock(m_mutex);
     AdmissionStats snapshot = m_stats;
-    snapshot.inFlight = m_inFlight;
-    snapshot.queued = m_waitQueue.size();
+    snapshot.inFlight       = m_inFlight;
+    snapshot.queued         = m_waitQueue.size();
     return snapshot;
 }
 
@@ -267,20 +267,20 @@ DeterministicModelRunner::~DeterministicModelRunner() noexcept
 
 std::expected<void, herald::types::APIError> DeterministicModelRunner::loadGgufMetadata(std::string_view path)
 {
-    std::expected<Gguf::MappedFile, Gguf::ErrorCode> mapped = Gguf::MappedFile::openReadOnly(path);
+    std::expected<gguf::MappedFile, gguf::ErrorCode> mapped = gguf::MappedFile::openReadOnly(path);
     if (!mapped) {
         return std::unexpected(herald::types::makeApiError(
-            Http::StatusCode::InternalServerError,
-            std::string(Gguf::describeError(mapped.error())),
+            http::StatusCode::InternalServerError,
+            std::string(gguf::describeError(mapped.error())),
             "server_error",
             "model_load_failed"));
     }
 
-    std::expected<Gguf::FileView, Gguf::ErrorCode> view = Gguf::FileView::parse(mapped->bytes());
+    std::expected<gguf::FileView, gguf::ErrorCode> view = gguf::FileView::parse(mapped->bytes());
     if (!view) {
         return std::unexpected(herald::types::makeApiError(
-            Http::StatusCode::InternalServerError,
-            std::string(Gguf::describeError(view.error())),
+            http::StatusCode::InternalServerError,
+            std::string(gguf::describeError(view.error())),
             "server_error",
             "model_parse_failed"));
     }
@@ -336,7 +336,7 @@ std::expected<ModelRunner::GenerationOutput, herald::types::APIError> Determinis
 {
     if (m_simulateFailure) {
         return std::unexpected(herald::types::makeApiError(
-            Http::StatusCode::InternalServerError,
+            http::StatusCode::InternalServerError,
             "Simulated pre-commit model execution failure",
             "server_error",
             "model_failure"));
@@ -346,8 +346,8 @@ std::expected<ModelRunner::GenerationOutput, herald::types::APIError> Determinis
     for (const herald::types::ChatMessage& msg : request.messages) {
         promptTokens += splitPseudoTokens(msg.content).size();
     }
-    const bool jsonMode = (request.responseFormat.type == herald::types::ResponseFormatType::JsonObject
-        || request.responseFormat.type == herald::types::ResponseFormatType::JsonSchema);
+    const bool jsonMode                       = ((request.responseFormat.type == herald::types::ResponseFormatType::JsonObject)
+        || (request.responseFormat.type == herald::types::ResponseFormatType::JsonSchema));
     const std::vector<std::string> fullTokens = jsonMode
         ? std::vector<std::string> { R"({"ok":true})" }
         : splitPseudoTokens(m_replyText);
@@ -357,7 +357,7 @@ std::expected<ModelRunner::GenerationOutput, herald::types::APIError> Determinis
     output.events.push_back(herald::types::TokenEvent { .text = "", .isFinal = true, .finishReason = emitted.second });
 
     // REQ-005-01: always construct TokenUsage through checked makeTokenUsage().
-    const std::expected<herald::types::TokenUsage, Http::StatusCode> usage = herald::types::makeTokenUsage(promptTokens, emitted.first);
+    const std::expected<herald::types::TokenUsage, http::StatusCode> usage = herald::types::makeTokenUsage(promptTokens, emitted.first);
     if (!usage) {
         return std::unexpected(herald::types::makeApiError(usage.error(), "Token usage overflow", "server_error", "usage_overflow"));
     }

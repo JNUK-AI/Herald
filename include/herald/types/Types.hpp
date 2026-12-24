@@ -303,7 +303,7 @@ struct APIError {
     std::string type; ///< OpenAI error type category.
     std::optional<std::string> code { }; ///< Optional machine-readable error code.
     std::optional<std::string> param { }; ///< Optional offending request parameter name.
-    Http::StatusCode httpStatus { Http::StatusCode::BadRequest }; ///< HTTP status (`400/401/404/405/429/500`).
+    http::StatusCode httpStatus { http::StatusCode::BadRequest }; ///< HTTP status (`400/401/404/405/429/500`).
 };
 
 /// @brief Constructs a validated `TokenUsage` satisfying `REQ-005-01` (`REQ005_UsageAccountingInv`).
@@ -315,14 +315,14 @@ struct APIError {
 /// @param[in] cached Prompt tokens reused from the prefix state cache (`<= prompt`).
 /// @param[in] prefillUs Optional runner-measured prefill phase duration in microseconds (`REQ-018-01`).
 /// @param[in] decodeUs Optional runner-measured decode phase duration in microseconds (`REQ-018-01`).
-/// @return Validated `TokenUsage` on success, or `Http::StatusCode::InternalServerError` on invalid bounds/overflow.
+/// @return Validated `TokenUsage` on success, or `http::StatusCode::InternalServerError` on invalid bounds/overflow.
 /// @throws None (noexcept).
-[[nodiscard]] std::expected<TokenUsage, Http::StatusCode> makeTokenUsage(
+[[nodiscard]] std::expected<TokenUsage, http::StatusCode> makeTokenUsage(
     std::uint64_t prompt,
     std::uint64_t completion,
-    std::uint64_t cached = 0,
+    std::uint64_t cached                   = 0,
     std::optional<std::uint64_t> prefillUs = std::nullopt,
-    std::optional<std::uint64_t> decodeUs = std::nullopt) noexcept;
+    std::optional<std::uint64_t> decodeUs  = std::nullopt) noexcept;
 
 /// @brief Converts a `MessageRole` enumerator to its wire string.
 /// @param[in] role Role enumerator.
@@ -357,10 +357,10 @@ struct APIError {
 /// @return Populated `APIError`.
 /// @throws std::bad_alloc if copying strings fails.
 [[nodiscard]] APIError makeApiError(
-    Http::StatusCode status,
+    http::StatusCode status,
     std::string message,
     std::string type,
-    std::optional<std::string> code = std::nullopt,
+    std::optional<std::string> code  = std::nullopt,
     std::optional<std::string> param = std::nullopt);
 
 } // namespace herald::types

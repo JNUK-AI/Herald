@@ -46,7 +46,7 @@ namespace {
     /// @throws None (noexcept).
     [[nodiscard]] bool isAsciiWs(char ch) noexcept
     {
-        return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
+        return (ch == ' ') || (ch == '\t') || (ch == '\r') || (ch == '\n');
     }
 
     /// @brief Trims leading and trailing ASCII whitespace.
@@ -70,16 +70,16 @@ namespace {
     /// @throws None (noexcept).
     [[nodiscard]] std::string_view stripEdgeNewlines(std::string_view sv) noexcept
     {
-        if (!sv.empty() && sv.front() == '\r') {
+        if (!sv.empty() && (sv.front() == '\r')) {
             sv.remove_prefix(1);
         }
-        if (!sv.empty() && sv.front() == '\n') {
+        if (!sv.empty() && (sv.front() == '\n')) {
             sv.remove_prefix(1);
         }
-        if (!sv.empty() && sv.back() == '\n') {
+        if (!sv.empty() && (sv.back() == '\n')) {
             sv.remove_suffix(1);
         }
-        if (!sv.empty() && sv.back() == '\r') {
+        if (!sv.empty() && (sv.back() == '\r')) {
             sv.remove_suffix(1);
         }
         return sv;
@@ -116,24 +116,24 @@ namespace {
         return 0;
     }
 
-    /// @brief Converts a raw Qwen3.5 XML parameter value into a typed `Json::Value` (`REQ-013-01`).
+    /// @brief Converts a raw Qwen3.5 XML parameter value into a typed `json::Value` (`REQ-013-01`).
     /// @param[in] rawValue Unwrapped parameter text.
     /// @param[in] declaredType Optional JSON Schema `type` string.
-    /// @return Typed `Json::Value` preserving strings when `declaredType == "string"`.
+    /// @return Typed `json::Value` preserving strings when `declaredType == "string"`.
     /// @throws std::bad_alloc if string or JSON allocation fails.
-    [[nodiscard]] Json::Value convertParamValue(std::string_view rawValue, std::string_view declaredType)
+    [[nodiscard]] json::Value convertParamValue(std::string_view rawValue, std::string_view declaredType)
     {
         if (declaredType == "string") {
-            return Json::Value(std::string(rawValue));
+            return json::Value(std::string(rawValue));
         }
         const std::string_view trimmed = trimWs(rawValue);
         if (!trimmed.empty()) {
-            std::expected<Json::Value, Json::ParseError> parsed = Json::parse(trimmed);
+            std::expected<json::Value, json::ParseError> parsed = json::parse(trimmed);
             if (parsed.has_value()) {
                 return std::move(*parsed);
             }
         }
-        return Json::Value(std::string(rawValue));
+        return json::Value(std::string(rawValue));
     }
 
     /// @brief Renders an assistant `ToolCall` back into Qwen3.5 XML format (`REQ-013-01`).
@@ -145,19 +145,19 @@ namespace {
         out.append("<tool_call>\n<function=");
         out.append(call.function.name);
         out.append(">\n");
-        std::expected<Json::Value, Json::ParseError> args = Json::parse(call.function.arguments);
+        std::expected<json::Value, json::ParseError> args = json::parse(call.function.arguments);
         if (!args || !args->isObject()) {
             out.append("</function>\n</tool_call>");
             return;
         }
-        for (const std::pair<std::string, Json::Value>& entry : args->asObject()) {
+        for (const std::pair<std::string, json::Value>& entry : args->asObject()) {
             out.append("<parameter=");
             out.append(entry.first);
             out.append(">\n");
             if (entry.second.isString()) {
                 out.append(entry.second.asString());
             } else {
-                std::expected<std::string, Json::SerializeErrorCode> ser = Json::serialize(entry.second);
+                std::expected<std::string, json::SerializeErrorCode> ser = json::serialize(entry.second);
                 if (ser) {
                     out.append(*ser);
                 }
@@ -176,11 +176,11 @@ namespace {
         const std::vector<ChatMessage>& msgs,
         std::string& mergedSystem)
     {
-        if (msgs.empty() || msgs[0].role != MessageRole::System) {
+        if (msgs.empty() || (msgs[0].role != MessageRole::System)) {
             return 0;
         }
         mergedSystem = std::string(trimWs(msgs[0].content));
-        if (msgs.size() <= 1 || msgs[1].role != MessageRole::System) {
+        if ((msgs.size() <= 1) || (msgs[1].role != MessageRole::System)) {
             return 1;
         }
         const std::string_view second = trimWs(msgs[1].content);
@@ -221,10 +221,12 @@ namespace {
             "- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n");
         if (request.toolChoiceMode == ToolChoiceMode::Required) {
             out.append("- You MUST call one of the provided functions in your reply.\n");
-        } else if (request.toolChoiceMode == ToolChoiceMode::Function && request.forcedToolName) {
+        } else if ((request.toolChoiceMode == ToolChoiceMode::Function) && request.forcedToolName.has_value()) {
             out.append("- You MUST call the function '");
             out.append(*request.forcedToolName);
             out.append("' in your reply.\n");
+        } else {
+            // Auto/none tool choice emits no extra mandatory-call directive.
         }
         out.append("</IMPORTANT>");
         if (!mergedSystem.empty()) {
@@ -244,10 +246,12 @@ namespace {
         out.append("<|im_start|>assistant\n");
         out.append(content);
         for (std::size_t tcIdx = 0; tcIdx < msg.toolCalls.size(); ++tcIdx) {
-            if (tcIdx == 0 && !content.empty()) {
+            if ((tcIdx == 0) && !content.empty()) {
                 out.append("\n\n");
             } else if (tcIdx > 0) {
                 out.push_back('\n');
+            } else {
+                // First tool call without prior assistant text needs no leading separator.
             }
             appendToolCallXml(msg.toolCalls[tcIdx], out);
         }
@@ -282,13 +286,13 @@ namespace {
             return;
         }
         if (msg.role == MessageRole::Tool) {
-            if (!(idx > numSys && msgs[idx - 1].role == MessageRole::Tool)) {
+            if (!((idx > numSys) && (msgs[idx - 1].role == MessageRole::Tool))) {
                 out.append("<|im_start|>user");
             }
             out.append("\n<tool_response>\n");
             out.append(content);
             out.append("\n</tool_response>");
-            if (!(idx + 1 < msgs.size() && msgs[idx + 1].role == MessageRole::Tool)) {
+            if (!((idx + 1 < msgs.size()) && (msgs[idx + 1].role == MessageRole::Tool))) {
                 out.append("<|im_end|>\n");
             }
         }
@@ -307,10 +311,10 @@ namespace {
             return enableThinking ? std::string_view { "high" } : std::string_view { "off" };
         }
         const std::string_view raw = *request.reasoningEffort;
-        if (raw == "none" || raw == "off") {
+        if ((raw == "none") || (raw == "off")) {
             return "off";
         }
-        if (raw == "minimal" || raw == "low") {
+        if ((raw == "minimal") || (raw == "low")) {
             return "low";
         }
         if (raw == "xhigh") {
@@ -338,10 +342,12 @@ namespace {
                    "{parameter-value}\n</parameter>\n</function>\n</tool_call>");
         if (request.toolChoiceMode == ToolChoiceMode::Required) {
             out.append("\n\nYou must call at least one tool in your reply.");
-        } else if (request.toolChoiceMode == ToolChoiceMode::Function && request.forcedToolName) {
+        } else if ((request.toolChoiceMode == ToolChoiceMode::Function) && request.forcedToolName.has_value()) {
             out.append("\n\nYou must call the function '");
             out.append(*request.forcedToolName);
             out.append("' in your reply.");
+        } else {
+            // Auto/none tool choice emits no extra mandatory-call directive.
         }
     }
 
@@ -401,13 +407,13 @@ namespace {
     /// @brief Parses `<parameter=KEY>VAL</parameter>` pairs into a JSON object (`REQ-013-01`).
     /// @param[in] fnBody Inner body between `<function=NAME>` and `</function>`.
     /// @param[in] toolDef Optional matching tool schema for type hints.
-    /// @return Populated `Json::Value::Object`, or `std::nullopt` on malformed tags.
+    /// @return Populated `json::Value::Object`, or `std::nullopt` on malformed tags.
     /// @throws std::bad_alloc if JSON or string allocation fails.
-    [[nodiscard]] std::optional<Json::Value::Object> parseXmlParameters(
+    [[nodiscard]] std::optional<json::Value::Object> parseXmlParameters(
         std::string_view fnBody,
         const ToolDefinition* toolDef)
     {
-        Json::Value::Object argsObj;
+        json::Value::Object argsObj;
         std::size_t cursor = 0;
         while (true) {
             const std::size_t pStart = fnBody.find(paramOpenTag, cursor);
@@ -415,14 +421,14 @@ namespace {
                 break;
             }
             const std::size_t pNameStart = pStart + paramOpenTag.size();
-            const std::size_t pNameEnd = fnBody.find('>', pNameStart);
+            const std::size_t pNameEnd   = fnBody.find('>', pNameStart);
             if (pNameEnd == std::string_view::npos) {
                 return std::nullopt;
             }
             const std::string_view pName = trimWs(fnBody.substr(pNameStart, pNameEnd - pNameStart));
-            const std::size_t pValStart = pNameEnd + 1;
-            const std::size_t pValEnd = fnBody.find(paramCloseTag, pValStart);
-            if (pName.empty() || pValEnd == std::string_view::npos) {
+            const std::size_t pValStart  = pNameEnd + 1;
+            const std::size_t pValEnd    = fnBody.find(paramCloseTag, pValStart);
+            if (pName.empty() || (pValEnd == std::string_view::npos)) {
                 return std::nullopt;
             }
             const std::string_view rawVal = stripEdgeNewlines(fnBody.substr(pValStart, pValEnd - pValStart));
@@ -446,29 +452,29 @@ namespace {
     /// @throws std::bad_alloc if string or JSON allocation fails.
     [[nodiscard]] std::optional<ToolCall> parseJsonToolCall(std::string_view trimmed, std::string callId)
     {
-        std::expected<Json::Value, Json::ParseError> parsed = Json::parse(trimmed);
+        std::expected<json::Value, json::ParseError> parsed = json::parse(trimmed);
         if (!parsed || !parsed->isObject()) {
             return std::nullopt;
         }
-        const Json::Value* const nameNode = parsed->find("name");
-        if (nameNode == nullptr || !nameNode->isString() || nameNode->asString().empty()) {
+        const json::Value* const nameNode = parsed->find("name");
+        if ((nameNode == nullptr) || !nameNode->isString() || nameNode->asString().empty()) {
             return std::nullopt;
         }
-        std::string argsStr = "{}";
-        const Json::Value* const argsNode = parsed->find("arguments");
+        std::string argsStr               = "{}";
+        const json::Value* const argsNode = parsed->find("arguments");
         if (argsNode != nullptr) {
             if (argsNode->isString()) {
                 argsStr = argsNode->asString();
             } else {
-                std::expected<std::string, Json::SerializeErrorCode> ser = Json::serialize(*argsNode);
+                std::expected<std::string, json::SerializeErrorCode> ser = json::serialize(*argsNode);
                 if (ser) {
                     argsStr = *ser;
                 }
             }
         }
         return ToolCall {
-            .id = std::move(callId),
-            .type = "function",
+            .id       = std::move(callId),
+            .type     = "function",
             .function = ToolCallFunction { .name = nameNode->asString(), .arguments = std::move(argsStr) }
         };
     }
@@ -502,7 +508,7 @@ namespace {
                 return std::string_view::npos;
             }
             std::size_t after = hit + openToolTag.size();
-            while (after < slice.size() && isAsciiWs(slice[after])) {
+            while ((after < slice.size()) && isAsciiWs(slice[after])) {
                 ++after;
             }
             if (slice.substr(after).starts_with(fnOpenTag)) {
@@ -536,7 +542,7 @@ namespace {
             if (nameEnd == std::string_view::npos) {
                 break;
             }
-            const std::size_t bodyStart = nameEnd + 1;
+            const std::size_t bodyStart  = nameEnd + 1;
             const std::size_t fnClosePos = blockBody.find(fnCloseTag, bodyStart);
             if (fnClosePos == std::string_view::npos) {
                 if (requireClosedFunction) {
@@ -559,7 +565,7 @@ namespace {
                 cursor = bodyStart + rel + openToolTag.size();
                 continue;
             }
-            const std::size_t fnEnd = fnClosePos + fnCloseTag.size();
+            const std::size_t fnEnd      = fnClosePos + fnCloseTag.size();
             std::optional<ToolCall> call = parseToolCallBlock(blockBody.substr(fnStart, fnEnd - fnStart), tools, makeToolCallId(idPrefix, emittedCalls));
             if (call) {
                 ++emittedCalls;
@@ -614,7 +620,7 @@ namespace {
     /// @throws None (noexcept).
     void skipEdgeCrLf(std::string_view text, std::size_t& cursor) noexcept
     {
-        while (cursor < text.size() && (text[cursor] == '\r' || text[cursor] == '\n')) {
+        while ((cursor < text.size()) && ((text[cursor] == '\r') || (text[cursor] == '\n'))) {
             ++cursor;
         }
     }
@@ -640,12 +646,12 @@ namespace {
 FormattedChatPrompt formatQwen35ChatPrompt(const ChatCompletionRequest& request, bool enableThinking)
 {
     FormattedChatPrompt result;
-    std::string& out = result.fullPrompt;
-    const bool toolsActive = !request.tools.empty() && request.toolChoiceMode != ToolChoiceMode::None;
+    std::string& out       = result.fullPrompt;
+    const bool toolsActive = !request.tools.empty() && (request.toolChoiceMode != ToolChoiceMode::None);
     std::string mergedSystem;
     const std::size_t numSys = mergeLeadingSystem(request.messages, mergedSystem);
 
-    if (!toolsActive && request.responseFormat.type == ResponseFormatType::JsonSchema && request.responseFormat.schemaJson) {
+    if (!toolsActive && (request.responseFormat.type == ResponseFormatType::JsonSchema) && request.responseFormat.schemaJson.has_value()) {
         if (!mergedSystem.empty()) {
             mergedSystem.append("\n\n");
         }
@@ -661,13 +667,15 @@ FormattedChatPrompt formatQwen35ChatPrompt(const ChatCompletionRequest& request,
         out.append(mergedSystem);
         out.append("<|im_end|>\n");
         result.systemPrefixChars = out.size();
+    } else {
+        // Omit the system turn when neither system text nor tool definitions are present.
     }
 
     for (std::size_t i = numSys; i < request.messages.size(); ++i) {
         appendQwen35Message(request.messages, i, numSys, out);
     }
     result.historyPrefixChars = out.size();
-    result.startsInThinking = enableThinking;
+    result.startsInThinking   = enableThinking;
     out.append(enableThinking ? "<|im_start|>assistant\n<think>\n" : "<|im_start|>assistant\n<think>\n\n</think>\n\n");
     return result;
 }
@@ -675,9 +683,9 @@ FormattedChatPrompt formatQwen35ChatPrompt(const ChatCompletionRequest& request,
 FormattedChatPrompt formatQwen4ChatPrompt(const ChatCompletionRequest& request, bool enableThinking)
 {
     FormattedChatPrompt result;
-    std::string& out = result.fullPrompt;
+    std::string& out              = result.fullPrompt;
     const std::string_view effort = resolveQwen4Effort(request, enableThinking);
-    const bool toolsActive = !request.tools.empty() && request.toolChoiceMode != ToolChoiceMode::None;
+    const bool toolsActive        = !request.tools.empty() && (request.toolChoiceMode != ToolChoiceMode::None);
 
     out.append("<|im_start|>system\nReasoning effort is set to ");
     out.append(effort);
@@ -692,7 +700,7 @@ FormattedChatPrompt formatQwen4ChatPrompt(const ChatCompletionRequest& request, 
         appendQwen4Message(msg, out);
     }
     result.historyPrefixChars = out.size();
-    result.startsInThinking = (effort != "off");
+    result.startsInThinking   = (effort != "off");
     out.append("<|im_start|>assistant\n<think>");
     if (effort == "off") {
         out.append("</think>");
@@ -714,7 +722,7 @@ std::optional<ToolCall> parseToolCallBlock(
         return parseJsonToolCall(trimmed, std::move(callId));
     }
     const std::size_t nameStart = fnStart + fnOpenTag.size();
-    const std::size_t nameEnd = trimmed.find('>', nameStart);
+    const std::size_t nameEnd   = trimmed.find('>', nameStart);
     if (nameEnd == std::string_view::npos) {
         return std::nullopt;
     }
@@ -722,22 +730,22 @@ std::optional<ToolCall> parseToolCallBlock(
     if (fnName.empty()) {
         return std::nullopt;
     }
-    const std::size_t fnBodyStart = nameEnd + 1;
-    const std::size_t fnBodyEnd = trimmed.find(fnCloseTag, fnBodyStart);
-    const std::string_view fnBody = (fnBodyEnd != std::string_view::npos)
+    const std::size_t fnBodyStart              = nameEnd + 1;
+    const std::size_t fnBodyEnd                = trimmed.find(fnCloseTag, fnBodyStart);
+    const std::string_view fnBody              = (fnBodyEnd != std::string_view::npos)
         ? trimmed.substr(fnBodyStart, fnBodyEnd - fnBodyStart)
         : trimmed.substr(fnBodyStart);
-    std::optional<Json::Value::Object> argsObj = parseXmlParameters(fnBody, findTool(tools, fnName));
+    std::optional<json::Value::Object> argsObj = parseXmlParameters(fnBody, findTool(tools, fnName));
     if (!argsObj) {
         return std::nullopt;
     }
-    const std::expected<std::string, Json::SerializeErrorCode> serialised = Json::serialize(Json::Value(std::move(*argsObj)));
+    const std::expected<std::string, json::SerializeErrorCode> serialised = json::serialize(json::Value(std::move(*argsObj)));
     if (!serialised) {
         return std::nullopt;
     }
     return ToolCall {
-        .id = std::move(callId),
-        .type = "function",
+        .id       = std::move(callId),
+        .type     = "function",
         .function = ToolCallFunction { .name = std::string(fnName), .arguments = *serialised }
     };
 }
@@ -771,32 +779,35 @@ namespace {
     /// @param[in,out] buffer Pending stream buffer inside a tool call block.
     /// @param[in] closePos Position of `</tool_call>` in `buffer` (or `npos`).
     /// @param[in] tools Declared tool schema slice.
-    /// @param[in,out] emittedCalls Running count of emitted tool calls.
-    /// @param[in] idPrefix Tool call ID prefix.
-    /// @param[in,out] events Output token events.
+    /// @brief Bundled mutable state for `consumeRestartedToolCall` (`REQ-013-02`, `CC-002`).
+    struct RestartCallCtx {
+        std::string& buffer; ///< Active streaming tool-call buffer.
+        std::size_t closePos; ///< Position of closing tag, or `npos`.
+        std::span<const ToolDefinition> tools; ///< Active tool definitions.
+        std::size_t& emittedCalls; ///< Running count of emitted tool calls.
+        std::string_view idPrefix; ///< Tool call ID prefix.
+        std::vector<TokenEvent>& events; ///< Output token events.
+    };
+
+    /// @brief Consumes a restarted `<tool_call>` inside an unclosed tool block (`REQ-013-02`).
+    /// @param[in,out] ctx Bundled streaming parser state and outputs.
     /// @return `true` if a restarted tool call was consumed.
     /// @throws std::bad_alloc if extracting tool calls fails.
-    [[nodiscard]] bool consumeRestartedToolCall(
-        std::string& buffer,
-        std::size_t closePos,
-        std::span<const ToolDefinition> tools,
-        std::size_t& emittedCalls,
-        std::string_view idPrefix,
-        std::vector<TokenEvent>& events)
+    [[nodiscard]] bool consumeRestartedToolCall(RestartCallCtx& ctx)
     {
-        const std::size_t fnClosePos = buffer.find(fnCloseTag);
-        if (fnClosePos == std::string::npos || (closePos != std::string::npos && fnClosePos >= closePos)) {
+        const std::size_t fnClosePos = ctx.buffer.find(fnCloseTag);
+        if ((fnClosePos == std::string::npos) || ((ctx.closePos != std::string::npos) && (fnClosePos >= ctx.closePos))) {
             return false;
         }
         const std::size_t fnCloseEnd = fnClosePos + fnCloseTag.size();
-        const std::size_t relRestart = findRestartedToolCall(buffer.substr(fnCloseEnd));
-        const std::size_t nextOpen = fnCloseEnd + relRestart;
-        if (relRestart == std::string::npos || (closePos != std::string::npos && nextOpen >= closePos)) {
+        const std::size_t relRestart = findRestartedToolCall(ctx.buffer.substr(fnCloseEnd));
+        const std::size_t nextOpen   = fnCloseEnd + relRestart;
+        if ((relRestart == std::string::npos) || ((ctx.closePos != std::string::npos) && (nextOpen >= ctx.closePos))) {
             return false;
         }
-        std::vector<ToolCall> calls = extractToolCallsFromBody(std::string_view(buffer).substr(0, fnCloseEnd), tools, true, emittedCalls, idPrefix);
-        appendToolCallEvents(std::move(calls), events);
-        buffer.erase(0, nextOpen + openToolTag.size());
+        std::vector<ToolCall> calls = extractToolCallsFromBody(std::string_view(ctx.buffer).substr(0, fnCloseEnd), ctx.tools, true, ctx.emittedCalls, ctx.idPrefix);
+        appendToolCallEvents(std::move(calls), ctx.events);
+        ctx.buffer.erase(0, nextOpen + openToolTag.size());
         return true;
     }
 
@@ -824,7 +835,8 @@ std::vector<TokenEvent> StreamingToolCallParser::feed(std::string_view text)
             continue;
         }
         const std::size_t closePos = m_buffer.find(closeToolTag);
-        if (consumeRestartedToolCall(m_buffer, closePos, m_tools, m_emittedCalls, m_idPrefix, events)) {
+        RestartCallCtx restartCtx { m_buffer, closePos, m_tools, m_emittedCalls, m_idPrefix, events };
+        if (consumeRestartedToolCall(restartCtx)) {
             continue;
         }
         if (closePos == std::string::npos) {
@@ -832,12 +844,14 @@ std::vector<TokenEvent> StreamingToolCallParser::feed(std::string_view text)
         }
         const std::string body = m_buffer.substr(0, closePos);
         m_buffer.erase(0, closePos + closeToolTag.size());
-        m_inToolCall = false;
+        m_inToolCall                = false;
         std::vector<ToolCall> calls = extractToolCallsFromBody(body, m_tools, false, m_emittedCalls, m_idPrefix);
         if (!calls.empty()) {
             appendToolCallEvents(std::move(calls), events);
         } else if (!looksLikeToolMarkup(body)) {
             events.push_back(TokenEvent { .text = std::string(openToolTag) + body + std::string(closeToolTag) });
+        } else {
+            // Discard malformed tool-call markup rather than leaking partial XML tags.
         }
     }
     return events;
@@ -857,6 +871,8 @@ std::vector<TokenEvent> StreamingToolCallParser::flush()
             std::string raw(openToolTag);
             raw.append(m_buffer);
             events.push_back(TokenEvent { .text = std::move(raw) });
+        } else {
+            // Discard truncated tool-call markup at stream end rather than emitting broken XML.
         }
         m_inToolCall = false;
     } else {
@@ -940,43 +956,45 @@ namespace {
     /// @brief Runs one state-machine step inside `StreamingThinkingParser::feed` (`REQ-016-03`).
     /// @param[in] rem Remaining text view.
     /// @param[in,out] pending Full pending buffer.
-    /// @param[in,out] cursor Cursor into `pending`.
-    /// @param[in,out] phaseCode Phase encoded as `0=DetectOpen,1=AfterOpenWs,2=InThinking,3=AfterThinkWs,4=Content`.
-    /// @param[in,out] thinkingEnded Set to `true` when `</think>` is consumed.
-    /// @param[in,out] events Output events.
+    /// @brief Bundled mutable state for `stepThinkingPhase` (`REQ-016-02`, `CC-002`).
+    struct ThinkingStepState {
+        std::string& pending; ///< Buffered prefix awaiting tag resolution.
+        std::size_t& cursor; ///< Cursor offset into `pending`.
+        std::uint8_t& phaseCode; ///< Phase encoded as `0..4`.
+        bool& thinkingEnded; ///< Set to `true` when `</think>` is consumed.
+        std::vector<TokenEvent>& events; ///< Output token events.
+    };
+
+    /// @brief Advances one step of the streaming thinking parser state machine (`REQ-016-02`).
+    /// @param[in] rem Unconsumed suffix of `pending`.
+    /// @param[in,out] state Bundled parser state and output vector.
     /// @return `true` to continue looping, `false` to return `events`.
     /// @throws std::bad_alloc if appending events fails.
-    [[nodiscard]] bool stepThinkingPhase(
-        std::string_view rem,
-        std::string& pending,
-        std::size_t& cursor,
-        std::uint8_t& phaseCode,
-        bool& thinkingEnded,
-        std::vector<TokenEvent>& events)
+    [[nodiscard]] bool stepThinkingPhase(std::string_view rem, ThinkingStepState& state)
     {
-        if (phaseCode == 0) {
-            if (!consumeDetectOpen(rem, pending, cursor, events)) {
-                phaseCode = pending.empty() ? 4U : 0U;
+        if (static_cast<int>(state.phaseCode) == 0) {
+            if (!consumeDetectOpen(rem, state.pending, state.cursor, state.events)) {
+                state.phaseCode = state.pending.empty() ? static_cast<std::uint8_t>(4U) : static_cast<std::uint8_t>(0U);
                 return false;
             }
-            phaseCode = 1U;
+            state.phaseCode = 1U;
             return true;
         }
-        if (phaseCode == 2) {
-            if (!consumeInThinking(rem, pending, cursor, thinkingEnded, events)) {
+        if (static_cast<int>(state.phaseCode) == 2) {
+            if (!consumeInThinking(rem, state.pending, state.cursor, state.thinkingEnded, state.events)) {
                 return false;
             }
-            phaseCode = 3U;
+            state.phaseCode = 3U;
             return true;
         }
-        if (phaseCode == 1 || phaseCode == 3) {
-            if (finishedEdgeWs(pending, cursor)) {
-                phaseCode = (phaseCode == 1) ? 2U : 4U;
+        if ((static_cast<int>(state.phaseCode) == 1) || (static_cast<int>(state.phaseCode) == 3)) {
+            if (finishedEdgeWs(state.pending, state.cursor)) {
+                state.phaseCode = static_cast<unsigned char>((static_cast<int>(state.phaseCode) == 1) ? 2U : 4U);
             }
             return true;
         }
-        events.push_back(TokenEvent { .text = std::string(rem), .isReasoning = false });
-        pending.clear();
+        state.events.push_back(TokenEvent { .text = std::string(rem), .isReasoning = false });
+        state.pending.clear();
         return false;
     }
 
@@ -993,17 +1011,18 @@ std::vector<TokenEvent> StreamingThinkingParser::feed(std::string_view piece)
         return events;
     }
     m_pending.append(piece);
-    std::size_t cursor = 0;
+    std::size_t cursor     = 0;
     std::uint8_t phaseCode = static_cast<std::uint8_t>(m_phase);
+    ThinkingStepState stepState { m_pending, cursor, phaseCode, m_thinkingEnded, events };
     while (cursor < m_pending.size()) {
         const std::string_view rem(m_pending.data() + cursor, m_pending.size() - cursor);
-        const bool keepGoing = stepThinkingPhase(rem, m_pending, cursor, phaseCode, m_thinkingEnded, events);
-        m_phase = static_cast<Phase>(phaseCode);
+        const bool keepGoing = stepThinkingPhase(rem, stepState);
+        m_phase              = static_cast<Phase>(phaseCode);
         if (!keepGoing) {
             return events;
         }
     }
-    m_pending.clear();
+    this->m_pending.clear();
     return events;
 }
 
@@ -1015,10 +1034,12 @@ std::vector<TokenEvent> StreamingThinkingParser::flush()
     }
     if (m_phase == Phase::InThinking) {
         events.push_back(TokenEvent { .text = std::move(m_pending), .isReasoning = true });
-    } else if (m_phase == Phase::DetectOpen || m_phase == Phase::Content) {
+    } else if ((m_phase == Phase::DetectOpen) || (m_phase == Phase::Content)) {
         events.push_back(TokenEvent { .text = std::move(m_pending), .isReasoning = false });
+    } else {
+        // DetectClose/Done states do not carry unemitted pending text.
     }
-    m_pending.clear();
+    this->m_pending.clear();
     return events;
 }
 

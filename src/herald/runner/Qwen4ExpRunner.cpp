@@ -9,6 +9,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <numeric>
@@ -26,7 +27,7 @@ namespace detail {
     /// @throws std::bad_alloc if string copying fails.
     herald::types::APIError runnerError(std::string message, std::string code)
     {
-        return herald::types::makeApiError(Http::StatusCode::InternalServerError, std::move(message), "server_error", std::move(code));
+        return herald::types::makeApiError(http::StatusCode::InternalServerError, std::move(message), "server_error", std::move(code));
     }
 
     /// @brief Computes `1 / (1 + exp(-x))` (`REQ-019-01`).
@@ -49,13 +50,13 @@ namespace detail {
 
     [[nodiscard]] std::size_t proportionalShare(std::size_t weight, std::size_t totalWeight, std::size_t amount) noexcept
     {
-        if (totalWeight == 0 || weight == 0 || amount == 0) {
+        if ((totalWeight == 0) || (weight == 0) || (amount == 0)) {
             return 0;
         }
         if (weight >= totalWeight) {
             return amount;
         }
-        const long double ratio = static_cast<long double>(weight) / static_cast<long double>(totalWeight);
+        const long double ratio  = static_cast<long double>(weight) / static_cast<long double>(totalWeight);
         const long double scaled = ratio * static_cast<long double>(amount);
         if (scaled <= 0.0L) {
             return 0;
@@ -67,12 +68,12 @@ namespace detail {
         return static_cast<std::size_t>(scaled);
     }
 
-    void releaseComputeBuffer(Compute::Backend& backend, Compute::BufferId& id) noexcept
+    void releaseComputeBuffer(compute::Backend& backend, compute::BufferId& id) noexcept
     {
         herald::runner::releaseComputeBuffer(backend, id);
     }
 
-    void releaseComputeBufferId(Compute::Backend& backend, Compute::BufferId id) noexcept
+    void releaseComputeBufferId(compute::Backend& backend, compute::BufferId id) noexcept
     {
         herald::runner::releaseComputeBufferId(backend, id);
     }
@@ -92,7 +93,7 @@ namespace detail {
         const bool broadcast = (w.size() == shape.groupSize);
         for (std::size_t g = 0; g < shape.groups; ++g) {
             const std::size_t base = g * shape.groupSize;
-            float sumSq = 0.0F;
+            float sumSq            = 0.0F;
             for (std::size_t i = 0; i < shape.groupSize; ++i) {
                 sumSq += x[base + i] * x[base + i];
             }
@@ -107,9 +108,9 @@ namespace detail {
 
 namespace {
 
-    using ApiVoid = std::expected<void, herald::types::APIError>;
-    using ApiBuf = std::expected<Compute::BufferId, herald::types::APIError>;
-    using ApiSpan = std::expected<std::span<const std::byte>, herald::types::APIError>;
+    using ApiVoid   = std::expected<void, herald::types::APIError>;
+    using ApiBuf    = std::expected<compute::BufferId, herald::types::APIError>;
+    using ApiSpan   = std::expected<std::span<const std::byte>, herald::types::APIError>;
     using ApiConfig = std::expected<Qwen4ExpConfig, herald::types::APIError>;
     using ApiRunner = std::expected<std::unique_ptr<Qwen4ExpModelRunner>, herald::types::APIError>;
 
@@ -141,19 +142,19 @@ namespace {
     /// @param[out] out Destination float buffer.
     /// @return `true` if handled.
     /// @throws None (noexcept).
-    [[nodiscard]] bool dequantizeFloatRow(const std::byte* src, Gguf::TensorType type, std::size_t count, float* out) noexcept
+    [[nodiscard]] bool dequantizeFloatRow(const std::byte* src, gguf::TensorType type, std::size_t count, float* out) noexcept
     {
-        if (type == Gguf::TensorType::F32) {
+        if (type == gguf::TensorType::F32) {
             std::memcpy(out, src, count * sizeof(float));
             return true;
         }
-        if (type != Gguf::TensorType::F16 && type != Gguf::TensorType::BF16) {
+        if ((type != gguf::TensorType::F16) && (type != gguf::TensorType::BF16)) {
             return false;
         }
         for (std::size_t i = 0; i < count; ++i) {
             std::uint16_t bits = 0;
             std::memcpy(&bits, src + i * 2, sizeof(bits));
-            out[i] = (type == Gguf::TensorType::F16) ? Gguf::fp16ToFloat32(bits) : Gguf::bf16ToFloat32(bits);
+            out[i] = (type == gguf::TensorType::F16) ? gguf::fp16ToFloat32(bits) : gguf::bf16ToFloat32(bits);
         }
         return true;
     }
@@ -165,26 +166,26 @@ namespace {
     /// @param[out] out Destination float buffer.
     /// @return `true` if handled.
     /// @throws None (noexcept).
-    [[nodiscard]] bool dequantizeQuantRow(const std::byte* src, Gguf::TensorType type, std::size_t count, float* out) noexcept
+    [[nodiscard]] bool dequantizeQuantRow(const std::byte* src, gguf::TensorType type, std::size_t count, float* out) noexcept
     {
         switch (type) {
-        case Gguf::TensorType::Q8_0:
-            dequantizeBlocks<Gguf::BlockQ80, Gguf::q80BlockElements>(src, count, Gguf::q80BlockBytes, out, Gguf::dequantizeQ80);
+        case gguf::TensorType::Q8_0:
+            dequantizeBlocks<gguf::BlockQ80, gguf::q80BlockElements>(src, count, gguf::q80BlockBytes, out, gguf::dequantizeQ80);
             return true;
-        case Gguf::TensorType::IQ4_NL:
-            dequantizeBlocks<Gguf::BlockIQ4NL, Gguf::iq4NlBlockElements>(src, count, Gguf::iq4NlBlockBytes, out, Gguf::dequantizeIQ4NL);
+        case gguf::TensorType::IQ4_NL:
+            dequantizeBlocks<gguf::BlockIQ4NL, gguf::iq4NlBlockElements>(src, count, gguf::iq4NlBlockBytes, out, gguf::dequantizeIQ4NL);
             return true;
-        case Gguf::TensorType::IQ4_XS:
-            dequantizeBlocks<Gguf::BlockIQ4XS, Gguf::iq4XsBlockElements>(src, count, Gguf::iq4XsBlockBytes, out, Gguf::dequantizeIQ4XS);
+        case gguf::TensorType::IQ4_XS:
+            dequantizeBlocks<gguf::BlockIQ4XS, gguf::iq4XsBlockElements>(src, count, gguf::iq4XsBlockBytes, out, gguf::dequantizeIQ4XS);
             return true;
-        case Gguf::TensorType::Q4_K:
-            dequantizeBlocks<Gguf::BlockQ4K, Gguf::superBlockElements>(src, count, Gguf::q4KBlockBytes, out, Gguf::dequantizeQ4K);
+        case gguf::TensorType::Q4_K:
+            dequantizeBlocks<gguf::BlockQ4K, gguf::superBlockElements>(src, count, gguf::q4KBlockBytes, out, gguf::dequantizeQ4K);
             return true;
-        case Gguf::TensorType::Q5_K:
-            dequantizeBlocks<Gguf::BlockQ5K, Gguf::superBlockElements>(src, count, Gguf::q5KBlockBytes, out, Gguf::dequantizeQ5K);
+        case gguf::TensorType::Q5_K:
+            dequantizeBlocks<gguf::BlockQ5K, gguf::superBlockElements>(src, count, gguf::q5KBlockBytes, out, gguf::dequantizeQ5K);
             return true;
-        case Gguf::TensorType::Q6_K:
-            dequantizeBlocks<Gguf::BlockQ6K, Gguf::superBlockElements>(src, count, Gguf::q6KBlockBytes, out, Gguf::dequantizeQ6K);
+        case gguf::TensorType::Q6_K:
+            dequantizeBlocks<gguf::BlockQ6K, gguf::superBlockElements>(src, count, gguf::q6KBlockBytes, out, gguf::dequantizeQ6K);
             return true;
         default:
             return false;
@@ -195,7 +196,7 @@ namespace {
 
 namespace detail {
 
-    [[nodiscard]] bool dequantizeRow(const std::byte* src, Gguf::TensorType type, std::size_t count, float* out) noexcept
+    [[nodiscard]] bool dequantizeRow(const std::byte* src, gguf::TensorType type, std::size_t count, float* out) noexcept
     {
         return dequantizeFloatRow(src, type, count, out) || dequantizeQuantRow(src, type, count, out);
     }
@@ -210,7 +211,7 @@ namespace {
     /// @param[out] dst Output vector.
     /// @return `true` on success or absence, `false` if any `int64_t` element is negative.
     /// @throws std::bad_alloc if resizing fails.
-    [[nodiscard]] bool loadU64OrI64Array(const Gguf::FileView& view, std::string_view key, std::vector<std::uint64_t>& dst)
+    [[nodiscard]] bool loadU64OrI64Array(const gguf::FileView& view, std::string_view key, std::vector<std::uint64_t>& dst)
     {
         const std::vector<std::uint64_t>* uArr = view.getUInt64Array(key);
         if (uArr != nullptr) {
@@ -236,30 +237,30 @@ namespace {
     /// @param[in] view GGUF metadata view.
     /// @param[in,out] cfg Target configuration struct.
     /// @throws std::bad_alloc if vector copy fails.
-    void parseIndexerConfig(const Gguf::FileView& view, Qwen4ExpConfig& cfg)
+    void parseIndexerConfig(const gguf::FileView& view, Qwen4ExpConfig& cfg)
     {
-        cfg.indexerHeadCount = view.getUInt32("qwen4exp.attention.indexer.head_count").value_or(0U);
-        cfg.indexerKeyLength = view.getUInt32("qwen4exp.attention.indexer.key_length").value_or(0U);
-        cfg.indexerTopK = view.getUInt32("qwen4exp.attention.indexer.top_k").value_or(0U);
+        cfg.indexerHeadCount                   = view.getUInt32("qwen4exp.attention.indexer.head_count").value_or(0U);
+        cfg.indexerKeyLength                   = view.getUInt32("qwen4exp.attention.indexer.key_length").value_or(0U);
+        cfg.indexerTopK                        = view.getUInt32("qwen4exp.attention.indexer.top_k").value_or(0U);
         const std::vector<std::int32_t>* crI32 = view.getInt32Array("qwen4exp.attention.compress_ratios");
-        if (crI32 != nullptr && !crI32->empty()) {
+        if ((crI32 != nullptr) && !crI32->empty()) {
             cfg.indexerCompressRatios.reserve(crI32->size());
             for (const std::int32_t v : *crI32) {
                 const std::uint32_t u = (v > 0) ? static_cast<std::uint32_t>(v) : 0U;
                 cfg.indexerCompressRatios.push_back(u);
-                if (u > 0 && cfg.indexerCompressRatio == 0) {
+                if ((u > 0) && (cfg.indexerCompressRatio == 0)) {
                     cfg.indexerCompressRatio = u;
                 }
             }
             return;
         }
         const std::vector<std::uint32_t>* crU32 = view.getUInt32Array("qwen4exp.attention.compress_ratios");
-        if (crU32 == nullptr || crU32->empty()) {
+        if ((crU32 == nullptr) || crU32->empty()) {
             return;
         }
         cfg.indexerCompressRatios = *crU32;
         for (const std::uint32_t u : *crU32) {
-            if (u > 0 && cfg.indexerCompressRatio == 0) {
+            if ((u > 0) && (cfg.indexerCompressRatio == 0)) {
                 cfg.indexerCompressRatio = u;
             }
         }
@@ -269,11 +270,11 @@ namespace {
     /// @param[in] view GGUF metadata view.
     /// @param[in,out] cfg Target configuration struct.
     /// @throws std::bad_alloc if resizing fails.
-    void parseRecurrentLayers(const Gguf::FileView& view, Qwen4ExpConfig& cfg)
+    void parseRecurrentLayers(const gguf::FileView& view, Qwen4ExpConfig& cfg)
     {
         cfg.recurrentLayers.assign(cfg.numLayers, false);
         const std::vector<bool>* recArr = view.getBoolArray("qwen4exp.attention.recurrent_layers");
-        if (recArr != nullptr && recArr->size() >= cfg.numLayers) {
+        if ((recArr != nullptr) && (recArr->size() >= cfg.numLayers)) {
             for (std::uint32_t i = 0; i < cfg.numLayers; ++i) {
                 cfg.recurrentLayers[i] = (*recArr)[i];
             }
@@ -290,122 +291,137 @@ namespace {
     /// @param[in,out] cfg Target configuration struct.
     /// @return `true` if at least one PLE layer is active.
     /// @throws std::bad_alloc if resizing fails.
-    [[nodiscard]] bool parsePleIndices(const Gguf::FileView& view, Qwen4ExpConfig& cfg)
+    [[nodiscard]] bool parsePleIndices(const gguf::FileView& view, Qwen4ExpConfig& cfg)
     {
         cfg.pleLayers.assign(cfg.numLayers, false);
-        bool hasAnyPle = false;
+        bool hasAnyPle                             = false;
         const std::vector<std::int32_t>* pleIdxI32 = view.getInt32Array("qwen4exp.ple.layers");
-        if (pleIdxI32 != nullptr && !pleIdxI32->empty()) {
+        if ((pleIdxI32 != nullptr) && !pleIdxI32->empty()) {
             for (const std::int32_t il : *pleIdxI32) {
-                if (il >= 0 && static_cast<std::uint32_t>(il) < cfg.numLayers) {
+                if ((il >= 0) && (static_cast<std::uint32_t>(il) < cfg.numLayers)) {
                     cfg.pleLayers[static_cast<std::size_t>(il)] = true;
-                    hasAnyPle = true;
+                    hasAnyPle                                   = true;
                 }
             }
             return hasAnyPle;
         }
         const std::vector<std::uint32_t>* pleIdxU32 = view.getUInt32Array("qwen4exp.ple.layers");
-        if (pleIdxU32 == nullptr || pleIdxU32->empty()) {
+        if ((pleIdxU32 == nullptr) || pleIdxU32->empty()) {
             return false;
         }
         for (const std::uint32_t il : *pleIdxU32) {
             if (il < cfg.numLayers) {
                 cfg.pleLayers[il] = true;
-                hasAnyPle = true;
+                hasAnyPle         = true;
             }
         }
         return hasAnyPle;
     }
 
     /// @brief Parses and validates PLE n-gram metadata (`REQ-019-01`).
+    /// @brief Returns `true` when all PLE metadata arrays and head sizes are valid (`REQ-019-01`).
+    [[nodiscard]] bool isValidPleConfig(const Qwen4ExpConfig& cfg) noexcept
+    {
+        if ((cfg.pleNgramSize < 2U) || (cfg.pleConvKernel < 1U) || (cfg.pleHeadsPerNgram < 1U) || (cfg.pleEmbedDim < 1U)) {
+            return false;
+        }
+        const std::size_t expectedHeads = static_cast<std::size_t>(cfg.pleNgramSize - 1U) * cfg.pleHeadsPerNgram;
+        if ((cfg.pleMultipliers.size() < cfg.pleNgramSize) || (cfg.pleHeadOffsets.size() < expectedHeads) || (cfg.pleHeadVocabSizes.size() < expectedHeads)) {
+            return false;
+        }
+        return std::all_of(cfg.pleHeadVocabSizes.begin(), cfg.pleHeadVocabSizes.begin() + static_cast<std::ptrdiff_t>(expectedHeads), [](std::uint64_t sz) noexcept {
+            return sz != 0U;
+        });
+    }
+
     /// @param[in] view GGUF metadata view.
     /// @param[in,out] cfg Target configuration struct.
     /// @return Empty expected on success, or `500` `APIError`.
     /// @throws std::bad_alloc if vector allocations fail.
-    [[nodiscard]] ApiVoid parsePleMetadata(const Gguf::FileView& view, Qwen4ExpConfig& cfg)
+    [[nodiscard]] ApiVoid parsePleMetadata(const gguf::FileView& view, Qwen4ExpConfig& cfg)
     {
-        cfg.pleNgramSize = view.getUInt32("qwen4exp.ple.ngram_size").value_or(3U);
+        cfg.pleNgramSize     = view.getUInt32("qwen4exp.ple.ngram_size").value_or(3U);
         cfg.pleHeadsPerNgram = view.getUInt32("qwen4exp.ple.heads_per_ngram").value_or(8U);
-        cfg.pleConvKernel = view.getUInt32("qwen4exp.ple.conv_kernel").value_or(4U);
-        cfg.pleEmbedDim = view.getUInt32("qwen4exp.embedding_length_per_layer_input").value_or(128U);
-        cfg.pleEosTokenId = view.getUInt32("qwen4exp.ple.eos_token_id").value_or(0U);
-        if (!loadU64OrI64Array(view, "qwen4exp.ple.layer_multipliers", cfg.pleMultipliers)
-            || !loadU64OrI64Array(view, "qwen4exp.ple.head_offsets", cfg.pleHeadOffsets)
-            || !loadU64OrI64Array(view, "qwen4exp.ple.head_vocab_sizes", cfg.pleHeadVocabSizes)) {
+        cfg.pleConvKernel    = view.getUInt32("qwen4exp.ple.conv_kernel").value_or(4U);
+        cfg.pleEmbedDim      = view.getUInt32("qwen4exp.embedding_length_per_layer_input").value_or(128U);
+        cfg.pleEosTokenId    = view.getUInt32("qwen4exp.ple.eos_token_id").value_or(0U);
+        const bool loaded    = loadU64OrI64Array(view, "qwen4exp.ple.layer_multipliers", cfg.pleMultipliers)
+            && loadU64OrI64Array(view, "qwen4exp.ple.head_offsets", cfg.pleHeadOffsets)
+            && loadU64OrI64Array(view, "qwen4exp.ple.head_vocab_sizes", cfg.pleHeadVocabSizes);
+        if (!loaded || !isValidPleConfig(cfg)) {
             return std::unexpected(detail::runnerError("Invalid qwen4exp PLE metadata", "invalid_metadata"));
-        }
-        if (cfg.pleNgramSize < 2U || cfg.pleConvKernel < 1U || cfg.pleHeadsPerNgram < 1U || cfg.pleEmbedDim < 1U) {
-            return std::unexpected(detail::runnerError("Invalid qwen4exp PLE metadata", "invalid_metadata"));
-        }
-        const std::size_t expectedHeads = static_cast<std::size_t>(cfg.pleNgramSize - 1U) * cfg.pleHeadsPerNgram;
-        if (cfg.pleMultipliers.size() < cfg.pleNgramSize
-            || cfg.pleHeadOffsets.size() < expectedHeads
-            || cfg.pleHeadVocabSizes.size() < expectedHeads) {
-            return std::unexpected(detail::runnerError("Invalid qwen4exp PLE metadata", "invalid_metadata"));
-        }
-        for (std::size_t hi = 0; hi < expectedHeads; ++hi) {
-            if (cfg.pleHeadVocabSizes[hi] == 0U) {
-                return std::unexpected(detail::runnerError("Invalid qwen4exp PLE metadata", "invalid_metadata"));
-            }
         }
         return { };
+    }
+
+    /// @brief Reads an optional `uint32_t` metadata key into `out` (`REQ-019-01`).
+    [[nodiscard]] bool readRequiredU32(const gguf::FileView& view, std::string_view key, std::uint32_t& out) noexcept
+    {
+        const std::optional<std::uint32_t> val = view.getUInt32(key);
+        if (!val.has_value()) {
+            return false;
+        }
+        out = *val;
+        return true;
+    }
+
+    /// @brief Populates optional scalar defaults for `Qwen4ExpConfig` (`REQ-019-01`).
+    void populateOptionalCoreFields(const gguf::FileView& view, Qwen4ExpConfig& cfg) noexcept
+    {
+        cfg.ropeDim            = view.getUInt32("qwen4exp.rope.dimension_count").value_or(cfg.headDim);
+        cfg.ropeFreqBase       = view.getFloat32("qwen4exp.rope.freq_base").value_or(10000000.0F);
+        cfg.rmsEps             = view.getFloat32("qwen4exp.attention.layer_norm_rms_epsilon").value_or(1e-6F);
+        cfg.ssmConvKernel      = view.getUInt32("qwen4exp.ssm.conv_kernel").value_or(4U);
+        cfg.ssmStateSize       = view.getUInt32("qwen4exp.ssm.state_size").value_or(128U);
+        cfg.ssmGroupCount      = view.getUInt32("qwen4exp.ssm.group_count").value_or(16U);
+        cfg.ssmTimeStepRank    = view.getUInt32("qwen4exp.ssm.time_step_rank").value_or(32U);
+        cfg.ssmInnerSize       = view.getUInt32("qwen4exp.ssm.inner_size").value_or(4096U);
+        cfg.sharedExpertFfnDim = view.getUInt32("qwen4exp.expert_shared_feed_forward_length").value_or(cfg.expertFfnDim);
+        cfg.contextLength      = view.getUInt32("qwen4exp.context_length").value_or(2048U);
     }
 
     /// @brief Parses core scalar `qwen4exp.*` metadata keys (`REQ-019-01`).
     /// @param[in] view GGUF metadata view.
     /// @return Populated `Qwen4ExpConfig`, or `500` `APIError`.
     /// @throws None (noexcept).
-    [[nodiscard]] ApiConfig parseCoreConfig(const Gguf::FileView& view) noexcept
+    [[nodiscard]] ApiConfig parseCoreConfig(const gguf::FileView& view) noexcept
     {
         Qwen4ExpConfig cfg;
-        const std::optional<std::uint32_t> blockCount = view.getUInt32("qwen4exp.block_count");
-        cfg.numMtpLayers = view.getUInt32("qwen4exp.nextn_predict_layers").value_or(0U);
-        const std::optional<std::uint32_t> embd = view.getUInt32("qwen4exp.embedding_length");
-        const std::optional<std::uint32_t> hcCount = view.getUInt32("qwen4exp.hyper_connection.count");
-        const std::optional<std::uint32_t> hcLow = view.getUInt32("qwen4exp.hyper_connection.low_rank");
-        const std::optional<std::uint32_t> qHeads = view.getUInt32("qwen4exp.attention.head_count");
-        const std::optional<std::uint32_t> kvHeads = view.getUInt32("qwen4exp.attention.head_count_kv");
-        const std::optional<std::uint32_t> headDim = view.getUInt32("qwen4exp.attention.key_length");
-        const std::optional<std::uint32_t> experts = view.getUInt32("qwen4exp.expert_count");
-        const std::optional<std::uint32_t> expertsUsed = view.getUInt32("qwen4exp.expert_used_count");
-        const std::optional<std::uint32_t> expFf = view.getUInt32("qwen4exp.expert_feed_forward_length");
-        if (!blockCount || !embd || !hcCount || !hcLow || !qHeads || !kvHeads || !headDim || !experts || !expertsUsed || !expFf) {
-            return std::unexpected(detail::runnerError("Missing required qwen4exp metadata keys", "invalid_metadata"));
+        std::uint32_t blockCount = 0;
+        cfg.numMtpLayers         = view.getUInt32("qwen4exp.nextn_predict_layers").value_or(0U);
+        const std::array<std::pair<std::string_view, std::uint32_t*>, 10> reqKeys { {
+            { "qwen4exp.block_count", &blockCount },
+            { "qwen4exp.embedding_length", &cfg.hiddenDim },
+            { "qwen4exp.hyper_connection.count", &cfg.hcCount },
+            { "qwen4exp.hyper_connection.low_rank", &cfg.hcLowRank },
+            { "qwen4exp.attention.head_count", &cfg.numQHeads },
+            { "qwen4exp.attention.head_count_kv", &cfg.numKVHeads },
+            { "qwen4exp.attention.key_length", &cfg.headDim },
+            { "qwen4exp.expert_count", &cfg.expertCount },
+            { "qwen4exp.expert_used_count", &cfg.expertUsedCount },
+            { "qwen4exp.expert_feed_forward_length", &cfg.expertFfnDim },
+        } };
+        for (const std::pair<std::string_view, std::uint32_t*>& entry : reqKeys) {
+            if (!readRequiredU32(view, entry.first, *entry.second)) {
+                return std::unexpected(detail::runnerError("Missing required qwen4exp metadata keys", "invalid_metadata"));
+            }
         }
-        if (*blockCount <= cfg.numMtpLayers || *hcCount <= 1 || *expertsUsed == 0 || *expertsUsed > *experts) {
+        if ((blockCount <= cfg.numMtpLayers) || (cfg.hcCount <= 1) || (cfg.expertUsedCount == 0) || (cfg.expertUsedCount > cfg.expertCount)) {
             return std::unexpected(detail::runnerError("Invalid qwen4exp dimension metadata", "invalid_metadata"));
         }
-        cfg.numLayers = *blockCount - cfg.numMtpLayers;
-        cfg.hiddenDim = *embd;
-        cfg.hcCount = *hcCount;
-        cfg.hcLowRank = *hcLow;
-        cfg.numQHeads = *qHeads;
-        cfg.numKVHeads = *kvHeads;
-        cfg.headDim = *headDim;
-        cfg.ropeDim = view.getUInt32("qwen4exp.rope.dimension_count").value_or(cfg.headDim);
-        cfg.ropeFreqBase = view.getFloat32("qwen4exp.rope.freq_base").value_or(10000000.0F);
-        cfg.rmsEps = view.getFloat32("qwen4exp.attention.layer_norm_rms_epsilon").value_or(1e-6F);
-        cfg.ssmConvKernel = view.getUInt32("qwen4exp.ssm.conv_kernel").value_or(4U);
-        cfg.ssmStateSize = view.getUInt32("qwen4exp.ssm.state_size").value_or(128U);
-        cfg.ssmGroupCount = view.getUInt32("qwen4exp.ssm.group_count").value_or(16U);
-        cfg.ssmTimeStepRank = view.getUInt32("qwen4exp.ssm.time_step_rank").value_or(32U);
-        cfg.ssmInnerSize = view.getUInt32("qwen4exp.ssm.inner_size").value_or(4096U);
-        cfg.expertCount = *experts;
-        cfg.expertUsedCount = *expertsUsed;
-        cfg.expertFfnDim = *expFf;
-        cfg.sharedExpertFfnDim = view.getUInt32("qwen4exp.expert_shared_feed_forward_length").value_or(*expFf);
-        cfg.contextLength = view.getUInt32("qwen4exp.context_length").value_or(2048U);
+        cfg.numLayers = blockCount - cfg.numMtpLayers;
+        populateOptionalCoreFields(view, cfg);
         return cfg;
     }
 
     /// @brief Parses `qwen4exp.*` metadata hyperparameters from shard 0 (`REQ-019-01`).
-    /// @param[in] view Primary `Gguf::FileView`.
+    /// @param[in] view Primary `gguf::FileView`.
     /// @return Populated `Qwen4ExpConfig`, or `500` `APIError`.
     /// @throws std::bad_alloc if vector copies fail.
-    [[nodiscard]] ApiConfig parseConfig(const Gguf::FileView& view)
+    [[nodiscard]] ApiConfig parseConfig(const gguf::FileView& view)
     {
         const std::optional<std::string_view> arch = view.getString("general.architecture");
-        if (!arch || *arch != "qwen4exp") {
+        if (!arch || (*arch != "qwen4exp")) {
             return std::unexpected(detail::runnerError("Expected general.architecture == 'qwen4exp'", "invalid_architecture"));
         }
         ApiConfig cfg = parseCoreConfig(view);
@@ -415,7 +431,8 @@ namespace {
         parseIndexerConfig(view, *cfg);
         parseRecurrentLayers(view, *cfg);
         if (parsePleIndices(view, *cfg)) {
-            if (const ApiVoid ple = parsePleMetadata(view, *cfg); !ple) {
+            const ApiVoid ple = parsePleMetadata(view, *cfg);
+            if (!ple) {
                 return std::unexpected(ple.error());
             }
         }
@@ -429,17 +446,17 @@ namespace {
     void planSingleDevicePlacement(const PipelinePlacementInput& input, PipelineLayerPlan& plan) noexcept
     {
         const std::vector<bool>& moeSupported = *input.moeSupported;
-        plan.outputDeviceIdx = 0;
-        std::size_t used = input.outputBytes;
+        plan.outputDeviceIdx                  = 0;
+        std::size_t used                      = input.outputBytes;
         for (const std::size_t d : input.denseBytes) {
             used += d;
         }
         std::size_t moeCount = 0;
-        for (std::size_t i = 0; i < input.denseBytes.size() && moeCount < input.targetGpuMoeLayers; ++i) {
+        for (std::size_t i = 0; (i < input.denseBytes.size()) && (moeCount < input.targetGpuMoeLayers); ++i) {
             if (!moeSupported[i]) {
                 continue;
             }
-            if (!input.explicitMoeCount && input.deviceBudgets[0] > 0 && used + input.moeBytes[i] > input.deviceBudgets[0]) {
+            if (!input.explicitMoeCount && (input.deviceBudgets[0] > 0) && (used + input.moeBytes[i] > input.deviceBudgets[0])) {
                 break;
             }
             plan.wantMoeOnDevice[i] = true;
@@ -454,12 +471,12 @@ namespace {
     /// @throws None (noexcept).
     void planZeroBudgetPlacement(const PipelinePlacementInput& input, PipelineLayerPlan& plan) noexcept
     {
-        const std::size_t numDevices = input.deviceBudgets.size();
-        const std::size_t numLayers = input.denseBytes.size();
+        const std::size_t numDevices          = input.deviceBudgets.size();
+        const std::size_t numLayers           = input.denseBytes.size();
         const std::vector<bool>& moeSupported = *input.moeSupported;
         for (std::size_t i = 0; i < numLayers; ++i) {
             plan.layerDevice[i] = (i * numDevices) / numLayers;
-            if (i < input.targetGpuMoeLayers && moeSupported[i]) {
+            if ((i < input.targetGpuMoeLayers) && (moeSupported[i])) {
                 plan.wantMoeOnDevice[i] = true;
             }
         }
@@ -476,12 +493,12 @@ namespace {
         PipelineLayerPlan& plan,
         std::size_t totalLayerBytes)
     {
-        const std::size_t numDevices = input.deviceBudgets.size();
+        const std::size_t numDevices          = input.deviceBudgets.size();
         const std::vector<bool>& moeSupported = *input.moeSupported;
         std::vector<std::size_t> effBudget(input.deviceBudgets.begin(), input.deviceBudgets.end());
         const std::size_t lastIdx = numDevices - 1;
-        effBudget[lastIdx] = (effBudget[lastIdx] > input.outputBytes) ? (effBudget[lastIdx] - input.outputBytes) : 0;
-        std::size_t effTotal = 0;
+        effBudget[lastIdx]        = (effBudget[lastIdx] > input.outputBytes) ? (effBudget[lastIdx] - input.outputBytes) : 0;
+        std::size_t effTotal      = 0;
         for (const std::size_t b : effBudget) {
             effTotal += b;
         }
@@ -489,11 +506,11 @@ namespace {
         std::vector<std::size_t> used(numDevices, 0);
         std::size_t curDev = 0;
         for (std::size_t i = 0; i < input.denseBytes.size(); ++i) {
-            const bool loadMoe = (i < input.targetGpuMoeLayers && moeSupported[i]);
+            const bool loadMoe     = ((i < input.targetGpuMoeLayers) && (moeSupported[i]));
             const std::size_t need = input.denseBytes[i] + (loadMoe ? input.moeBytes[i] : 0);
-            while (curDev + 1 < numDevices && used[curDev] > 0
-                && (used[curDev] + need > effBudget[curDev]
-                    || used[curDev] + (need / 2) > detail::proportionalShare(effBudget[curDev], effTotal, totalLayerBytes))) {
+            while ((curDev + 1 < numDevices) && (used[curDev] > 0)
+                && ((used[curDev] + need > effBudget[curDev])
+                    || (used[curDev] + (need / 2) > detail::proportionalShare(effBudget[curDev], effTotal, totalLayerBytes)))) {
                 ++curDev;
             }
             plan.layerDevice[i] = curDev;
@@ -515,13 +532,13 @@ namespace {
         std::size_t totalBudget,
         std::size_t totalDense)
     {
-        const std::size_t numDevices = input.deviceBudgets.size();
+        const std::size_t numDevices          = input.deviceBudgets.size();
         const std::vector<bool>& moeSupported = *input.moeSupported;
         std::vector<std::size_t> used(numDevices, 0);
         std::size_t curDev = 0;
         for (std::size_t i = 0; i < input.denseBytes.size(); ++i) {
-            while (curDev + 1 < numDevices && used[curDev] > 0
-                && used[curDev] + input.denseBytes[i] > detail::proportionalShare(input.deviceBudgets[curDev], totalBudget, totalDense)) {
+            while ((curDev + 1 < numDevices) && (used[curDev] > 0)
+                && (used[curDev] + input.denseBytes[i] > detail::proportionalShare(input.deviceBudgets[curDev], totalBudget, totalDense))) {
                 ++curDev;
             }
             plan.layerDevice[i] = curDev;
@@ -530,7 +547,7 @@ namespace {
         plan.outputDeviceIdx = plan.layerDevice.back();
         used[plan.outputDeviceIdx] += input.outputBytes;
         std::size_t moeCount = 0;
-        for (std::size_t i = 0; i < input.denseBytes.size() && moeCount < input.targetGpuMoeLayers; ++i) {
+        for (std::size_t i = 0; (i < input.denseBytes.size()) && (moeCount < input.targetGpuMoeLayers); ++i) {
             if (!moeSupported[i]) {
                 continue;
             }
@@ -549,8 +566,8 @@ PipelineLayerPlan planPipelineLayerPlacement(const PipelinePlacementInput& input
 {
     PipelineLayerPlan plan;
     const std::size_t numDevices = input.deviceBudgets.size();
-    const std::size_t numLayers = input.denseBytes.size();
-    if (numDevices == 0 || numLayers == 0) {
+    const std::size_t numLayers  = input.denseBytes.size();
+    if ((numDevices == 0) || (numLayers == 0)) {
         return plan;
     }
     plan.layerDevice.assign(numLayers, 0);
@@ -568,11 +585,11 @@ PipelineLayerPlan planPipelineLayerPlacement(const PipelinePlacementInput& input
         return plan;
     }
     const std::vector<bool>& moeSupported = *input.moeSupported;
-    std::size_t totalDense = input.outputBytes;
-    std::size_t totalTargetMoe = 0;
+    std::size_t totalDense                = input.outputBytes;
+    std::size_t totalTargetMoe            = 0;
     for (std::size_t i = 0; i < numLayers; ++i) {
         totalDense += input.denseBytes[i];
-        if (i < input.targetGpuMoeLayers && moeSupported[i]) {
+        if ((i < input.targetGpuMoeLayers) && (moeSupported[i])) {
             totalTargetMoe += input.moeBytes[i];
         }
     }
@@ -584,7 +601,7 @@ PipelineLayerPlan planPipelineLayerPlacement(const PipelinePlacementInput& input
     return plan;
 }
 
-Compute::MemoryTier selectKvCacheTier(
+compute::MemoryTier selectKvCacheTier(
     bool kvStreaming,
     bool isCpuBackend,
     std::size_t freeVramBytes,
@@ -594,42 +611,41 @@ Compute::MemoryTier selectKvCacheTier(
     // REQ-008, REQ-019-01: Keep KV caches in DeviceLocal GDDR6 whenever CPU execution is active,
     // streaming overflow is disabled, free-VRAM telemetry is unavailable (0), or the temporary
     // peak fits in VRAM while preserving safetyReserveBytes headroom.
-    if (isCpuBackend || !kvStreaming || freeVramBytes == 0) {
-        return Compute::MemoryTier::DeviceLocal;
+    if (isCpuBackend || !kvStreaming || (freeVramBytes == 0)) {
+        return compute::MemoryTier::DeviceLocal;
     }
-    if (tempPeakLayerKvBytes <= freeVramBytes && (freeVramBytes - tempPeakLayerKvBytes) >= safetyReserveBytes) {
-        return Compute::MemoryTier::DeviceLocal;
+    if ((tempPeakLayerKvBytes <= freeVramBytes) && ((freeVramBytes - tempPeakLayerKvBytes) >= safetyReserveBytes)) {
+        return compute::MemoryTier::DeviceLocal;
     }
-    return Compute::MemoryTier::PinnedHostZeroCopy;
+    return compute::MemoryTier::PinnedHostZeroCopy;
 }
 
 void Qwen4ExpModelRunner::ExpertPool::startWorkers(std::size_t threadCount)
 {
-    m_workers.reserve(threadCount);
+    auto runBatch = [this](const std::function<void(std::size_t)>* task, std::size_t count) {
+        for (std::size_t idx = m_next.fetch_add(1, std::memory_order_relaxed); idx < count; idx = m_next.fetch_add(1, std::memory_order_relaxed)) {
+            (*task)(idx);
+            std::lock_guard<std::mutex> doneLock(m_mutex);
+            if (--m_remaining == 0) {
+                m_cvDone.notify_one();
+            }
+        }
+    };
+    this->m_workers.reserve(threadCount);
     for (std::size_t w = 0; w < threadCount; ++w) {
-        m_workers.emplace_back([this]() {
+        this->m_workers.emplace_back([this, runBatch]() {
             std::uint64_t seenGen = 0;
             while (true) {
                 std::unique_lock<std::mutex> lock(m_mutex);
-                m_cvWork.wait(lock, [&]() { return m_stop || m_generation != seenGen; });
+                m_cvWork.wait(lock, [&]() { return m_stop || (m_generation != seenGen); });
                 if (m_stop) {
                     return;
                 }
-                seenGen = m_generation;
+                seenGen                                      = m_generation;
                 const std::function<void(std::size_t)>* task = m_task;
-                const std::size_t count = m_count;
+                const std::size_t count                      = m_count;
                 lock.unlock();
-                while (true) {
-                    const std::size_t idx = m_next.fetch_add(1, std::memory_order_relaxed);
-                    if (idx >= count) {
-                        break;
-                    }
-                    (*task)(idx);
-                    std::lock_guard<std::mutex> doneLock(m_mutex);
-                    if (--m_remaining == 0) {
-                        m_cvDone.notify_one();
-                    }
-                }
+                runBatch(task, count);
             }
         });
     }
@@ -654,7 +670,7 @@ void Qwen4ExpModelRunner::ExpertPool::parallelFor(std::size_t count, const std::
     if (count == 0) {
         return;
     }
-    if (m_workers.empty() || count == 1) {
+    if (m_workers.empty() || (count == 1)) {
         for (std::size_t i = 0; i < count; ++i) {
             task(i);
         }
@@ -662,7 +678,7 @@ void Qwen4ExpModelRunner::ExpertPool::parallelFor(std::size_t count, const std::
     }
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        m_task = &task;
+        m_task  = &task;
         m_count = count;
         m_next.store(0, std::memory_order_relaxed);
         m_remaining = count;
@@ -676,12 +692,12 @@ void Qwen4ExpModelRunner::ExpertPool::parallelFor(std::size_t count, const std::
 /// @cond INTERNAL
 /// @brief Friend helper struct decomposing initialization, TP/PP weight loading, and cleanup (`REQ-019-01`).
 struct RunnerInitOps {
-    using BufId = Compute::BufferId;
-    using DeviceSlot = Qwen4ExpModelRunner::DeviceSlot;
+    using BufId        = compute::BufferId;
+    using DeviceSlot   = Qwen4ExpModelRunner::DeviceSlot;
     using LayerWeights = Qwen4ExpModelRunner::LayerWeights;
-    using LayerShard = Qwen4ExpModelRunner::LayerShard;
-    using MtpBlock = Qwen4ExpModelRunner::MtpBlock;
-    using HostTensor = Qwen4ExpModelRunner::HostTensor;
+    using LayerShard   = Qwen4ExpModelRunner::LayerShard;
+    using MtpBlock     = Qwen4ExpModelRunner::MtpBlock;
+    using HostTensor   = Qwen4ExpModelRunner::HostTensor;
     using DeviceWeight = Qwen4ExpModelRunner::DeviceWeight;
 
     /// @brief Precomputed tensor-parallel shard geometry (`REQ-008`, `REQ-019-01`).
@@ -733,13 +749,13 @@ struct RunnerInitOps {
     };
 
     /// @brief Releases one backend buffer via the shared HAL wrapper (`REQ-008`, `REQ-019-01`).
-    static void freeBuf(Compute::Backend& backend, BufId& id) noexcept
+    static void freeBuf(compute::Backend& backend, BufId& id) noexcept
     {
         herald::runner::releaseComputeBuffer(backend, id);
     }
 
     /// @brief Releases HC and attention buffers of one `LayerShard` (`REQ-019-01`).
-    static void releaseShardHcAndAttn(Compute::Backend& b, LayerShard& sh) noexcept
+    static void releaseShardHcAndAttn(compute::Backend& b, LayerShard& sh) noexcept
     {
         freeBuf(b, sh.hcAttnNormDev);
         freeBuf(b, sh.hcAttnDownInject.id);
@@ -773,7 +789,7 @@ struct RunnerInitOps {
     }
 
     /// @brief Releases QSA and MoE buffers of one `LayerShard` (`REQ-019-01`).
-    static void releaseShardQsaAndMoe(Compute::Backend& b, LayerShard& sh) noexcept
+    static void releaseShardQsaAndMoe(compute::Backend& b, LayerShard& sh) noexcept
     {
         freeBuf(b, sh.indexKProj.id);
         freeBuf(b, sh.indexQProj.id);
@@ -792,73 +808,73 @@ struct RunnerInitOps {
     }
 
     /// @brief Releases HC, PLE, and attention buffers of one PP `LayerWeights` (`REQ-019-01`).
-    static void releaseLayerHcAndAttn(Compute::Backend& b, LayerWeights& l) noexcept
+    static void releaseLayerHcAndAttn(compute::Backend& b, LayerWeights& layer) noexcept
     {
-        freeBuf(b, l.hcAttnNormDev);
-        freeBuf(b, l.hcAttnDownInject.id);
-        freeBuf(b, l.hcAttnUp.id);
-        freeBuf(b, l.hcFfnNormDev);
-        freeBuf(b, l.hcFfnDownInject.id);
-        freeBuf(b, l.hcFfnUp.id);
-        freeBuf(b, l.pleKey.id);
-        freeBuf(b, l.pleValue.id);
-        freeBuf(b, l.pleNormKeyDev);
-        freeBuf(b, l.pleNormQueryDev);
-        freeBuf(b, l.pleNormConvDev);
-        freeBuf(b, l.pleConv1dDev);
-        freeBuf(b, l.pleConvRingDev);
-        freeBuf(b, l.attnQkvGate.id);
-        freeBuf(b, l.ssmBetaAlpha.id);
-        freeBuf(b, l.ssmConv1d.id);
-        freeBuf(b, l.ssmDtBias.id);
-        freeBuf(b, l.ssmA.id);
-        freeBuf(b, l.ssmNorm.id);
-        freeBuf(b, l.ssmOut.id);
-        freeBuf(b, l.convState);
-        freeBuf(b, l.ssmState);
-        for (BufId& snap : l.convStateSnaps) {
+        freeBuf(b, layer.hcAttnNormDev);
+        freeBuf(b, layer.hcAttnDownInject.id);
+        freeBuf(b, layer.hcAttnUp.id);
+        freeBuf(b, layer.hcFfnNormDev);
+        freeBuf(b, layer.hcFfnDownInject.id);
+        freeBuf(b, layer.hcFfnUp.id);
+        freeBuf(b, layer.pleKey.id);
+        freeBuf(b, layer.pleValue.id);
+        freeBuf(b, layer.pleNormKeyDev);
+        freeBuf(b, layer.pleNormQueryDev);
+        freeBuf(b, layer.pleNormConvDev);
+        freeBuf(b, layer.pleConv1dDev);
+        freeBuf(b, layer.pleConvRingDev);
+        freeBuf(b, layer.attnQkvGate.id);
+        freeBuf(b, layer.ssmBetaAlpha.id);
+        freeBuf(b, layer.ssmConv1d.id);
+        freeBuf(b, layer.ssmDtBias.id);
+        freeBuf(b, layer.ssmA.id);
+        freeBuf(b, layer.ssmNorm.id);
+        freeBuf(b, layer.ssmOut.id);
+        freeBuf(b, layer.convState);
+        freeBuf(b, layer.ssmState);
+        for (BufId& snap : layer.convStateSnaps) {
             freeBuf(b, snap);
         }
-        for (BufId& snap : l.ssmStateSnaps) {
+        for (BufId& snap : layer.ssmStateSnaps) {
             freeBuf(b, snap);
         }
-        freeBuf(b, l.attnQ.id);
-        freeBuf(b, l.attnK.id);
-        freeBuf(b, l.attnV.id);
-        freeBuf(b, l.attnOutput.id);
-        freeBuf(b, l.attnQNorm.id);
-        freeBuf(b, l.attnKNorm.id);
-        freeBuf(b, l.kCache);
-        freeBuf(b, l.vCache);
+        freeBuf(b, layer.attnQ.id);
+        freeBuf(b, layer.attnK.id);
+        freeBuf(b, layer.attnV.id);
+        freeBuf(b, layer.attnOutput.id);
+        freeBuf(b, layer.attnQNorm.id);
+        freeBuf(b, layer.attnKNorm.id);
+        freeBuf(b, layer.kCache);
+        freeBuf(b, layer.vCache);
     }
 
     /// @brief Releases QSA and MoE buffers of one PP `LayerWeights` (`REQ-019-01`).
-    static void releaseLayerQsaAndMoe(Compute::Backend& b, LayerWeights& l) noexcept
+    static void releaseLayerQsaAndMoe(compute::Backend& b, LayerWeights& layer) noexcept
     {
-        freeBuf(b, l.indexKProj.id);
-        freeBuf(b, l.indexQProj.id);
-        freeBuf(b, l.indexKNorm.id);
-        freeBuf(b, l.indexQNorm.id);
-        freeBuf(b, l.idxKRawRing);
-        freeBuf(b, l.idxKPoolCache);
-        freeBuf(b, l.routerWeightDev.id);
-        freeBuf(b, l.sharedGateWeightDev.id);
-        if (l.gateExpsHost != l.gateExpsDev) {
-            freeBuf(b, l.gateExpsHost);
+        freeBuf(b, layer.indexKProj.id);
+        freeBuf(b, layer.indexQProj.id);
+        freeBuf(b, layer.indexKNorm.id);
+        freeBuf(b, layer.indexQNorm.id);
+        freeBuf(b, layer.idxKRawRing);
+        freeBuf(b, layer.idxKPoolCache);
+        freeBuf(b, layer.routerWeightDev.id);
+        freeBuf(b, layer.sharedGateWeightDev.id);
+        if (layer.gateExpsHost != layer.gateExpsDev) {
+            freeBuf(b, layer.gateExpsHost);
         }
-        if (l.upExpsHost != l.upExpsDev) {
-            freeBuf(b, l.upExpsHost);
+        if (layer.upExpsHost != layer.upExpsDev) {
+            freeBuf(b, layer.upExpsHost);
         }
-        if (l.downExpsHost != l.downExpsDev) {
-            freeBuf(b, l.downExpsHost);
+        if (layer.downExpsHost != layer.downExpsDev) {
+            freeBuf(b, layer.downExpsHost);
         }
-        freeBuf(b, l.gateExpsDev);
-        freeBuf(b, l.upExpsDev);
-        freeBuf(b, l.downExpsDev);
-        freeBuf(b, l.expertRemapDev);
-        freeBuf(b, l.gateShexp.id);
-        freeBuf(b, l.upShexp.id);
-        freeBuf(b, l.downShexp.id);
+        freeBuf(b, layer.gateExpsDev);
+        freeBuf(b, layer.upExpsDev);
+        freeBuf(b, layer.downExpsDev);
+        freeBuf(b, layer.expertRemapDev);
+        freeBuf(b, layer.gateShexp.id);
+        freeBuf(b, layer.upShexp.id);
+        freeBuf(b, layer.downShexp.id);
     }
 
     /// @brief Releases replicated TP MTP head shards (`REQ-019-01`).
@@ -868,7 +884,7 @@ struct RunnerInitOps {
             if (!runner.m_devices[r].backend) {
                 continue;
             }
-            Compute::Backend& b = *runner.m_devices[r].backend;
+            compute::Backend& b = *runner.m_devices[r].backend;
             if (r < mtp.eNormShards.size()) {
                 freeBuf(b, mtp.eNormShards[r]);
             }
@@ -900,13 +916,13 @@ struct RunnerInitOps {
         if (runner.m_tensorParallel) {
             releaseTpMtpHeadShards(runner, mtp);
             for (LayerShard& sh : mtp.layer.shards) {
-                if (sh.deviceIdx < runner.m_devices.size() && runner.m_devices[sh.deviceIdx].backend) {
+                if ((sh.deviceIdx < runner.m_devices.size()) && (runner.m_devices[sh.deviceIdx].backend != nullptr)) {
                     releaseShardHcAndAttn(*runner.m_devices[sh.deviceIdx].backend, sh);
                     releaseShardQsaAndMoe(*runner.m_devices[sh.deviceIdx].backend, sh);
                 }
             }
-        } else if (mtp.layer.deviceIdx < runner.m_devices.size() && runner.m_devices[mtp.layer.deviceIdx].backend) {
-            Compute::Backend& b = *runner.m_devices[mtp.layer.deviceIdx].backend;
+        } else if ((mtp.layer.deviceIdx < runner.m_devices.size()) && (runner.m_devices[mtp.layer.deviceIdx].backend != nullptr)) {
+            compute::Backend& b = *runner.m_devices[mtp.layer.deviceIdx].backend;
             freeBuf(b, mtp.eNormDev);
             freeBuf(b, mtp.hNormDev);
             freeBuf(b, mtp.ehProj.id);
@@ -915,12 +931,14 @@ struct RunnerInitOps {
             freeBuf(b, mtp.hcHeadUp.id);
             releaseLayerHcAndAttn(b, mtp.layer);
             releaseLayerQsaAndMoe(b, mtp.layer);
+        } else {
+            // No valid device backend owns MTP buffers; nothing to release.
         }
         runner.m_mtp.reset();
     }
 
     /// @brief Releases output logits, sampling, and penalty buffers on `slot` (`REQ-019-01`).
-    static void releaseDeviceOutputScratch(Compute::Backend& b, DeviceSlot& d) noexcept
+    static void releaseDeviceOutputScratch(compute::Backend& b, DeviceSlot& d) noexcept
     {
         freeBuf(b, d.bufLogits);
         freeBuf(b, d.bufArgmaxVal);
@@ -929,12 +947,12 @@ struct RunnerInitOps {
         freeBuf(b, d.bufTopKIds);
         freeBuf(b, d.bufVerifyLogits);
         freeBuf(b, d.bufSeenTokens);
-        d.seenTokensCap = 0;
+        d.seenTokensCap     = 0;
         d.uploadedSeenCount = 0;
     }
 
     /// @brief Releases single-token scratch buffers on one `DeviceSlot` (`REQ-019-01`).
-    static void releaseDeviceCoreScratch(Compute::Backend& b, DeviceSlot& d) noexcept
+    static void releaseDeviceCoreScratch(compute::Backend& b, DeviceSlot& d) noexcept
     {
         freeBuf(b, d.bufResHc);
         freeBuf(b, d.bufHcIn);
@@ -979,7 +997,7 @@ struct RunnerInitOps {
     }
 
     /// @brief Releases batched prefill scratch buffers on one `DeviceSlot` (`REQ-019-01`).
-    static void releaseDeviceBatchScratch(Compute::Backend& b, DeviceSlot& d) noexcept
+    static void releaseDeviceBatchScratch(compute::Backend& b, DeviceSlot& d) noexcept
     {
         freeBuf(b, d.bufBatchResHc);
         freeBuf(b, d.bufBatchHcIn);
@@ -1029,9 +1047,9 @@ struct RunnerInitOps {
     }
 
     /// @brief Releases staging, MTP, QSA, and DFlash2 scratch buffers on one `DeviceSlot` (`REQ-019-01`).
-    static void releaseDeviceAuxScratch(Compute::Backend& b, DeviceSlot& d) noexcept
+    static void releaseDeviceAuxScratch(compute::Backend& b, DeviceSlot& d) noexcept
     {
-        for (int s = 0; s < 2; ++s) {
+        for (std::size_t s = 0; s < 2; ++s) {
             freeBuf(b, d.stageGate[s]);
             freeBuf(b, d.stageUp[s]);
             freeBuf(b, d.stageDown[s]);
@@ -1057,61 +1075,62 @@ struct RunnerInitOps {
     }
 
     /// @brief Returns `true` when `t` can stay natively quantized on device (`REQ-019-01`).
-    [[nodiscard]] static bool isNativeQuant(Gguf::TensorType t) noexcept
+    [[nodiscard]] static bool isNativeQuant(gguf::TensorType t) noexcept
     {
-        return t == Gguf::TensorType::F32 || t == Gguf::TensorType::Q8_0 || t == Gguf::TensorType::Q4_K
-            || t == Gguf::TensorType::Q5_K || t == Gguf::TensorType::Q6_K;
+        return (t == gguf::TensorType::F32) || (t == gguf::TensorType::Q8_0) || (t == gguf::TensorType::Q4_K)
+            || (t == gguf::TensorType::Q5_K) || (t == gguf::TensorType::Q6_K);
     }
 
     /// @brief Returns `true` when `t` is supported by GPU MoE kernels (`REQ-019-01`).
-    [[nodiscard]] static bool isGpuMoeSupportedType(Gguf::TensorType t) noexcept
+    [[nodiscard]] static bool isGpuMoeSupportedType(gguf::TensorType t) noexcept
     {
-        return t == Gguf::TensorType::F32 || t == Gguf::TensorType::Q4_K || t == Gguf::TensorType::Q5_K
-            || t == Gguf::TensorType::Q6_K || t == Gguf::TensorType::Q8_0 || t == Gguf::TensorType::IQ4_XS;
+        return (t == gguf::TensorType::F32) || (t == gguf::TensorType::Q4_K) || (t == gguf::TensorType::Q5_K)
+            || (t == gguf::TensorType::Q6_K) || (t == gguf::TensorType::Q8_0) || (t == gguf::TensorType::IQ4_XS);
     }
 
     /// @brief Returns the element block size of `t` for TP column alignment checks (`REQ-008`, `REQ-019-01`).
-    [[nodiscard]] static std::size_t quantBlockSize(Gguf::TensorType t) noexcept
+    [[nodiscard]] static std::size_t quantBlockSize(gguf::TensorType t) noexcept
     {
-        switch (t) {
-        case Gguf::TensorType::Q2_K:
-        case Gguf::TensorType::Q3_K:
-        case Gguf::TensorType::Q4_K:
-        case Gguf::TensorType::Q5_K:
-        case Gguf::TensorType::Q6_K:
-        case Gguf::TensorType::Q8_K:
-        case Gguf::TensorType::IQ4_XS:
-            return 256;
-        case Gguf::TensorType::Q4_0:
-        case Gguf::TensorType::Q4_1:
-        case Gguf::TensorType::Q5_0:
-        case Gguf::TensorType::Q5_1:
-        case Gguf::TensorType::Q8_0:
-        case Gguf::TensorType::Q8_1:
-        case Gguf::TensorType::IQ4_NL:
-            return 32;
-        case Gguf::TensorType::F32:
-        case Gguf::TensorType::F16:
-        case Gguf::TensorType::BF16:
-            return 1;
-        default:
-            return 0;
+        static constexpr std::array<std::pair<gguf::TensorType, std::size_t>, 17> table { {
+            { gguf::TensorType::Q2_K, 256 },
+            { gguf::TensorType::Q3_K, 256 },
+            { gguf::TensorType::Q4_K, 256 },
+            { gguf::TensorType::Q5_K, 256 },
+            { gguf::TensorType::Q6_K, 256 },
+            { gguf::TensorType::Q8_K, 256 },
+            { gguf::TensorType::IQ4_XS, 256 },
+            { gguf::TensorType::Q4_0, 32 },
+            { gguf::TensorType::Q4_1, 32 },
+            { gguf::TensorType::Q5_0, 32 },
+            { gguf::TensorType::Q5_1, 32 },
+            { gguf::TensorType::Q8_0, 32 },
+            { gguf::TensorType::Q8_1, 32 },
+            { gguf::TensorType::IQ4_NL, 32 },
+            { gguf::TensorType::F32, 1 },
+            { gguf::TensorType::F16, 1 },
+            { gguf::TensorType::BF16, 1 },
+        } };
+        for (const std::pair<gguf::TensorType, std::size_t>& entry : table) {
+            if (entry.first == t) {
+                return entry.second;
+            }
         }
+        return 0;
     }
 
     /// @brief Binds a zero-copy host mmap tensor view (`REQ-019-01`).
-    [[nodiscard]] static ApiVoid bindHost(const Gguf::ShardedModel& model, std::string_view name, HostTensor& out)
+    [[nodiscard]] static ApiVoid bindHost(const gguf::ShardedModel& model, std::string_view name, HostTensor& out)
     {
-        const std::optional<Gguf::TensorRef> ref = model.findTensor(name);
+        const std::optional<gguf::TensorRef> ref = model.findTensor(name);
         if (!ref) {
             return std::unexpected(detail::runnerError("Missing tensor: " + std::string(name), "missing_tensor"));
         }
-        out.data = ref->data.data();
-        out.type = ref->info->type;
-        out.ne0 = static_cast<std::size_t>(ref->info->dimensions[0]);
-        out.ne1 = (ref->info->dimensionCount >= 2) ? static_cast<std::size_t>(ref->info->dimensions[1]) : 1;
-        out.ne2 = (ref->info->dimensionCount >= 3) ? static_cast<std::size_t>(ref->info->dimensions[2]) : 1;
-        const std::expected<std::uint64_t, Gguf::ErrorCode> bSz = Gguf::computeTensorByteSize(out.type, std::array<std::uint64_t, 1> { out.ne0 });
+        out.data                                                = ref->data.data();
+        out.type                                                = ref->info->type;
+        out.ne0                                                 = static_cast<std::size_t>(ref->info->dimensions[0]);
+        out.ne1                                                 = (ref->info->dimensionCount >= 2) ? static_cast<std::size_t>(ref->info->dimensions[1]) : 1;
+        out.ne2                                                 = (ref->info->dimensionCount >= 3) ? static_cast<std::size_t>(ref->info->dimensions[2]) : 1;
+        const std::expected<std::uint64_t, gguf::ErrorCode> bSz = gguf::computeTensorByteSize(out.type, std::array<std::uint64_t, 1> { out.ne0 });
         if (!bSz) {
             return std::unexpected(detail::runnerError("Invalid row size for tensor: " + std::string(name), "invalid_tensor"));
         }
@@ -1119,10 +1138,39 @@ struct RunnerInitOps {
         return { };
     }
 
-    /// @brief Loads and dequantizes a host `F32` vector tensor (`REQ-019-01`).
-    [[nodiscard]] static ApiVoid loadHostF32(const Gguf::ShardedModel& model, std::string_view name, std::vector<float>& out)
+    /// @brief Binds the host PLE embedding table and configures ZFS `pread` or non-ZFS `MADV_RANDOM` (`REQ-019-01`).
+    /// @details On OpenZFS, enables `pread()` so lookups hit ARC directly without VFS double-caching and
+    ///          drops any stale VFS pages; on non-ZFS filesystems, retains zero-copy `mmap` and suppresses
+    ///          sequential readahead on non-zero shards (`POSIX.1-2024`, `GGUF-005`).
+    /// @param[in,out] runner Target runner instance.
+    /// @return Empty expected on success, or runner error if the tensor is missing or invalid.
+    /// @throws std::bad_alloc when error message construction fails.
+    [[nodiscard]] static ApiVoid bindPleTable(Qwen4ExpModelRunner& runner)
     {
-        const std::optional<Gguf::TensorRef> ref = model.findTensor(name);
+        const ApiVoid ok = bindHost(*runner.m_model, "per_layer_token_embd.weight", runner.m_pleTable);
+        if (!ok) {
+            return ok;
+        }
+        const std::optional<gguf::TensorRef> ref = runner.m_model->findTensor("per_layer_token_embd.weight");
+        if (!ref) {
+            return { };
+        }
+        runner.m_pleShardIndex = ref->shardIndex;
+        runner.m_pleUsePread   = runner.m_model->isShardZfs(ref->shardIndex);
+        if (runner.m_pleUsePread) {
+            runner.m_model->releaseTensorPages(*ref);
+        } else if (ref->shardIndex > 0U) {
+            runner.m_model->adviseShardRandom(ref->shardIndex);
+        } else {
+            // Shard 0 stays mapped sequentially for resident metadata and embeddings.
+        }
+        return { };
+    }
+
+    /// @brief Loads and dequantizes a host `F32` vector tensor (`REQ-019-01`).
+    [[nodiscard]] static ApiVoid loadHostF32(const gguf::ShardedModel& model, std::string_view name, std::vector<float>& out)
+    {
+        const std::optional<gguf::TensorRef> ref = model.findTensor(name);
         if (!ref) {
             return std::unexpected(detail::runnerError("Missing tensor: " + std::string(name), "missing_tensor"));
         }
@@ -1135,9 +1183,9 @@ struct RunnerInitOps {
     }
 
     /// @brief Estimates device byte size of tensor `name` (`REQ-008`, `REQ-019-01`).
-    [[nodiscard]] static std::size_t tensorDeviceBytes(const Gguf::ShardedModel& model, std::string_view name, bool forceF32 = false) noexcept
+    [[nodiscard]] static std::size_t tensorDeviceBytes(const gguf::ShardedModel& model, std::string_view name, bool forceF32 = false) noexcept
     {
-        const std::optional<Gguf::TensorRef> ref = model.findTensor(name);
+        const std::optional<gguf::TensorRef> ref = model.findTensor(name);
         if (!ref) {
             return 0;
         }
@@ -1148,9 +1196,9 @@ struct RunnerInitOps {
     }
 
     /// @brief Allocates a float32 device buffer (`REQ-019-01`).
-    [[nodiscard]] static bool allocF32On(Compute::Backend& backend, std::size_t elems, BufId& out) noexcept
+    [[nodiscard]] static bool allocF32On(compute::Backend& backend, std::size_t elems, BufId& out) noexcept
     {
-        const std::expected<BufId, Compute::ErrorCode> id = backend.allocate(elems * sizeof(float));
+        const std::expected<BufId, compute::ErrorCode> id = backend.allocate(elems * sizeof(float));
         if (!id) {
             return false;
         }
@@ -1159,21 +1207,22 @@ struct RunnerInitOps {
     }
 
     /// @brief Allocates and uploads raw bytes onto `backend` (`REQ-019-01`).
-    [[nodiscard]] static ApiBuf uploadBytesOn(Compute::Backend& backend, std::span<const std::byte> bytes) noexcept
+    [[nodiscard]] static ApiBuf uploadBytesOn(compute::Backend& backend, std::span<const std::byte> bytes) noexcept
     {
-        const std::expected<BufId, Compute::ErrorCode> id = backend.allocate(bytes.size());
+        const std::expected<BufId, compute::ErrorCode> id = backend.allocate(bytes.size());
         if (!id) {
-            return std::unexpected(detail::runnerError(std::string(Compute::describeError(id.error())), "alloc_failed"));
+            return std::unexpected(detail::runnerError(std::string(compute::describeError(id.error())), "alloc_failed"));
         }
-        if (const std::expected<void, Compute::ErrorCode> ok = backend.upload(*id, bytes); !ok) {
+        const std::expected<void, compute::ErrorCode> ok = backend.upload(*id, bytes);
+        if (!ok) {
             detail::releaseComputeBufferId(backend, *id);
-            return std::unexpected(detail::runnerError(std::string(Compute::describeError(ok.error())), "upload_failed"));
+            return std::unexpected(detail::runnerError(std::string(compute::describeError(ok.error())), "upload_failed"));
         }
         return *id;
     }
 
     /// @brief Allocates and uploads a host `float` vector onto `backend` (`REQ-019-01`).
-    [[nodiscard]] static bool uploadF32VecOn(Compute::Backend& backend, const std::vector<float>& src, BufId& out) noexcept
+    [[nodiscard]] static bool uploadF32VecOn(compute::Backend& backend, const std::vector<float>& src, BufId& out) noexcept
     {
         const ApiBuf id = uploadBytesOn(backend, std::as_bytes(std::span(src)));
         if (!id) {
@@ -1185,16 +1234,16 @@ struct RunnerInitOps {
 
     /// @brief Uploads a 2D `F16`/`BF16` matrix natively as device `F16` (`REQ-008`, `REQ-019-01`).
     [[nodiscard]] static ApiVoid uploadDeviceF16(
-        Compute::Backend& backend,
-        const Gguf::TensorRef& ref,
+        compute::Backend& backend,
+        const gguf::TensorRef& ref,
         std::string_view name,
         DeviceWeight& out)
     {
         const std::size_t elems = static_cast<std::size_t>(ref.info->elementCount());
-        const std::size_t cols = static_cast<std::size_t>(ref.info->dimensions[0]);
-        const std::size_t rows = static_cast<std::size_t>(ref.info->dimensions[1]);
+        const std::size_t cols  = static_cast<std::size_t>(ref.info->dimensions[0]);
+        const std::size_t rows  = static_cast<std::size_t>(ref.info->dimensions[1]);
         std::vector<std::uint16_t> f16Data(elems);
-        if (ref.info->type == Gguf::TensorType::F16) {
+        if (ref.info->type == gguf::TensorType::F16) {
             std::memcpy(f16Data.data(), ref.data.data(), elems * sizeof(std::uint16_t));
         } else {
             std::vector<float> tmp(elems);
@@ -1202,63 +1251,86 @@ struct RunnerInitOps {
                 return std::unexpected(detail::runnerError("Unsupported device tensor type: " + std::string(name), "unsupported_type"));
             }
             for (std::size_t i = 0; i < elems; ++i) {
-                f16Data[i] = Gguf::float32ToFp16(tmp[i]);
+                f16Data[i] = gguf::float32ToFp16(tmp[i]);
             }
         }
         const ApiBuf id = uploadBytesOn(backend, std::as_bytes(std::span(f16Data)));
         if (!id) {
             return std::unexpected(id.error());
         }
-        out = DeviceWeight { .id = *id, .type = Gguf::TensorType::F16, .rows = rows, .cols = cols };
+        out = DeviceWeight { .id = *id, .type = gguf::TensorType::F16, .rows = rows, .cols = cols };
         return { };
+    }
+
+    /// @brief Dequantizes `ref` to F32 and uploads it onto `backend` (`REQ-008`, `REQ-019-01`).
+    [[nodiscard]] static ApiVoid uploadDeviceDequantF32(
+        compute::Backend& backend,
+        const gguf::TensorRef& ref,
+        std::string_view name,
+        DeviceWeight& out)
+    {
+        const std::size_t cols  = static_cast<std::size_t>(ref.info->dimensions[0]);
+        const std::size_t rows  = (ref.info->dimensionCount >= 2) ? static_cast<std::size_t>(ref.info->dimensions[1]) : 1;
+        const std::size_t elems = static_cast<std::size_t>(ref.info->elementCount());
+        std::vector<float> tmp(elems);
+        if (!detail::dequantizeRow(ref.data.data(), ref.info->type, elems, tmp.data())) {
+            return std::unexpected(detail::runnerError("Unsupported device tensor type: " + std::string(name), "unsupported_type"));
+        }
+        const ApiBuf id = uploadBytesOn(backend, std::as_bytes(std::span(tmp)));
+        if (!id.has_value()) {
+            return std::unexpected(id.error());
+        }
+        out = DeviceWeight { .id = *id, .type = gguf::TensorType::F32, .rows = rows, .cols = cols };
+        return { };
+    }
+
+    /// @brief Returns `true` when `ref` can be uploaded directly as 2D F16 (`REQ-008`, `REQ-019-01`).
+    [[nodiscard]] static bool canUploadAsF16(const compute::Backend& backend, const gguf::TensorRef& ref, bool forceF32) noexcept
+    {
+        return !forceF32 && (backend.info().kind != compute::BackendKind::CpuReference)
+            && (ref.info->dimensionCount >= 2)
+            && ((ref.info->type == gguf::TensorType::F16) || (ref.info->type == gguf::TensorType::BF16));
     }
 
     /// @brief Uploads tensor `name` onto `backend`, keeping native quants and 2D F16 (`REQ-008`, `REQ-019-01`).
     [[nodiscard]] static ApiVoid uploadDeviceOn(
-        Compute::Backend& backend,
-        const Gguf::ShardedModel& model,
+        compute::Backend& backend,
+        const gguf::ShardedModel& model,
         std::string_view name,
         DeviceWeight& out,
         bool forceF32 = false)
     {
-        const std::optional<Gguf::TensorRef> ref = model.findTensor(name);
-        if (!ref) {
+        const std::optional<gguf::TensorRef> ref = model.findTensor(name);
+        if (!ref.has_value()) {
             return std::unexpected(detail::runnerError("Missing tensor: " + std::string(name), "missing_tensor"));
         }
         const std::size_t cols = static_cast<std::size_t>(ref->info->dimensions[0]);
         const std::size_t rows = (ref->info->dimensionCount >= 2) ? static_cast<std::size_t>(ref->info->dimensions[1]) : 1;
+        ApiVoid result { };
         if (!forceF32 && isNativeQuant(ref->info->type)) {
             const ApiBuf id = uploadBytesOn(backend, ref->data);
-            if (!id) {
+            if (!id.has_value()) {
                 return std::unexpected(id.error());
             }
             out = DeviceWeight { .id = *id, .type = ref->info->type, .rows = rows, .cols = cols };
-            return { };
+        } else if (canUploadAsF16(backend, *ref, forceF32)) {
+            result = uploadDeviceF16(backend, *ref, name, out);
+        } else {
+            result = uploadDeviceDequantF32(backend, *ref, name, out);
         }
-        if (!forceF32 && backend.info().kind != Compute::BackendKind::CpuReference && ref->info->dimensionCount >= 2
-            && (ref->info->type == Gguf::TensorType::F16 || ref->info->type == Gguf::TensorType::BF16)) {
-            return uploadDeviceF16(backend, *ref, name, out);
+        if (result.has_value() && (backend.info().kind != compute::BackendKind::CpuReference)) {
+            model.releaseTensorPages(*ref);
         }
-        const std::size_t elems = static_cast<std::size_t>(ref->info->elementCount());
-        std::vector<float> tmp(elems);
-        if (!detail::dequantizeRow(ref->data.data(), ref->info->type, elems, tmp.data())) {
-            return std::unexpected(detail::runnerError("Unsupported device tensor type: " + std::string(name), "unsupported_type"));
-        }
-        const ApiBuf id = uploadBytesOn(backend, std::as_bytes(std::span(tmp)));
-        if (!id) {
-            return std::unexpected(id.error());
-        }
-        out = DeviceWeight { .id = *id, .type = Gguf::TensorType::F32, .rows = rows, .cols = cols };
-        return { };
+        return result;
     }
 
     /// @brief Checks whether tensor triplet supports GPU MoE offload (`REQ-008`, `REQ-019-01`).
-    [[nodiscard]] static bool hasSupportedMoeRefs(const Gguf::ShardedModel& model, const std::string& pfx) noexcept
+    [[nodiscard]] static bool hasSupportedMoeRefs(const gguf::ShardedModel& model, const std::string& pfx) noexcept
     {
-        const std::optional<Gguf::TensorRef> gRef = model.findTensor(pfx + "ffn_gate_exps.weight");
-        const std::optional<Gguf::TensorRef> uRef = model.findTensor(pfx + "ffn_up_exps.weight");
-        const std::optional<Gguf::TensorRef> dRef = model.findTensor(pfx + "ffn_down_exps.weight");
-        return gRef && uRef && dRef
+        const std::optional<gguf::TensorRef> gRef = model.findTensor(pfx + "ffn_gate_exps.weight");
+        const std::optional<gguf::TensorRef> uRef = model.findTensor(pfx + "ffn_up_exps.weight");
+        const std::optional<gguf::TensorRef> dRef = model.findTensor(pfx + "ffn_down_exps.weight");
+        return gRef.has_value() && uRef.has_value() && dRef.has_value()
             && isGpuMoeSupportedType(gRef->info->type)
             && isGpuMoeSupportedType(uRef->info->type)
             && isGpuMoeSupportedType(dRef->info->type);
@@ -1266,14 +1338,14 @@ struct RunnerInitOps {
 
     /// @brief Measures dense byte footprint for trunk layer `i` (`REQ-008`, `REQ-019-01`).
     [[nodiscard]] static std::size_t measureDenseLayerBytes(
-        const Gguf::ShardedModel& model,
+        const gguf::ShardedModel& model,
         const Qwen4ExpConfig& c,
         const ModelDims& dims,
         std::uint32_t i,
         std::size_t maxCtx) noexcept
     {
         const std::string pfx = "blk." + std::to_string(i) + ".";
-        std::size_t d = tensorDeviceBytes(model, pfx + "hc_attn_norm.weight", true)
+        std::size_t d         = tensorDeviceBytes(model, pfx + "hc_attn_norm.weight", true)
             + tensorDeviceBytes(model, pfx + "hc_attn_down_inject.weight")
             + tensorDeviceBytes(model, pfx + "hc_attn_up.weight")
             + tensorDeviceBytes(model, pfx + "hc_ffn_norm.weight", true)
@@ -1307,7 +1379,7 @@ struct RunnerInitOps {
 
     /// @brief Measures exact per-layer dense and MoE footprints (`REQ-008`, `REQ-019-01`).
     [[nodiscard]] static LayerFootprints measureLayerFootprints(
-        const Gguf::ShardedModel& model,
+        const gguf::ShardedModel& model,
         const Qwen4ExpConfig& c,
         const ModelDims& dims,
         std::size_t maxCtx)
@@ -1317,21 +1389,21 @@ struct RunnerInitOps {
         fp.moeBytes.assign(c.numLayers, 0);
         fp.moeSupported.assign(c.numLayers, false);
         const std::size_t lmBytes = dims.hasOutputWeight ? tensorDeviceBytes(model, "output.weight") : tensorDeviceBytes(model, "token_embd.weight");
-        fp.outputBytes = tensorDeviceBytes(model, "output_hc_norm.weight", true)
+        fp.outputBytes            = tensorDeviceBytes(model, "output_hc_norm.weight", true)
             + tensorDeviceBytes(model, "output_hc_down.weight")
             + tensorDeviceBytes(model, "output_hc_up.weight")
             + lmBytes + (64ULL * 1024ULL * 1024ULL);
         for (std::uint32_t i = 0; i < c.numLayers; ++i) {
-            fp.denseBytes[i] = measureDenseLayerBytes(model, c, dims, i, maxCtx);
-            const std::string pfx = "blk." + std::to_string(i) + ".";
-            const std::optional<Gguf::TensorRef> rRef = model.findTensor(pfx + "ffn_gate_inp.weight");
-            const std::optional<Gguf::TensorRef> sRef = model.findTensor(pfx + "ffn_gate_inp_shexp.weight");
-            if (hasSupportedMoeRefs(model, pfx) && rRef && sRef) {
-                const Gguf::TensorRef gRef = *model.findTensor(pfx + "ffn_gate_exps.weight");
-                const Gguf::TensorRef uRef = *model.findTensor(pfx + "ffn_up_exps.weight");
-                const Gguf::TensorRef dRef = *model.findTensor(pfx + "ffn_down_exps.weight");
-                fp.moeSupported[i] = true;
-                fp.moeBytes[i] = gRef.data.size() + uRef.data.size() + dRef.data.size()
+            fp.denseBytes[i]                          = measureDenseLayerBytes(model, c, dims, i, maxCtx);
+            const std::string pfx                     = "blk." + std::to_string(i) + ".";
+            const std::optional<gguf::TensorRef> rRef = model.findTensor(pfx + "ffn_gate_inp.weight");
+            const std::optional<gguf::TensorRef> sRef = model.findTensor(pfx + "ffn_gate_inp_shexp.weight");
+            if (hasSupportedMoeRefs(model, pfx) && rRef.has_value() && sRef.has_value()) {
+                const gguf::TensorRef gRef = *model.findTensor(pfx + "ffn_gate_exps.weight");
+                const gguf::TensorRef uRef = *model.findTensor(pfx + "ffn_up_exps.weight");
+                const gguf::TensorRef dRef = *model.findTensor(pfx + "ffn_down_exps.weight");
+                fp.moeSupported[i]         = true;
+                fp.moeBytes[i]             = gRef.data.size() + uRef.data.size() + dRef.data.size()
                     + (static_cast<std::size_t>(rRef->info->elementCount()) + static_cast<std::size_t>(sRef->info->elementCount())) * sizeof(float);
             }
         }
@@ -1340,17 +1412,27 @@ struct RunnerInitOps {
 
     /// @brief Checks whether QSA indexer tensors exist for layer `pfx` (`REQ-019-01`).
     [[nodiscard]] static bool hasQsaTensors(
-        const Gguf::ShardedModel& model,
+        const gguf::ShardedModel& model,
         const Qwen4ExpConfig& c,
         const Qwen4ExpRunnerOptions& opts,
         const std::string& pfx,
         std::uint32_t layerCr) noexcept
     {
-        return opts.enableQsa && c.indexerHeadCount > 0 && c.indexerKeyLength > 0 && c.indexerTopK > 0 && layerCr > 0
+        return opts.enableQsa && (c.indexerHeadCount > 0) && (c.indexerKeyLength > 0) && (c.indexerTopK > 0) && (layerCr > 0)
             && model.findTensor(pfx + "indexer.k_proj.weight").has_value()
             && model.findTensor(pfx + "indexer.q_proj.weight").has_value()
             && model.findTensor(pfx + "indexer.k_norm.weight").has_value()
             && model.findTensor(pfx + "indexer.q_norm.weight").has_value();
+    }
+
+    /// @brief Checks whether tensor dimensions divide evenly across `tp` ranks (`REQ-008`, `REQ-019-01`).
+    [[nodiscard]] static bool isTpDivisible(const Qwen4ExpConfig& c, std::size_t tp) noexcept
+    {
+        const std::array<std::size_t, 6> dims { c.numQHeads, c.numKVHeads, c.ssmGroupCount, c.ssmTimeStepRank, c.expertFfnDim, c.sharedExpertFfnDim };
+        const bool allDiv = std::all_of(dims.begin(), dims.end(), [tp](std::size_t v) noexcept {
+            return (v != 0) && ((v % tp) == 0);
+        });
+        return allDiv && ((c.ssmTimeStepRank % c.ssmGroupCount) == 0);
     }
 
     /// @brief Validates TP divisibility and derives per-rank shapes (`REQ-008`, `REQ-019-01`).
@@ -1359,30 +1441,27 @@ struct RunnerInitOps {
         const Qwen4ExpRunnerOptions& opts,
         std::size_t tp) noexcept
     {
-        if (c.numQHeads == 0 || (c.numQHeads % tp) != 0 || c.numKVHeads == 0 || (c.numKVHeads % tp) != 0
-            || c.ssmGroupCount == 0 || (c.ssmGroupCount % tp) != 0 || c.ssmTimeStepRank == 0 || (c.ssmTimeStepRank % tp) != 0
-            || (c.ssmTimeStepRank % c.ssmGroupCount) != 0 || c.expertFfnDim == 0 || (c.expertFfnDim % tp) != 0
-            || c.sharedExpertFfnDim == 0 || (c.sharedExpertFfnDim % tp) != 0) {
+        if (!isTpDivisible(c, tp)) {
             return std::unexpected(detail::runnerError("Model dimensions are not evenly divisible by TP world size", "invalid_tp_shape"));
         }
         TpShapes s;
-        s.tp = tp;
-        s.localQHeads = c.numQHeads / tp;
-        s.localKVHeads = c.numKVHeads / tp;
-        s.localSsmG = c.ssmGroupCount / tp;
-        s.localSsmV = c.ssmTimeStepRank / tp;
-        s.ssmRatio = c.ssmTimeStepRank / c.ssmGroupCount;
-        s.localFf = c.expertFfnDim / tp;
-        s.localShFfn = c.sharedExpertFfnDim / tp;
-        s.localQDim = s.localQHeads * c.headDim;
-        s.localKvDim = s.localKVHeads * c.headDim;
-        s.localKeyDim = s.localSsmG * c.ssmStateSize;
-        s.localValDim = s.localSsmV * c.ssmStateSize;
-        s.localConvDim = s.localKeyDim * 2 + s.localValDim;
-        s.localKvRowBytes = Compute::kvCacheRowBytes(opts.kvCacheType, s.localKvDim);
-        s.hcDim = static_cast<std::size_t>(c.hcCount) * c.hiddenDim;
-        s.pleTotalDim = c.pleHeadOffsets.size() * c.pleEmbedDim;
-        s.hasAnyPle = std::any_of(c.pleLayers.begin(), c.pleLayers.end(), [](bool v) { return v; });
+        s.tp              = tp;
+        s.localQHeads     = c.numQHeads / tp;
+        s.localKVHeads    = c.numKVHeads / tp;
+        s.localSsmG       = c.ssmGroupCount / tp;
+        s.localSsmV       = c.ssmTimeStepRank / tp;
+        s.ssmRatio        = c.ssmTimeStepRank / c.ssmGroupCount;
+        s.localFf         = c.expertFfnDim / tp;
+        s.localShFfn      = c.sharedExpertFfnDim / tp;
+        s.localQDim       = s.localQHeads * c.headDim;
+        s.localKvDim      = s.localKVHeads * c.headDim;
+        s.localKeyDim     = s.localSsmG * c.ssmStateSize;
+        s.localValDim     = s.localSsmV * c.ssmStateSize;
+        s.localConvDim    = s.localKeyDim * 2 + s.localValDim;
+        s.localKvRowBytes = compute::kvCacheRowBytes(opts.kvCacheType, s.localKvDim);
+        s.hcDim           = static_cast<std::size_t>(c.hcCount) * c.hiddenDim;
+        s.pleTotalDim     = c.pleHeadOffsets.size() * c.pleEmbedDim;
+        s.hasAnyPle       = std::any_of(c.pleLayers.begin(), c.pleLayers.end(), [](bool v) { return v; });
         if (s.localKvRowBytes == 0) {
             return std::unexpected(detail::runnerError("Invalid KV cache type for TP", "invalid_kv_cache_type"));
         }
@@ -1391,13 +1470,13 @@ struct RunnerInitOps {
 
     /// @brief Slices a contiguous row range, keeping native quants or dequantizing to F32 (`REQ-008`, `REQ-019-01`).
     [[nodiscard]] static ApiSpan sliceRowSpan(
-        const Gguf::TensorRef& ref,
+        const gguf::TensorRef& ref,
         const SliceRange& range,
         std::vector<std::byte>& tmp,
-        Gguf::TensorType& outType)
+        gguf::TensorType& outType)
     {
-        const std::size_t cols = static_cast<std::size_t>(ref.info->dimensions[0]);
-        const std::expected<std::uint64_t, Gguf::ErrorCode> rowBytesOpt = Gguf::computeTensorByteSize(ref.info->type, std::array<std::uint64_t, 1> { cols });
+        const std::size_t cols                                          = static_cast<std::size_t>(ref.info->dimensions[0]);
+        const std::expected<std::uint64_t, gguf::ErrorCode> rowBytesOpt = gguf::computeTensorByteSize(ref.info->type, std::array<std::uint64_t, 1> { cols });
         if (!rowBytesOpt) {
             return std::unexpected(detail::runnerError("Invalid row byte size during TP shard", "invalid_tensor"));
         }
@@ -1412,26 +1491,26 @@ struct RunnerInitOps {
         }
         tmp.resize(f32.size() * sizeof(float));
         std::memcpy(tmp.data(), f32.data(), tmp.size());
-        outType = Gguf::TensorType::F32;
+        outType = gguf::TensorType::F32;
         return std::span<const std::byte>(tmp);
     }
 
     /// @brief Uploads a row slice of tensor `name` onto `backend` (`REQ-008`, `REQ-019-01`).
     [[nodiscard]] static ApiVoid uploadRowSliceOn(
-        Compute::Backend& backend,
-        const Gguf::ShardedModel& model,
+        compute::Backend& backend,
+        const gguf::ShardedModel& model,
         std::string_view name,
         const SliceRange& range,
         DeviceWeight& out)
     {
-        const std::optional<Gguf::TensorRef> ref = model.findTensor(name);
+        const std::optional<gguf::TensorRef> ref = model.findTensor(name);
         if (!ref) {
             return std::unexpected(detail::runnerError("Missing tensor: " + std::string(name), "missing_tensor"));
         }
         const std::size_t cols = static_cast<std::size_t>(ref->info->dimensions[0]);
         std::vector<std::byte> tmp;
-        Gguf::TensorType outType = ref->info->type;
-        const ApiSpan span = sliceRowSpan(*ref, range, tmp, outType);
+        gguf::TensorType outType = ref->info->type;
+        const ApiSpan span       = sliceRowSpan(*ref, range, tmp, outType);
         if (!span) {
             return std::unexpected(span.error());
         }
@@ -1443,52 +1522,63 @@ struct RunnerInitOps {
         return { };
     }
 
+    /// @brief Uploads a packed column slice buffer as native quant or dequantized F32 (`REQ-008`, `REQ-019-01`).
+    [[nodiscard]] static ApiVoid uploadPackedColSlice(
+        compute::Backend& backend,
+        gguf::TensorType type,
+        const std::vector<std::byte>& packed,
+        std::pair<std::size_t, std::size_t> rowsCols,
+        DeviceWeight& out)
+    {
+        if (isNativeQuant(type)) {
+            const ApiBuf id = uploadBytesOn(backend, packed);
+            if (!id.has_value()) {
+                return std::unexpected(id.error());
+            }
+            out = DeviceWeight { .id = *id, .type = type, .rows = rowsCols.first, .cols = rowsCols.second };
+            return { };
+        }
+        std::vector<float> tmp(rowsCols.first * rowsCols.second);
+        if (!detail::dequantizeRow(packed.data(), type, tmp.size(), tmp.data())) {
+            return std::unexpected(detail::runnerError("Unsupported tensor type during TP col shard", "unsupported_type"));
+        }
+        const ApiBuf id = uploadBytesOn(backend, std::as_bytes(std::span(tmp)));
+        if (!id.has_value()) {
+            return std::unexpected(id.error());
+        }
+        out = DeviceWeight { .id = *id, .type = gguf::TensorType::F32, .rows = rowsCols.first, .cols = rowsCols.second };
+        return { };
+    }
+
     /// @brief Uploads a block-aligned column slice of tensor `name` onto `backend` (`REQ-008`, `REQ-019-01`).
     [[nodiscard]] static ApiVoid uploadColSliceOn(
-        Compute::Backend& backend,
-        const Gguf::ShardedModel& model,
+        compute::Backend& backend,
+        const gguf::ShardedModel& model,
         std::string_view name,
         const SliceRange& range,
         DeviceWeight& out)
     {
-        const std::optional<Gguf::TensorRef> ref = model.findTensor(name);
-        if (!ref) {
+        const std::optional<gguf::TensorRef> ref = model.findTensor(name);
+        if (!ref.has_value()) {
             return std::unexpected(detail::runnerError("Missing tensor: " + std::string(name), "missing_tensor"));
         }
         const std::size_t cols = static_cast<std::size_t>(ref->info->dimensions[0]);
         const std::size_t rows = (ref->info->dimensionCount >= 2) ? static_cast<std::size_t>(ref->info->dimensions[1]) : 1;
         const std::size_t qBlk = quantBlockSize(ref->info->type);
-        if (qBlk == 0 || (range.offset % qBlk) != 0 || (range.count % qBlk) != 0 || (cols % qBlk) != 0) {
+        if ((qBlk == 0) || ((range.offset % qBlk) != 0) || ((range.count % qBlk) != 0) || ((cols % qBlk) != 0)) {
             return std::unexpected(detail::runnerError("Unaligned TP column slice: " + std::string(name), "unaligned_tp_slice"));
         }
-        const std::expected<std::uint64_t, Gguf::ErrorCode> srcRowOpt = Gguf::computeTensorByteSize(ref->info->type, std::array<std::uint64_t, 1> { cols });
-        const std::expected<std::uint64_t, Gguf::ErrorCode> offOpt = (range.offset == 0) ? std::expected<std::uint64_t, Gguf::ErrorCode> { 0 } : Gguf::computeTensorByteSize(ref->info->type, std::array<std::uint64_t, 1> { range.offset });
-        const std::expected<std::uint64_t, Gguf::ErrorCode> dstRowOpt = Gguf::computeTensorByteSize(ref->info->type, std::array<std::uint64_t, 1> { range.count });
-        if (!srcRowOpt || !offOpt || !dstRowOpt) {
+        const std::expected<std::uint64_t, gguf::ErrorCode> srcRowOpt = gguf::computeTensorByteSize(ref->info->type, std::array<std::uint64_t, 1> { cols });
+        const std::expected<std::uint64_t, gguf::ErrorCode> offOpt    = (range.offset == 0) ? std::expected<std::uint64_t, gguf::ErrorCode> { 0 } : gguf::computeTensorByteSize(ref->info->type, std::array<std::uint64_t, 1> { range.offset });
+        const std::expected<std::uint64_t, gguf::ErrorCode> dstRowOpt = gguf::computeTensorByteSize(ref->info->type, std::array<std::uint64_t, 1> { range.count });
+        if (!srcRowOpt.has_value() || !offOpt.has_value() || !dstRowOpt.has_value()) {
             return std::unexpected(detail::runnerError("Invalid column slice byte size", "invalid_tensor"));
         }
         std::vector<std::byte> packed(rows * static_cast<std::size_t>(*dstRowOpt));
         for (std::size_t r = 0; r < rows; ++r) {
             std::memcpy(packed.data() + r * static_cast<std::size_t>(*dstRowOpt), ref->data.data() + r * static_cast<std::size_t>(*srcRowOpt) + static_cast<std::size_t>(*offOpt), static_cast<std::size_t>(*dstRowOpt));
         }
-        if (isNativeQuant(ref->info->type)) {
-            const ApiBuf id = uploadBytesOn(backend, packed);
-            if (!id) {
-                return std::unexpected(id.error());
-            }
-            out = DeviceWeight { .id = *id, .type = ref->info->type, .rows = rows, .cols = range.count };
-            return { };
-        }
-        std::vector<float> tmp(rows * range.count);
-        if (!detail::dequantizeRow(packed.data(), ref->info->type, tmp.size(), tmp.data())) {
-            return std::unexpected(detail::runnerError("Unsupported tensor type during TP col shard", "unsupported_type"));
-        }
-        const ApiBuf id = uploadBytesOn(backend, std::as_bytes(std::span(tmp)));
-        if (!id) {
-            return std::unexpected(id.error());
-        }
-        out = DeviceWeight { .id = *id, .type = Gguf::TensorType::F32, .rows = rows, .cols = range.count };
-        return { };
+        return uploadPackedColSlice(backend, ref->info->type, packed, { rows, range.count }, out);
     }
 
     /// @brief Uploads a cyclically sharded DeltaNet `attn_qkv_gate` tensor (`REQ-008`, `REQ-019-01`).
@@ -1499,20 +1589,20 @@ struct RunnerInitOps {
         std::size_t rank,
         DeviceWeight& out)
     {
-        const std::optional<Gguf::TensorRef> ref = runner.m_model->findTensor(name);
+        const std::optional<gguf::TensorRef> ref = runner.m_model->findTensor(name);
         if (!ref) {
             return std::unexpected(detail::runnerError("Missing tensor: " + std::string(name), "missing_tensor"));
         }
-        const Qwen4ExpConfig& c = runner.m_config;
-        const std::size_t cols = static_cast<std::size_t>(ref->info->dimensions[0]);
-        const std::expected<std::uint64_t, Gguf::ErrorCode> rowOpt = Gguf::computeTensorByteSize(ref->info->type, std::array<std::uint64_t, 1> { cols });
+        const Qwen4ExpConfig& c                                    = runner.m_config;
+        const std::size_t cols                                     = static_cast<std::size_t>(ref->info->dimensions[0]);
+        const std::expected<std::uint64_t, gguf::ErrorCode> rowOpt = gguf::computeTensorByteSize(ref->info->type, std::array<std::uint64_t, 1> { cols });
         if (!rowOpt || !isNativeQuant(ref->info->type)) {
             return std::unexpected(detail::runnerError("Unsupported DeltaNet qkv_gate type for TP", "unsupported_type"));
         }
-        const std::size_t rowB = static_cast<std::size_t>(*rowOpt);
+        const std::size_t rowB       = static_cast<std::size_t>(*rowOpt);
         const std::size_t fullKeyDim = static_cast<std::size_t>(c.ssmGroupCount) * c.ssmStateSize;
         const std::size_t fullValDim = static_cast<std::size_t>(c.ssmTimeStepRank) * c.ssmStateSize;
-        const std::size_t outRows = sh.localConvDim + sh.localValDim;
+        const std::size_t outRows    = sh.localConvDim + sh.localValDim;
         std::vector<std::byte> packed(outRows * rowB);
         std::size_t dstR = 0;
         std::memcpy(packed.data(), ref->data.data() + rank * sh.localKeyDim * rowB, sh.localKeyDim * rowB);
@@ -1545,13 +1635,13 @@ struct RunnerInitOps {
         std::size_t rank,
         DeviceWeight& out)
     {
-        const std::optional<Gguf::TensorRef> ref = runner.m_model->findTensor(name);
+        const std::optional<gguf::TensorRef> ref = runner.m_model->findTensor(name);
         if (!ref) {
             return std::unexpected(detail::runnerError("Missing tensor: " + std::string(name), "missing_tensor"));
         }
-        const Qwen4ExpConfig& c = runner.m_config;
-        const std::size_t cols = static_cast<std::size_t>(ref->info->dimensions[0]);
-        const std::expected<std::uint64_t, Gguf::ErrorCode> rowOpt = Gguf::computeTensorByteSize(ref->info->type, std::array<std::uint64_t, 1> { cols });
+        const Qwen4ExpConfig& c                                    = runner.m_config;
+        const std::size_t cols                                     = static_cast<std::size_t>(ref->info->dimensions[0]);
+        const std::expected<std::uint64_t, gguf::ErrorCode> rowOpt = gguf::computeTensorByteSize(ref->info->type, std::array<std::uint64_t, 1> { cols });
         if (!rowOpt || !isNativeQuant(ref->info->type)) {
             return std::unexpected(detail::runnerError("Unsupported DeltaNet beta_alpha type for TP", "unsupported_type"));
         }
@@ -1583,11 +1673,12 @@ struct RunnerInitOps {
         DeviceWeight& out)
     {
         std::vector<float> full;
-        if (const ApiVoid ok = loadHostF32(*runner.m_model, name, full); !ok) {
+        const ApiVoid ok = loadHostF32(*runner.m_model, name, full);
+        if (!ok) {
             return ok;
         }
-        const Qwen4ExpConfig& c = runner.m_config;
-        const std::size_t k = c.ssmConvKernel;
+        const Qwen4ExpConfig& c      = runner.m_config;
+        const std::size_t k          = c.ssmConvKernel;
         const std::size_t fullKeyDim = static_cast<std::size_t>(c.ssmGroupCount) * c.ssmStateSize;
         std::vector<float> packed(sh.localConvDim * k);
         std::size_t dstC = 0;
@@ -1604,7 +1695,7 @@ struct RunnerInitOps {
         if (!id) {
             return std::unexpected(id.error());
         }
-        out = DeviceWeight { .id = *id, .type = Gguf::TensorType::F32, .rows = sh.localConvDim, .cols = k };
+        out = DeviceWeight { .id = *id, .type = gguf::TensorType::F32, .rows = sh.localConvDim, .cols = k };
         return { };
     }
 
@@ -1617,7 +1708,8 @@ struct RunnerInitOps {
         DeviceWeight& out)
     {
         std::vector<float> full;
-        if (const ApiVoid ok = loadHostF32(*runner.m_model, name, full); !ok) {
+        const ApiVoid ok = loadHostF32(*runner.m_model, name, full);
+        if (!ok) {
             return ok;
         }
         std::vector<float> packed(sh.localSsmV);
@@ -1630,7 +1722,7 @@ struct RunnerInitOps {
         if (!id) {
             return std::unexpected(id.error());
         }
-        out = DeviceWeight { .id = *id, .type = Gguf::TensorType::F32, .rows = 1, .cols = sh.localSsmV };
+        out = DeviceWeight { .id = *id, .type = gguf::TensorType::F32, .rows = 1, .cols = sh.localSsmV };
         return { };
     }
 
@@ -1642,30 +1734,30 @@ struct RunnerInitOps {
         std::size_t rank,
         DeviceWeight& out)
     {
-        const std::optional<Gguf::TensorRef> ref = runner.m_model->findTensor(name);
+        const std::optional<gguf::TensorRef> ref = runner.m_model->findTensor(name);
         if (!ref) {
             return std::unexpected(detail::runnerError("Missing tensor: " + std::string(name), "missing_tensor"));
         }
         const Qwen4ExpConfig& c = runner.m_config;
-        const std::size_t cols = static_cast<std::size_t>(ref->info->dimensions[0]);
-        const std::size_t rows = static_cast<std::size_t>(ref->info->dimensions[1]);
-        const std::size_t qBlk = quantBlockSize(ref->info->type);
-        if (qBlk == 0 || (sh.localKeyDim % qBlk) != 0 || (cols % qBlk) != 0 || !isNativeQuant(ref->info->type)) {
+        const std::size_t cols  = static_cast<std::size_t>(ref->info->dimensions[0]);
+        const std::size_t rows  = static_cast<std::size_t>(ref->info->dimensions[1]);
+        const std::size_t qBlk  = quantBlockSize(ref->info->type);
+        if ((qBlk == 0) || ((sh.localKeyDim % qBlk) != 0) || ((cols % qBlk) != 0) || !isNativeQuant(ref->info->type)) {
             return std::unexpected(detail::runnerError("Unaligned DeltaNet ssm_out for TP", "unaligned_tp_slice"));
         }
-        const std::expected<std::uint64_t, Gguf::ErrorCode> srcRowOpt = Gguf::computeTensorByteSize(ref->info->type, std::array<std::uint64_t, 1> { cols });
-        const std::expected<std::uint64_t, Gguf::ErrorCode> segOpt = Gguf::computeTensorByteSize(ref->info->type, std::array<std::uint64_t, 1> { sh.localKeyDim });
+        const std::expected<std::uint64_t, gguf::ErrorCode> srcRowOpt = gguf::computeTensorByteSize(ref->info->type, std::array<std::uint64_t, 1> { cols });
+        const std::expected<std::uint64_t, gguf::ErrorCode> segOpt    = gguf::computeTensorByteSize(ref->info->type, std::array<std::uint64_t, 1> { sh.localKeyDim });
         if (!srcRowOpt || !segOpt) {
             return std::unexpected(detail::runnerError("Invalid ssm_out byte size for TP", "invalid_tensor"));
         }
         const std::size_t srcRowB = static_cast<std::size_t>(*srcRowOpt);
-        const std::size_t segB = static_cast<std::size_t>(*segOpt);
+        const std::size_t segB    = static_cast<std::size_t>(*segOpt);
         const std::size_t dstRowB = segB * sh.ssmRatio;
         std::vector<std::byte> packed(rows * dstRowB);
         for (std::size_t r = 0; r < rows; ++r) {
             for (std::size_t rep = 0; rep < sh.ssmRatio; ++rep) {
                 const std::size_t colOff = (rep * c.ssmGroupCount + rank * sh.localSsmG) * c.ssmStateSize;
-                const std::size_t offB = (colOff == 0) ? 0 : static_cast<std::size_t>(*Gguf::computeTensorByteSize(ref->info->type, std::array<std::uint64_t, 1> { colOff }));
+                const std::size_t offB   = (colOff == 0) ? 0 : static_cast<std::size_t>(*gguf::computeTensorByteSize(ref->info->type, std::array<std::uint64_t, 1> { colOff }));
                 std::memcpy(packed.data() + r * dstRowB + rep * segB, ref->data.data() + r * srcRowB + offB, segB);
             }
         }
@@ -1679,19 +1771,19 @@ struct RunnerInitOps {
 
     /// @brief Uploads a row-sharded 3D MoE tensor (`gate_exps`/`up_exps`) (`REQ-008`, `REQ-019-01`).
     [[nodiscard]] static ApiVoid uploadMoe3DRowShardOn(
-        Compute::Backend& backend,
-        const Gguf::TensorRef& ref,
+        compute::Backend& backend,
+        const gguf::TensorRef& ref,
         const SliceRange& range,
         BufId& outId)
     {
-        const std::size_t cols = static_cast<std::size_t>(ref.info->dimensions[0]);
-        const std::size_t fullRows = static_cast<std::size_t>(ref.info->dimensions[1]);
-        const std::size_t nExp = static_cast<std::size_t>(ref.info->dimensions[2]);
-        const std::expected<std::uint64_t, Gguf::ErrorCode> rowOpt = Gguf::computeTensorByteSize(ref.info->type, std::array<std::uint64_t, 1> { cols });
+        const std::size_t cols                                     = static_cast<std::size_t>(ref.info->dimensions[0]);
+        const std::size_t fullRows                                 = static_cast<std::size_t>(ref.info->dimensions[1]);
+        const std::size_t nExp                                     = static_cast<std::size_t>(ref.info->dimensions[2]);
+        const std::expected<std::uint64_t, gguf::ErrorCode> rowOpt = gguf::computeTensorByteSize(ref.info->type, std::array<std::uint64_t, 1> { cols });
         if (!rowOpt) {
             return std::unexpected(detail::runnerError("Invalid MoE 3D row size", "invalid_tensor"));
         }
-        const std::size_t rowB = static_cast<std::size_t>(*rowOpt);
+        const std::size_t rowB    = static_cast<std::size_t>(*rowOpt);
         const std::size_t srcExpB = fullRows * rowB;
         const std::size_t dstExpB = range.count * rowB;
         std::vector<std::byte> packed(nExp * dstExpB);
@@ -1708,8 +1800,8 @@ struct RunnerInitOps {
 
     /// @brief Uploads a column-sharded 3D MoE tensor (`down_exps`) (`REQ-008`, `REQ-019-01`).
     [[nodiscard]] static ApiVoid uploadMoe3DColShardOn(
-        Compute::Backend& backend,
-        const Gguf::TensorRef& ref,
+        compute::Backend& backend,
+        const gguf::TensorRef& ref,
         const SliceRange& range,
         BufId& outId)
     {
@@ -1717,12 +1809,12 @@ struct RunnerInitOps {
         const std::size_t rows = static_cast<std::size_t>(ref.info->dimensions[1]);
         const std::size_t nExp = static_cast<std::size_t>(ref.info->dimensions[2]);
         const std::size_t qBlk = quantBlockSize(ref.info->type);
-        if (qBlk == 0 || (range.offset % qBlk) != 0 || (range.count % qBlk) != 0 || (cols % qBlk) != 0) {
+        if ((qBlk == 0) || ((range.offset % qBlk) != 0) || ((range.count % qBlk) != 0) || ((cols % qBlk) != 0)) {
             return std::unexpected(detail::runnerError("Unaligned MoE down_exps column shard for TP", "unaligned_tp_slice"));
         }
-        const std::expected<std::uint64_t, Gguf::ErrorCode> srcRowOpt = Gguf::computeTensorByteSize(ref.info->type, std::array<std::uint64_t, 1> { cols });
-        const std::expected<std::uint64_t, Gguf::ErrorCode> offOpt = (range.offset == 0) ? std::expected<std::uint64_t, Gguf::ErrorCode> { 0 } : Gguf::computeTensorByteSize(ref.info->type, std::array<std::uint64_t, 1> { range.offset });
-        const std::expected<std::uint64_t, Gguf::ErrorCode> dstRowOpt = Gguf::computeTensorByteSize(ref.info->type, std::array<std::uint64_t, 1> { range.count });
+        const std::expected<std::uint64_t, gguf::ErrorCode> srcRowOpt = gguf::computeTensorByteSize(ref.info->type, std::array<std::uint64_t, 1> { cols });
+        const std::expected<std::uint64_t, gguf::ErrorCode> offOpt    = (range.offset == 0) ? std::expected<std::uint64_t, gguf::ErrorCode> { 0 } : gguf::computeTensorByteSize(ref.info->type, std::array<std::uint64_t, 1> { range.offset });
+        const std::expected<std::uint64_t, gguf::ErrorCode> dstRowOpt = gguf::computeTensorByteSize(ref.info->type, std::array<std::uint64_t, 1> { range.count });
         if (!srcRowOpt || !offOpt || !dstRowOpt) {
             return std::unexpected(detail::runnerError("Invalid MoE 3D column size", "invalid_tensor"));
         }
@@ -1740,34 +1832,40 @@ struct RunnerInitOps {
     }
 
     /// @brief Loads host HC norms, router weights, and zero-copy MoE tensors for layer `pfx` (`REQ-019-01`).
-    [[nodiscard]] static ApiVoid loadHostLayerMeta(const Gguf::ShardedModel& model, const std::string& pfx, LayerWeights& l)
+    [[nodiscard]] static ApiVoid loadHostLayerMeta(const gguf::ShardedModel& model, const std::string& pfx, LayerWeights& layer)
     {
-        if (const ApiVoid ok = loadHostF32(model, pfx + "hc_attn_norm.weight", l.hcAttnNorm); !ok) {
+        const ApiVoid ok6 = loadHostF32(model, pfx + "hc_attn_norm.weight", layer.hcAttnNorm);
+        if (!ok6) {
+            return ok6;
+        }
+        const ApiVoid ok5 = loadHostF32(model, pfx + "hc_ffn_norm.weight", layer.hcFfnNorm);
+        if (!ok5) {
+            return ok5;
+        }
+        const ApiVoid ok4 = loadHostF32(model, pfx + "ffn_gate_inp.weight", layer.routerWeight);
+        if (!ok4) {
+            return ok4;
+        }
+        const ApiVoid ok3 = loadHostF32(model, pfx + "ffn_gate_inp_shexp.weight", layer.sharedGateWeight);
+        if (!ok3) {
+            return ok3;
+        }
+        const ApiVoid ok2 = bindHost(model, pfx + "ffn_gate_exps.weight", layer.gateExps);
+        if (!ok2) {
+            return ok2;
+        }
+        const ApiVoid ok = bindHost(model, pfx + "ffn_up_exps.weight", layer.upExps);
+        if (!ok) {
             return ok;
         }
-        if (const ApiVoid ok = loadHostF32(model, pfx + "hc_ffn_norm.weight", l.hcFfnNorm); !ok) {
-            return ok;
-        }
-        if (const ApiVoid ok = loadHostF32(model, pfx + "ffn_gate_inp.weight", l.routerWeight); !ok) {
-            return ok;
-        }
-        if (const ApiVoid ok = loadHostF32(model, pfx + "ffn_gate_inp_shexp.weight", l.sharedGateWeight); !ok) {
-            return ok;
-        }
-        if (const ApiVoid ok = bindHost(model, pfx + "ffn_gate_exps.weight", l.gateExps); !ok) {
-            return ok;
-        }
-        if (const ApiVoid ok = bindHost(model, pfx + "ffn_up_exps.weight", l.upExps); !ok) {
-            return ok;
-        }
-        return bindHost(model, pfx + "ffn_down_exps.weight", l.downExps);
+        return bindHost(model, pfx + "ffn_down_exps.weight", layer.downExps);
     }
 
     /// @brief Loads QSA indexer weights and caches for one layer or TP shard (`REQ-019-01`).
     template <typename Target>
     [[nodiscard]] static ApiVoid loadQsaInto(
         Qwen4ExpModelRunner& runner,
-        Compute::Backend& devB,
+        compute::Backend& devB,
         const std::string& pfx,
         std::uint32_t layerCr,
         Target& target)
@@ -1775,69 +1873,79 @@ struct RunnerInitOps {
         if (!hasQsaTensors(*runner.m_model, runner.m_config, runner.m_options, pfx, layerCr)) {
             return { };
         }
-        if (const ApiVoid ok = uploadDeviceOn(devB, *runner.m_model, pfx + "indexer.k_proj.weight", target.indexKProj, true); !ok) {
+        const ApiVoid ok4 = uploadDeviceOn(devB, *runner.m_model, pfx + "indexer.k_proj.weight", target.indexKProj, true);
+        if (!ok4) {
+            return ok4;
+        }
+        const ApiVoid ok3 = uploadDeviceOn(devB, *runner.m_model, pfx + "indexer.q_proj.weight", target.indexQProj, true);
+        if (!ok3) {
+            return ok3;
+        }
+        const ApiVoid ok2 = uploadDeviceOn(devB, *runner.m_model, pfx + "indexer.k_norm.weight", target.indexKNorm, true);
+        if (!ok2) {
+            return ok2;
+        }
+        const ApiVoid ok = uploadDeviceOn(devB, *runner.m_model, pfx + "indexer.q_norm.weight", target.indexQNorm, true);
+        if (!ok) {
             return ok;
         }
-        if (const ApiVoid ok = uploadDeviceOn(devB, *runner.m_model, pfx + "indexer.q_proj.weight", target.indexQProj, true); !ok) {
-            return ok;
-        }
-        if (const ApiVoid ok = uploadDeviceOn(devB, *runner.m_model, pfx + "indexer.k_norm.weight", target.indexKNorm, true); !ok) {
-            return ok;
-        }
-        if (const ApiVoid ok = uploadDeviceOn(devB, *runner.m_model, pfx + "indexer.q_norm.weight", target.indexQNorm, true); !ok) {
-            return ok;
-        }
-        const std::size_t maxPools = runner.m_options.maxContextTokens / layerCr + 1;
-        const std::expected<BufId, Compute::ErrorCode> ringBuf = devB.allocate(16ULL * runner.m_config.indexerKeyLength * sizeof(float));
-        const std::expected<BufId, Compute::ErrorCode> poolBuf = devB.allocate(maxPools * runner.m_config.indexerKeyLength * sizeof(std::uint16_t));
+        const std::size_t maxPools                             = runner.m_options.maxContextTokens / layerCr + 1;
+        const std::expected<BufId, compute::ErrorCode> ringBuf = devB.allocate(16ULL * runner.m_config.indexerKeyLength * sizeof(float));
+        const std::expected<BufId, compute::ErrorCode> poolBuf = devB.allocate(maxPools * runner.m_config.indexerKeyLength * sizeof(std::uint16_t));
         if (!ringBuf || !poolBuf) {
             return std::unexpected(detail::runnerError("Failed to allocate QSA indexer caches", "alloc_failed"));
         }
-        target.idxKRawRing.value = ringBuf->value;
+        target.idxKRawRing.value   = ringBuf->value;
         target.idxKPoolCache.value = poolBuf->value;
-        target.hasQsa = true;
-        runner.m_qsaActive = true;
+        target.hasQsa              = true;
+        runner.m_qsaActive         = true;
         return { };
     }
 
     /// @brief Loads host/device PLE metadata weights for layer `pfx` (`REQ-019-01`).
     [[nodiscard]] static ApiVoid loadPleWeights(
-        Compute::Backend& devB,
-        const Gguf::ShardedModel& model,
+        compute::Backend& devB,
+        const gguf::ShardedModel& model,
         const Qwen4ExpConfig& c,
         const std::string& pfx,
-        LayerWeights& l)
+        LayerWeights& layer)
     {
-        if (const ApiVoid ok = uploadDeviceOn(devB, model, pfx + "ple_key.weight", l.pleKey, true); !ok) {
-            return ok;
+        const ApiVoid ok6 = uploadDeviceOn(devB, model, pfx + "ple_key.weight", layer.pleKey, true);
+        if (!ok6) {
+            return ok6;
         }
-        if (const ApiVoid ok = uploadDeviceOn(devB, model, pfx + "ple_value.weight", l.pleValue, true); !ok) {
-            return ok;
+        const ApiVoid ok5 = uploadDeviceOn(devB, model, pfx + "ple_value.weight", layer.pleValue, true);
+        if (!ok5) {
+            return ok5;
         }
-        if (const ApiVoid ok = loadHostF32(model, pfx + "ple_norm_key.weight", l.pleNormKey); !ok) {
-            return ok;
+        const ApiVoid ok4 = loadHostF32(model, pfx + "ple_norm_key.weight", layer.pleNormKey);
+        if (!ok4) {
+            return ok4;
         }
-        if (const ApiVoid ok = loadHostF32(model, pfx + "ple_norm_query.weight", l.pleNormQuery); !ok) {
-            return ok;
+        const ApiVoid ok3 = loadHostF32(model, pfx + "ple_norm_query.weight", layer.pleNormQuery);
+        if (!ok3) {
+            return ok3;
         }
-        if (const ApiVoid ok = loadHostF32(model, pfx + "ple_norm_conv.weight", l.pleNormConv); !ok) {
-            return ok;
+        const ApiVoid ok2 = loadHostF32(model, pfx + "ple_norm_conv.weight", layer.pleNormConv);
+        if (!ok2) {
+            return ok2;
         }
-        if (const ApiVoid ok = loadHostF32(model, pfx + "ple_conv1d.weight", l.pleConv1d); !ok) {
+        const ApiVoid ok = loadHostF32(model, pfx + "ple_conv1d.weight", layer.pleConv1d);
+        if (!ok) {
             return ok;
         }
         const std::size_t histLen = static_cast<std::size_t>(c.pleConvKernel - 1) * c.pleNgramSize;
-        l.pleHistLen = histLen;
-        l.pleRingHead = 0;
-        l.pleConvHistory.assign(histLen * static_cast<std::size_t>(c.hcCount) * c.hiddenDim, 0.0F);
+        layer.pleHistLen          = histLen;
+        layer.pleRingHead         = 0;
+        layer.pleConvHistory.assign(histLen * static_cast<std::size_t>(c.hcCount) * c.hiddenDim, 0.0F);
         return { };
     }
 
     /// @brief Loads replicated HC mixer weights onto `devB` (`REQ-019-01`).
     template <typename Target>
     [[nodiscard]] static ApiVoid loadHcWeights(
-        Compute::Backend& devB,
-        const Gguf::ShardedModel& model,
+        compute::Backend& devB,
+        const gguf::ShardedModel& model,
         const std::string& pfx,
         const LayerWeights& hostNorms,
         Target& target)
@@ -1846,17 +1954,20 @@ struct RunnerInitOps {
             return std::unexpected(detail::runnerError("Failed to upload hc_attn_norm.weight", "upload_failed"));
         }
         target.hcAttnNormElems = hostNorms.hcAttnNorm.size();
-        if (const ApiVoid ok = uploadDeviceOn(devB, model, pfx + "hc_attn_down_inject.weight", target.hcAttnDownInject); !ok) {
-            return ok;
+        const ApiVoid ok3      = uploadDeviceOn(devB, model, pfx + "hc_attn_down_inject.weight", target.hcAttnDownInject);
+        if (!ok3) {
+            return ok3;
         }
-        if (const ApiVoid ok = uploadDeviceOn(devB, model, pfx + "hc_attn_up.weight", target.hcAttnUp); !ok) {
-            return ok;
+        const ApiVoid ok2 = uploadDeviceOn(devB, model, pfx + "hc_attn_up.weight", target.hcAttnUp);
+        if (!ok2) {
+            return ok2;
         }
         if (!uploadF32VecOn(devB, hostNorms.hcFfnNorm, target.hcFfnNormDev)) {
             return std::unexpected(detail::runnerError("Failed to upload hc_ffn_norm.weight", "upload_failed"));
         }
         target.hcFfnNormElems = hostNorms.hcFfnNorm.size();
-        if (const ApiVoid ok = uploadDeviceOn(devB, model, pfx + "hc_ffn_down_inject.weight", target.hcFfnDownInject); !ok) {
+        const ApiVoid ok      = uploadDeviceOn(devB, model, pfx + "hc_ffn_down_inject.weight", target.hcFfnDownInject);
+        if (!ok) {
             return ok;
         }
         return uploadDeviceOn(devB, model, pfx + "hc_ffn_up.weight", target.hcFfnUp);
@@ -1866,17 +1977,17 @@ struct RunnerInitOps {
     [[nodiscard]] static std::pair<std::size_t, bool> computeMinTpGpuBudget(const Qwen4ExpModelRunner& runner) noexcept
     {
         std::size_t minGpuBudget = std::numeric_limits<std::size_t>::max();
-        bool anyGpu = false;
+        bool anyGpu              = false;
         for (std::size_t r = 0; r < runner.m_devices.size(); ++r) {
-            const Compute::Backend& b = *runner.m_devices[r].backend;
-            const Compute::DeviceTopologyInfo topo = b.deviceTopology();
-            if (b.info().kind == Compute::BackendKind::CpuReference || b.deviceGlobalMemBytes() == 0) {
+            const compute::Backend& b              = *runner.m_devices[r].backend;
+            const compute::DeviceTopologyInfo topo = b.deviceTopology();
+            if ((b.info().kind == compute::BackendKind::CpuReference) || (b.deviceGlobalMemBytes() == 0)) {
                 continue;
             }
-            anyGpu = true;
+            anyGpu                        = true;
             constexpr std::size_t reserve = 1024ULL * 1024ULL * 1024ULL;
-            const std::size_t baseMem = (topo.freeMemBytes > 0) ? topo.freeMemBytes : b.deviceGlobalMemBytes();
-            minGpuBudget = std::min(minGpuBudget, (baseMem > reserve) ? (baseMem - reserve) : 0);
+            const std::size_t baseMem     = (topo.freeMemBytes > 0) ? topo.freeMemBytes : b.deviceGlobalMemBytes();
+            minGpuBudget                  = std::min(minGpuBudget, (baseMem > reserve) ? (baseMem - reserve) : 0);
         }
         return { minGpuBudget, anyGpu };
     }
@@ -1884,33 +1995,37 @@ struct RunnerInitOps {
     /// @brief Loads replicated output HC and row-sharded LM head across TP ranks (`REQ-008`, `REQ-019-01`).
     [[nodiscard]] static ApiVoid loadTpOutputShards(Qwen4ExpModelRunner& runner, const TpShapes& sh, bool hasOutputWeight)
     {
-        if (const ApiVoid ok = loadHostF32(*runner.m_model, "output_hc_norm.weight", runner.m_outputHcNorm); !ok) {
-            return ok;
+        const ApiVoid ok4 = loadHostF32(*runner.m_model, "output_hc_norm.weight", runner.m_outputHcNorm);
+        if (!ok4) {
+            return ok4;
         }
         runner.m_outputHcNormElems = runner.m_outputHcNorm.size();
-        runner.m_outputHcNormShards.assign(sh.tp, Compute::invalidBufferId);
+        runner.m_outputHcNormShards.assign(sh.tp, compute::invalidBufferId);
         runner.m_outputHcDownShards.resize(sh.tp);
         runner.m_outputHcUpShards.resize(sh.tp);
         runner.m_lmHeadShards.resize(sh.tp);
         runner.m_lmHeadRowOffsets.resize(sh.tp);
         const std::string_view lmHeadName = hasOutputWeight ? "output.weight" : "token_embd.weight";
-        const std::size_t baseVocab = runner.m_config.vocabSize / sh.tp;
-        const std::size_t remVocab = runner.m_config.vocabSize % sh.tp;
-        std::size_t vOff = 0;
+        const std::size_t baseVocab       = runner.m_config.vocabSize / sh.tp;
+        const std::size_t remVocab        = runner.m_config.vocabSize % sh.tp;
+        std::size_t vOff                  = 0;
         for (std::size_t r = 0; r < sh.tp; ++r) {
-            Compute::Backend& devB = *runner.m_devices[r].backend;
-            const std::size_t vCount = baseVocab + ((r < remVocab) ? 1 : 0);
+            compute::Backend& devB       = *runner.m_devices[r].backend;
+            const std::size_t vCount     = baseVocab + static_cast<unsigned long>(((r < remVocab) ? 1 : 0));
             runner.m_lmHeadRowOffsets[r] = vOff;
             if (!uploadF32VecOn(devB, runner.m_outputHcNorm, runner.m_outputHcNormShards[r])) {
                 return std::unexpected(detail::runnerError("Failed to upload TP output_hc_norm", "upload_failed"));
             }
-            if (const ApiVoid ok = uploadDeviceOn(devB, *runner.m_model, "output_hc_down.weight", runner.m_outputHcDownShards[r]); !ok) {
-                return ok;
+            const ApiVoid ok3 = uploadDeviceOn(devB, *runner.m_model, "output_hc_down.weight", runner.m_outputHcDownShards[r]);
+            if (!ok3) {
+                return ok3;
             }
-            if (const ApiVoid ok = uploadDeviceOn(devB, *runner.m_model, "output_hc_up.weight", runner.m_outputHcUpShards[r]); !ok) {
-                return ok;
+            const ApiVoid ok2 = uploadDeviceOn(devB, *runner.m_model, "output_hc_up.weight", runner.m_outputHcUpShards[r]);
+            if (!ok2) {
+                return ok2;
             }
-            if (const ApiVoid ok = uploadRowSliceOn(devB, *runner.m_model, lmHeadName, SliceRange { vOff, vCount }, runner.m_lmHeadShards[r]); !ok) {
+            const ApiVoid ok = uploadRowSliceOn(devB, *runner.m_model, lmHeadName, SliceRange { vOff, vCount }, runner.m_lmHeadShards[r]);
+            if (!ok) {
                 return ok;
             }
             vOff += vCount;
@@ -1926,26 +2041,33 @@ struct RunnerInitOps {
         std::size_t rank,
         LayerShard& target)
     {
-        Compute::Backend& devB = *runner.m_devices[rank].backend;
-        if (const ApiVoid ok = uploadDeltaNetQkvGateShardOn(runner, sh, pfx + "attn_qkv_gate.weight", rank, target.attnQkvGate); !ok) {
-            return ok;
+        compute::Backend& devB = *runner.m_devices[rank].backend;
+        const ApiVoid ok7      = uploadDeltaNetQkvGateShardOn(runner, sh, pfx + "attn_qkv_gate.weight", rank, target.attnQkvGate);
+        if (!ok7) {
+            return ok7;
         }
-        if (const ApiVoid ok = uploadDeltaNetBetaAlphaShardOn(runner, sh, pfx + "ssm_beta_alpha.weight", rank, target.ssmBetaAlpha); !ok) {
-            return ok;
+        const ApiVoid ok6 = uploadDeltaNetBetaAlphaShardOn(runner, sh, pfx + "ssm_beta_alpha.weight", rank, target.ssmBetaAlpha);
+        if (!ok6) {
+            return ok6;
         }
-        if (const ApiVoid ok = uploadDeltaNetConv1dShardOn(runner, sh, pfx + "ssm_conv1d.weight", rank, target.ssmConv1d); !ok) {
-            return ok;
+        const ApiVoid ok5 = uploadDeltaNetConv1dShardOn(runner, sh, pfx + "ssm_conv1d.weight", rank, target.ssmConv1d);
+        if (!ok5) {
+            return ok5;
         }
-        if (const ApiVoid ok = uploadDeltaNetVecShardOn(runner, sh, pfx + "ssm_dt.bias", rank, target.ssmDtBias); !ok) {
-            return ok;
+        const ApiVoid ok4 = uploadDeltaNetVecShardOn(runner, sh, pfx + "ssm_dt.bias", rank, target.ssmDtBias);
+        if (!ok4) {
+            return ok4;
         }
-        if (const ApiVoid ok = uploadDeltaNetVecShardOn(runner, sh, pfx + "ssm_a", rank, target.ssmA); !ok) {
-            return ok;
+        const ApiVoid ok3 = uploadDeltaNetVecShardOn(runner, sh, pfx + "ssm_a", rank, target.ssmA);
+        if (!ok3) {
+            return ok3;
         }
-        if (const ApiVoid ok = uploadDeviceOn(devB, *runner.m_model, pfx + "ssm_norm.weight", target.ssmNorm, true); !ok) {
-            return ok;
+        const ApiVoid ok2 = uploadDeviceOn(devB, *runner.m_model, pfx + "ssm_norm.weight", target.ssmNorm, true);
+        if (!ok2) {
+            return ok2;
         }
-        if (const ApiVoid ok = uploadDeltaNetSsmOutShardOn(runner, sh, pfx + "ssm_out.weight", rank, target.ssmOut); !ok) {
+        const ApiVoid ok = uploadDeltaNetSsmOutShardOn(runner, sh, pfx + "ssm_out.weight", rank, target.ssmOut);
+        if (!ok) {
             return ok;
         }
         const Qwen4ExpConfig& c = runner.m_config;
@@ -1964,27 +2086,33 @@ struct RunnerInitOps {
         std::size_t rank,
         LayerShard& target)
     {
-        Compute::Backend& devB = *runner.m_devices[rank].backend;
-        if (const ApiVoid ok = uploadRowSliceOn(devB, *runner.m_model, pfx + "attn_q.weight", SliceRange { rank * sh.localQDim * 2, sh.localQDim * 2 }, target.attnQ); !ok) {
+        compute::Backend& devB = *runner.m_devices[rank].backend;
+        const ApiVoid ok6      = uploadRowSliceOn(devB, *runner.m_model, pfx + "attn_q.weight", SliceRange { rank * sh.localQDim * 2, sh.localQDim * 2 }, target.attnQ);
+        if (!ok6) {
+            return ok6;
+        }
+        const ApiVoid ok5 = uploadRowSliceOn(devB, *runner.m_model, pfx + "attn_k.weight", SliceRange { rank * sh.localKvDim, sh.localKvDim }, target.attnK);
+        if (!ok5) {
+            return ok5;
+        }
+        const ApiVoid ok4 = uploadRowSliceOn(devB, *runner.m_model, pfx + "attn_v.weight", SliceRange { rank * sh.localKvDim, sh.localKvDim }, target.attnV);
+        if (!ok4) {
+            return ok4;
+        }
+        const ApiVoid ok3 = uploadColSliceOn(devB, *runner.m_model, pfx + "attn_output.weight", SliceRange { rank * sh.localQDim, sh.localQDim }, target.attnOutput);
+        if (!ok3) {
+            return ok3;
+        }
+        const ApiVoid ok2 = uploadDeviceOn(devB, *runner.m_model, pfx + "attn_q_norm.weight", target.attnQNorm, true);
+        if (!ok2) {
+            return ok2;
+        }
+        const ApiVoid ok = uploadDeviceOn(devB, *runner.m_model, pfx + "attn_k_norm.weight", target.attnKNorm, true);
+        if (!ok) {
             return ok;
         }
-        if (const ApiVoid ok = uploadRowSliceOn(devB, *runner.m_model, pfx + "attn_k.weight", SliceRange { rank * sh.localKvDim, sh.localKvDim }, target.attnK); !ok) {
-            return ok;
-        }
-        if (const ApiVoid ok = uploadRowSliceOn(devB, *runner.m_model, pfx + "attn_v.weight", SliceRange { rank * sh.localKvDim, sh.localKvDim }, target.attnV); !ok) {
-            return ok;
-        }
-        if (const ApiVoid ok = uploadColSliceOn(devB, *runner.m_model, pfx + "attn_output.weight", SliceRange { rank * sh.localQDim, sh.localQDim }, target.attnOutput); !ok) {
-            return ok;
-        }
-        if (const ApiVoid ok = uploadDeviceOn(devB, *runner.m_model, pfx + "attn_q_norm.weight", target.attnQNorm, true); !ok) {
-            return ok;
-        }
-        if (const ApiVoid ok = uploadDeviceOn(devB, *runner.m_model, pfx + "attn_k_norm.weight", target.attnKNorm, true); !ok) {
-            return ok;
-        }
-        const std::expected<BufId, Compute::ErrorCode> kc = devB.allocate(runner.m_options.maxContextTokens * sh.localKvRowBytes);
-        const std::expected<BufId, Compute::ErrorCode> vc = devB.allocate(runner.m_options.maxContextTokens * sh.localKvRowBytes);
+        const std::expected<BufId, compute::ErrorCode> kc = devB.allocate(runner.m_options.maxContextTokens * sh.localKvRowBytes);
+        const std::expected<BufId, compute::ErrorCode> vc = devB.allocate(runner.m_options.maxContextTokens * sh.localKvRowBytes);
         if (!kc || !vc) {
             return std::unexpected(detail::runnerError("Failed to allocate TP KV cache", "alloc_failed"));
         }
@@ -1993,53 +2121,103 @@ struct RunnerInitOps {
         return { };
     }
 
+    /// @brief Bundled arguments for `loadTpMoeShard` (`REQ-008`, `REQ-019-01`, `CC-002`).
+    struct TpMoeLoadArgs {
+        const TpShapes& sh;
+        const std::string& pfx;
+        std::size_t rank { 0 };
+        bool loadMoe { false };
+    };
+
+    /// @brief Uploads sharded routed MoE 3D experts and router weights for one TP rank (`REQ-008`, `REQ-019-01`).
+    [[nodiscard]] static ApiVoid loadTpRoutedMoeShard(
+        Qwen4ExpModelRunner& runner,
+        compute::Backend& devB,
+        LayerWeights& layer,
+        const TpMoeLoadArgs& args)
+    {
+        const std::optional<gguf::TensorRef> gRef = runner.m_model->findTensor(args.pfx + "ffn_gate_exps.weight");
+        const std::optional<gguf::TensorRef> uRef = runner.m_model->findTensor(args.pfx + "ffn_up_exps.weight");
+        const std::optional<gguf::TensorRef> dRef = runner.m_model->findTensor(args.pfx + "ffn_down_exps.weight");
+        if (!gRef.has_value() || !uRef.has_value() || !dRef.has_value()) {
+            return { };
+        }
+        LayerShard& target = layer.shards[args.rank];
+        const SliceRange r { args.rank * args.sh.localFf, args.sh.localFf };
+        const ApiVoid ok3 = uploadMoe3DRowShardOn(devB, *gRef, r, target.gateExpsDev);
+        if (!ok3.has_value()) {
+            return ok3;
+        }
+        const ApiVoid ok2 = uploadMoe3DRowShardOn(devB, *uRef, r, target.upExpsDev);
+        if (!ok2.has_value()) {
+            return ok2;
+        }
+        const ApiVoid ok = uploadMoe3DColShardOn(devB, *dRef, r, target.downExpsDev);
+        if (!ok.has_value()) {
+            return ok;
+        }
+        const bool routersOk = uploadF32VecOn(devB, layer.routerWeight, target.routerWeightDev.id)
+            && uploadF32VecOn(devB, layer.sharedGateWeight, target.sharedGateWeightDev.id);
+        if (!routersOk) {
+            return std::unexpected(detail::runnerError("Failed to upload TP MoE router weights", "upload_failed"));
+        }
+        const Qwen4ExpConfig& c    = runner.m_config;
+        target.routerWeightDev     = DeviceWeight { .id = target.routerWeightDev.id, .type = gguf::TensorType::F32, .rows = c.expertCount, .cols = c.hiddenDim };
+        target.sharedGateWeightDev = DeviceWeight { .id = target.sharedGateWeightDev.id, .type = gguf::TensorType::F32, .rows = 1, .cols = c.hiddenDim };
+        target.moeOnDevice         = true;
+        return { };
+    }
+
     /// @brief Uploads sharded shared-expert and optional routed MoE weights for one TP rank (`REQ-008`, `REQ-019-01`).
     [[nodiscard]] static ApiVoid loadTpMoeShard(
         Qwen4ExpModelRunner& runner,
-        const TpShapes& sh,
-        const std::string& pfx,
-        std::size_t rank,
         LayerWeights& layer,
-        bool loadMoe)
+        const TpMoeLoadArgs& args)
     {
-        Compute::Backend& devB = *runner.m_devices[rank].backend;
-        LayerShard& target = layer.shards[rank];
-        if (const ApiVoid ok = uploadRowSliceOn(devB, *runner.m_model, pfx + "ffn_gate_shexp.weight", SliceRange { rank * sh.localShFfn, sh.localShFfn }, target.gateShexp); !ok) {
+        compute::Backend& devB = *runner.m_devices[args.rank].backend;
+        LayerShard& target     = layer.shards[args.rank];
+        const SliceRange shR { args.rank * args.sh.localShFfn, args.sh.localShFfn };
+        const ApiVoid ok6 = uploadRowSliceOn(devB, *runner.m_model, args.pfx + "ffn_gate_shexp.weight", shR, target.gateShexp);
+        if (!ok6.has_value()) {
+            return ok6;
+        }
+        const ApiVoid ok5 = uploadRowSliceOn(devB, *runner.m_model, args.pfx + "ffn_up_shexp.weight", shR, target.upShexp);
+        if (!ok5.has_value()) {
+            return ok5;
+        }
+        const ApiVoid ok4 = uploadColSliceOn(devB, *runner.m_model, args.pfx + "ffn_down_shexp.weight", shR, target.downShexp);
+        if (!ok4.has_value()) {
+            return ok4;
+        }
+        return args.loadMoe ? loadTpRoutedMoeShard(runner, devB, layer, args) : ApiVoid { };
+    }
+
+    /// @brief Loads one TP rank slice of trunk layer `i` (`REQ-008`, `REQ-019-01`).
+    [[nodiscard]] static ApiVoid loadTpRankSlice(
+        Qwen4ExpModelRunner& runner,
+        LayerWeights& layer,
+        const TpMoeLoadArgs& args,
+        std::uint32_t layerCr)
+    {
+        LayerShard& target = layer.shards[args.rank];
+        target.deviceIdx   = args.rank;
+        ++runner.m_perDeviceLayerCounts[args.rank];
+        const ApiVoid ok = loadHcWeights(*runner.m_devices[args.rank].backend, *runner.m_model, args.pfx, layer, target);
+        if (!ok.has_value()) {
             return ok;
         }
-        if (const ApiVoid ok = uploadRowSliceOn(devB, *runner.m_model, pfx + "ffn_up_shexp.weight", SliceRange { rank * sh.localShFfn, sh.localShFfn }, target.upShexp); !ok) {
-            return ok;
+        const ApiVoid attn = layer.isRecurrent ? loadTpDeltaNetShard(runner, args.sh, args.pfx, args.rank, target) : loadTpFullAttnShard(runner, args.sh, args.pfx, args.rank, target);
+        if (!attn.has_value()) {
+            return attn;
         }
-        if (const ApiVoid ok = uploadColSliceOn(devB, *runner.m_model, pfx + "ffn_down_shexp.weight", SliceRange { rank * sh.localShFfn, sh.localShFfn }, target.downShexp); !ok) {
-            return ok;
+        if (!layer.isRecurrent) {
+            const ApiVoid qsa = loadQsaInto(runner, *runner.m_devices[args.rank].backend, args.pfx, layerCr, target);
+            if (!qsa.has_value()) {
+                return qsa;
+            }
+            layer.hasQsa = layer.hasQsa || target.hasQsa;
         }
-        if (!loadMoe) {
-            return { };
-        }
-        const std::optional<Gguf::TensorRef> gRef = runner.m_model->findTensor(pfx + "ffn_gate_exps.weight");
-        const std::optional<Gguf::TensorRef> uRef = runner.m_model->findTensor(pfx + "ffn_up_exps.weight");
-        const std::optional<Gguf::TensorRef> dRef = runner.m_model->findTensor(pfx + "ffn_down_exps.weight");
-        if (!gRef || !uRef || !dRef) {
-            return { };
-        }
-        if (const ApiVoid ok = uploadMoe3DRowShardOn(devB, *gRef, SliceRange { rank * sh.localFf, sh.localFf }, target.gateExpsDev); !ok) {
-            return ok;
-        }
-        if (const ApiVoid ok = uploadMoe3DRowShardOn(devB, *uRef, SliceRange { rank * sh.localFf, sh.localFf }, target.upExpsDev); !ok) {
-            return ok;
-        }
-        if (const ApiVoid ok = uploadMoe3DColShardOn(devB, *dRef, SliceRange { rank * sh.localFf, sh.localFf }, target.downExpsDev); !ok) {
-            return ok;
-        }
-        if (!uploadF32VecOn(devB, layer.routerWeight, target.routerWeightDev.id)
-            || !uploadF32VecOn(devB, layer.sharedGateWeight, target.sharedGateWeightDev.id)) {
-            return std::unexpected(detail::runnerError("Failed to upload TP MoE router weights", "upload_failed"));
-        }
-        const Qwen4ExpConfig& c = runner.m_config;
-        target.routerWeightDev = DeviceWeight { .id = target.routerWeightDev.id, .type = Gguf::TensorType::F32, .rows = c.expertCount, .cols = c.hiddenDim };
-        target.sharedGateWeightDev = DeviceWeight { .id = target.sharedGateWeightDev.id, .type = Gguf::TensorType::F32, .rows = 1, .cols = c.hiddenDim };
-        target.moeOnDevice = true;
-        return { };
+        return loadTpMoeShard(runner, layer, args);
     }
 
     /// @brief Loads one trunk layer across all TP ranks (`REQ-008`, `REQ-019-01`).
@@ -2050,40 +2228,27 @@ struct RunnerInitOps {
         bool loadMoe)
     {
         const Qwen4ExpConfig& c = runner.m_config;
-        const std::string pfx = "blk." + std::to_string(i) + ".";
-        LayerWeights& l = runner.m_layers[i];
-        l.deviceIdx = 0;
-        l.isRecurrent = c.recurrentLayers[i];
-        l.hasPle = c.pleLayers[i];
-        l.shards.resize(sh.tp);
-        if (const ApiVoid ok = loadHostLayerMeta(*runner.m_model, pfx, l); !ok) {
-            return ok;
+        const std::string pfx   = "blk." + std::to_string(i) + ".";
+        LayerWeights& layer     = runner.m_layers[i];
+        layer.deviceIdx         = 0;
+        layer.isRecurrent       = c.recurrentLayers[i];
+        layer.hasPle            = c.pleLayers[i];
+        layer.shards.resize(sh.tp);
+        const ApiVoid ok2 = loadHostLayerMeta(*runner.m_model, pfx, layer);
+        if (!ok2.has_value()) {
+            return ok2;
         }
-        if (l.hasPle) {
-            if (const ApiVoid ok = loadPleWeights(*runner.m_devices[0].backend, *runner.m_model, c, pfx, l); !ok) {
+        if (layer.hasPle) {
+            const ApiVoid ok = loadPleWeights(*runner.m_devices[0].backend, *runner.m_model, c, pfx, layer);
+            if (!ok.has_value()) {
                 return ok;
             }
         }
         const std::uint32_t layerCr = (i < c.indexerCompressRatios.size()) ? c.indexerCompressRatios[i] : c.indexerCompressRatio;
         for (std::size_t r = 0; r < sh.tp; ++r) {
-            LayerShard& target = l.shards[r];
-            target.deviceIdx = r;
-            ++runner.m_perDeviceLayerCounts[r];
-            if (const ApiVoid ok = loadHcWeights(*runner.m_devices[r].backend, *runner.m_model, pfx, l, target); !ok) {
-                return ok;
-            }
-            const ApiVoid attn = l.isRecurrent ? loadTpDeltaNetShard(runner, sh, pfx, r, target) : loadTpFullAttnShard(runner, sh, pfx, r, target);
-            if (!attn) {
-                return attn;
-            }
-            if (!l.isRecurrent) {
-                if (const ApiVoid qsa = loadQsaInto(runner, *runner.m_devices[r].backend, pfx, layerCr, target); !qsa) {
-                    return qsa;
-                }
-                l.hasQsa = l.hasQsa || target.hasQsa;
-            }
-            if (const ApiVoid moe = loadTpMoeShard(runner, sh, pfx, r, l, loadMoe); !moe) {
-                return moe;
+            const ApiVoid rk = loadTpRankSlice(runner, layer, TpMoeLoadArgs { sh, pfx, r, loadMoe }, layerCr);
+            if (!rk.has_value()) {
+                return rk;
             }
         }
         return { };
@@ -2091,7 +2256,7 @@ struct RunnerInitOps {
 
     /// @brief Allocates core Hyper-Connection scratch buffers on `slot` (`REQ-019-01`).
     [[nodiscard]] static bool allocHcOnlyScratch(
-        Compute::Backend& devB,
+        compute::Backend& devB,
         const Qwen4ExpConfig& c,
         std::size_t hcDim,
         DeviceSlot& slot) noexcept
@@ -2106,7 +2271,7 @@ struct RunnerInitOps {
 
     /// @brief Allocates routed MoE scratch buffers on `slot` (`REQ-019-01`).
     [[nodiscard]] static bool allocMoeOnlyScratch(
-        Compute::Backend& devB,
+        compute::Backend& devB,
         const Qwen4ExpConfig& c,
         std::size_t localFf,
         DeviceSlot& slot) noexcept
@@ -2119,55 +2284,67 @@ struct RunnerInitOps {
             && allocF32On(devB, static_cast<std::size_t>(c.expertUsedCount) * c.hiddenDim, slot.bufMoeOut);
     }
 
+    /// @brief Allocates a descriptor table of F32 device buffers (`REQ-019-01`).
+    template <std::size_t N>
+    [[nodiscard]] static bool allocF32OnTable(compute::Backend& devB, const std::array<std::pair<std::size_t, BufId*>, N>& specs) noexcept
+    {
+        return std::all_of(specs.begin(), specs.end(), [&devB](const std::pair<std::size_t, BufId*>& s) noexcept {
+            return allocF32On(devB, s.first, *s.second);
+        });
+    }
+
     /// @brief Allocates recurrent, attention, and shared-expert scratch buffers on `slot` (`REQ-019-01`).
     [[nodiscard]] static bool allocLayerScratch(
-        Compute::Backend& devB,
+        compute::Backend& devB,
         const TpShapes& sh,
         DeviceSlot& slot) noexcept
     {
-        return allocF32On(devB, sh.localConvDim + sh.localValDim, slot.bufQkvGate)
-            && allocF32On(devB, sh.localConvDim, slot.bufQkv)
-            && allocF32On(devB, sh.localValDim, slot.bufZGate)
-            && allocF32On(devB, sh.localSsmV * 2, slot.bufBetaAlpha)
-            && allocF32On(devB, sh.localSsmV, slot.bufBetaRaw)
-            && allocF32On(devB, sh.localSsmV, slot.bufAlphaRaw)
-            && allocF32On(devB, sh.localConvDim, slot.bufConvOut)
-            && allocF32On(devB, sh.localValDim, slot.bufGdnQ)
-            && allocF32On(devB, sh.localValDim, slot.bufGdnK)
-            && allocF32On(devB, sh.localValDim, slot.bufGdnV)
-            && allocF32On(devB, sh.localSsmV, slot.bufDecay)
-            && allocF32On(devB, sh.localSsmV, slot.bufBeta)
-            && allocF32On(devB, sh.localValDim, slot.bufGdnOut)
-            && allocF32On(devB, sh.localQDim * 2, slot.bufQFull)
-            && allocF32On(devB, sh.localQDim, slot.bufQ)
-            && allocF32On(devB, sh.localQDim, slot.bufQGate)
-            && allocF32On(devB, sh.localKvDim, slot.bufK)
-            && allocF32On(devB, sh.localKvDim, slot.bufV)
-            && allocF32On(devB, sh.localQDim, slot.bufAttnOut)
-            && allocF32On(devB, sh.localShFfn, slot.bufShGate)
-            && allocF32On(devB, sh.localShFfn, slot.bufShUp);
+        const std::array<std::pair<std::size_t, BufId*>, 21> specs { {
+            { sh.localConvDim + sh.localValDim, &slot.bufQkvGate },
+            { sh.localConvDim, &slot.bufQkv },
+            { sh.localValDim, &slot.bufZGate },
+            { sh.localSsmV * 2, &slot.bufBetaAlpha },
+            { sh.localSsmV, &slot.bufBetaRaw },
+            { sh.localSsmV, &slot.bufAlphaRaw },
+            { sh.localConvDim, &slot.bufConvOut },
+            { sh.localValDim, &slot.bufGdnQ },
+            { sh.localValDim, &slot.bufGdnK },
+            { sh.localValDim, &slot.bufGdnV },
+            { sh.localSsmV, &slot.bufDecay },
+            { sh.localSsmV, &slot.bufBeta },
+            { sh.localValDim, &slot.bufGdnOut },
+            { sh.localQDim * 2, &slot.bufQFull },
+            { sh.localQDim, &slot.bufQ },
+            { sh.localQDim, &slot.bufQGate },
+            { sh.localKvDim, &slot.bufK },
+            { sh.localKvDim, &slot.bufV },
+            { sh.localQDim, &slot.bufAttnOut },
+            { sh.localShFfn, &slot.bufShGate },
+            { sh.localShFfn, &slot.bufShUp },
+        } };
+        return allocF32OnTable(devB, specs) && (slot.bufAttnOut != compute::invalidBufferId);
     }
 
     /// @brief Allocates output logits and sampling index buffers on `slot` (`REQ-019-01`).
-    [[nodiscard]] static bool allocOutputScratch(Compute::Backend& devB, std::size_t vocabRows, DeviceSlot& slot) noexcept
+    [[nodiscard]] static bool allocOutputScratch(compute::Backend& devB, std::size_t vocabRows, DeviceSlot& slot) noexcept
     {
         if (!allocF32On(devB, vocabRows, slot.bufLogits)
             || !allocF32On(devB, 1, slot.bufArgmaxVal)
             || !allocF32On(devB, 256, slot.bufTopKVals)) {
             return false;
         }
-        const std::expected<BufId, Compute::ErrorCode> idxBuf = devB.allocate(sizeof(std::uint32_t));
-        const std::expected<BufId, Compute::ErrorCode> topKIdsBuf = devB.allocate(256 * sizeof(std::uint32_t));
+        const std::expected<BufId, compute::ErrorCode> idxBuf     = devB.allocate(sizeof(std::uint32_t));
+        const std::expected<BufId, compute::ErrorCode> topKIdsBuf = devB.allocate(256 * sizeof(std::uint32_t));
         if (!idxBuf || !topKIdsBuf) {
             return false;
         }
         slot.bufArgmaxIdx.value = idxBuf->value;
-        slot.bufTopKIds.value = topKIdsBuf->value;
+        slot.bufTopKIds.value   = topKIdsBuf->value;
         return true;
     }
 
     /// @brief Allocates MTP scratch buffers on `slot` (`REQ-019-01`).
-    [[nodiscard]] static bool allocMtpScratch(Compute::Backend& devB, const Qwen4ExpConfig& c, std::size_t hcDim, DeviceSlot& slot) noexcept
+    [[nodiscard]] static bool allocMtpScratch(compute::Backend& devB, const Qwen4ExpConfig& c, std::size_t hcDim, DeviceSlot& slot) noexcept
     {
         return allocF32On(devB, hcDim, slot.bufMtpLastHidden)
             && allocF32On(devB, hcDim, slot.bufMtpChainHidden)
@@ -2180,23 +2357,23 @@ struct RunnerInitOps {
     [[nodiscard]] static ApiVoid allocQsaScratchAll(Qwen4ExpModelRunner& runner) noexcept
     {
         const Qwen4ExpConfig& c = runner.m_config;
-        if (!runner.m_qsaActive || c.indexerHeadCount == 0 || c.indexerKeyLength == 0 || c.indexerCompressRatio == 0 || c.indexerTopK == 0) {
+        if (!runner.m_qsaActive || (c.indexerHeadCount == 0) || (c.indexerKeyLength == 0) || (c.indexerCompressRatio == 0) || (c.indexerTopK == 0)) {
             return { };
         }
-        const std::size_t idxDim = c.indexerKeyLength;
+        const std::size_t idxDim   = c.indexerKeyLength;
         const std::size_t topPools = c.indexerTopK / c.indexerCompressRatio;
-        const std::size_t maxSel = topPools * c.indexerCompressRatio + (c.indexerCompressRatio - 1);
+        const std::size_t maxSel   = topPools * c.indexerCompressRatio + (c.indexerCompressRatio - 1);
         for (std::size_t d = 0; d < runner.m_devices.size(); ++d) {
             if (runner.m_perDeviceLayerCounts[d] == 0) {
                 continue;
             }
-            DeviceSlot& slot = runner.m_devices[d];
-            Compute::Backend& devB = *slot.backend;
+            DeviceSlot& slot       = runner.m_devices[d];
+            compute::Backend& devB = *slot.backend;
             if (!allocF32On(devB, idxDim, slot.bufIdxKRaw) || !allocF32On(devB, static_cast<std::size_t>(c.indexerHeadCount) * idxDim, slot.bufIdxQ)) {
                 return std::unexpected(detail::runnerError("Failed to allocate QSA scratch buffers", "alloc_failed"));
             }
-            const std::expected<BufId, Compute::ErrorCode> si = devB.allocate(maxSel * sizeof(std::uint32_t));
-            const std::expected<BufId, Compute::ErrorCode> sc = devB.allocate(sizeof(std::uint32_t));
+            const std::expected<BufId, compute::ErrorCode> si = devB.allocate(maxSel * sizeof(std::uint32_t));
+            const std::expected<BufId, compute::ErrorCode> sc = devB.allocate(sizeof(std::uint32_t));
             if (!si || !sc) {
                 return std::unexpected(detail::runnerError("Failed to allocate QSA index scratch buffers", "alloc_failed"));
             }
@@ -2220,7 +2397,7 @@ struct RunnerInitOps {
         runner.m_hRouterLogits.resize(c.expertCount);
         runner.m_hMoeOut.resize(c.hiddenDim);
         runner.m_hShOut.resize(c.hiddenDim);
-        if (hasAnyPle && pleTotalDim > 0) {
+        if (hasAnyPle && (pleTotalDim > 0)) {
             runner.m_hPleEmb.resize(pleTotalDim);
             runner.m_hPleKey.resize(hcDim);
             runner.m_hPleVal.resize(c.hiddenDim);
@@ -2233,9 +2410,9 @@ struct RunnerInitOps {
     }
 
     /// @brief Checks whether native MTP tensors exist for `mtpPfx` (`REQ-019-01`).
-    [[nodiscard]] static bool hasMtpTensors(const Gguf::ShardedModel& model, const Qwen4ExpConfig& c, const Qwen4ExpRunnerOptions& opts, const std::string& mtpPfx) noexcept
+    [[nodiscard]] static bool hasMtpTensors(const gguf::ShardedModel& model, const Qwen4ExpConfig& c, const Qwen4ExpRunnerOptions& opts, const std::string& mtpPfx) noexcept
     {
-        return opts.enableMtp && opts.dflashModelPath.empty() && c.numMtpLayers >= 1
+        return opts.enableMtp && opts.dflashModelPath.empty() && (c.numMtpLayers >= 1)
             && model.findTensor(mtpPfx + "nextn.enorm.weight").has_value()
             && model.findTensor(mtpPfx + "nextn.hnorm.weight").has_value()
             && model.findTensor(mtpPfx + "nextn.eh_proj.weight").has_value()
@@ -2246,6 +2423,90 @@ struct RunnerInitOps {
             && model.findTensor(mtpPfx + "ffn_gate_exps.weight").has_value();
     }
 
+    /// @brief Uploads host MTP norms and metadata arrays for TP setup (`REQ-008`, `REQ-019-01`).
+    struct TpMtpNorms {
+        std::vector<float> eNorm;
+        std::vector<float> hNorm;
+        std::vector<float> hcHeadNorm;
+    };
+
+    /// @brief Loads host MTP norm vectors and prepares shard slots (`REQ-008`, `REQ-019-01`).
+    [[nodiscard]] static ApiVoid initTpMtpHostNorms(
+        const gguf::ShardedModel& model,
+        const std::string& mtpPfx,
+        std::size_t tp,
+        MtpBlock& mtp,
+        TpMtpNorms& norms)
+    {
+        const ApiVoid ok1 = loadHostF32(model, mtpPfx + "nextn.enorm.weight", norms.eNorm);
+        if (!ok1.has_value()) {
+            return ok1;
+        }
+        const ApiVoid ok2 = loadHostF32(model, mtpPfx + "nextn.hnorm.weight", norms.hNorm);
+        if (!ok2.has_value()) {
+            return ok2;
+        }
+        const ApiVoid ok3 = loadHostF32(model, mtpPfx + "nextn.hc_head_norm.weight", norms.hcHeadNorm);
+        if (!ok3.has_value()) {
+            return ok3;
+        }
+        mtp.eNormElems      = norms.eNorm.size();
+        mtp.hNormElems      = norms.hNorm.size();
+        mtp.hcHeadNormElems = norms.hcHeadNorm.size();
+        mtp.eNormShards.assign(tp, compute::invalidBufferId);
+        mtp.hNormShards.assign(tp, compute::invalidBufferId);
+        mtp.ehProjShards.resize(tp);
+        mtp.hcHeadNormShards.assign(tp, compute::invalidBufferId);
+        mtp.hcHeadDownShards.resize(tp);
+        mtp.hcHeadUpShards.resize(tp);
+        mtp.layer.shards.resize(tp);
+        return loadHostLayerMeta(model, mtpPfx, mtp.layer);
+    }
+
+    /// @brief Uploads one TP rank's MTP norms, projections, attention, MoE, and scratch (`REQ-008`, `REQ-019-01`).
+    [[nodiscard]] static ApiVoid loadTpMtpRank(
+        Qwen4ExpModelRunner& runner,
+        const TpMoeLoadArgs& args,
+        const TpMtpNorms& norms,
+        MtpBlock& mtp)
+    {
+        compute::Backend& devB = *runner.m_devices[args.rank].backend;
+        const bool normsOk     = uploadF32VecOn(devB, norms.eNorm, mtp.eNormShards[args.rank])
+            && uploadF32VecOn(devB, norms.hNorm, mtp.hNormShards[args.rank])
+            && uploadF32VecOn(devB, norms.hcHeadNorm, mtp.hcHeadNormShards[args.rank]);
+        if (!normsOk) {
+            return std::unexpected(detail::runnerError("Failed to upload TP MTP norm weights", "upload_failed"));
+        }
+        const ApiVoid ok1 = uploadDeviceOn(devB, *runner.m_model, args.pfx + "nextn.eh_proj.weight", mtp.ehProjShards[args.rank]);
+        if (!ok1.has_value()) {
+            return ok1;
+        }
+        const ApiVoid ok2 = uploadDeviceOn(devB, *runner.m_model, args.pfx + "nextn.hc_head_down.weight", mtp.hcHeadDownShards[args.rank]);
+        if (!ok2.has_value()) {
+            return ok2;
+        }
+        const ApiVoid ok3 = uploadDeviceOn(devB, *runner.m_model, args.pfx + "nextn.hc_head_up.weight", mtp.hcHeadUpShards[args.rank]);
+        if (!ok3.has_value()) {
+            return ok3;
+        }
+        mtp.layer.shards[args.rank].deviceIdx = args.rank;
+        const ApiVoid ok4                     = loadHcWeights(devB, *runner.m_model, args.pfx, mtp.layer, mtp.layer.shards[args.rank]);
+        if (!ok4.has_value()) {
+            return ok4;
+        }
+        const ApiVoid ok5 = loadTpFullAttnShard(runner, args.sh, args.pfx, args.rank, mtp.layer.shards[args.rank]);
+        if (!ok5.has_value()) {
+            return ok5;
+        }
+        const ApiVoid ok6 = loadTpMoeShard(runner, mtp.layer, args);
+        if (!ok6.has_value()) {
+            return ok6;
+        }
+        return allocMtpScratch(devB, runner.m_config, args.sh.hcDim, runner.m_devices[args.rank])
+            ? ApiVoid { }
+            : std::unexpected(detail::runnerError("Failed to allocate TP MTP scratch buffers", "alloc_failed"));
+    }
+
     /// @brief Loads native Qwen4 MTP block sharded across TP ranks (`REQ-008`, `REQ-019-01`).
     [[nodiscard]] static ApiVoid loadTpMtp(
         Qwen4ExpModelRunner& runner,
@@ -2253,75 +2514,31 @@ struct RunnerInitOps {
         std::size_t perRankUsed,
         const std::pair<std::size_t, bool>& gpuBudget)
     {
-        const Qwen4ExpConfig& c = runner.m_config;
+        const Qwen4ExpConfig& c  = runner.m_config;
         const std::string mtpPfx = "blk." + std::to_string(c.numLayers) + ".";
         if (!hasMtpTensors(*runner.m_model, c, runner.m_options, mtpPfx) || !hasSupportedMoeRefs(*runner.m_model, mtpPfx)) {
             return { };
         }
-        const Gguf::TensorRef gRef = *runner.m_model->findTensor(mtpPfx + "ffn_gate_exps.weight");
-        const Gguf::TensorRef uRef = *runner.m_model->findTensor(mtpPfx + "ffn_up_exps.weight");
-        const Gguf::TensorRef dRef = *runner.m_model->findTensor(mtpPfx + "ffn_down_exps.weight");
+        const gguf::TensorRef gRef    = *runner.m_model->findTensor(mtpPfx + "ffn_gate_exps.weight");
+        const gguf::TensorRef uRef    = *runner.m_model->findTensor(mtpPfx + "ffn_up_exps.weight");
+        const gguf::TensorRef dRef    = *runner.m_model->findTensor(mtpPfx + "ffn_down_exps.weight");
         const std::size_t mtpShardMoe = (gRef.data.size() + uRef.data.size() + dRef.data.size()) / sh.tp;
-        if (gpuBudget.second && perRankUsed + mtpShardMoe > gpuBudget.first) {
+        if (gpuBudget.second && (perRankUsed + mtpShardMoe > gpuBudget.first)) {
             return { };
         }
         MtpBlock mtp;
-        std::vector<float> eNormHost;
-        std::vector<float> hNormHost;
-        std::vector<float> hcHeadNormHost;
-        if (const ApiVoid ok = loadHostF32(*runner.m_model, mtpPfx + "nextn.enorm.weight", eNormHost); !ok) {
-            return ok;
-        }
-        if (const ApiVoid ok = loadHostF32(*runner.m_model, mtpPfx + "nextn.hnorm.weight", hNormHost); !ok) {
-            return ok;
-        }
-        if (const ApiVoid ok = loadHostF32(*runner.m_model, mtpPfx + "nextn.hc_head_norm.weight", hcHeadNormHost); !ok) {
-            return ok;
-        }
-        mtp.eNormElems = eNormHost.size();
-        mtp.hNormElems = hNormHost.size();
-        mtp.hcHeadNormElems = hcHeadNormHost.size();
-        mtp.eNormShards.assign(sh.tp, Compute::invalidBufferId);
-        mtp.hNormShards.assign(sh.tp, Compute::invalidBufferId);
-        mtp.ehProjShards.resize(sh.tp);
-        mtp.hcHeadNormShards.assign(sh.tp, Compute::invalidBufferId);
-        mtp.hcHeadDownShards.resize(sh.tp);
-        mtp.hcHeadUpShards.resize(sh.tp);
-        mtp.layer.shards.resize(sh.tp);
-        if (const ApiVoid ok = loadHostLayerMeta(*runner.m_model, mtpPfx, mtp.layer); !ok) {
-            return ok;
+        TpMtpNorms norms;
+        const ApiVoid initOk = initTpMtpHostNorms(*runner.m_model, mtpPfx, sh.tp, mtp, norms);
+        if (!initOk.has_value()) {
+            return initOk;
         }
         for (std::size_t r = 0; r < sh.tp; ++r) {
-            Compute::Backend& devB = *runner.m_devices[r].backend;
-            if (!uploadF32VecOn(devB, eNormHost, mtp.eNormShards[r])
-                || !uploadF32VecOn(devB, hNormHost, mtp.hNormShards[r])
-                || !uploadF32VecOn(devB, hcHeadNormHost, mtp.hcHeadNormShards[r])) {
-                return std::unexpected(detail::runnerError("Failed to upload TP MTP norm weights", "upload_failed"));
-            }
-            if (const ApiVoid ok = uploadDeviceOn(devB, *runner.m_model, mtpPfx + "nextn.eh_proj.weight", mtp.ehProjShards[r]); !ok) {
-                return ok;
-            }
-            if (const ApiVoid ok = uploadDeviceOn(devB, *runner.m_model, mtpPfx + "nextn.hc_head_down.weight", mtp.hcHeadDownShards[r]); !ok) {
-                return ok;
-            }
-            if (const ApiVoid ok = uploadDeviceOn(devB, *runner.m_model, mtpPfx + "nextn.hc_head_up.weight", mtp.hcHeadUpShards[r]); !ok) {
-                return ok;
-            }
-            mtp.layer.shards[r].deviceIdx = r;
-            if (const ApiVoid ok = loadHcWeights(devB, *runner.m_model, mtpPfx, mtp.layer, mtp.layer.shards[r]); !ok) {
-                return ok;
-            }
-            if (const ApiVoid ok = loadTpFullAttnShard(runner, sh, mtpPfx, r, mtp.layer.shards[r]); !ok) {
-                return ok;
-            }
-            if (const ApiVoid ok = loadTpMoeShard(runner, sh, mtpPfx, r, mtp.layer, true); !ok) {
-                return ok;
-            }
-            if (!allocMtpScratch(devB, c, sh.hcDim, runner.m_devices[r])) {
-                return std::unexpected(detail::runnerError("Failed to allocate TP MTP scratch buffers", "alloc_failed"));
+            const ApiVoid rk = loadTpMtpRank(runner, TpMoeLoadArgs { sh, mtpPfx, r, true }, norms, mtp);
+            if (!rk.has_value()) {
+                return rk;
             }
         }
-        runner.m_mtp = std::move(mtp);
+        runner.m_mtp       = std::move(mtp);
         runner.m_mtpActive = true;
         return { };
     }
@@ -2335,13 +2552,13 @@ struct RunnerInitOps {
                 std::uint64_t seen = 0;
                 while (true) {
                     while (!raw->m_tpStop.load(std::memory_order_acquire)
-                        && raw->m_tpGen.load(std::memory_order_acquire) == seen) {
+                        && (raw->m_tpGen.load(std::memory_order_acquire) == seen)) {
                         std::this_thread::yield();
                     }
                     if (raw->m_tpStop.load(std::memory_order_acquire)) {
                         return;
                     }
-                    seen = raw->m_tpGen.load(std::memory_order_acquire);
+                    seen                = raw->m_tpGen.load(std::memory_order_acquire);
                     raw->m_tpResults[r] = (*raw->m_tpTask)(r);
                     raw->m_tpPending.fetch_sub(1, std::memory_order_release);
                 }
@@ -2349,30 +2566,47 @@ struct RunnerInitOps {
         }
     }
 
+    /// @brief Allocates scratch buffers on one TP rank (`REQ-008`, `REQ-019-01`).
+    [[nodiscard]] static ApiVoid allocOneTpRankScratch(Qwen4ExpModelRunner& runner, const TpShapes& sh, std::size_t rank)
+    {
+        DeviceSlot& slot       = runner.m_devices[rank];
+        compute::Backend& devB = *slot.backend;
+        const bool coreOk      = allocHcOnlyScratch(devB, runner.m_config, sh.hcDim, slot)
+            && allocMoeOnlyScratch(devB, runner.m_config, sh.localFf, slot)
+            && allocLayerScratch(devB, sh, slot)
+            && allocOutputScratch(devB, runner.m_lmHeadShards[rank].rows, slot);
+        if (!coreOk) {
+            return std::unexpected(detail::runnerError("Failed to allocate TP device scratch buffers", "alloc_failed"));
+        }
+        const std::expected<BufId, compute::ErrorCode> expIdsBuf = devB.allocate(static_cast<std::size_t>(runner.m_config.expertUsedCount) * sizeof(std::uint32_t));
+        if (!expIdsBuf.has_value()) {
+            return std::unexpected(detail::runnerError("Failed to allocate TP expert index buffer", "alloc_failed"));
+        }
+        slot.bufExpIds.value = expIdsBuf->value;
+        if ((rank == 0) && sh.hasAnyPle && (sh.pleTotalDim > 0)) {
+            const std::array<std::pair<std::size_t, BufId*>, 3> pleSpecs { {
+                { sh.pleTotalDim, &slot.bufPleEmb },
+                { sh.hcDim, &slot.bufPleKey },
+                { runner.m_config.hiddenDim, &slot.bufPleVal },
+            } };
+            if (!allocF32OnTable(devB, pleSpecs)) {
+                return std::unexpected(detail::runnerError("Failed to allocate TP PLE scratch buffers", "alloc_failed"));
+            }
+        }
+        return { };
+    }
+
     /// @brief Allocates TP scratch buffers and resizes TP host staging arrays (`REQ-008`, `REQ-019-01`).
     [[nodiscard]] static ApiVoid allocAllTpScratch(Qwen4ExpModelRunner& runner, const TpShapes& sh)
     {
         for (std::size_t r = 0; r < sh.tp; ++r) {
-            DeviceSlot& slot = runner.m_devices[r];
-            Compute::Backend& devB = *slot.backend;
-            if (!allocHcOnlyScratch(devB, runner.m_config, sh.hcDim, slot)
-                || !allocMoeOnlyScratch(devB, runner.m_config, sh.localFf, slot)
-                || !allocLayerScratch(devB, sh, slot)
-                || !allocOutputScratch(devB, runner.m_lmHeadShards[r].rows, slot)) {
-                return std::unexpected(detail::runnerError("Failed to allocate TP device scratch buffers", "alloc_failed"));
-            }
-            const std::expected<BufId, Compute::ErrorCode> expIdsBuf = devB.allocate(static_cast<std::size_t>(runner.m_config.expertUsedCount) * sizeof(std::uint32_t));
-            if (!expIdsBuf) {
-                return std::unexpected(detail::runnerError("Failed to allocate TP expert index buffer", "alloc_failed"));
-            }
-            slot.bufExpIds.value = expIdsBuf->value;
-            if (r == 0 && sh.hasAnyPle && sh.pleTotalDim > 0) {
-                if (!allocF32On(devB, sh.pleTotalDim, slot.bufPleEmb) || !allocF32On(devB, sh.hcDim, slot.bufPleKey) || !allocF32On(devB, runner.m_config.hiddenDim, slot.bufPleVal)) {
-                    return std::unexpected(detail::runnerError("Failed to allocate TP PLE scratch buffers", "alloc_failed"));
-                }
+            const ApiVoid ok = allocOneTpRankScratch(runner, sh, r);
+            if (!ok.has_value()) {
+                return ok;
             }
         }
-        if (const ApiVoid qsa = allocQsaScratchAll(runner); !qsa) {
+        const ApiVoid qsa = allocQsaScratchAll(runner);
+        if (!qsa.has_value()) {
             return qsa;
         }
         resizeHostBuffers(runner, sh.hcDim, sh.pleTotalDim, sh.hasAnyPle);
@@ -2380,6 +2614,38 @@ struct RunnerInitOps {
         runner.m_hTpPartialsF16.assign(sh.tp, std::vector<std::uint16_t>(runner.m_config.hiddenDim));
         runner.m_tpResults.assign(sh.tp, ApiVoid { });
         return { };
+    }
+
+    /// @brief Loads all TP trunk layers within the per-rank VRAM budget (`REQ-008`, `REQ-019-01`).
+    [[nodiscard]] static std::expected<std::size_t, herald::types::APIError> loadAllTpLayers(
+        Qwen4ExpModelRunner& runner,
+        const TpShapes& sh,
+        const LayerFootprints& fp,
+        const std::pair<std::size_t, bool>& gpuBudget)
+    {
+        std::size_t perRankUsed = fp.outputBytes;
+        for (const std::size_t d : fp.denseBytes) {
+            perRankUsed += d;
+        }
+        const std::size_t targetMoe = runner.m_options.gpuMoeLayers.has_value()
+            ? std::min<std::size_t>(*runner.m_options.gpuMoeLayers, runner.m_config.numLayers)
+            : (gpuBudget.second ? runner.m_config.numLayers : 0);
+        runner.m_layers.resize(runner.m_config.numLayers);
+        for (std::uint32_t i = 0; i < runner.m_config.numLayers; ++i) {
+            const std::size_t shardMoeNeed = fp.moeBytes[i] / sh.tp;
+            const bool supported           = fp.moeSupported[i];
+            const bool fits                = !gpuBudget.second || runner.m_options.gpuMoeLayers.has_value() || ((perRankUsed + shardMoeNeed) <= gpuBudget.first);
+            const bool loadMoe             = supported && (runner.m_gpuMoeLayerCount < targetMoe) && fits;
+            const ApiVoid ok               = loadTpLayer(runner, sh, i, loadMoe);
+            if (!ok.has_value()) {
+                return std::unexpected(ok.error());
+            }
+            if (loadMoe) {
+                ++runner.m_gpuMoeLayerCount;
+                perRankUsed += shardMoeNeed;
+            }
+        }
+        return perRankUsed;
     }
 
     /// @brief Completes tensor-parallel initialization (`REQ-008`, `REQ-019-01`).
@@ -2392,54 +2658,41 @@ struct RunnerInitOps {
             return std::unexpected(detail::runnerError("DFlash2 is not supported in tensor-parallel mode", "unsupported_mode"));
         }
         const std::expected<TpShapes, herald::types::APIError> sh = validateTpShapes(runner.m_config, runner.m_options, runner.m_devices.size());
-        if (!sh) {
+        if (!sh.has_value()) {
             return std::unexpected(sh.error());
         }
-        runner.m_tensorParallel = true;
-        runner.m_tpSize = sh->tp;
-        runner.m_tpLocalQHeads = sh->localQHeads;
-        runner.m_tpLocalKVHeads = sh->localKVHeads;
-        runner.m_tpLocalSsmG = sh->localSsmG;
-        runner.m_tpLocalSsmV = sh->localSsmV;
-        runner.m_tpLocalExpFfn = sh->localFf;
-        runner.m_tpLocalShFfn = sh->localShFfn;
+        runner.m_tensorParallel  = true;
+        runner.m_tpSize          = sh->tp;
+        runner.m_tpLocalQHeads   = sh->localQHeads;
+        runner.m_tpLocalKVHeads  = sh->localKVHeads;
+        runner.m_tpLocalSsmG     = sh->localSsmG;
+        runner.m_tpLocalSsmV     = sh->localSsmV;
+        runner.m_tpLocalExpFfn   = sh->localFf;
+        runner.m_tpLocalShFfn    = sh->localShFfn;
         runner.m_outputDeviceIdx = 0;
-        if (const ApiVoid ok = bindHost(*runner.m_model, "token_embd.weight", runner.m_tokEmbd); !ok) {
+        const ApiVoid ok2        = bindHost(*runner.m_model, "token_embd.weight", runner.m_tokEmbd);
+        if (!ok2.has_value()) {
+            return ok2;
+        }
+        const ApiVoid pleOk = sh->hasAnyPle ? bindPleTable(runner) : ApiVoid { };
+        if (!pleOk.has_value()) {
+            return pleOk;
+        }
+        const ApiVoid ok = loadTpOutputShards(runner, *sh, hasOutputWeight);
+        if (!ok.has_value()) {
             return ok;
         }
-        if (sh->hasAnyPle) {
-            if (const ApiVoid ok = bindHost(*runner.m_model, "per_layer_token_embd.weight", runner.m_pleTable); !ok) {
-                return ok;
-            }
+        const std::pair<std::size_t, bool> gpuBudget                   = computeMinTpGpuBudget(runner);
+        const std::expected<std::size_t, herald::types::APIError> used = loadAllTpLayers(runner, *sh, fp, gpuBudget);
+        if (!used.has_value()) {
+            return std::unexpected(used.error());
         }
-        if (const ApiVoid ok = loadTpOutputShards(runner, *sh, hasOutputWeight); !ok) {
-            return ok;
-        }
-        const std::pair<std::size_t, bool> gpuBudget = computeMinTpGpuBudget(runner);
-        std::size_t perRankUsed = fp.outputBytes;
-        for (const std::size_t d : fp.denseBytes) {
-            perRankUsed += d;
-        }
-        const std::size_t targetMoe = runner.m_options.gpuMoeLayers.has_value()
-            ? std::min<std::size_t>(*runner.m_options.gpuMoeLayers, runner.m_config.numLayers)
-            : (gpuBudget.second ? runner.m_config.numLayers : 0);
-        runner.m_layers.resize(runner.m_config.numLayers);
-        for (std::uint32_t i = 0; i < runner.m_config.numLayers; ++i) {
-            const std::size_t shardMoeNeed = fp.moeBytes[i] / sh->tp;
-            const bool loadMoe = fp.moeSupported[i] && runner.m_gpuMoeLayerCount < targetMoe
-                && (!gpuBudget.second || runner.m_options.gpuMoeLayers.has_value() || perRankUsed + shardMoeNeed <= gpuBudget.first);
-            if (const ApiVoid ok = loadTpLayer(runner, *sh, i, loadMoe); !ok) {
-                return ok;
-            }
-            if (loadMoe) {
-                ++runner.m_gpuMoeLayerCount;
-                perRankUsed += shardMoeNeed;
-            }
-        }
-        if (const ApiVoid sc = allocAllTpScratch(runner, *sh); !sc) {
+        const ApiVoid sc = allocAllTpScratch(runner, *sh);
+        if (!sc.has_value()) {
             return sc;
         }
-        if (const ApiVoid mtp = loadTpMtp(runner, *sh, perRankUsed, gpuBudget); !mtp) {
+        const ApiVoid mtp = loadTpMtp(runner, *sh, *used, gpuBudget);
+        if (!mtp.has_value()) {
             return mtp;
         }
         spawnTpWorkers(runner, sh->tp);
@@ -2451,28 +2704,28 @@ struct RunnerInitOps {
         const Qwen4ExpModelRunner& runner,
         std::size_t& totalBudget)
     {
-        const Qwen4ExpConfig& c = runner.m_config;
+        const Qwen4ExpConfig& c      = runner.m_config;
         const std::size_t numDevices = runner.m_devices.size();
         std::vector<std::size_t> budget(numDevices, 0);
-        totalBudget = 0;
-        const std::size_t estKvBytes = Compute::kvCacheRowBytes(runner.m_options.kvCacheType, static_cast<std::size_t>(c.numKVHeads) * c.headDim)
+        totalBudget                  = 0;
+        const std::size_t estKvBytes = compute::kvCacheRowBytes(runner.m_options.kvCacheType, static_cast<std::size_t>(c.numKVHeads) * c.headDim)
             * std::min<std::size_t>(runner.m_options.maxContextTokens, 8192) * 2ULL;
         std::size_t qsaLayers = 0;
         for (const bool rec : c.recurrentLayers) {
-            qsaLayers += rec ? 0 : 1;
+            qsaLayers += rec ? std::size_t { 0 } : std::size_t { 1 };
         }
         const std::size_t estKvState = qsaLayers * estKvBytes + (c.numLayers - qsaLayers) * (2ULL * 1024ULL * 1024ULL);
         for (std::size_t d = 0; d < numDevices; ++d) {
-            const Compute::Backend& b = *runner.m_devices[d].backend;
+            const compute::Backend& b        = *runner.m_devices[d].backend;
             const std::size_t totalGlobalMem = b.deviceGlobalMemBytes();
-            if (b.info().kind == Compute::BackendKind::CpuReference || totalGlobalMem == 0) {
+            if ((b.info().kind == compute::BackendKind::CpuReference) || (totalGlobalMem == 0)) {
                 continue;
             }
-            const Compute::DeviceTopologyInfo topo = b.deviceTopology();
-            const std::size_t dispOff = (d == 0 && numDevices > 1) ? (2600ULL * 1024ULL * 1024ULL) : 0ULL;
-            const std::size_t baseFree = (topo.freeMemBytes > 0) ? topo.freeMemBytes : ((totalGlobalMem > dispOff) ? (totalGlobalMem - dispOff) : 0ULL);
-            const std::size_t reserve = (estKvState / numDevices) + (1024ULL * 1024ULL * 1024ULL);
-            budget[d] = (baseFree > reserve) ? (baseFree - reserve) : 0;
+            const compute::DeviceTopologyInfo topo = b.deviceTopology();
+            const std::size_t dispOff              = ((d == 0) && (numDevices > 1)) ? (2600ULL * 1024ULL * 1024ULL) : 0ULL;
+            const std::size_t baseFree             = (topo.freeMemBytes > 0) ? topo.freeMemBytes : ((totalGlobalMem > dispOff) ? (totalGlobalMem - dispOff) : 0ULL);
+            const std::size_t reserve              = (estKvState / numDevices) + (1024ULL * 1024ULL * 1024ULL);
+            budget[d]                              = (baseFree > reserve) ? (baseFree - reserve) : 0;
             totalBudget += budget[d];
         }
         return budget;
@@ -2481,101 +2734,105 @@ struct RunnerInitOps {
     /// @brief Loads host token/PLE tables and output-device LM head (`REQ-019-01`).
     [[nodiscard]] static ApiVoid loadPpOutputWeights(Qwen4ExpModelRunner& runner, const ModelDims& dims)
     {
-        if (const ApiVoid ok = bindHost(*runner.m_model, "token_embd.weight", runner.m_tokEmbd); !ok) {
-            return ok;
+        const ApiVoid ok5 = bindHost(*runner.m_model, "token_embd.weight", runner.m_tokEmbd);
+        if (!ok5) {
+            return ok5;
         }
-        Compute::Backend& outB = *runner.m_devices[runner.m_outputDeviceIdx].backend;
-        if (const ApiVoid ok = loadHostF32(*runner.m_model, "output_hc_norm.weight", runner.m_outputHcNorm); !ok) {
-            return ok;
+        compute::Backend& outB = *runner.m_devices[runner.m_outputDeviceIdx].backend;
+        const ApiVoid ok4      = loadHostF32(*runner.m_model, "output_hc_norm.weight", runner.m_outputHcNorm);
+        if (!ok4) {
+            return ok4;
         }
         if (!uploadF32VecOn(outB, runner.m_outputHcNorm, runner.m_outputHcNormDev)) {
             return std::unexpected(detail::runnerError("Failed to upload output_hc_norm.weight", "upload_failed"));
         }
         runner.m_outputHcNormElems = runner.m_outputHcNorm.size();
-        if (const ApiVoid ok = uploadDeviceOn(outB, *runner.m_model, "output_hc_down.weight", runner.m_outputHcDown); !ok) {
-            return ok;
+        const ApiVoid ok3          = uploadDeviceOn(outB, *runner.m_model, "output_hc_down.weight", runner.m_outputHcDown);
+        if (!ok3) {
+            return ok3;
         }
-        if (const ApiVoid ok = uploadDeviceOn(outB, *runner.m_model, "output_hc_up.weight", runner.m_outputHcUp); !ok) {
-            return ok;
+        const ApiVoid ok2 = uploadDeviceOn(outB, *runner.m_model, "output_hc_up.weight", runner.m_outputHcUp);
+        if (!ok2) {
+            return ok2;
         }
         const std::string_view lmHeadName = dims.hasOutputWeight ? "output.weight" : "token_embd.weight";
-        if (const ApiVoid ok = uploadDeviceOn(outB, *runner.m_model, lmHeadName, runner.m_lmHead); !ok) {
+        const ApiVoid ok                  = uploadDeviceOn(outB, *runner.m_model, lmHeadName, runner.m_lmHead);
+        if (!ok) {
             return ok;
         }
-        return dims.hasAnyPle ? bindHost(*runner.m_model, "per_layer_token_embd.weight", runner.m_pleTable) : ApiVoid { };
+        return dims.hasAnyPle ? bindPleTable(runner) : ApiVoid { };
+    }
+
+    /// @brief Uploads PP DeltaNet recurrent weights and allocates state buffers (`REQ-019-01`).
+    [[nodiscard]] static ApiVoid loadPpRecurrentWeights(
+        compute::Backend& devB,
+        const gguf::ShardedModel& model,
+        const Qwen4ExpConfig& c,
+        const std::pair<const ModelDims*, const std::string*>& ctx,
+        LayerWeights& layer)
+    {
+        const std::string& pfx = *ctx.second;
+        const std::array<std::tuple<const char*, DeviceWeight*, bool>, 7> specs { {
+            { "attn_qkv_gate.weight", &layer.attnQkvGate, false },
+            { "ssm_beta_alpha.weight", &layer.ssmBetaAlpha, false },
+            { "ssm_conv1d.weight", &layer.ssmConv1d, true },
+            { "ssm_dt.bias", &layer.ssmDtBias, true },
+            { "ssm_a", &layer.ssmA, true },
+            { "ssm_norm.weight", &layer.ssmNorm, true },
+            { "ssm_out.weight", &layer.ssmOut, false },
+        } };
+        for (const std::tuple<const char*, DeviceWeight*, bool>& s : specs) {
+            const ApiVoid ok = uploadDeviceOn(devB, model, pfx + std::get<0>(s), *std::get<1>(s), std::get<2>(s));
+            if (!ok.has_value()) {
+                return ok;
+            }
+        }
+        const bool stateOk = allocF32On(devB, ctx.first->convDim * (c.ssmConvKernel - 1), layer.convState)
+            && allocF32On(devB, static_cast<std::size_t>(c.ssmTimeStepRank) * c.ssmStateSize * c.ssmStateSize, layer.ssmState);
+        return stateOk ? ApiVoid { } : std::unexpected(detail::runnerError("Failed to allocate DeltaNet state buffers", "alloc_failed"));
     }
 
     /// @brief Uploads PP recurrent or full-attention weights and caches (`REQ-019-01`).
     [[nodiscard]] static ApiVoid loadPpLayerAttn(
         Qwen4ExpModelRunner& runner,
-        Compute::Backend& devB,
+        compute::Backend& devB,
         const ModelDims& dims,
         const std::string& pfx,
-        LayerWeights& l)
+        LayerWeights& layer)
     {
-        const Qwen4ExpConfig& c = runner.m_config;
-        if (l.isRecurrent) {
-            if (const ApiVoid ok = uploadDeviceOn(devB, *runner.m_model, pfx + "attn_qkv_gate.weight", l.attnQkvGate); !ok) {
+        if (layer.isRecurrent) {
+            return loadPpRecurrentWeights(devB, *runner.m_model, runner.m_config, { &dims, &pfx }, layer);
+        }
+        const std::array<std::tuple<const char*, DeviceWeight*, bool>, 6> specs { {
+            { "attn_q.weight", &layer.attnQ, false },
+            { "attn_k.weight", &layer.attnK, false },
+            { "attn_v.weight", &layer.attnV, false },
+            { "attn_output.weight", &layer.attnOutput, false },
+            { "attn_q_norm.weight", &layer.attnQNorm, true },
+            { "attn_k_norm.weight", &layer.attnKNorm, true },
+        } };
+        for (const std::tuple<const char*, DeviceWeight*, bool>& s : specs) {
+            const ApiVoid ok = uploadDeviceOn(devB, *runner.m_model, pfx + std::get<0>(s), *std::get<1>(s), std::get<2>(s));
+            if (!ok.has_value()) {
                 return ok;
             }
-            if (const ApiVoid ok = uploadDeviceOn(devB, *runner.m_model, pfx + "ssm_beta_alpha.weight", l.ssmBetaAlpha); !ok) {
-                return ok;
-            }
-            if (const ApiVoid ok = uploadDeviceOn(devB, *runner.m_model, pfx + "ssm_conv1d.weight", l.ssmConv1d, true); !ok) {
-                return ok;
-            }
-            if (const ApiVoid ok = uploadDeviceOn(devB, *runner.m_model, pfx + "ssm_dt.bias", l.ssmDtBias, true); !ok) {
-                return ok;
-            }
-            if (const ApiVoid ok = uploadDeviceOn(devB, *runner.m_model, pfx + "ssm_a", l.ssmA, true); !ok) {
-                return ok;
-            }
-            if (const ApiVoid ok = uploadDeviceOn(devB, *runner.m_model, pfx + "ssm_norm.weight", l.ssmNorm, true); !ok) {
-                return ok;
-            }
-            if (const ApiVoid ok = uploadDeviceOn(devB, *runner.m_model, pfx + "ssm_out.weight", l.ssmOut); !ok) {
-                return ok;
-            }
-            if (!allocF32On(devB, dims.convDim * (c.ssmConvKernel - 1), l.convState)
-                || !allocF32On(devB, static_cast<std::size_t>(c.ssmTimeStepRank) * c.ssmStateSize * c.ssmStateSize, l.ssmState)) {
-                return std::unexpected(detail::runnerError("Failed to allocate DeltaNet state buffers", "alloc_failed"));
-            }
-            return { };
         }
-        if (const ApiVoid ok = uploadDeviceOn(devB, *runner.m_model, pfx + "attn_q.weight", l.attnQ); !ok) {
-            return ok;
-        }
-        if (const ApiVoid ok = uploadDeviceOn(devB, *runner.m_model, pfx + "attn_k.weight", l.attnK); !ok) {
-            return ok;
-        }
-        if (const ApiVoid ok = uploadDeviceOn(devB, *runner.m_model, pfx + "attn_v.weight", l.attnV); !ok) {
-            return ok;
-        }
-        if (const ApiVoid ok = uploadDeviceOn(devB, *runner.m_model, pfx + "attn_output.weight", l.attnOutput); !ok) {
-            return ok;
-        }
-        if (const ApiVoid ok = uploadDeviceOn(devB, *runner.m_model, pfx + "attn_q_norm.weight", l.attnQNorm, true); !ok) {
-            return ok;
-        }
-        if (const ApiVoid ok = uploadDeviceOn(devB, *runner.m_model, pfx + "attn_k_norm.weight", l.attnKNorm, true); !ok) {
-            return ok;
-        }
-        const std::size_t growStep = std::max<std::size_t>(1, runner.m_options.kvGrowStep);
-        const std::size_t initKvCap = runner.m_options.kvGrow ? std::min<std::size_t>(runner.m_options.maxContextTokens, growStep) : runner.m_options.maxContextTokens;
-        const std::expected<BufId, Compute::ErrorCode> kc = devB.allocate(initKvCap * dims.kvRowBytes);
-        const std::expected<BufId, Compute::ErrorCode> vc = devB.allocate(initKvCap * dims.kvRowBytes);
-        if (!kc || !vc) {
+        const std::size_t growStep                        = std::max<std::size_t>(1, runner.m_options.kvGrowStep);
+        const std::size_t initKvCap                       = runner.m_options.kvGrow ? std::min<std::size_t>(runner.m_options.maxContextTokens, growStep) : runner.m_options.maxContextTokens;
+        const std::expected<BufId, compute::ErrorCode> kc = devB.allocate(initKvCap * dims.kvRowBytes);
+        const std::expected<BufId, compute::ErrorCode> vc = devB.allocate(initKvCap * dims.kvRowBytes);
+        if (!kc.has_value() || !vc.has_value()) {
             return std::unexpected(detail::runnerError("Failed to allocate KV cache", "alloc_failed"));
         }
-        l.kCache.value = kc->value;
-        l.vCache.value = vc->value;
-        l.kvCapacity = initKvCap;
-        l.kvInHost = false;
+        layer.kCache.value = kc->value;
+        layer.vCache.value = vc->value;
+        layer.kvCapacity   = initKvCap;
+        layer.kvInHost     = false;
         return { };
     }
 
     /// @brief Releases an optional `expected<BufferId, ErrorCode>` if valid (`REQ-019-01`).
-    static void releaseOptBuf(Compute::Backend& devB, const std::expected<BufId, Compute::ErrorCode>& buf) noexcept
+    static void releaseOptBuf(compute::Backend& devB, const std::expected<BufId, compute::ErrorCode>& buf) noexcept
     {
         if (buf) {
             detail::releaseComputeBufferId(devB, *buf);
@@ -2584,130 +2841,185 @@ struct RunnerInitOps {
 
     /// @brief Uploads MoE triplet and router weights into already-allocated buffers (`REQ-019-01`).
     [[nodiscard]] static bool uploadMoeTriplet(
-        Compute::Backend& devB,
+        compute::Backend& devB,
         const std::array<BufId, 3>& ids,
         const std::array<std::span<const std::byte>, 3>& datas,
-        LayerWeights& l) noexcept
+        LayerWeights& layer) noexcept
     {
-        return devB.upload(ids[0], datas[0]) && devB.upload(ids[1], datas[1]) && devB.upload(ids[2], datas[2])
-            && uploadF32VecOn(devB, l.routerWeight, l.routerWeightDev.id)
-            && uploadF32VecOn(devB, l.sharedGateWeight, l.sharedGateWeightDev.id);
+        return devB.upload(ids[0], datas[0]).has_value() && devB.upload(ids[1], datas[1]).has_value() && devB.upload(ids[2], datas[2]).has_value()
+            && uploadF32VecOn(devB, layer.routerWeight, layer.routerWeightDev.id)
+            && uploadF32VecOn(devB, layer.sharedGateWeight, layer.sharedGateWeightDev.id);
     }
 
     /// @brief Finalizes `LayerWeights` MoE descriptors after successful upload (`REQ-019-01`).
-    static void commitMoeDescriptors(LayerWeights& l, const Qwen4ExpConfig& c, const std::array<BufId, 3>& ids, bool pinned) noexcept
+    static void commitMoeDescriptors(LayerWeights& layer, const Qwen4ExpConfig& c, const std::array<BufId, 3>& ids, bool pinned) noexcept
     {
-        l.gateExpsDev.value = ids[0].value;
-        l.upExpsDev.value = ids[1].value;
-        l.downExpsDev.value = ids[2].value;
+        layer.gateExpsDev.value = ids[0].value;
+        layer.upExpsDev.value   = ids[1].value;
+        layer.downExpsDev.value = ids[2].value;
         if (pinned) {
-            l.gateExpsHost.value = ids[0].value;
-            l.upExpsHost.value = ids[1].value;
-            l.downExpsHost.value = ids[2].value;
+            layer.gateExpsHost.value = ids[0].value;
+            layer.upExpsHost.value   = ids[1].value;
+            layer.downExpsHost.value = ids[2].value;
         }
-        l.vramExpertCount = pinned ? 0 : c.expertCount;
-        l.coldExpertCount = pinned ? c.expertCount : 0;
-        l.routerWeightDev = DeviceWeight { .id = l.routerWeightDev.id, .type = Gguf::TensorType::F32, .rows = c.expertCount, .cols = c.hiddenDim };
-        l.sharedGateWeightDev = DeviceWeight { .id = l.sharedGateWeightDev.id, .type = Gguf::TensorType::F32, .rows = 1, .cols = c.hiddenDim };
-        l.moeOnDevice = true;
+        layer.vramExpertCount     = pinned ? 0 : c.expertCount;
+        layer.coldExpertCount     = pinned ? c.expertCount : 0;
+        layer.routerWeightDev     = DeviceWeight { .id = layer.routerWeightDev.id, .type = gguf::TensorType::F32, .rows = c.expertCount, .cols = c.hiddenDim };
+        layer.sharedGateWeightDev = DeviceWeight { .id = layer.sharedGateWeightDev.id, .type = gguf::TensorType::F32, .rows = 1, .cols = c.hiddenDim };
+        layer.moeOnDevice         = true;
     }
 
     /// @brief Attempts to upload MoE tensors into `PinnedHostZeroCopy` RAM (`REQ-008`, `REQ-019-01`).
     static void tryLoadPinnedMoe(
-        Compute::Backend& devB,
-        const Gguf::ShardedModel& model,
+        compute::Backend& devB,
+        const gguf::ShardedModel& model,
         const Qwen4ExpConfig& c,
         const std::string& pfx,
-        LayerWeights& l)
+        LayerWeights& layer)
     {
-        if (devB.info().kind == Compute::BackendKind::CpuReference || !hasSupportedMoeRefs(model, pfx)) {
+        if ((devB.info().kind == compute::BackendKind::CpuReference) || !hasSupportedMoeRefs(model, pfx)) {
             return;
         }
-        const Gguf::TensorRef gRef = *model.findTensor(pfx + "ffn_gate_exps.weight");
-        const Gguf::TensorRef uRef = *model.findTensor(pfx + "ffn_up_exps.weight");
-        const Gguf::TensorRef dRef = *model.findTensor(pfx + "ffn_down_exps.weight");
-        const std::expected<BufId, Compute::ErrorCode> gId = devB.allocateTiered(gRef.data.size(), Compute::MemoryTier::PinnedHostZeroCopy, true);
-        const std::expected<BufId, Compute::ErrorCode> uId = devB.allocateTiered(uRef.data.size(), Compute::MemoryTier::PinnedHostZeroCopy, true);
-        const std::expected<BufId, Compute::ErrorCode> dId = devB.allocateTiered(dRef.data.size(), Compute::MemoryTier::PinnedHostZeroCopy, true);
+        const gguf::TensorRef gRef                         = *model.findTensor(pfx + "ffn_gate_exps.weight");
+        const gguf::TensorRef uRef                         = *model.findTensor(pfx + "ffn_up_exps.weight");
+        const gguf::TensorRef dRef                         = *model.findTensor(pfx + "ffn_down_exps.weight");
+        const std::expected<BufId, compute::ErrorCode> gId = devB.allocateTiered(gRef.data.size(), compute::MemoryTier::PinnedHostZeroCopy, true);
+        const std::expected<BufId, compute::ErrorCode> uId = devB.allocateTiered(uRef.data.size(), compute::MemoryTier::PinnedHostZeroCopy, true);
+        const std::expected<BufId, compute::ErrorCode> dId = devB.allocateTiered(dRef.data.size(), compute::MemoryTier::PinnedHostZeroCopy, true);
         std::vector<std::int32_t> remapHost(c.expertCount, 0);
         for (std::uint32_t e = 0; e < c.expertCount; ++e) {
             remapHost[e] = -static_cast<std::int32_t>(e) - 1;
         }
-        const std::expected<BufId, Compute::ErrorCode> rmId = devB.allocate(remapHost.size() * sizeof(std::int32_t));
-        const bool uploaded = gId && uId && dId && rmId
-            && devB.upload(*rmId, std::as_bytes(std::span(remapHost)))
-            && uploadMoeTriplet(devB, { *gId, *uId, *dId }, { gRef.data, uRef.data, dRef.data }, l);
+        const std::expected<BufId, compute::ErrorCode> rmId = devB.allocate(remapHost.size() * sizeof(std::int32_t));
+        const bool uploaded                                 = gId.has_value() && uId.has_value() && dId.has_value() && rmId.has_value()
+            && devB.upload(*rmId, std::as_bytes(std::span(remapHost))).has_value()
+            && uploadMoeTriplet(devB, { *gId, *uId, *dId }, { gRef.data, uRef.data, dRef.data }, layer);
         if (uploaded) {
-            l.expertRemapDev.value = rmId->value;
-            commitMoeDescriptors(l, c, { *gId, *uId, *dId }, true);
+            layer.expertRemapDev.value = rmId->value;
+            commitMoeDescriptors(layer, c, { *gId, *uId, *dId }, true);
             return;
         }
         releaseOptBuf(devB, gId);
         releaseOptBuf(devB, uId);
         releaseOptBuf(devB, dId);
         releaseOptBuf(devB, rmId);
-        freeBuf(devB, l.routerWeightDev.id);
-        freeBuf(devB, l.sharedGateWeightDev.id);
+        freeBuf(devB, layer.routerWeightDev.id);
+        freeBuf(devB, layer.sharedGateWeightDev.id);
     }
+
+    /// @brief Releases page-cache pages for an uploaded MoE expert triplet (`REQ-008`, `REQ-019-01`).
+    /// @param[in] model Loaded sharded GGUF v3 model.
+    /// @param[in] g Gate expert tensor reference.
+    /// @param[in] u Up expert tensor reference.
+    /// @param[in] d Down expert tensor reference.
+    /// @throws None (noexcept).
+    static void releaseMoePages(
+        const gguf::ShardedModel& model,
+        const gguf::TensorRef& g,
+        const gguf::TensorRef& u,
+        const gguf::TensorRef& d) noexcept
+    {
+        model.releaseTensorPages(g);
+        model.releaseTensorPages(u);
+        model.releaseTensorPages(d);
+    }
+
+    /// @brief Bundled arguments for `tryLoadDeviceMoe` (`REQ-008`, `REQ-019-01`, `CC-002`).
+    struct DeviceMoeLoadArgs {
+        const gguf::ShardedModel& model;
+        const Qwen4ExpConfig& cfg;
+        const std::string& pfx;
+        bool explicitMoeCount { false };
+    };
 
     /// @brief Uploads PP routed MoE tensors into `DeviceLocal` VRAM (`REQ-008`, `REQ-019-01`).
     [[nodiscard]] static ApiVoid tryLoadDeviceMoe(
-        Compute::Backend& devB,
-        const Gguf::ShardedModel& model,
-        const Qwen4ExpConfig& c,
-        const std::string& pfx,
-        LayerWeights& l,
-        bool explicitMoeCount)
+        compute::Backend& devB,
+        LayerWeights& layer,
+        const DeviceMoeLoadArgs& args)
     {
-        if (!hasSupportedMoeRefs(model, pfx)) {
+        if (!hasSupportedMoeRefs(args.model, args.pfx)) {
             return { };
         }
-        const Gguf::TensorRef gRef = *model.findTensor(pfx + "ffn_gate_exps.weight");
-        const Gguf::TensorRef uRef = *model.findTensor(pfx + "ffn_up_exps.weight");
-        const Gguf::TensorRef dRef = *model.findTensor(pfx + "ffn_down_exps.weight");
-        const std::expected<BufId, Compute::ErrorCode> gId = devB.allocate(gRef.data.size());
-        const std::expected<BufId, Compute::ErrorCode> uId = devB.allocate(uRef.data.size());
-        const std::expected<BufId, Compute::ErrorCode> dId = devB.allocate(dRef.data.size());
-        if (gId && uId && dId && devB.upload(*gId, gRef.data) && devB.upload(*uId, uRef.data) && devB.upload(*dId, dRef.data)
-            && uploadF32VecOn(devB, l.routerWeight, l.routerWeightDev.id)
-            && uploadF32VecOn(devB, l.sharedGateWeight, l.sharedGateWeightDev.id)) {
-            l.gateExpsDev.value = gId->value;
-            l.upExpsDev.value = uId->value;
-            l.downExpsDev.value = dId->value;
-            l.routerWeightDev = DeviceWeight { .id = l.routerWeightDev.id, .type = Gguf::TensorType::F32, .rows = c.expertCount, .cols = c.hiddenDim };
-            l.sharedGateWeightDev = DeviceWeight { .id = l.sharedGateWeightDev.id, .type = Gguf::TensorType::F32, .rows = 1, .cols = c.hiddenDim };
-            l.vramExpertCount = c.expertCount;
-            l.coldExpertCount = 0;
-            l.moeOnDevice = true;
+        const gguf::TensorRef gRef                         = *args.model.findTensor(args.pfx + "ffn_gate_exps.weight");
+        const gguf::TensorRef uRef                         = *args.model.findTensor(args.pfx + "ffn_up_exps.weight");
+        const gguf::TensorRef dRef                         = *args.model.findTensor(args.pfx + "ffn_down_exps.weight");
+        const std::expected<BufId, compute::ErrorCode> gId = devB.allocate(gRef.data.size());
+        const std::expected<BufId, compute::ErrorCode> uId = devB.allocate(uRef.data.size());
+        const std::expected<BufId, compute::ErrorCode> dId = devB.allocate(dRef.data.size());
+        const bool ok                                      = gId.has_value() && uId.has_value() && dId.has_value()
+            && uploadMoeTriplet(devB, { *gId, *uId, *dId }, { gRef.data, uRef.data, dRef.data }, layer);
+        if (ok) {
+            commitMoeDescriptors(layer, args.cfg, { *gId, *uId, *dId }, false);
+            releaseMoePages(args.model, gRef, uRef, dRef);
             return { };
         }
-        if (gId) {
-            detail::releaseComputeBufferId(devB, *gId);
-        }
-        if (uId) {
-            detail::releaseComputeBufferId(devB, *uId);
-        }
-        if (dId) {
-            detail::releaseComputeBufferId(devB, *dId);
-        }
-        freeBuf(devB, l.routerWeightDev.id);
-        freeBuf(devB, l.sharedGateWeightDev.id);
-        if (!explicitMoeCount) {
-            return { };
-        }
-        return std::unexpected(detail::runnerError("Failed to allocate or upload GPU MoE layer tensors", "alloc_failed"));
+        releaseOptBuf(devB, gId);
+        releaseOptBuf(devB, uId);
+        releaseOptBuf(devB, dId);
+        freeBuf(devB, layer.routerWeightDev.id);
+        freeBuf(devB, layer.sharedGateWeightDev.id);
+        return args.explicitMoeCount ? std::unexpected(detail::runnerError("Failed to allocate or upload GPU MoE layer tensors", "alloc_failed")) : ApiVoid { };
     }
 
     /// @brief Loads shared-expert weights onto `devB` (`REQ-019-01`).
-    [[nodiscard]] static ApiVoid loadSharedExpertWeights(Compute::Backend& devB, const Gguf::ShardedModel& model, const std::string& pfx, LayerWeights& l)
+    [[nodiscard]] static ApiVoid loadSharedExpertWeights(compute::Backend& devB, const gguf::ShardedModel& model, const std::string& pfx, LayerWeights& layer)
     {
-        if (const ApiVoid ok = uploadDeviceOn(devB, model, pfx + "ffn_gate_shexp.weight", l.gateShexp); !ok) {
+        const ApiVoid ok2 = uploadDeviceOn(devB, model, pfx + "ffn_gate_shexp.weight", layer.gateShexp);
+        if (!ok2) {
+            return ok2;
+        }
+        const ApiVoid ok = uploadDeviceOn(devB, model, pfx + "ffn_up_shexp.weight", layer.upShexp);
+        if (!ok) {
             return ok;
         }
-        if (const ApiVoid ok = uploadDeviceOn(devB, model, pfx + "ffn_up_shexp.weight", l.upShexp); !ok) {
+        return uploadDeviceOn(devB, model, pfx + "ffn_down_shexp.weight", layer.downShexp);
+    }
+
+    /// @brief Uploads optional on-device PLE norms and conv ring for a PP layer (`REQ-019-01`).
+    [[nodiscard]] static ApiVoid loadPpLayerPle(
+        compute::Backend& devB,
+        const gguf::ShardedModel& model,
+        const Qwen4ExpConfig& c,
+        const std::string& pfx,
+        LayerWeights& layer)
+    {
+        if (!layer.hasPle) {
+            return { };
+        }
+        const ApiVoid ok = loadPleWeights(devB, model, c, pfx, layer);
+        if (!ok.has_value()) {
             return ok;
         }
-        return uploadDeviceOn(devB, model, pfx + "ffn_down_shexp.weight", l.downShexp);
+        const bool ringOk = uploadF32VecOn(devB, layer.pleNormKey, layer.pleNormKeyDev)
+            && uploadF32VecOn(devB, layer.pleNormQuery, layer.pleNormQueryDev)
+            && uploadF32VecOn(devB, layer.pleNormConv, layer.pleNormConvDev)
+            && uploadF32VecOn(devB, layer.pleConv1d, layer.pleConv1dDev)
+            && uploadF32VecOn(devB, layer.pleConvHistory, layer.pleConvRingDev);
+        if (!ringOk) {
+            return std::unexpected(detail::runnerError("Failed to upload on-device PLE tensors", "upload_failed"));
+        }
+        layer.pleRingOnDevice = true;
+        return { };
+    }
+
+    /// @brief Loads PP routed MoE weights into VRAM or falls back to pinned host RAM (`REQ-008`, `REQ-019-01`).
+    [[nodiscard]] static ApiVoid loadPpLayerMoe(
+        Qwen4ExpModelRunner& runner,
+        compute::Backend& devB,
+        const std::string& pfx,
+        LayerWeights& layer,
+        bool wantDevice)
+    {
+        if (!wantDevice) {
+            tryLoadPinnedMoe(devB, *runner.m_model, runner.m_config, pfx, layer);
+            return { };
+        }
+        const ApiVoid m = tryLoadDeviceMoe(devB, layer, DeviceMoeLoadArgs { *runner.m_model, runner.m_config, pfx, runner.m_options.gpuMoeLayers.has_value() });
+        if (m.has_value() && layer.moeOnDevice) {
+            ++runner.m_gpuMoeLayerCount;
+        }
+        return m;
     }
 
     /// @brief Loads one PP trunk layer (`REQ-008`, `REQ-019-01`).
@@ -2719,56 +3031,84 @@ struct RunnerInitOps {
         std::vector<bool>& deviceHasPle)
     {
         const Qwen4ExpConfig& c = runner.m_config;
-        const std::string pfx = "blk." + std::to_string(i) + ".";
-        LayerWeights& l = runner.m_layers[i];
-        l.deviceIdx = plan.layerDevice[i];
-        l.isRecurrent = c.recurrentLayers[i];
-        l.hasPle = c.pleLayers[i];
-        if (l.hasPle) {
-            deviceHasPle[l.deviceIdx] = true;
+        const std::string pfx   = "blk." + std::to_string(i) + ".";
+        LayerWeights& layer     = runner.m_layers[i];
+        layer.deviceIdx         = plan.layerDevice[i];
+        layer.isRecurrent       = c.recurrentLayers[i];
+        layer.hasPle            = c.pleLayers[i];
+        if (layer.hasPle) {
+            deviceHasPle[layer.deviceIdx] = true;
         }
-        ++runner.m_perDeviceLayerCounts[l.deviceIdx];
-        Compute::Backend& devB = *runner.m_devices[l.deviceIdx].backend;
-        if (const ApiVoid ok = loadHostLayerMeta(*runner.m_model, pfx, l); !ok) {
-            return ok;
+        ++runner.m_perDeviceLayerCounts[layer.deviceIdx];
+        compute::Backend& devB = *runner.m_devices[layer.deviceIdx].backend;
+        const ApiVoid ok4      = loadHostLayerMeta(*runner.m_model, pfx, layer);
+        if (!ok4.has_value()) {
+            return ok4;
         }
-        if (const ApiVoid ok = loadHcWeights(devB, *runner.m_model, pfx, l, l); !ok) {
-            return ok;
+        const ApiVoid ok3 = loadHcWeights(devB, *runner.m_model, pfx, layer, layer);
+        if (!ok3.has_value()) {
+            return ok3;
         }
-        if (l.hasPle) {
-            if (const ApiVoid ok = loadPleWeights(devB, *runner.m_model, c, pfx, l); !ok) {
-                return ok;
-            }
-            if (!uploadF32VecOn(devB, l.pleNormKey, l.pleNormKeyDev)
-                || !uploadF32VecOn(devB, l.pleNormQuery, l.pleNormQueryDev)
-                || !uploadF32VecOn(devB, l.pleNormConv, l.pleNormConvDev)
-                || !uploadF32VecOn(devB, l.pleConv1d, l.pleConv1dDev)
-                || !uploadF32VecOn(devB, l.pleConvHistory, l.pleConvRingDev)) {
-                return std::unexpected(detail::runnerError("Failed to upload on-device PLE tensors", "upload_failed"));
-            }
-            l.pleRingOnDevice = true;
+        const ApiVoid pleOk = loadPpLayerPle(devB, *runner.m_model, c, pfx, layer);
+        if (!pleOk.has_value()) {
+            return pleOk;
         }
-        if (const ApiVoid ok = loadPpLayerAttn(runner, devB, dims, pfx, l); !ok) {
-            return ok;
+        const ApiVoid ok2 = loadPpLayerAttn(runner, devB, dims, pfx, layer);
+        if (!ok2.has_value()) {
+            return ok2;
         }
-        if (!l.isRecurrent) {
+        if (!layer.isRecurrent) {
             const std::uint32_t layerCr = (i < c.indexerCompressRatios.size()) ? c.indexerCompressRatios[i] : c.indexerCompressRatio;
-            if (const ApiVoid qsa = loadQsaInto(runner, devB, pfx, layerCr, l); !qsa) {
+            const ApiVoid qsa           = loadQsaInto(runner, devB, pfx, layerCr, layer);
+            if (!qsa.has_value()) {
                 return qsa;
             }
         }
-        if (const ApiVoid ok = loadSharedExpertWeights(devB, *runner.m_model, pfx, l); !ok) {
+        const ApiVoid ok = loadSharedExpertWeights(devB, *runner.m_model, pfx, layer);
+        if (!ok.has_value()) {
             return ok;
         }
-        if (plan.wantMoeOnDevice[i]) {
-            if (const ApiVoid m = tryLoadDeviceMoe(devB, *runner.m_model, c, pfx, l, runner.m_options.gpuMoeLayers.has_value()); !m) {
-                return m;
+        return loadPpLayerMoe(runner, devB, pfx, layer, plan.wantMoeOnDevice[i]);
+    }
+
+    /// @brief Allocates PP scratch buffers for one active device slot (`REQ-008`, `REQ-019-01`).
+    [[nodiscard]] static ApiVoid allocOnePpDeviceScratch(
+        Qwen4ExpModelRunner& runner,
+        const ModelDims& dims,
+        const TpShapes& ppSh,
+        std::size_t d,
+        bool hasPle) noexcept
+    {
+        const Qwen4ExpConfig& c = runner.m_config;
+        DeviceSlot& slot        = runner.m_devices[d];
+        compute::Backend& devB  = *slot.backend;
+        if (!allocHcOnlyScratch(devB, c, dims.hcDim, slot)) {
+            return std::unexpected(detail::runnerError("Failed to allocate device HC scratch buffers", "alloc_failed"));
+        }
+        if (runner.m_perDeviceLayerCounts[d] > 0) {
+            if (!allocMoeOnlyScratch(devB, c, c.expertFfnDim, slot) || !allocLayerScratch(devB, ppSh, slot)) {
+                return std::unexpected(detail::runnerError("Failed to allocate device layer scratch buffers", "alloc_failed"));
             }
-            if (l.moeOnDevice) {
-                ++runner.m_gpuMoeLayerCount;
+            const std::expected<BufId, compute::ErrorCode> expIdsBuf = devB.allocate(static_cast<std::size_t>(c.expertUsedCount) * sizeof(std::uint32_t));
+            if (!expIdsBuf.has_value()) {
+                return std::unexpected(detail::runnerError("Failed to allocate expert index buffer", "alloc_failed"));
             }
-        } else {
-            tryLoadPinnedMoe(devB, *runner.m_model, c, pfx, l);
+            slot.bufExpIds.value = expIdsBuf->value;
+            if (hasPle && (dims.pleTotalDim > 0)) {
+                const std::array<std::pair<std::size_t, BufId*>, 5> pleSpecs { {
+                    { dims.pleTotalDim, &slot.bufPleEmb },
+                    { dims.hcDim, &slot.bufPleKey },
+                    { c.hiddenDim, &slot.bufPleVal },
+                    { dims.hcDim, &slot.bufPleGated },
+                    { dims.hcDim, &slot.bufPleConvIn },
+                } };
+                if (!allocF32OnTable(devB, pleSpecs)) {
+                    return std::unexpected(detail::runnerError("Failed to allocate PLE scratch buffers", "alloc_failed"));
+                }
+            }
+        }
+        if ((d == runner.m_outputDeviceIdx) && !allocOutputScratch(devB, c.vocabSize, slot)) {
+            return std::unexpected(detail::runnerError("Failed to allocate output logit buffers", "alloc_failed"));
         }
         return { };
     }
@@ -2782,34 +3122,55 @@ struct RunnerInitOps {
         const Qwen4ExpConfig& c = runner.m_config;
         const TpShapes ppSh { .tp = 1, .localQHeads = c.numQHeads, .localKVHeads = c.numKVHeads, .localSsmG = c.ssmGroupCount, .localSsmV = c.ssmTimeStepRank, .ssmRatio = 0, .localFf = c.expertFfnDim, .localShFfn = c.sharedExpertFfnDim, .localQDim = dims.qDim, .localKvDim = dims.kvDim, .localKeyDim = 0, .localValDim = dims.valDim, .localConvDim = dims.convDim, .localKvRowBytes = dims.kvRowBytes, .hcDim = dims.hcDim, .pleTotalDim = dims.pleTotalDim, .hasAnyPle = dims.hasAnyPle };
         for (std::size_t d = 0; d < runner.m_devices.size(); ++d) {
-            const bool isOut = (d == runner.m_outputDeviceIdx);
-            if (runner.m_perDeviceLayerCounts[d] == 0 && !isOut) {
+            if ((runner.m_perDeviceLayerCounts[d] == 0) && (d != runner.m_outputDeviceIdx)) {
                 continue;
             }
-            DeviceSlot& slot = runner.m_devices[d];
-            Compute::Backend& devB = *slot.backend;
-            if (!allocHcOnlyScratch(devB, c, dims.hcDim, slot)) {
-                return std::unexpected(detail::runnerError("Failed to allocate device HC scratch buffers", "alloc_failed"));
+            const ApiVoid ok = allocOnePpDeviceScratch(runner, dims, ppSh, d, deviceHasPle[d]);
+            if (!ok.has_value()) {
+                return ok;
             }
-            if (runner.m_perDeviceLayerCounts[d] > 0) {
-                if (!allocMoeOnlyScratch(devB, c, c.expertFfnDim, slot) || !allocLayerScratch(devB, ppSh, slot)) {
-                    return std::unexpected(detail::runnerError("Failed to allocate device layer scratch buffers", "alloc_failed"));
-                }
-                const std::expected<BufId, Compute::ErrorCode> expIdsBuf = devB.allocate(static_cast<std::size_t>(c.expertUsedCount) * sizeof(std::uint32_t));
-                if (!expIdsBuf) {
-                    return std::unexpected(detail::runnerError("Failed to allocate expert index buffer", "alloc_failed"));
-                }
-                slot.bufExpIds.value = expIdsBuf->value;
-                if (deviceHasPle[d] && dims.pleTotalDim > 0) {
-                    if (!allocF32On(devB, dims.pleTotalDim, slot.bufPleEmb) || !allocF32On(devB, dims.hcDim, slot.bufPleKey)
-                        || !allocF32On(devB, c.hiddenDim, slot.bufPleVal) || !allocF32On(devB, dims.hcDim, slot.bufPleGated)
-                        || !allocF32On(devB, dims.hcDim, slot.bufPleConvIn)) {
-                        return std::unexpected(detail::runnerError("Failed to allocate PLE scratch buffers", "alloc_failed"));
-                    }
-                }
-            }
-            if (isOut && !allocOutputScratch(devB, c.vocabSize, slot)) {
-                return std::unexpected(detail::runnerError("Failed to allocate output logit buffers", "alloc_failed"));
+        }
+        return { };
+    }
+
+    /// @brief Loads PP MTP norms and head projections onto `outB` (`REQ-008`, `REQ-019-01`).
+    [[nodiscard]] static ApiVoid loadPpMtpHead(
+        compute::Backend& outB,
+        const gguf::ShardedModel& model,
+        const std::string& mtpPfx,
+        MtpBlock& mtp)
+    {
+        std::vector<float> eNormHost;
+        std::vector<float> hNormHost;
+        std::vector<float> hcHeadNormHost;
+        const ApiVoid ok1 = loadHostF32(model, mtpPfx + "nextn.enorm.weight", eNormHost);
+        if (!ok1.has_value()) {
+            return ok1;
+        }
+        const ApiVoid ok2 = loadHostF32(model, mtpPfx + "nextn.hnorm.weight", hNormHost);
+        if (!ok2.has_value()) {
+            return ok2;
+        }
+        const ApiVoid ok3 = loadHostF32(model, mtpPfx + "nextn.hc_head_norm.weight", hcHeadNormHost);
+        if (!ok3.has_value()) {
+            return ok3;
+        }
+        mtp.eNormElems      = eNormHost.size();
+        mtp.hNormElems      = hNormHost.size();
+        mtp.hcHeadNormElems = hcHeadNormHost.size();
+        const bool normsOk  = uploadF32VecOn(outB, eNormHost, mtp.eNormDev) && uploadF32VecOn(outB, hNormHost, mtp.hNormDev) && uploadF32VecOn(outB, hcHeadNormHost, mtp.hcHeadNormDev);
+        if (!normsOk) {
+            return std::unexpected(detail::runnerError("Failed to upload MTP norm weights", "upload_failed"));
+        }
+        const std::array<std::pair<const char*, DeviceWeight*>, 3> headWeights { {
+            { "nextn.eh_proj.weight", &mtp.ehProj },
+            { "nextn.hc_head_down.weight", &mtp.hcHeadDown },
+            { "nextn.hc_head_up.weight", &mtp.hcHeadUp },
+        } };
+        for (const std::pair<const char*, DeviceWeight*>& hw : headWeights) {
+            const ApiVoid ok = uploadDeviceOn(outB, model, mtpPfx + hw.first, *hw.second);
+            if (!ok.has_value()) {
+                return ok;
             }
         }
         return { };
@@ -2818,61 +3179,42 @@ struct RunnerInitOps {
     /// @brief Loads native Qwen4 MTP (`blk.40`) on the PP output device (`REQ-008`, `REQ-019-01`).
     [[nodiscard]] static ApiVoid loadPpMtp(Qwen4ExpModelRunner& runner, const ModelDims& dims)
     {
-        const Qwen4ExpConfig& c = runner.m_config;
+        const Qwen4ExpConfig& c  = runner.m_config;
         const std::string mtpPfx = "blk." + std::to_string(c.numLayers) + ".";
         if (!hasMtpTensors(*runner.m_model, c, runner.m_options, mtpPfx)) {
             return { };
         }
-        Compute::Backend& outB = *runner.m_devices[runner.m_outputDeviceIdx].backend;
+        compute::Backend& outB = *runner.m_devices[runner.m_outputDeviceIdx].backend;
         MtpBlock mtp;
-        std::vector<float> eNormHost;
-        std::vector<float> hNormHost;
-        std::vector<float> hcHeadNormHost;
-        if (const ApiVoid ok = loadHostF32(*runner.m_model, mtpPfx + "nextn.enorm.weight", eNormHost); !ok) {
-            return ok;
-        }
-        if (const ApiVoid ok = loadHostF32(*runner.m_model, mtpPfx + "nextn.hnorm.weight", hNormHost); !ok) {
-            return ok;
-        }
-        if (const ApiVoid ok = loadHostF32(*runner.m_model, mtpPfx + "nextn.hc_head_norm.weight", hcHeadNormHost); !ok) {
-            return ok;
-        }
-        mtp.eNormElems = eNormHost.size();
-        mtp.hNormElems = hNormHost.size();
-        mtp.hcHeadNormElems = hcHeadNormHost.size();
-        if (!uploadF32VecOn(outB, eNormHost, mtp.eNormDev) || !uploadF32VecOn(outB, hNormHost, mtp.hNormDev) || !uploadF32VecOn(outB, hcHeadNormHost, mtp.hcHeadNormDev)) {
-            return std::unexpected(detail::runnerError("Failed to upload MTP norm weights", "upload_failed"));
-        }
-        if (const ApiVoid ok = uploadDeviceOn(outB, *runner.m_model, mtpPfx + "nextn.eh_proj.weight", mtp.ehProj); !ok) {
-            return ok;
-        }
-        if (const ApiVoid ok = uploadDeviceOn(outB, *runner.m_model, mtpPfx + "nextn.hc_head_down.weight", mtp.hcHeadDown); !ok) {
-            return ok;
-        }
-        if (const ApiVoid ok = uploadDeviceOn(outB, *runner.m_model, mtpPfx + "nextn.hc_head_up.weight", mtp.hcHeadUp); !ok) {
-            return ok;
+        const ApiVoid headOk = loadPpMtpHead(outB, *runner.m_model, mtpPfx, mtp);
+        if (!headOk.has_value()) {
+            return headOk;
         }
         mtp.layer.deviceIdx = runner.m_outputDeviceIdx;
-        if (const ApiVoid ok = loadHostLayerMeta(*runner.m_model, mtpPfx, mtp.layer); !ok) {
+        const ApiVoid ok4   = loadHostLayerMeta(*runner.m_model, mtpPfx, mtp.layer);
+        if (!ok4.has_value()) {
+            return ok4;
+        }
+        const ApiVoid ok3 = loadHcWeights(outB, *runner.m_model, mtpPfx, mtp.layer, mtp.layer);
+        if (!ok3.has_value()) {
+            return ok3;
+        }
+        const ApiVoid ok2 = loadPpLayerAttn(runner, outB, dims, mtpPfx, mtp.layer);
+        if (!ok2.has_value()) {
+            return ok2;
+        }
+        const ApiVoid ok = loadSharedExpertWeights(outB, *runner.m_model, mtpPfx, mtp.layer);
+        if (!ok.has_value()) {
             return ok;
         }
-        if (const ApiVoid ok = loadHcWeights(outB, *runner.m_model, mtpPfx, mtp.layer, mtp.layer); !ok) {
-            return ok;
-        }
-        if (const ApiVoid ok = loadPpLayerAttn(runner, outB, dims, mtpPfx, mtp.layer); !ok) {
-            return ok;
-        }
-        if (const ApiVoid ok = loadSharedExpertWeights(outB, *runner.m_model, mtpPfx, mtp.layer); !ok) {
-            return ok;
-        }
-        (void)tryLoadDeviceMoe(outB, *runner.m_model, c, mtpPfx, mtp.layer, false);
+        (void)tryLoadDeviceMoe(outB, mtp.layer, DeviceMoeLoadArgs { *runner.m_model, c, mtpPfx, false });
         if (!mtp.layer.moeOnDevice) {
             tryLoadPinnedMoe(outB, *runner.m_model, c, mtpPfx, mtp.layer);
         }
         if (!allocMtpScratch(outB, c, dims.hcDim, runner.m_devices[runner.m_outputDeviceIdx])) {
             return std::unexpected(detail::runnerError("Failed to allocate MTP scratch buffers", "alloc_failed"));
         }
-        runner.m_mtp = std::move(mtp);
+        runner.m_mtp       = std::move(mtp);
         runner.m_mtpActive = true;
         return { };
     }
@@ -2884,7 +3226,7 @@ struct RunnerInitOps {
             if (!runner.m_devices[r].backend) {
                 continue;
             }
-            Compute::Backend& b = *runner.m_devices[r].backend;
+            compute::Backend& b = *runner.m_devices[r].backend;
             if (r < runner.m_outputHcNormShards.size()) {
                 freeBuf(b, runner.m_outputHcNormShards[r]);
             }
@@ -2904,13 +3246,13 @@ struct RunnerInitOps {
     static void releaseTpResources(Qwen4ExpModelRunner& runner) noexcept
     {
         releaseTpOutputShards(runner);
-        for (LayerWeights& l : runner.m_layers) {
-            if (!runner.m_devices.empty() && runner.m_devices[0].backend) {
-                freeBuf(*runner.m_devices[0].backend, l.pleKey.id);
-                freeBuf(*runner.m_devices[0].backend, l.pleValue.id);
+        for (LayerWeights& layer : runner.m_layers) {
+            if (!runner.m_devices.empty() && (runner.m_devices[0].backend != nullptr)) {
+                freeBuf(*runner.m_devices[0].backend, layer.pleKey.id);
+                freeBuf(*runner.m_devices[0].backend, layer.pleValue.id);
             }
-            for (LayerShard& sh : l.shards) {
-                if (sh.deviceIdx < runner.m_devices.size() && runner.m_devices[sh.deviceIdx].backend) {
+            for (LayerShard& sh : layer.shards) {
+                if ((sh.deviceIdx < runner.m_devices.size()) && (runner.m_devices[sh.deviceIdx].backend != nullptr)) {
                     releaseShardHcAndAttn(*runner.m_devices[sh.deviceIdx].backend, sh);
                     releaseShardQsaAndMoe(*runner.m_devices[sh.deviceIdx].backend, sh);
                 }
@@ -2931,7 +3273,7 @@ struct RunnerInitOps {
             return std::unexpected(dflash.error());
         }
         const DFlash2Config& dc = (*dflash)->config();
-        if (dc.hiddenDim != runner.m_config.hiddenDim || dc.targetLayers.empty()) {
+        if ((dc.hiddenDim != runner.m_config.hiddenDim) || dc.targetLayers.empty()) {
             return std::unexpected(detail::runnerError("Invalid DFlash2 configuration for target model", "invalid_dflash_config"));
         }
         runner.m_dflashLayerSlot.assign(runner.m_config.numLayers, -1);
@@ -2948,15 +3290,15 @@ struct RunnerInitOps {
 
     /// @brief Validates backend list, context limit, and parses model config + tokenizer (`REQ-019-01`).
     [[nodiscard]] static ApiConfig validateAndParseInputs(
-        const Gguf::ShardedModel& model,
-        const std::vector<std::shared_ptr<Compute::Backend>>& backends,
+        const gguf::ShardedModel& model,
+        const std::vector<std::shared_ptr<compute::Backend>>& backends,
         const Qwen4ExpRunnerOptions& options,
-        std::optional<Tokenizer::BpeTokenizer>& outTok)
+        std::optional<tokenizer::BpeTokenizer>& outTok)
     {
-        if (backends.empty() || options.maxContextTokens == 0) {
+        if (backends.empty() || (options.maxContextTokens == 0)) {
             return std::unexpected(detail::runnerError("Invalid backend list or maxContextTokens", "invalid_options"));
         }
-        for (const std::shared_ptr<Compute::Backend>& b : backends) {
+        for (const std::shared_ptr<compute::Backend>& b : backends) {
             if (!b) {
                 return std::unexpected(detail::runnerError("Compute backend is null", "null_backend"));
             }
@@ -2965,12 +3307,12 @@ struct RunnerInitOps {
         if (!cfg) {
             return std::unexpected(cfg.error());
         }
-        const std::expected<Tokenizer::BpeTokenizer, Tokenizer::ErrorCode> tok = Tokenizer::BpeTokenizer::fromGguf(model.primaryMetadata());
+        const std::expected<tokenizer::BpeTokenizer, tokenizer::ErrorCode> tok = tokenizer::BpeTokenizer::fromGguf(model.primaryMetadata());
         if (!tok) {
-            return std::unexpected(detail::runnerError(std::string(Tokenizer::describeError(tok.error())), "tokenizer_load_failed"));
+            return std::unexpected(detail::runnerError(std::string(tokenizer::describeError(tok.error())), "tokenizer_load_failed"));
         }
-        const std::optional<Gguf::TensorRef> embRef = model.findTensor("token_embd.weight");
-        if (!embRef || embRef->info->dimensionCount != 2) {
+        const std::optional<gguf::TensorRef> embRef = model.findTensor("token_embd.weight");
+        if (!embRef || (embRef->info->dimensionCount != 2)) {
             return std::unexpected(detail::runnerError("Missing or invalid token_embd.weight", "missing_tensor"));
         }
         cfg->vocabSize = static_cast<std::uint32_t>(embRef->info->dimensions[1]);
@@ -2981,22 +3323,40 @@ struct RunnerInitOps {
     /// @brief Derives model dimensions for initialization (`REQ-019-01`).
     [[nodiscard]] static ModelDims computeModelDims(
         const Qwen4ExpConfig& c,
-        const Gguf::ShardedModel& model,
-        Compute::KvCacheType kvType) noexcept
+        const gguf::ShardedModel& model,
+        compute::KvCacheType kvType) noexcept
     {
         const std::size_t valDim = static_cast<std::size_t>(c.ssmTimeStepRank) * c.ssmStateSize;
-        const std::size_t kvDim = static_cast<std::size_t>(c.numKVHeads) * c.headDim;
+        const std::size_t kvDim  = static_cast<std::size_t>(c.numKVHeads) * c.headDim;
+        const bool hasAnyPle     = std::any_of(c.pleLayers.begin(), c.pleLayers.end(), [](bool v) { return v; });
         return ModelDims {
-            .hcDim = static_cast<std::size_t>(c.hcCount) * c.hiddenDim,
-            .convDim = static_cast<std::size_t>(c.ssmGroupCount) * c.ssmStateSize * 2 + valDim,
-            .valDim = valDim,
-            .qDim = static_cast<std::size_t>(c.numQHeads) * c.headDim,
-            .kvDim = kvDim,
-            .kvRowBytes = Compute::kvCacheRowBytes(kvType, kvDim),
-            .pleTotalDim = c.pleHeadOffsets.size() * c.pleEmbedDim,
-            .hasAnyPle = std::any_of(c.pleLayers.begin(), c.pleLayers.end(), [](bool v) { return v; }),
-            .hasOutputWeight = model.findTensor("output.weight").has_value()
+            .hcDim           = static_cast<std::size_t>(c.hcCount) * c.hiddenDim,
+            .convDim         = static_cast<std::size_t>(c.ssmGroupCount) * c.ssmStateSize * 2 + valDim,
+            .valDim          = valDim,
+            .qDim            = static_cast<std::size_t>(c.numQHeads) * c.headDim,
+            .kvDim           = kvDim,
+            .kvRowBytes      = compute::kvCacheRowBytes(kvType, kvDim),
+            .pleTotalDim     = c.pleHeadOffsets.size() * c.pleEmbedDim,
+            .hasAnyPle       = hasAnyPle,
+            .hasOutputWeight = model.findTensor("output.weight").has_value(),
         };
+    }
+
+    /// @brief Logs live per-layer GPU upload progress for large multi-layer models (`REQ-019-01`).
+    /// @param[in] loaded Number of layers loaded so far (`1..numLayers`).
+    /// @param[in] numLayers Total number of trunk layers.
+    /// @param[in] deviceIdx Device index receiving the most recent layer.
+    /// @throws None (noexcept).
+    static void logLayerLoadProgress(std::uint32_t loaded, std::uint32_t numLayers, std::size_t deviceIdx) noexcept
+    {
+        if (numLayers < 8U) {
+            return;
+        }
+        (void)std::fprintf(stderr, "\rLoading Qwen4Exp layers: %u/%u (gpu%zu)", loaded, numLayers, deviceIdx);
+        if (loaded == numLayers) {
+            (void)std::fputc('\n', stderr);
+        }
+        (void)std::fflush(stderr);
     }
 
     /// @brief Completes pipeline-parallel initialization (`REQ-008`, `REQ-019-01`).
@@ -3005,35 +3365,42 @@ struct RunnerInitOps {
         const ModelDims& dims,
         const LayerFootprints& fp)
     {
-        const Qwen4ExpConfig& c = runner.m_config;
-        std::size_t totalBudget = 0;
+        const Qwen4ExpConfig& c               = runner.m_config;
+        std::size_t totalBudget               = 0;
         const std::vector<std::size_t> budget = computePpDeviceBudgets(runner, totalBudget);
-        const std::size_t targetMoe = runner.m_options.gpuMoeLayers.has_value()
+        const std::size_t targetMoe           = runner.m_options.gpuMoeLayers.has_value()
             ? std::min<std::size_t>(*runner.m_options.gpuMoeLayers, c.numLayers)
             : ((totalBudget > 0) ? c.numLayers : 0);
-        const PipelineLayerPlan plan = planPipelineLayerPlacement(PipelinePlacementInput {
+        const PipelineLayerPlan plan          = planPipelineLayerPlacement(PipelinePlacementInput {
             budget, fp.denseBytes, fp.moeBytes, &fp.moeSupported, fp.outputBytes, targetMoe, runner.m_options.gpuMoeLayers.has_value() });
-        runner.m_outputDeviceIdx = plan.outputDeviceIdx;
-        if (const ApiVoid out = loadPpOutputWeights(runner, dims); !out) {
+        runner.m_outputDeviceIdx              = plan.outputDeviceIdx;
+        const ApiVoid out                     = loadPpOutputWeights(runner, dims);
+        if (!out) {
             return out;
         }
         std::vector<bool> deviceHasPle(runner.m_devices.size(), false);
         runner.m_layers.resize(c.numLayers);
         for (std::uint32_t i = 0; i < c.numLayers; ++i) {
-            if (const ApiVoid lr = loadPpLayer(runner, dims, i, plan, deviceHasPle); !lr) {
+            const ApiVoid lr = loadPpLayer(runner, dims, i, plan, deviceHasPle);
+            if (!lr) {
                 return lr;
             }
+            logLayerLoadProgress(i + 1U, c.numLayers, plan.layerDevice[i]);
         }
-        if (const ApiVoid sc = allocPpDeviceScratch(runner, dims, deviceHasPle); !sc) {
+        const ApiVoid sc = allocPpDeviceScratch(runner, dims, deviceHasPle);
+        if (!sc) {
             return sc;
         }
-        if (const ApiVoid mtp = loadPpMtp(runner, dims); !mtp) {
+        const ApiVoid mtp = loadPpMtp(runner, dims);
+        if (!mtp) {
             return mtp;
         }
-        if (const ApiVoid df = loadDflashDrafter(runner); !df) {
+        const ApiVoid df = loadDflashDrafter(runner);
+        if (!df) {
             return df;
         }
-        if (const ApiVoid qsa = allocQsaScratchAll(runner); !qsa) {
+        const ApiVoid qsa = allocQsaScratchAll(runner);
+        if (!qsa) {
             return qsa;
         }
         resizeHostBuffers(runner, dims.hcDim, dims.pleTotalDim, dims.hasAnyPle);
@@ -3053,7 +3420,7 @@ Qwen4ExpModelRunner::Qwen4ExpModelRunner(PassKey key, Qwen4ExpInitArgs args)
 {
     (void)key;
     m_devices.reserve(args.backends.size());
-    for (std::shared_ptr<Compute::Backend>& b : args.backends) {
+    for (std::shared_ptr<compute::Backend>& b : args.backends) {
         DeviceSlot slot;
         slot.backend = std::move(b);
         m_devices.push_back(std::move(slot));
@@ -3072,17 +3439,19 @@ void Qwen4ExpModelRunner::releaseBuffers() noexcept
     }
     if (m_tensorParallel) {
         RunnerInitOps::releaseTpResources(*this);
-    } else if (m_outputDeviceIdx < m_devices.size() && m_devices[m_outputDeviceIdx].backend) {
-        Compute::Backend& outB = *m_devices[m_outputDeviceIdx].backend;
+    } else if ((m_outputDeviceIdx < m_devices.size()) && (m_devices[m_outputDeviceIdx].backend != nullptr)) {
+        compute::Backend& outB = *m_devices[m_outputDeviceIdx].backend;
         RunnerInitOps::freeBuf(outB, m_outputHcNormDev);
         RunnerInitOps::freeBuf(outB, m_outputHcDown.id);
         RunnerInitOps::freeBuf(outB, m_outputHcUp.id);
         RunnerInitOps::freeBuf(outB, m_lmHead.id);
+    } else {
+        // No active output backend owns final projection buffers; nothing to release.
     }
-    for (LayerWeights& l : m_layers) {
-        if (l.deviceIdx < m_devices.size() && m_devices[l.deviceIdx].backend) {
-            RunnerInitOps::releaseLayerHcAndAttn(*m_devices[l.deviceIdx].backend, l);
-            RunnerInitOps::releaseLayerQsaAndMoe(*m_devices[l.deviceIdx].backend, l);
+    for (LayerWeights& layer : m_layers) {
+        if ((layer.deviceIdx < m_devices.size()) && (m_devices[layer.deviceIdx].backend != nullptr)) {
+            RunnerInitOps::releaseLayerHcAndAttn(*m_devices[layer.deviceIdx].backend, layer);
+            RunnerInitOps::releaseLayerQsaAndMoe(*m_devices[layer.deviceIdx].backend, layer);
         }
     }
     RunnerInitOps::releaseMtpBlock(*this);
@@ -3097,22 +3466,22 @@ void Qwen4ExpModelRunner::releaseBuffers() noexcept
 }
 
 ApiRunner Qwen4ExpModelRunner::initialize(
-    std::unique_ptr<Gguf::ShardedModel> model,
-    std::vector<std::shared_ptr<Compute::Backend>> backends,
+    std::unique_ptr<gguf::ShardedModel> model,
+    std::vector<std::shared_ptr<compute::Backend>> backends,
     Qwen4ExpRunnerOptions options)
 {
-    std::optional<Tokenizer::BpeTokenizer> tok;
+    std::optional<tokenizer::BpeTokenizer> tok;
     ApiConfig cfg = RunnerInitOps::validateAndParseInputs(*model, backends, options, tok);
     if (!cfg) {
         return std::unexpected(cfg.error());
     }
     std::unique_ptr<Qwen4ExpModelRunner> runner = std::make_unique<Qwen4ExpModelRunner>(PassKey { }, Qwen4ExpInitArgs { std::move(model), std::move(*tok), std::move(backends), std::move(*cfg), options });
-    const RunnerInitOps::ModelDims dims = RunnerInitOps::computeModelDims(runner->m_config, *runner->m_model, options.kvCacheType);
+    const RunnerInitOps::ModelDims dims         = RunnerInitOps::computeModelDims(runner->m_config, *runner->m_model, options.kvCacheType);
     if (dims.kvRowBytes == 0) {
         return std::unexpected(detail::runnerError("Invalid KV cache type", "invalid_kv_cache_type"));
     }
     const RunnerInitOps::LayerFootprints fp = RunnerInitOps::measureLayerFootprints(*runner->m_model, runner->m_config, dims, options.maxContextTokens);
-    if (options.tensorParallel && runner->m_devices.size() >= 2) {
+    if (options.tensorParallel && (runner->m_devices.size() >= 2)) {
         const ApiVoid tp = RunnerInitOps::initializeTensorParallel(*runner, fp, dims.hasOutputWeight);
         return tp ? ApiRunner { std::move(runner) } : std::unexpected(tp.error());
     }
@@ -3123,6 +3492,22 @@ ApiRunner Qwen4ExpModelRunner::initialize(
 bool Qwen4ExpModelRunner::tryAcquireSlot() noexcept
 {
     return m_admission.acquire();
+}
+
+bool Qwen4ExpModelRunner::dequantizePleRow(std::uint64_t row, std::size_t headDim, float* out) const noexcept
+{
+    const std::byte* rowPtr = m_pleTable.data + static_cast<std::size_t>(row) * m_pleTable.rowBytes;
+    std::array<std::byte, 512> stackRow { };
+    if (m_pleUsePread && (m_model != nullptr) && (m_pleTable.rowBytes <= stackRow.size())) {
+        // POSIX.1-2024 / GGUF-002: on OpenZFS, read directly from ARC via pread() to avoid VFS double-caching.
+        const std::span<const std::byte> srcSpan(rowPtr, m_pleTable.rowBytes);
+        const std::span<std::byte> dstSpan(stackRow.data(), m_pleTable.rowBytes);
+        if (!m_model->readTensorBytes(m_pleShardIndex, srcSpan, dstSpan)) {
+            return false;
+        }
+        rowPtr = stackRow.data();
+    }
+    return detail::dequantizeRow(rowPtr, m_pleTable.type, headDim, out);
 }
 
 void Qwen4ExpModelRunner::releaseSlot() noexcept
@@ -3138,14 +3523,14 @@ void Qwen4ExpModelRunner::cancelQueuedSlots() noexcept
 RunnerTelemetry Qwen4ExpModelRunner::telemetrySnapshot() const noexcept
 {
     return RunnerTelemetry {
-        .admission = m_admission.stats(),
-        .prefixCacheHits = m_prefixCacheHitsAtomic.load(std::memory_order_relaxed),
-        .prefixCacheMisses = m_prefixCacheMissesAtomic.load(std::memory_order_relaxed),
+        .admission               = m_admission.stats(),
+        .prefixCacheHits         = m_prefixCacheHitsAtomic.load(std::memory_order_relaxed),
+        .prefixCacheMisses       = m_prefixCacheMissesAtomic.load(std::memory_order_relaxed),
         .prefixCacheTokensReused = m_prefixCacheTokensReusedAtomic.load(std::memory_order_relaxed),
-        .prefixCacheEntries = m_prefixCacheEntriesAtomic.load(std::memory_order_relaxed),
-        .prefixCacheBytes = m_prefixCacheBytesAtomic.load(std::memory_order_relaxed),
-        .mtpDraftsProposedTotal = m_mtpDraftsProposedTotal.load(std::memory_order_relaxed),
-        .mtpDraftsAcceptedTotal = m_mtpDraftsAcceptedTotal.load(std::memory_order_relaxed),
+        .prefixCacheEntries      = m_prefixCacheEntriesAtomic.load(std::memory_order_relaxed),
+        .prefixCacheBytes        = m_prefixCacheBytesAtomic.load(std::memory_order_relaxed),
+        .mtpDraftsProposedTotal  = m_mtpDraftsProposedTotal.load(std::memory_order_relaxed),
+        .mtpDraftsAcceptedTotal  = m_mtpDraftsAcceptedTotal.load(std::memory_order_relaxed),
         .specDraftsProposedTotal = m_specDraftsProposedTotal.load(std::memory_order_relaxed),
         .specDraftsAcceptedTotal = m_specDraftsAcceptedTotal.load(std::memory_order_relaxed),
         .specDraftsExaminedTotal = m_specDraftsExaminedTotal.load(std::memory_order_relaxed)

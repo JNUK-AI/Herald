@@ -13,9 +13,9 @@ namespace herald::runner {
 
 namespace {
 
-    using PosBatch = std::pair<std::size_t, std::size_t>;
+    using PosBatch     = std::pair<std::size_t, std::size_t>;
     using ConvSsmBytes = std::pair<std::size_t, std::size_t>;
-    using HeadCounts = std::pair<std::size_t, std::size_t>;
+    using HeadCounts   = std::pair<std::size_t, std::size_t>;
 
     /// @brief Allocates one buffer if currently invalid (`REQ-020-02`).
     /// @param[in,out] backend Compute backend.
@@ -25,15 +25,15 @@ namespace {
     /// @return Empty expected on success, or HTTP 500 `APIError`.
     /// @throws std::bad_alloc if error string copying fails.
     [[nodiscard]] std::expected<void, herald::types::APIError> ensureBufferAllocated(
-        Compute::Backend& backend,
-        Compute::BufferId& target,
+        compute::Backend& backend,
+        compute::BufferId& target,
         std::size_t byteSize,
         const char* errMsg)
     {
-        if (target != Compute::invalidBufferId) {
+        if (target != compute::invalidBufferId) {
             return { };
         }
-        const std::expected<Compute::BufferId, Compute::ErrorCode> id = backend.allocate(byteSize);
+        const std::expected<compute::BufferId, compute::ErrorCode> id = backend.allocate(byteSize);
         if (!id) {
             return std::unexpected(detail::runnerError(errMsg, "alloc_failed"));
         }
@@ -52,15 +52,15 @@ namespace {
     /// @throws std::bad_alloc if error string copying fails.
     template <std::size_t N>
     [[nodiscard]] std::expected<void, herald::types::APIError> allocSnapPairArray(
-        Compute::Backend& backend,
-        std::array<Compute::BufferId, N>& convSnaps,
-        std::array<Compute::BufferId, N>& ssmSnaps,
+        compute::Backend& backend,
+        std::array<compute::BufferId, N>& convSnaps,
+        std::array<compute::BufferId, N>& ssmSnaps,
         ConvSsmBytes bytes,
         const char* errMsg)
     {
         for (std::size_t s = 0; s < N; ++s) {
-            const std::expected<Compute::BufferId, Compute::ErrorCode> cs = backend.allocate(bytes.first);
-            const std::expected<Compute::BufferId, Compute::ErrorCode> ss = backend.allocate(bytes.second);
+            const std::expected<compute::BufferId, compute::ErrorCode> cs = backend.allocate(bytes.first);
+            const std::expected<compute::BufferId, compute::ErrorCode> ss = backend.allocate(bytes.second);
             if (!cs || !ss) {
                 if (cs) {
                     detail::releaseComputeBufferId(backend, *cs);
@@ -71,7 +71,7 @@ namespace {
                 return std::unexpected(detail::runnerError(errMsg, "alloc_failed"));
             }
             convSnaps[s].value = cs->value;
-            ssmSnaps[s].value = ss->value;
+            ssmSnaps[s].value  = ss->value;
         }
         return { };
     }
@@ -83,11 +83,12 @@ namespace {
     /// @return Empty expected on success, or `APIError`.
     /// @throws None (noexcept).
     [[nodiscard]] std::expected<void, herald::types::APIError> copySnapPair(
-        Compute::Backend& backend,
-        const std::array<Compute::BufferId, 4>& bufs,
+        compute::Backend& backend,
+        const std::array<compute::BufferId, 4>& bufs,
         ConvSsmBytes bytes) noexcept
     {
-        if (const std::expected<void, herald::types::APIError> c = detail::wrapCompute(backend.copyBuffer(bufs[0], bufs[1], bytes.first)); !c) {
+        const std::expected<void, herald::types::APIError> c = detail::wrapCompute(backend.copyBuffer(bufs[0], bufs[1], bytes.first));
+        if (!c) {
             return c;
         }
         return detail::wrapCompute(backend.copyBuffer(bufs[2], bufs[3], bytes.second));
@@ -98,21 +99,21 @@ namespace {
 /// @cond INTERNAL
 /// @brief Friend helper struct decomposing speculative verification and MTP (`REQ-020-02`, `REQ-021-02`).
 struct SpecOps {
-    using DeviceSlot = Qwen4ExpModelRunner::DeviceSlot;
-    using LayerWeights = Qwen4ExpModelRunner::LayerWeights;
-    using LayerShard = Qwen4ExpModelRunner::LayerShard;
-    using DeviceWeight = Qwen4ExpModelRunner::DeviceWeight;
-    using MtpBlock = Qwen4ExpModelRunner::MtpBlock;
+    using DeviceSlot    = Qwen4ExpModelRunner::DeviceSlot;
+    using LayerWeights  = Qwen4ExpModelRunner::LayerWeights;
+    using LayerShard    = Qwen4ExpModelRunner::LayerShard;
+    using DeviceWeight  = Qwen4ExpModelRunner::DeviceWeight;
+    using MtpBlock      = Qwen4ExpModelRunner::MtpBlock;
     using MtpArgsAndEmb = std::pair<const Qwen4ExpModelRunner::MtpForwardArgs*, const std::vector<float>*>;
 
     /// @brief Computes `(convBytes, ssmBytes)` for active TP or PP geometry (`REQ-020-02`).
     [[nodiscard]] static ConvSsmBytes computeRecurrentBytes(const Qwen4ExpModelRunner& runner) noexcept
     {
-        const std::size_t effG = runner.m_tensorParallel ? runner.m_tpLocalSsmG : static_cast<std::size_t>(runner.m_config.ssmGroupCount);
-        const std::size_t effV = runner.m_tensorParallel ? runner.m_tpLocalSsmV : static_cast<std::size_t>(runner.m_config.ssmTimeStepRank);
-        const std::size_t convDim = (effG * 2 + effV) * runner.m_config.ssmStateSize;
+        const std::size_t effG      = runner.m_tensorParallel ? runner.m_tpLocalSsmG : static_cast<std::size_t>(runner.m_config.ssmGroupCount);
+        const std::size_t effV      = runner.m_tensorParallel ? runner.m_tpLocalSsmV : static_cast<std::size_t>(runner.m_config.ssmTimeStepRank);
+        const std::size_t convDim   = (effG * 2 + effV) * runner.m_config.ssmStateSize;
         const std::size_t convBytes = convDim * static_cast<std::size_t>(runner.m_config.ssmConvKernel - 1) * sizeof(float);
-        const std::size_t ssmBytes = effV * runner.m_config.ssmStateSize * runner.m_config.ssmStateSize * sizeof(float);
+        const std::size_t ssmBytes  = effV * runner.m_config.ssmStateSize * runner.m_config.ssmStateSize * sizeof(float);
         return { convBytes, ssmBytes };
     }
 
@@ -121,15 +122,15 @@ struct SpecOps {
         Qwen4ExpModelRunner& runner,
         std::span<const std::uint32_t> tokens)
     {
-        const std::size_t batch = tokens.size();
+        const std::size_t batch  = tokens.size();
         const std::size_t hidden = runner.m_config.hiddenDim;
-        const std::size_t hcDim = static_cast<std::size_t>(runner.m_config.hcCount) * hidden;
+        const std::size_t hcDim  = static_cast<std::size_t>(runner.m_config.hcCount) * hidden;
         runner.m_hBatchResHc.resize(batch * hcDim);
         for (std::size_t t = 0; t < batch; ++t) {
             if (tokens[t] >= runner.m_config.vocabSize) {
                 return std::unexpected(detail::runnerError("Token ID out of range", "invalid_token"));
             }
-            float* dst = runner.m_hBatchResHc.data() + t * hcDim;
+            float* dst              = runner.m_hBatchResHc.data() + t * hcDim;
             const std::byte* embRow = runner.m_tokEmbd.data + static_cast<std::size_t>(tokens[t]) * runner.m_tokEmbd.rowBytes;
             if (!detail::dequantizeRow(embRow, runner.m_tokEmbd.type, hidden, dst)) {
                 return std::unexpected(detail::runnerError("Unsupported token_embd type", "unsupported_type"));
@@ -147,148 +148,203 @@ struct SpecOps {
         std::size_t srcDev,
         std::size_t dstDev) noexcept
     {
-        if (const std::expected<void, herald::types::APIError> d = detail::wrapCompute(runner.m_devices[srcDev].backend->download(runner.m_devices[srcDev].bufBatchResHc, std::as_writable_bytes(std::span(runner.m_hBatchResHc)))); !d) {
+        const std::expected<void, herald::types::APIError> d = detail::wrapCompute(runner.m_devices[srcDev].backend->download(runner.m_devices[srcDev].bufBatchResHc, std::as_writable_bytes(std::span(runner.m_hBatchResHc))));
+        if (!d) {
             return d;
         }
         return detail::wrapCompute(runner.m_devices[dstDev].backend->upload(runner.m_devices[dstDev].bufBatchResHc, std::as_bytes(std::span(runner.m_hBatchResHc))));
+    }
+
+    /// @brief Shared projection bundle for PP/TP speculative recurrent verification (`REQ-020-02`).
+    struct VerifyRecurrentWeights {
+        const DeviceWeight* attnQkvGate { nullptr };
+        const DeviceWeight* ssmBetaAlpha { nullptr };
+        std::size_t ssmG { 0 };
+        std::size_t ssmV { 0 };
+    };
+
+    /// @brief Runs QKV/beta/alpha projections and raw slice copies for verify recurrent step (`REQ-020-02`).
+    [[nodiscard]] static std::expected<void, herald::types::APIError> projectVerifyRecurrent(
+        const Qwen4ExpModelRunner& runner,
+        DeviceSlot& dev,
+        const VerifyRecurrentWeights& w,
+        std::size_t batch) noexcept
+    {
+        const std::size_t ssmSize                              = runner.m_config.ssmStateSize;
+        const std::size_t valDim                               = w.ssmV * ssmSize;
+        const std::size_t convDim                              = w.ssmG * ssmSize * 2 + valDim;
+        const std::expected<void, herald::types::APIError> ok1 = runner.matMat(dev, dev.bufBatchQkvGate, *w.attnQkvGate, dev.bufBatchMixed, batch);
+        if (!ok1.has_value()) {
+            return ok1;
+        }
+        const std::expected<void, herald::types::APIError> ok2 = detail::wrapCompute(dev.backend->copyFloatSliceBatch({ dev.bufBatchQkv, dev.bufBatchQkvGate, convDim + valDim, 0, convDim, batch }));
+        if (!ok2.has_value()) {
+            return ok2;
+        }
+        const std::expected<void, herald::types::APIError> ok3 = detail::wrapCompute(dev.backend->copyFloatSliceBatch({ dev.bufBatchZGate, dev.bufBatchQkvGate, convDim + valDim, convDim, valDim, batch }));
+        if (!ok3.has_value()) {
+            return ok3;
+        }
+        const std::expected<void, herald::types::APIError> ok4 = runner.matMat(dev, dev.bufBatchBetaAlpha, *w.ssmBetaAlpha, dev.bufBatchMixed, batch);
+        if (!ok4.has_value()) {
+            return ok4;
+        }
+        const std::expected<void, herald::types::APIError> ok5 = detail::wrapCompute(dev.backend->copyFloatSliceBatch({ dev.bufBatchBetaRaw, dev.bufBatchBetaAlpha, w.ssmV * 2, 0, w.ssmV, batch }));
+        if (!ok5.has_value()) {
+            return ok5;
+        }
+        return detail::wrapCompute(dev.backend->copyFloatSliceBatch({ dev.bufBatchAlphaRaw, dev.bufBatchBetaAlpha, w.ssmV * 2, w.ssmV, w.ssmV, batch }));
     }
 
     /// @brief Runs batched speculative recurrent step capturing snapshots (`REQ-020-02`).
     [[nodiscard]] static std::expected<void, herald::types::APIError> runVerifyRecurrentPp(
         const Qwen4ExpModelRunner& runner,
         DeviceSlot& dev,
-        LayerWeights& l,
+        LayerWeights& layer,
         std::size_t batch) noexcept
     {
-        const Qwen4ExpConfig& c = runner.m_config;
-        const std::size_t valDim = static_cast<std::size_t>(c.ssmTimeStepRank) * c.ssmStateSize;
+        const Qwen4ExpConfig& c   = runner.m_config;
+        const std::size_t valDim  = static_cast<std::size_t>(c.ssmTimeStepRank) * c.ssmStateSize;
         const std::size_t convDim = static_cast<std::size_t>(c.ssmGroupCount) * c.ssmStateSize * 2 + valDim;
-        const std::span<const Compute::BufferId> convSnaps(l.convStateSnaps.data(), batch - 1);
-        const std::span<const Compute::BufferId> ssmSnaps(l.ssmStateSnaps.data(), batch - 1);
-        if (const std::expected<void, herald::types::APIError> ok = runner.matMat(dev, dev.bufBatchQkvGate, l.attnQkvGate, dev.bufBatchMixed, batch); !ok) {
-            return ok;
+        const std::span<const compute::BufferId> convSnaps(layer.convStateSnaps.data(), batch - 1);
+        const std::span<const compute::BufferId> ssmSnaps(layer.ssmStateSnaps.data(), batch - 1);
+        const VerifyRecurrentWeights rw { &layer.attnQkvGate, &layer.ssmBetaAlpha, c.ssmGroupCount, c.ssmTimeStepRank };
+        const std::expected<void, herald::types::APIError> proj = projectVerifyRecurrent(runner, dev, rw, batch);
+        if (!proj.has_value()) {
+            return proj;
         }
-        if (const std::expected<void, herald::types::APIError> ok = detail::wrapCompute(dev.backend->copyFloatSliceBatch(dev.bufBatchQkv, dev.bufBatchQkvGate, convDim + valDim, 0, convDim, batch)); !ok) {
-            return ok;
+        const std::expected<void, herald::types::APIError> ok5 = detail::wrapCompute(dev.backend->causalConv1dSiluBatchSnap({ dev.bufBatchConvOut, layer.convState, dev.bufBatchQkv, layer.ssmConv1d.id, convSnaps, convDim, c.ssmConvKernel, batch }));
+        if (!ok5.has_value()) {
+            return ok5;
         }
-        if (const std::expected<void, herald::types::APIError> ok = detail::wrapCompute(dev.backend->copyFloatSliceBatch(dev.bufBatchZGate, dev.bufBatchQkvGate, convDim + valDim, convDim, valDim, batch)); !ok) {
-            return ok;
+        const std::expected<void, herald::types::APIError> ok4 = detail::wrapCompute(dev.backend->deltaNetPrepareBatch({ dev.bufBatchGdnQ, dev.bufBatchGdnK, dev.bufBatchGdnV, dev.bufBatchDecay, dev.bufBatchBeta, dev.bufBatchConvOut, dev.bufBatchAlphaRaw, dev.bufBatchBetaRaw, layer.ssmDtBias.id, layer.ssmA.id, c.ssmGroupCount, c.ssmTimeStepRank, c.ssmStateSize, c.rmsEps, batch }));
+        if (!ok4.has_value()) {
+            return ok4;
         }
-        if (const std::expected<void, herald::types::APIError> ok = runner.matMat(dev, dev.bufBatchBetaAlpha, l.ssmBetaAlpha, dev.bufBatchMixed, batch); !ok) {
-            return ok;
+        const std::expected<void, herald::types::APIError> ok3 = detail::wrapCompute(dev.backend->gatedDeltaNetBatchSnap({ dev.bufBatchGdnOut, layer.ssmState, dev.bufBatchGdnQ, dev.bufBatchGdnK, dev.bufBatchGdnV, dev.bufBatchDecay, dev.bufBatchBeta, ssmSnaps, c.ssmTimeStepRank, c.ssmStateSize, batch }));
+        if (!ok3.has_value()) {
+            return ok3;
         }
-        if (const std::expected<void, herald::types::APIError> ok = detail::wrapCompute(dev.backend->copyFloatSliceBatch(dev.bufBatchBetaRaw, dev.bufBatchBetaAlpha, c.ssmTimeStepRank * 2, 0, c.ssmTimeStepRank, batch)); !ok) {
-            return ok;
+        const std::expected<void, herald::types::APIError> ok2 = detail::wrapCompute(dev.backend->headRmsNormSigmoidMul({ dev.bufBatchGdnOut, dev.bufBatchGdnOut, dev.bufBatchZGate, layer.ssmNorm.id, batch * c.ssmTimeStepRank, c.ssmStateSize, c.rmsEps }));
+        if (!ok2.has_value()) {
+            return ok2;
         }
-        if (const std::expected<void, herald::types::APIError> ok = detail::wrapCompute(dev.backend->copyFloatSliceBatch(dev.bufBatchAlphaRaw, dev.bufBatchBetaAlpha, c.ssmTimeStepRank * 2, c.ssmTimeStepRank, c.ssmTimeStepRank, batch)); !ok) {
-            return ok;
+        return runner.matMat(dev, dev.bufBatchBlockOut, layer.ssmOut, dev.bufBatchGdnOut, batch);
+    }
+
+    /// @brief Resolved attention handles for PP or TP verify (`REQ-020-02`).
+    struct VerifyAttnView {
+        std::size_t qHeads { 0 };
+        std::size_t kvHeads { 0 };
+        const DeviceWeight* wQ { nullptr };
+        const DeviceWeight* wK { nullptr };
+        const DeviceWeight* wV { nullptr };
+        const DeviceWeight* wO { nullptr };
+        const DeviceWeight* wQN { nullptr };
+        const DeviceWeight* wKN { nullptr };
+        const DeviceWeight* idxKProj { nullptr };
+        const DeviceWeight* idxQProj { nullptr };
+        const DeviceWeight* idxKNorm { nullptr };
+        const DeviceWeight* idxQNorm { nullptr };
+        compute::BufferId kC { compute::invalidBufferId };
+        compute::BufferId vC { compute::invalidBufferId };
+        compute::BufferId ring { compute::invalidBufferId };
+        compute::BufferId pool { compute::invalidBufferId };
+        bool hasQsa { false };
+    };
+
+    /// @brief Builds a `VerifyAttnView` selecting TP shard or full PP layer (`REQ-020-02`).
+    [[nodiscard]] static VerifyAttnView resolveVerifyAttnView(const Qwen4ExpModelRunner& runner, const LayerWeights& layer, const LayerShard* sh) noexcept
+    {
+        if (sh != nullptr) {
+            return VerifyAttnView { runner.m_tpLocalQHeads, runner.m_tpLocalKVHeads, &sh->attnQ, &sh->attnK, &sh->attnV, &sh->attnOutput, &sh->attnQNorm, &sh->attnKNorm, &sh->indexKProj, &sh->indexQProj, &sh->indexKNorm, &sh->indexQNorm, sh->kCache, sh->vCache, sh->idxKRawRing, sh->idxKPoolCache, sh->hasQsa };
         }
-        if (const std::expected<void, herald::types::APIError> ok = detail::wrapCompute(dev.backend->causalConv1dSiluBatchSnap(dev.bufBatchConvOut, l.convState, dev.bufBatchQkv, l.ssmConv1d.id, convSnaps, convDim, c.ssmConvKernel, batch)); !ok) {
-            return ok;
-        }
-        if (const std::expected<void, herald::types::APIError> ok = detail::wrapCompute(dev.backend->deltaNetPrepareBatch(dev.bufBatchGdnQ, dev.bufBatchGdnK, dev.bufBatchGdnV, dev.bufBatchDecay, dev.bufBatchBeta, dev.bufBatchConvOut, dev.bufBatchAlphaRaw, dev.bufBatchBetaRaw, l.ssmDtBias.id, l.ssmA.id, c.ssmGroupCount, c.ssmTimeStepRank, c.ssmStateSize, c.rmsEps, batch)); !ok) {
-            return ok;
-        }
-        if (const std::expected<void, herald::types::APIError> ok = detail::wrapCompute(dev.backend->gatedDeltaNetBatchSnap(dev.bufBatchGdnOut, l.ssmState, dev.bufBatchGdnQ, dev.bufBatchGdnK, dev.bufBatchGdnV, dev.bufBatchDecay, dev.bufBatchBeta, ssmSnaps, c.ssmTimeStepRank, c.ssmStateSize, batch)); !ok) {
-            return ok;
-        }
-        if (const std::expected<void, herald::types::APIError> ok = detail::wrapCompute(dev.backend->headRmsNormSigmoidMul(dev.bufBatchGdnOut, dev.bufBatchGdnOut, dev.bufBatchZGate, l.ssmNorm.id, batch * c.ssmTimeStepRank, c.ssmStateSize, c.rmsEps)); !ok) {
-            return ok;
-        }
-        return runner.matMat(dev, dev.bufBatchBlockOut, l.ssmOut, dev.bufBatchGdnOut, batch);
+        return VerifyAttnView { runner.m_config.numQHeads, runner.m_config.numKVHeads, &layer.attnQ, &layer.attnK, &layer.attnV, &layer.attnOutput, &layer.attnQNorm, &layer.attnKNorm, &layer.indexKProj, &layer.indexQProj, &layer.indexKNorm, &layer.indexQNorm, layer.kCache, layer.vCache, layer.idxKRawRing, layer.idxKPoolCache, layer.hasQsa };
     }
 
     /// @brief Runs batched speculative attention core (QSA sparse or dense) (`REQ-020-02`).
     [[nodiscard]] static std::expected<void, herald::types::APIError> runVerifyAttnCore(
         const Qwen4ExpModelRunner& runner,
         DeviceSlot& dev,
-        const LayerWeights& l,
-        const LayerShard* sh,
+        const VerifyAttnView& v,
         PosBatch posBatch) noexcept
     {
         const Qwen4ExpConfig& c = runner.m_config;
-        const std::size_t qHeads = sh ? runner.m_tpLocalQHeads : static_cast<std::size_t>(c.numQHeads);
-        const std::size_t kvHeads = sh ? runner.m_tpLocalKVHeads : static_cast<std::size_t>(c.numKVHeads);
-        const Compute::BufferId kC = sh ? sh->kCache : l.kCache;
-        const Compute::BufferId vC = sh ? sh->vCache : l.vCache;
-        const bool hasQsa = sh ? sh->hasQsa : l.hasQsa;
-        const float attnScale = 1.0F / std::sqrt(static_cast<float>(c.headDim));
-        if (!hasQsa) {
-            return detail::wrapCompute(dev.backend->gqaAttentionBatch(dev.bufBatchAttnOut, dev.bufBatchQ, kC, vC, qHeads, kvHeads, c.headDim, posBatch.first, posBatch.second, attnScale, runner.m_options.kvCacheType));
+        const float attnScale   = 1.0F / std::sqrt(static_cast<float>(c.headDim));
+        if (!v.hasQsa) {
+            return detail::wrapCompute(dev.backend->gqaAttentionBatch({ dev.bufBatchAttnOut, dev.bufBatchQ, v.kC, v.vC, v.qHeads, v.kvHeads, c.headDim, posBatch.first, posBatch.second, attnScale, runner.m_options.kvCacheType }));
         }
-        const DeviceWeight& idxKProj = sh ? sh->indexKProj : l.indexKProj;
-        const DeviceWeight& idxQProj = sh ? sh->indexQProj : l.indexQProj;
-        const DeviceWeight& idxKNorm = sh ? sh->indexKNorm : l.indexKNorm;
-        const DeviceWeight& idxQNorm = sh ? sh->indexQNorm : l.indexQNorm;
-        const Compute::BufferId ring = sh ? sh->idxKRawRing : l.idxKRawRing;
-        const Compute::BufferId pool = sh ? sh->idxKPoolCache : l.idxKPoolCache;
-        const std::size_t cr = c.indexerCompressRatio;
-        const std::size_t maxSel = (c.indexerTopK / cr) * cr + (cr - 1);
-        if (const std::expected<void, herald::types::APIError> ok = runner.matMat(dev, dev.bufBatchIdxKRaw, idxKProj, dev.bufBatchMixed, posBatch.second); !ok) {
-            return ok;
+        const std::size_t cr                                   = c.indexerCompressRatio;
+        const std::size_t maxSel                               = (c.indexerTopK / cr) * cr + (cr - 1);
+        const std::expected<void, herald::types::APIError> ok6 = runner.matMat(dev, dev.bufBatchIdxKRaw, *v.idxKProj, dev.bufBatchMixed, posBatch.second);
+        if (!ok6.has_value()) {
+            return ok6;
         }
-        if (const std::expected<void, herald::types::APIError> ok = detail::wrapCompute(dev.backend->qsaAppendAndPoolKeys(pool, ring, dev.bufBatchIdxKRaw, idxKNorm.id, posBatch.first, posBatch.second, c.indexerKeyLength, cr, 0, c.ropeFreqBase, c.ropeDim, c.rmsEps)); !ok) {
-            return ok;
+        const std::expected<void, herald::types::APIError> ok5 = detail::wrapCompute(dev.backend->qsaAppendAndPoolKeys({ v.pool, v.ring, dev.bufBatchIdxKRaw, v.idxKNorm->id, posBatch.first, posBatch.second, c.indexerKeyLength, cr, 0, c.ropeFreqBase, c.ropeDim, c.rmsEps }));
+        if (!ok5.has_value()) {
+            return ok5;
         }
         if (posBatch.first + posBatch.second <= c.indexerTopK) {
-            return detail::wrapCompute(dev.backend->gqaAttentionBatch(dev.bufBatchAttnOut, dev.bufBatchQ, kC, vC, qHeads, kvHeads, c.headDim, posBatch.first, posBatch.second, attnScale, runner.m_options.kvCacheType));
+            return detail::wrapCompute(dev.backend->gqaAttentionBatch({ dev.bufBatchAttnOut, dev.bufBatchQ, v.kC, v.vC, v.qHeads, v.kvHeads, c.headDim, posBatch.first, posBatch.second, attnScale, runner.m_options.kvCacheType }));
         }
-        if (const std::expected<void, herald::types::APIError> ok = runner.matMat(dev, dev.bufBatchIdxQ, idxQProj, dev.bufBatchMixed, posBatch.second); !ok) {
-            return ok;
+        const std::expected<void, herald::types::APIError> ok4 = runner.matMat(dev, dev.bufBatchIdxQ, *v.idxQProj, dev.bufBatchMixed, posBatch.second);
+        if (!ok4.has_value()) {
+            return ok4;
         }
-        if (const std::expected<void, herald::types::APIError> ok = detail::wrapCompute(dev.backend->headRmsNormRope(dev.bufBatchIdxQ, dev.bufBatchIdxQ, idxQNorm.id, c.indexerHeadCount, c.indexerKeyLength, posBatch.first, c.ropeFreqBase, c.ropeDim, posBatch.second, c.rmsEps)); !ok) {
-            return ok;
+        const std::expected<void, herald::types::APIError> ok3 = detail::wrapCompute(dev.backend->headRmsNormRope({ dev.bufBatchIdxQ, dev.bufBatchIdxQ, v.idxQNorm->id, c.indexerHeadCount, c.indexerKeyLength, posBatch.first, c.ropeFreqBase, c.ropeDim, posBatch.second, c.rmsEps }));
+        if (!ok3.has_value()) {
+            return ok3;
         }
-        if (const std::expected<void, herald::types::APIError> ok = detail::wrapCompute(dev.backend->qsaScoreAndSelectTopK(dev.bufBatchQsaSelIdx, dev.bufBatchQsaSelCnt, dev.bufBatchIdxQ, pool, posBatch.first, posBatch.second, c.indexerHeadCount, c.indexerKeyLength, cr, c.indexerTopK)); !ok) {
-            return ok;
+        const std::expected<void, herald::types::APIError> ok2 = detail::wrapCompute(dev.backend->qsaScoreAndSelectTopK({ dev.bufBatchQsaSelIdx, dev.bufBatchQsaSelCnt, dev.bufBatchIdxQ, v.pool, posBatch.first, posBatch.second, c.indexerHeadCount, c.indexerKeyLength, cr, c.indexerTopK }));
+        if (!ok2.has_value()) {
+            return ok2;
         }
-        return detail::wrapCompute(dev.backend->gqaAttentionBatchSparse(dev.bufBatchAttnOut, dev.bufBatchQ, kC, vC, dev.bufBatchQsaSelIdx, dev.bufBatchQsaSelCnt, maxSel, qHeads, kvHeads, c.headDim, posBatch.second, attnScale, runner.m_options.kvCacheType));
+        return detail::wrapCompute(dev.backend->gqaAttentionBatchSparse({ dev.bufBatchAttnOut, dev.bufBatchQ, v.kC, v.vC, dev.bufBatchQsaSelIdx, dev.bufBatchQsaSelCnt, maxSel, v.qHeads, v.kvHeads, c.headDim, posBatch.second, attnScale, runner.m_options.kvCacheType }));
     }
 
     /// @brief Runs batched speculative full-attention sublayer for PP or TP (`REQ-020-02`).
     [[nodiscard]] static std::expected<void, herald::types::APIError> runVerifyAttention(
         const Qwen4ExpModelRunner& runner,
         DeviceSlot& dev,
-        const LayerWeights& l,
+        const LayerWeights& layer,
         const LayerShard* sh,
         PosBatch posBatch) noexcept
     {
-        const Qwen4ExpConfig& c = runner.m_config;
-        const std::size_t qHeads = sh ? runner.m_tpLocalQHeads : static_cast<std::size_t>(c.numQHeads);
-        const std::size_t kvHeads = sh ? runner.m_tpLocalKVHeads : static_cast<std::size_t>(c.numKVHeads);
-        const DeviceWeight& wQ = sh ? sh->attnQ : l.attnQ;
-        const DeviceWeight& wK = sh ? sh->attnK : l.attnK;
-        const DeviceWeight& wV = sh ? sh->attnV : l.attnV;
-        const DeviceWeight& wO = sh ? sh->attnOutput : l.attnOutput;
-        const DeviceWeight& wQN = sh ? sh->attnQNorm : l.attnQNorm;
-        const DeviceWeight& wKN = sh ? sh->attnKNorm : l.attnKNorm;
-        const Compute::BufferId kC = sh ? sh->kCache : l.kCache;
-        const Compute::BufferId vC = sh ? sh->vCache : l.vCache;
-        if (const std::expected<void, herald::types::APIError> ok = runner.matMat(dev, dev.bufBatchQFull, wQ, dev.bufBatchMixed, posBatch.second); !ok) {
-            return ok;
+        const Qwen4ExpConfig& c                                = runner.m_config;
+        const VerifyAttnView v                                 = resolveVerifyAttnView(runner, layer, sh);
+        const std::expected<void, herald::types::APIError> ok9 = runner.matMat(dev, dev.bufBatchQFull, *v.wQ, dev.bufBatchMixed, posBatch.second);
+        if (!ok9.has_value()) {
+            return ok9;
         }
-        if (const std::expected<void, herald::types::APIError> ok = runner.matMat(dev, dev.bufBatchK, wK, dev.bufBatchMixed, posBatch.second); !ok) {
-            return ok;
+        const std::expected<void, herald::types::APIError> ok8 = runner.matMat(dev, dev.bufBatchK, *v.wK, dev.bufBatchMixed, posBatch.second);
+        if (!ok8.has_value()) {
+            return ok8;
         }
-        if (const std::expected<void, herald::types::APIError> ok = runner.matMat(dev, dev.bufBatchV, wV, dev.bufBatchMixed, posBatch.second); !ok) {
-            return ok;
+        const std::expected<void, herald::types::APIError> ok7 = runner.matMat(dev, dev.bufBatchV, *v.wV, dev.bufBatchMixed, posBatch.second);
+        if (!ok7.has_value()) {
+            return ok7;
         }
-        if (const std::expected<void, herald::types::APIError> ok = detail::wrapCompute(dev.backend->splitInterleaved(dev.bufBatchQ, dev.bufBatchQGate, dev.bufBatchQFull, posBatch.second * qHeads, c.headDim)); !ok) {
-            return ok;
+        const std::expected<void, herald::types::APIError> ok6 = detail::wrapCompute(dev.backend->splitInterleaved(dev.bufBatchQ, dev.bufBatchQGate, dev.bufBatchQFull, posBatch.second * v.qHeads, c.headDim));
+        if (!ok6.has_value()) {
+            return ok6;
         }
-        if (const std::expected<void, herald::types::APIError> ok = detail::wrapCompute(dev.backend->headRmsNormRope(dev.bufBatchQ, dev.bufBatchQ, wQN.id, qHeads, c.headDim, posBatch.first, c.ropeFreqBase, c.ropeDim, posBatch.second, c.rmsEps)); !ok) {
-            return ok;
+        const std::expected<void, herald::types::APIError> ok5 = detail::wrapCompute(dev.backend->headRmsNormRope({ dev.bufBatchQ, dev.bufBatchQ, v.wQN->id, v.qHeads, c.headDim, posBatch.first, c.ropeFreqBase, c.ropeDim, posBatch.second, c.rmsEps }));
+        if (!ok5.has_value()) {
+            return ok5;
         }
-        if (const std::expected<void, herald::types::APIError> ok = detail::wrapCompute(dev.backend->kNormRopeKvStore(kC, vC, dev.bufBatchK, dev.bufBatchV, wKN.id, kvHeads, c.headDim, posBatch.first, c.ropeFreqBase, c.ropeDim, posBatch.second, c.rmsEps, runner.m_options.kvCacheType)); !ok) {
-            return ok;
+        const std::expected<void, herald::types::APIError> ok4 = detail::wrapCompute(dev.backend->kNormRopeKvStore({ v.kC, v.vC, dev.bufBatchK, dev.bufBatchV, v.wKN->id, v.kvHeads, c.headDim, posBatch.first, c.ropeFreqBase, c.ropeDim, posBatch.second, c.rmsEps, runner.m_options.kvCacheType }));
+        if (!ok4.has_value()) {
+            return ok4;
         }
-        if (const std::expected<void, herald::types::APIError> ok = runVerifyAttnCore(runner, dev, l, sh, posBatch); !ok) {
-            return ok;
+        const std::expected<void, herald::types::APIError> ok3 = runVerifyAttnCore(runner, dev, v, posBatch);
+        if (!ok3.has_value()) {
+            return ok3;
         }
-        if (const std::expected<void, herald::types::APIError> ok = detail::wrapCompute(dev.backend->sigmoidMul(dev.bufBatchAttnOut, dev.bufBatchAttnOut, dev.bufBatchQGate, posBatch.second * qHeads * c.headDim)); !ok) {
-            return ok;
+        const std::expected<void, herald::types::APIError> ok2 = detail::wrapCompute(dev.backend->sigmoidMul(dev.bufBatchAttnOut, dev.bufBatchAttnOut, dev.bufBatchQGate, posBatch.second * v.qHeads * c.headDim));
+        if (!ok2.has_value()) {
+            return ok2;
         }
-        return runner.matMat(dev, dev.bufBatchBlockOut, wO, dev.bufBatchAttnOut, posBatch.second);
+        return runner.matMat(dev, dev.bufBatchBlockOut, *v.wO, dev.bufBatchAttnOut, posBatch.second);
     }
 
     /// @brief Runs batched speculative recurrent step on one TP rank (`REQ-020-02`).
@@ -298,42 +354,86 @@ struct SpecOps {
         LayerShard& sh,
         std::size_t batch) noexcept
     {
-        const Qwen4ExpConfig& c = runner.m_config;
-        const std::size_t localValDim = runner.m_tpLocalSsmV * c.ssmStateSize;
+        const Qwen4ExpConfig& c        = runner.m_config;
+        const std::size_t localValDim  = runner.m_tpLocalSsmV * c.ssmStateSize;
         const std::size_t localConvDim = runner.m_tpLocalSsmG * c.ssmStateSize * 2 + localValDim;
-        const std::span<const Compute::BufferId> convSnaps(sh.convStateSnaps.data(), batch - 1);
-        const std::span<const Compute::BufferId> ssmSnaps(sh.ssmStateSnaps.data(), batch - 1);
-        if (const std::expected<void, herald::types::APIError> ok = runner.matMat(dev, dev.bufBatchQkvGate, sh.attnQkvGate, dev.bufBatchMixed, batch); !ok) {
-            return ok;
+        const std::span<const compute::BufferId> convSnaps(sh.convStateSnaps.data(), batch - 1);
+        const std::span<const compute::BufferId> ssmSnaps(sh.ssmStateSnaps.data(), batch - 1);
+        const VerifyRecurrentWeights rw { &sh.attnQkvGate, &sh.ssmBetaAlpha, runner.m_tpLocalSsmG, runner.m_tpLocalSsmV };
+        const std::expected<void, herald::types::APIError> proj = projectVerifyRecurrent(runner, dev, rw, batch);
+        if (!proj.has_value()) {
+            return proj;
         }
-        if (const std::expected<void, herald::types::APIError> ok = detail::wrapCompute(dev.backend->copyFloatSliceBatch(dev.bufBatchQkv, dev.bufBatchQkvGate, localConvDim + localValDim, 0, localConvDim, batch)); !ok) {
-            return ok;
+        const std::expected<void, herald::types::APIError> ok5 = detail::wrapCompute(dev.backend->causalConv1dSiluBatchSnap({ dev.bufBatchConvOut, sh.convState, dev.bufBatchQkv, sh.ssmConv1d.id, convSnaps, localConvDim, c.ssmConvKernel, batch }));
+        if (!ok5.has_value()) {
+            return ok5;
         }
-        if (const std::expected<void, herald::types::APIError> ok = detail::wrapCompute(dev.backend->copyFloatSliceBatch(dev.bufBatchZGate, dev.bufBatchQkvGate, localConvDim + localValDim, localConvDim, localValDim, batch)); !ok) {
-            return ok;
+        const std::expected<void, herald::types::APIError> ok4 = detail::wrapCompute(dev.backend->deltaNetPrepareBatch({ dev.bufBatchGdnQ, dev.bufBatchGdnK, dev.bufBatchGdnV, dev.bufBatchDecay, dev.bufBatchBeta, dev.bufBatchConvOut, dev.bufBatchAlphaRaw, dev.bufBatchBetaRaw, sh.ssmDtBias.id, sh.ssmA.id, runner.m_tpLocalSsmG, runner.m_tpLocalSsmV, c.ssmStateSize, c.rmsEps, batch }));
+        if (!ok4.has_value()) {
+            return ok4;
         }
-        if (const std::expected<void, herald::types::APIError> ok = runner.matMat(dev, dev.bufBatchBetaAlpha, sh.ssmBetaAlpha, dev.bufBatchMixed, batch); !ok) {
-            return ok;
+        const std::expected<void, herald::types::APIError> ok3 = detail::wrapCompute(dev.backend->gatedDeltaNetBatchSnap({ dev.bufBatchGdnOut, sh.ssmState, dev.bufBatchGdnQ, dev.bufBatchGdnK, dev.bufBatchGdnV, dev.bufBatchDecay, dev.bufBatchBeta, ssmSnaps, runner.m_tpLocalSsmV, c.ssmStateSize, batch }));
+        if (!ok3.has_value()) {
+            return ok3;
         }
-        if (const std::expected<void, herald::types::APIError> ok = detail::wrapCompute(dev.backend->copyFloatSliceBatch(dev.bufBatchBetaRaw, dev.bufBatchBetaAlpha, runner.m_tpLocalSsmV * 2, 0, runner.m_tpLocalSsmV, batch)); !ok) {
-            return ok;
-        }
-        if (const std::expected<void, herald::types::APIError> ok = detail::wrapCompute(dev.backend->copyFloatSliceBatch(dev.bufBatchAlphaRaw, dev.bufBatchBetaAlpha, runner.m_tpLocalSsmV * 2, runner.m_tpLocalSsmV, runner.m_tpLocalSsmV, batch)); !ok) {
-            return ok;
-        }
-        if (const std::expected<void, herald::types::APIError> ok = detail::wrapCompute(dev.backend->causalConv1dSiluBatchSnap(dev.bufBatchConvOut, sh.convState, dev.bufBatchQkv, sh.ssmConv1d.id, convSnaps, localConvDim, c.ssmConvKernel, batch)); !ok) {
-            return ok;
-        }
-        if (const std::expected<void, herald::types::APIError> ok = detail::wrapCompute(dev.backend->deltaNetPrepareBatch(dev.bufBatchGdnQ, dev.bufBatchGdnK, dev.bufBatchGdnV, dev.bufBatchDecay, dev.bufBatchBeta, dev.bufBatchConvOut, dev.bufBatchAlphaRaw, dev.bufBatchBetaRaw, sh.ssmDtBias.id, sh.ssmA.id, runner.m_tpLocalSsmG, runner.m_tpLocalSsmV, c.ssmStateSize, c.rmsEps, batch)); !ok) {
-            return ok;
-        }
-        if (const std::expected<void, herald::types::APIError> ok = detail::wrapCompute(dev.backend->gatedDeltaNetBatchSnap(dev.bufBatchGdnOut, sh.ssmState, dev.bufBatchGdnQ, dev.bufBatchGdnK, dev.bufBatchGdnV, dev.bufBatchDecay, dev.bufBatchBeta, ssmSnaps, runner.m_tpLocalSsmV, c.ssmStateSize, batch)); !ok) {
-            return ok;
-        }
-        if (const std::expected<void, herald::types::APIError> ok = detail::wrapCompute(dev.backend->headRmsNormSigmoidMul(dev.bufBatchGdnOut, dev.bufBatchGdnOut, dev.bufBatchZGate, sh.ssmNorm.id, batch * runner.m_tpLocalSsmV, c.ssmStateSize, c.rmsEps)); !ok) {
-            return ok;
+        const std::expected<void, herald::types::APIError> ok2 = detail::wrapCompute(dev.backend->headRmsNormSigmoidMul({ dev.bufBatchGdnOut, dev.bufBatchGdnOut, dev.bufBatchZGate, sh.ssmNorm.id, batch * runner.m_tpLocalSsmV, c.ssmStateSize, c.rmsEps }));
+        if (!ok2.has_value()) {
+            return ok2;
         }
         return runner.matMat(dev, dev.bufBatchBlockOut, sh.ssmOut, dev.bufBatchGdnOut, batch);
+    }
+
+    /// @brief Runs optional DFlash2 tap and PLE verify step before a PP verify layer (`REQ-020-02`).
+    [[nodiscard]] static std::expected<bool, herald::types::APIError> prepareVerifyLayerPp(
+        Qwen4ExpModelRunner& runner,
+        DeviceSlot& dev,
+        std::size_t il,
+        std::span<const std::uint32_t> tokens,
+        bool normReady)
+    {
+        LayerWeights& layer = runner.m_layers[il];
+        if ((runner.m_dflash != nullptr) && (il < runner.m_dflashLayerSlot.size()) && (runner.m_dflashLayerSlot[il] >= 0)) {
+            const std::expected<void, herald::types::APIError> t = runner.tapDflashLayer(dev, il, dev.bufBatchResHc, tokens.size());
+            if (!t.has_value()) {
+                return std::unexpected(t.error());
+            }
+        }
+        if (layer.hasPle) {
+            const std::expected<void, herald::types::APIError> ok = runVerifyPlePp(runner, dev, layer, tokens);
+            if (!ok.has_value()) {
+                return std::unexpected(ok.error());
+            }
+            return false;
+        }
+        return normReady;
+    }
+
+    /// @brief Runs the FFN and residual/norm fusion tail of one PP verify layer (`REQ-020-02`).
+    [[nodiscard]] static std::expected<bool, herald::types::APIError> finishVerifyLayerPp(
+        Qwen4ExpModelRunner& runner,
+        DeviceSlot& dev,
+        std::size_t il,
+        std::size_t batch)
+    {
+        LayerWeights& layer                                    = runner.m_layers[il];
+        const Qwen4ExpConfig& c                                = runner.m_config;
+        const std::expected<void, herald::types::APIError> rn2 = detail::wrapCompute(dev.backend->hcResidualInjectAndNorm({ dev.bufBatchResHc, dev.bufBatchHcIn, dev.bufBatchBlockOut, dev.bufBatchHcLo, layer.hcFfnNormDev, c.hcLowRank, c.hcCount, c.hiddenDim, layer.hcFfnNormElems == c.hiddenDim, c.rmsEps, c.hcCount, batch }));
+        if (!rn2.has_value()) {
+            return std::unexpected(rn2.error());
+        }
+        const std::expected<void, herald::types::APIError> fm2 = runner.runHcMixPostNormBatch(dev, layer.hcFfnDownInject, layer.hcFfnUp, batch);
+        if (!fm2.has_value()) {
+            return std::unexpected(fm2.error());
+        }
+        const std::expected<void, herald::types::APIError> moe = runner.runMoeFfnBatch(dev, layer, batch);
+        if (!moe.has_value()) {
+            return std::unexpected(moe.error());
+        }
+        const bool fuseNext                                   = ((il + 1 < runner.m_layers.size()) && (runner.m_layers[il + 1].deviceIdx == layer.deviceIdx) && !runner.m_layers[il + 1].hasPle);
+        const std::expected<void, herald::types::APIError> fu = fuseNext
+            ? detail::wrapCompute(dev.backend->hcResidualInjectAndNorm({ dev.bufBatchResHc, dev.bufBatchHcIn, dev.bufBatchBlockOut, dev.bufBatchHcLo, runner.m_layers[il + 1].hcAttnNormDev, c.hcLowRank, c.hcCount, c.hiddenDim, runner.m_layers[il + 1].hcAttnNormElems == c.hiddenDim, c.rmsEps, c.hcCount, batch }))
+            : detail::wrapCompute(dev.backend->hcResidualInject({ dev.bufBatchResHc, dev.bufBatchBlockOut, dev.bufBatchHcLo, c.hcLowRank, c.hcCount, c.hiddenDim, batch }));
+        return fu.has_value() ? std::expected<bool, herald::types::APIError>(fuseNext) : std::unexpected(fu.error());
     }
 
     /// @brief Runs one PP speculative verify layer (`REQ-020-02`).
@@ -344,60 +444,41 @@ struct SpecOps {
         std::size_t startPos,
         bool normReady)
     {
-        LayerWeights& l = runner.m_layers[il];
-        DeviceSlot& dev = runner.m_devices[l.deviceIdx];
-        const std::size_t batch = tokens.size();
-        if (runner.m_dflash && il < runner.m_dflashLayerSlot.size() && runner.m_dflashLayerSlot[il] >= 0) {
-            if (const std::expected<void, herald::types::APIError> t = runner.tapDflashLayer(dev, il, dev.bufBatchResHc, batch); !t) {
-                return std::unexpected(t.error());
-            }
+        LayerWeights& layer                                      = runner.m_layers[il];
+        DeviceSlot& dev                                          = runner.m_devices[layer.deviceIdx];
+        const std::size_t batch                                  = tokens.size();
+        const std::expected<bool, herald::types::APIError> ready = prepareVerifyLayerPp(runner, dev, il, tokens, normReady);
+        if (!ready.has_value()) {
+            return ready;
         }
-        if (l.hasPle) {
-            if (const std::expected<void, herald::types::APIError> ok = runVerifyPlePp(runner, dev, l, tokens); !ok) {
-                return std::unexpected(ok.error());
-            }
-            normReady = false;
-        }
-        const std::expected<void, herald::types::APIError> h = normReady
-            ? runner.runHcMixPostNormBatch(dev, l.hcAttnDownInject, l.hcAttnUp, batch)
-            : runner.runHcMixBatch(dev, Qwen4ExpModelRunner::HcMixWeights { l.hcAttnNormDev, l.hcAttnNormElems, &l.hcAttnDownInject, &l.hcAttnUp }, batch);
-        if (!h) {
+        const std::expected<void, herald::types::APIError> h = *ready
+            ? runner.runHcMixPostNormBatch(dev, layer.hcAttnDownInject, layer.hcAttnUp, batch)
+            : runner.runHcMixBatch(dev, Qwen4ExpModelRunner::HcMixWeights { layer.hcAttnNormDev, layer.hcAttnNormElems, &layer.hcAttnDownInject, &layer.hcAttnUp }, batch);
+        if (!h.has_value()) {
             return std::unexpected(h.error());
         }
-        const std::expected<void, herald::types::APIError> sub = l.isRecurrent
-            ? runVerifyRecurrentPp(runner, dev, l, batch)
-            : runVerifyAttention(runner, dev, l, nullptr, { startPos, batch });
-        if (!sub) {
+        const std::expected<void, herald::types::APIError> sub = layer.isRecurrent
+            ? runVerifyRecurrentPp(runner, dev, layer, batch)
+            : runVerifyAttention(runner, dev, layer, nullptr, { startPos, batch });
+        if (!sub.has_value()) {
             return std::unexpected(sub.error());
         }
-        const Qwen4ExpConfig& c = runner.m_config;
-        if (const std::expected<void, herald::types::APIError> rn = detail::wrapCompute(dev.backend->hcResidualInjectAndNorm(dev.bufBatchResHc, dev.bufBatchHcIn, dev.bufBatchBlockOut, dev.bufBatchHcLo, l.hcFfnNormDev, c.hcLowRank, c.hcCount, c.hiddenDim, l.hcFfnNormElems == c.hiddenDim, c.rmsEps, c.hcCount, batch)); !rn) {
-            return std::unexpected(rn.error());
-        }
-        if (const std::expected<void, herald::types::APIError> fm = runner.runHcMixPostNormBatch(dev, l.hcFfnDownInject, l.hcFfnUp, batch); !fm) {
-            return std::unexpected(fm.error());
-        }
-        if (const std::expected<void, herald::types::APIError> moe = runner.runMoeFfnBatch(dev, l, batch); !moe) {
-            return std::unexpected(moe.error());
-        }
-        const bool fuseNext = (il + 1 < runner.m_layers.size() && runner.m_layers[il + 1].deviceIdx == l.deviceIdx && !runner.m_layers[il + 1].hasPle);
-        const std::expected<void, herald::types::APIError> fu = fuseNext
-            ? detail::wrapCompute(dev.backend->hcResidualInjectAndNorm(dev.bufBatchResHc, dev.bufBatchHcIn, dev.bufBatchBlockOut, dev.bufBatchHcLo, runner.m_layers[il + 1].hcAttnNormDev, c.hcLowRank, c.hcCount, c.hiddenDim, runner.m_layers[il + 1].hcAttnNormElems == c.hiddenDim, c.rmsEps, c.hcCount, batch))
-            : detail::wrapCompute(dev.backend->hcResidualInject(dev.bufBatchResHc, dev.bufBatchBlockOut, dev.bufBatchHcLo, c.hcLowRank, c.hcCount, c.hiddenDim, batch));
-        return fu ? std::expected<bool, herald::types::APIError>(fuseNext) : std::unexpected(fu.error());
+        return finishVerifyLayerPp(runner, dev, il, batch);
     }
 
     /// @brief Runs host PLE batch step capturing rollback snapshots (`REQ-020-02`).
     [[nodiscard]] static std::expected<void, herald::types::APIError> runVerifyPlePp(
         Qwen4ExpModelRunner& runner,
         DeviceSlot& dev,
-        LayerWeights& l,
+        LayerWeights& layer,
         std::span<const std::uint32_t> tokens)
     {
-        if (const std::expected<void, herald::types::APIError> d = detail::wrapCompute(dev.backend->download(dev.bufBatchResHc, std::as_writable_bytes(std::span(runner.m_hBatchResHc)))); !d) {
-            return d;
+        const std::expected<void, herald::types::APIError> d2 = detail::wrapCompute(dev.backend->download(dev.bufBatchResHc, std::as_writable_bytes(std::span(runner.m_hBatchResHc))));
+        if (!d2) {
+            return d2;
         }
-        if (const std::expected<void, herald::types::APIError> p = runner.runPleLayerBatch(dev, runner.m_hBatchResHc, l, tokens, true); !p) {
+        const std::expected<void, herald::types::APIError> p = runner.runPleLayerBatch(dev, runner.m_hBatchResHc, layer, tokens, true);
+        if (!p) {
             return p;
         }
         return detail::wrapCompute(dev.backend->upload(dev.bufBatchResHc, std::as_bytes(std::span(runner.m_hBatchResHc))));
@@ -409,21 +490,26 @@ struct SpecOps {
         DeviceSlot& outDev,
         std::size_t batch) noexcept
     {
-        const Qwen4ExpConfig& c = runner.m_config;
-        const bool broadcast = (runner.m_outputHcNormElems == c.hiddenDim);
-        if (const std::expected<void, herald::types::APIError> n = detail::wrapCompute(outDev.backend->groupedRmsNorm(outDev.bufBatchHcIn, outDev.bufBatchResHc, runner.m_outputHcNormDev, batch * c.hcCount, c.hiddenDim, broadcast, c.rmsEps, c.hcCount)); !n) {
-            return n;
+        const Qwen4ExpConfig& c                               = runner.m_config;
+        const bool broadcast                                  = (runner.m_outputHcNormElems == c.hiddenDim);
+        const std::expected<void, herald::types::APIError> n2 = detail::wrapCompute(outDev.backend->groupedRmsNorm({ outDev.bufBatchHcIn, outDev.bufBatchResHc, runner.m_outputHcNormDev, batch * c.hcCount, c.hiddenDim, broadcast, c.rmsEps, c.hcCount }));
+        if (!n2) {
+            return n2;
         }
-        if (const std::expected<void, herald::types::APIError> d = runner.matMat(outDev, outDev.bufBatchHcLo, runner.m_outputHcDown, outDev.bufBatchHcIn, batch); !d) {
-            return d;
+        const std::expected<void, herald::types::APIError> d2 = runner.matMat(outDev, outDev.bufBatchHcLo, runner.m_outputHcDown, outDev.bufBatchHcIn, batch);
+        if (!d2) {
+            return d2;
         }
-        if (const std::expected<void, herald::types::APIError> a = detail::wrapCompute(outDev.backend->hcActivateLo(outDev.bufBatchHcLo, batch * c.hcLowRank, c.hcCount, 1)); !a) {
-            return a;
+        const std::expected<void, herald::types::APIError> a2 = detail::wrapCompute(outDev.backend->hcActivateLo(outDev.bufBatchHcLo, batch * c.hcLowRank, c.hcCount, 1));
+        if (!a2) {
+            return a2;
         }
-        if (const std::expected<void, herald::types::APIError> u = runner.matMat(outDev, outDev.bufBatchHcGate, runner.m_outputHcUp, outDev.bufBatchHcLo, batch); !u) {
-            return u;
+        const std::expected<void, herald::types::APIError> u2 = runner.matMat(outDev, outDev.bufBatchHcGate, runner.m_outputHcUp, outDev.bufBatchHcLo, batch);
+        if (!u2) {
+            return u2;
         }
-        if (const std::expected<void, herald::types::APIError> cs = detail::wrapCompute(outDev.backend->hcCombineStreams(outDev.bufBatchMixed, outDev.bufBatchHcIn, outDev.bufBatchHcGate, c.hcCount, c.hiddenDim, batch)); !cs) {
+        const std::expected<void, herald::types::APIError> cs = detail::wrapCompute(outDev.backend->hcCombineStreams({ outDev.bufBatchMixed, outDev.bufBatchHcIn, outDev.bufBatchHcGate, c.hcCount, c.hiddenDim, batch }));
+        if (!cs) {
             return cs;
         }
         return runner.matMat(outDev, outDev.bufVerifyLogits, runner.m_lmHead, outDev.bufBatchMixed, batch);
@@ -437,35 +523,38 @@ struct SpecOps {
         std::size_t startPos,
         bool normReady)
     {
-        LayerWeights& l = runner.m_layers[il];
+        LayerWeights& layer     = runner.m_layers[il];
         const std::size_t batch = tokens.size();
-        if (l.hasPle) {
-            if (const std::expected<void, herald::types::APIError> ok = runVerifyPlePp(runner, runner.m_devices[0], l, tokens); !ok) {
-                return std::unexpected(ok.error());
+        if (layer.hasPle) {
+            const std::expected<void, herald::types::APIError> ok2 = runVerifyPlePp(runner, runner.m_devices[0], layer, tokens);
+            if (!ok2) {
+                return std::unexpected(ok2.error());
             }
-            if (const std::expected<void, herald::types::APIError> b = runner.parallelDevices([&](std::size_t r) -> std::expected<void, herald::types::APIError> { return detail::wrapCompute(runner.m_devices[r].backend->upload(runner.m_devices[r].bufBatchResHc, std::as_bytes(std::span(runner.m_hBatchResHc)))); }); !b) {
+            const std::expected<void, herald::types::APIError> b = runner.parallelDevices([&](std::size_t r) -> std::expected<void, herald::types::APIError> { return detail::wrapCompute(runner.m_devices[r].backend->upload(runner.m_devices[r].bufBatchResHc, std::as_bytes(std::span(runner.m_hBatchResHc)))); });
+            if (!b) {
                 return std::unexpected(b.error());
             }
             normReady = false;
         }
-        if (const std::expected<void, herald::types::APIError> s1 = runner.parallelDevices([&](std::size_t r) -> std::expected<void, herald::types::APIError> {
-                DeviceSlot& dev = runner.m_devices[r];
-                LayerShard& sh = l.shards[r];
-                const std::expected<void, herald::types::APIError> h = normReady
-                    ? runner.runHcMixPostNormBatch(dev, sh.hcAttnDownInject, sh.hcAttnUp, batch)
-                    : runner.runHcMixBatch(dev, Qwen4ExpModelRunner::HcMixWeights { sh.hcAttnNormDev, sh.hcAttnNormElems, &sh.hcAttnDownInject, &sh.hcAttnUp }, batch);
-                if (!h) {
-                    return h;
-                }
-                const std::expected<void, herald::types::APIError> sub = l.isRecurrent
-                    ? runVerifyRecurrentTp(runner, dev, sh, batch)
-                    : runVerifyAttention(runner, dev, l, &sh, { startPos, batch });
-                return sub ? detail::wrapCompute(dev.backend->flush()) : sub;
-            });
-            !s1) {
+        const std::expected<void, herald::types::APIError> s1 = runner.parallelDevices([&](std::size_t r) -> std::expected<void, herald::types::APIError> {
+            DeviceSlot& dev                                      = runner.m_devices[r];
+            LayerShard& sh                                       = layer.shards[r];
+            const std::expected<void, herald::types::APIError> h = normReady
+                ? runner.runHcMixPostNormBatch(dev, sh.hcAttnDownInject, sh.hcAttnUp, batch)
+                : runner.runHcMixBatch(dev, Qwen4ExpModelRunner::HcMixWeights { sh.hcAttnNormDev, sh.hcAttnNormElems, &sh.hcAttnDownInject, &sh.hcAttnUp }, batch);
+            if (!h) {
+                return h;
+            }
+            const std::expected<void, herald::types::APIError> sub = layer.isRecurrent
+                ? runVerifyRecurrentTp(runner, dev, sh, batch)
+                : runVerifyAttention(runner, dev, layer, &sh, { startPos, batch });
+            return sub ? detail::wrapCompute(dev.backend->flush()) : sub;
+        });
+        if (!s1) {
             return std::unexpected(s1.error());
         }
-        if (const std::expected<void, herald::types::APIError> ar = runner.allReduceBlockOut(batch); !ar) {
+        const std::expected<void, herald::types::APIError> ar = runner.allReduceBlockOut(batch);
+        if (!ar) {
             return std::unexpected(ar.error());
         }
         return runVerifyLayerFfnTp(runner, il, batch);
@@ -477,36 +566,39 @@ struct SpecOps {
         std::size_t il,
         std::size_t batch)
     {
-        LayerWeights& l = runner.m_layers[il];
-        const Qwen4ExpConfig& c = runner.m_config;
-        if (const std::expected<void, herald::types::APIError> s2 = runner.parallelDevices([&](std::size_t r) -> std::expected<void, herald::types::APIError> {
-                DeviceSlot& dev = runner.m_devices[r];
-                LayerShard& sh = l.shards[r];
-                if (const std::expected<void, herald::types::APIError> rn = detail::wrapCompute(dev.backend->hcResidualInjectAndNorm(dev.bufBatchResHc, dev.bufBatchHcIn, dev.bufBatchBlockOut, dev.bufBatchHcLo, sh.hcFfnNormDev, c.hcLowRank, c.hcCount, c.hiddenDim, sh.hcFfnNormElems == c.hiddenDim, c.rmsEps, c.hcCount, batch)); !rn) {
-                    return rn;
-                }
-                if (const std::expected<void, herald::types::APIError> fm = runner.runHcMixPostNormBatch(dev, sh.hcFfnDownInject, sh.hcFfnUp, batch); !fm) {
-                    return fm;
-                }
-                const std::expected<void, herald::types::APIError> m = runner.runMoeFfnBatchShard(dev, l, sh, batch);
-                return m ? detail::wrapCompute(dev.backend->flush()) : m;
-            });
-            !s2) {
+        LayerWeights& layer                                   = runner.m_layers[il];
+        const Qwen4ExpConfig& c                               = runner.m_config;
+        const std::expected<void, herald::types::APIError> s2 = runner.parallelDevices([&](std::size_t r) -> std::expected<void, herald::types::APIError> {
+            DeviceSlot& dev                                        = runner.m_devices[r];
+            LayerShard& sh                                         = layer.shards[r];
+            const std::expected<void, herald::types::APIError> rn2 = detail::wrapCompute(dev.backend->hcResidualInjectAndNorm({ dev.bufBatchResHc, dev.bufBatchHcIn, dev.bufBatchBlockOut, dev.bufBatchHcLo, sh.hcFfnNormDev, c.hcLowRank, c.hcCount, c.hiddenDim, sh.hcFfnNormElems == c.hiddenDim, c.rmsEps, c.hcCount, batch }));
+            if (!rn2) {
+                return rn2;
+            }
+            const std::expected<void, herald::types::APIError> fm = runner.runHcMixPostNormBatch(dev, sh.hcFfnDownInject, sh.hcFfnUp, batch);
+            if (!fm) {
+                return fm;
+            }
+            const std::expected<void, herald::types::APIError> m = runner.runMoeFfnBatchShard(dev, layer, sh, batch);
+            return m ? detail::wrapCompute(dev.backend->flush()) : m;
+        });
+        if (!s2) {
             return std::unexpected(s2.error());
         }
-        if (const std::expected<void, herald::types::APIError> ar = runner.allReduceBlockOut(batch); !ar) {
+        const std::expected<void, herald::types::APIError> ar = runner.allReduceBlockOut(batch);
+        if (!ar) {
             return std::unexpected(ar.error());
         }
-        const bool fuseNext = (il + 1 < runner.m_layers.size() && !runner.m_layers[il + 1].hasPle);
-        if (const std::expected<void, herald::types::APIError> fu = runner.parallelDevices([&](std::size_t r) -> std::expected<void, herald::types::APIError> {
-                DeviceSlot& dev = runner.m_devices[r];
-                if (fuseNext) {
-                    const LayerShard& next = runner.m_layers[il + 1].shards[r];
-                    return detail::wrapCompute(dev.backend->hcResidualInjectAndNorm(dev.bufBatchResHc, dev.bufBatchHcIn, dev.bufBatchBlockOut, dev.bufBatchHcLo, next.hcAttnNormDev, c.hcLowRank, c.hcCount, c.hiddenDim, next.hcAttnNormElems == c.hiddenDim, c.rmsEps, c.hcCount, batch));
-                }
-                return detail::wrapCompute(dev.backend->hcResidualInject(dev.bufBatchResHc, dev.bufBatchBlockOut, dev.bufBatchHcLo, c.hcLowRank, c.hcCount, c.hiddenDim, batch));
-            });
-            !fu) {
+        const bool fuseNext                                   = ((il + 1 < runner.m_layers.size()) && !runner.m_layers[il + 1].hasPle);
+        const std::expected<void, herald::types::APIError> fu = runner.parallelDevices([&](std::size_t r) -> std::expected<void, herald::types::APIError> {
+            DeviceSlot& dev = runner.m_devices[r];
+            if (fuseNext) {
+                const LayerShard& next = runner.m_layers[il + 1].shards[r];
+                return detail::wrapCompute(dev.backend->hcResidualInjectAndNorm({ dev.bufBatchResHc, dev.bufBatchHcIn, dev.bufBatchBlockOut, dev.bufBatchHcLo, next.hcAttnNormDev, c.hcLowRank, c.hcCount, c.hiddenDim, next.hcAttnNormElems == c.hiddenDim, c.rmsEps, c.hcCount, batch }));
+            }
+            return detail::wrapCompute(dev.backend->hcResidualInject({ dev.bufBatchResHc, dev.bufBatchBlockOut, dev.bufBatchHcLo, c.hcLowRank, c.hcCount, c.hiddenDim, batch }));
+        });
+        if (!fu) {
             return std::unexpected(fu.error());
         }
         return fuseNext;
@@ -518,27 +610,50 @@ struct SpecOps {
         std::size_t batch)
     {
         const Qwen4ExpConfig& c = runner.m_config;
-        const bool broadcast = (runner.m_outputHcNormElems == c.hiddenDim);
+        const bool broadcast    = (runner.m_outputHcNormElems == c.hiddenDim);
         return runner.parallelDevices([&](std::size_t r) -> std::expected<void, herald::types::APIError> {
-            DeviceSlot& dev = runner.m_devices[r];
-            if (const std::expected<void, herald::types::APIError> n = detail::wrapCompute(dev.backend->groupedRmsNorm(dev.bufBatchHcIn, dev.bufBatchResHc, runner.m_outputHcNormShards[r], batch * c.hcCount, c.hiddenDim, broadcast, c.rmsEps, c.hcCount)); !n) {
-                return n;
+            DeviceSlot& dev                                       = runner.m_devices[r];
+            const std::expected<void, herald::types::APIError> n2 = detail::wrapCompute(dev.backend->groupedRmsNorm({ dev.bufBatchHcIn, dev.bufBatchResHc, runner.m_outputHcNormShards[r], batch * c.hcCount, c.hiddenDim, broadcast, c.rmsEps, c.hcCount }));
+            if (!n2) {
+                return n2;
             }
-            if (const std::expected<void, herald::types::APIError> d = runner.matMat(dev, dev.bufBatchHcLo, runner.m_outputHcDownShards[r], dev.bufBatchHcIn, batch); !d) {
-                return d;
+            const std::expected<void, herald::types::APIError> d2 = runner.matMat(dev, dev.bufBatchHcLo, runner.m_outputHcDownShards[r], dev.bufBatchHcIn, batch);
+            if (!d2) {
+                return d2;
             }
-            if (const std::expected<void, herald::types::APIError> a = detail::wrapCompute(dev.backend->hcActivateLo(dev.bufBatchHcLo, batch * c.hcLowRank, c.hcCount, 1)); !a) {
-                return a;
+            const std::expected<void, herald::types::APIError> a2 = detail::wrapCompute(dev.backend->hcActivateLo(dev.bufBatchHcLo, batch * c.hcLowRank, c.hcCount, 1));
+            if (!a2) {
+                return a2;
             }
-            if (const std::expected<void, herald::types::APIError> u = runner.matMat(dev, dev.bufBatchHcGate, runner.m_outputHcUpShards[r], dev.bufBatchHcLo, batch); !u) {
-                return u;
+            const std::expected<void, herald::types::APIError> u2 = runner.matMat(dev, dev.bufBatchHcGate, runner.m_outputHcUpShards[r], dev.bufBatchHcLo, batch);
+            if (!u2) {
+                return u2;
             }
-            if (const std::expected<void, herald::types::APIError> cs = detail::wrapCompute(dev.backend->hcCombineStreams(dev.bufBatchMixed, dev.bufBatchHcIn, dev.bufBatchHcGate, c.hcCount, c.hiddenDim, batch)); !cs) {
+            const std::expected<void, herald::types::APIError> cs = detail::wrapCompute(dev.backend->hcCombineStreams({ dev.bufBatchMixed, dev.bufBatchHcIn, dev.bufBatchHcGate, c.hcCount, c.hiddenDim, batch }));
+            if (!cs) {
                 return cs;
             }
             const std::expected<void, herald::types::APIError> lm = runner.matMat(dev, dev.bufVerifyLogits, runner.m_lmHeadShards[r], dev.bufBatchMixed, batch);
             return lm ? detail::wrapCompute(dev.backend->flush()) : lm;
         });
+    }
+
+    /// @brief Resolved MTP projection weights for PP or TP execution (`REQ-019-01`, `REQ-020-02`).
+    struct MtpProjView {
+        const LayerShard* sh { nullptr };
+        compute::BufferId eNormW { compute::invalidBufferId };
+        compute::BufferId hNormW { compute::invalidBufferId };
+        const DeviceWeight* ehProjW { nullptr };
+        HeadCounts heads { 0, 0 };
+    };
+
+    /// @brief Selects PP or TP projection weights and head counts for an MTP rank (`REQ-019-01`, `REQ-020-02`).
+    [[nodiscard]] static MtpProjView resolveMtpProjView(const Qwen4ExpModelRunner& runner, const MtpBlock& mtp, std::size_t rank) noexcept
+    {
+        if (runner.m_tensorParallel) {
+            return MtpProjView { &mtp.layer.shards[rank], mtp.eNormShards[rank], mtp.hNormShards[rank], &mtp.ehProjShards[rank], { runner.m_tpLocalQHeads, runner.m_tpLocalKVHeads } };
+        }
+        return MtpProjView { nullptr, mtp.eNormDev, mtp.hNormDev, &mtp.ehProj, { runner.m_config.numQHeads, runner.m_config.numKVHeads } };
     }
 
     /// @brief Runs single-token MTP attention block on one device or TP shard (`REQ-019-01`, `REQ-020-02`).
@@ -549,30 +664,30 @@ struct SpecOps {
         std::size_t rank,
         const MtpArgsAndEmb& ctx) noexcept
     {
-        const Qwen4ExpConfig& c = runner.m_config;
-        const bool isTp = runner.m_tensorParallel;
-        const LayerShard* sh = isTp ? &mtp.layer.shards[rank] : nullptr;
-        const Compute::BufferId eNormW = isTp ? mtp.eNormShards[rank] : mtp.eNormDev;
-        const Compute::BufferId hNormW = isTp ? mtp.hNormShards[rank] : mtp.hNormDev;
-        const DeviceWeight& ehProjW = isTp ? mtp.ehProjShards[rank] : mtp.ehProj;
-        const HeadCounts heads = isTp ? HeadCounts { runner.m_tpLocalQHeads, runner.m_tpLocalKVHeads } : HeadCounts { c.numQHeads, c.numKVHeads };
-        const Compute::BufferId hSrc = ctx.first->useChainH ? dev.bufMtpChainHidden : (ctx.first->useBatchH ? dev.bufMtpBatchH : dev.bufMtpLastHidden);
-        if (const std::expected<void, herald::types::APIError> e = detail::wrapCompute(dev.backend->upload(dev.bufMtpENorm, std::as_bytes(std::span(*ctx.second)))); !e) {
-            return e;
+        const Qwen4ExpConfig& c                               = runner.m_config;
+        const MtpProjView pv                                  = resolveMtpProjView(runner, mtp, rank);
+        const compute::BufferId hSrc                          = ctx.first->useChainH ? dev.bufMtpChainHidden : (ctx.first->useBatchH ? dev.bufMtpBatchH : dev.bufMtpLastHidden);
+        const std::expected<void, herald::types::APIError> e5 = detail::wrapCompute(dev.backend->upload(dev.bufMtpENorm, std::as_bytes(std::span(*ctx.second))));
+        if (!e5.has_value()) {
+            return e5;
         }
-        if (const std::expected<void, herald::types::APIError> e = detail::wrapCompute(dev.backend->headRmsNorm(dev.bufMtpENorm, dev.bufMtpENorm, eNormW, 1, c.hiddenDim, c.rmsEps)); !e) {
-            return e;
+        const std::expected<void, herald::types::APIError> e4 = detail::wrapCompute(dev.backend->headRmsNorm({ dev.bufMtpENorm, dev.bufMtpENorm, pv.eNormW, 1, c.hiddenDim, c.rmsEps }));
+        if (!e4.has_value()) {
+            return e4;
         }
-        if (const std::expected<void, herald::types::APIError> e = detail::wrapCompute(dev.backend->groupedRmsNorm(dev.bufHcIn, hSrc, hNormW, c.hcCount, c.hiddenDim, mtp.hNormElems == c.hiddenDim, c.rmsEps, c.hcCount)); !e) {
-            return e;
+        const std::expected<void, herald::types::APIError> e3 = detail::wrapCompute(dev.backend->groupedRmsNorm({ dev.bufHcIn, hSrc, pv.hNormW, c.hcCount, c.hiddenDim, mtp.hNormElems == c.hiddenDim, c.rmsEps, c.hcCount }));
+        if (!e3.has_value()) {
+            return e3;
         }
-        if (const std::expected<void, herald::types::APIError> e = detail::wrapCompute(dev.backend->mtpConcatHc(dev.bufMtpEhIn, dev.bufMtpENorm, dev.bufHcIn, c.hcCount, c.hiddenDim, 1)); !e) {
-            return e;
+        const std::expected<void, herald::types::APIError> e2 = detail::wrapCompute(dev.backend->mtpConcatHc({ dev.bufMtpEhIn, dev.bufMtpENorm, dev.bufHcIn, c.hcCount, c.hiddenDim, 1 }));
+        if (!e2.has_value()) {
+            return e2;
         }
-        if (const std::expected<void, herald::types::APIError> m = runner.matMat(dev, dev.bufResHc, ehProjW, dev.bufMtpEhIn, c.hcCount); !m) {
+        const std::expected<void, herald::types::APIError> m = runner.matMat(dev, dev.bufResHc, *pv.ehProjW, dev.bufMtpEhIn, c.hcCount);
+        if (!m.has_value()) {
             return m;
         }
-        return runMtpSingleCore(runner, dev, mtp.layer, sh, { heads, ctx.first->kvPosStart, ctx.first->ropePosStart });
+        return runMtpSingleCore(runner, dev, mtp.layer, pv.sh, { pv.heads, ctx.first->kvPosStart, ctx.first->ropePosStart, 1 });
     }
 
     /// @brief Bundle for MTP core attention parameters (`REQ-019-01`, `REQ-020-02`).
@@ -580,7 +695,35 @@ struct SpecOps {
         HeadCounts heads;
         std::size_t kvPos { 0 };
         std::size_t ropePos { 0 };
+        std::size_t batch { 1 };
     };
+
+    /// @brief Runs single-token MTP HC mix + QKV projection (`REQ-019-01`, `REQ-020-02`).
+    [[nodiscard]] static std::expected<void, herald::types::APIError> projectMtpSingleQkv(
+        Qwen4ExpModelRunner& runner,
+        DeviceSlot& dev,
+        const VerifyAttnView& v,
+        const LayerWeights& layer,
+        const LayerShard* sh) noexcept
+    {
+        const compute::BufferId hcAttnN                       = (sh != nullptr) ? sh->hcAttnNormDev : layer.hcAttnNormDev;
+        const std::size_t hcAttnNE                            = (sh != nullptr) ? sh->hcAttnNormElems : layer.hcAttnNormElems;
+        const DeviceWeight& downW                             = (sh != nullptr) ? sh->hcAttnDownInject : layer.hcAttnDownInject;
+        const DeviceWeight& upW                               = (sh != nullptr) ? sh->hcAttnUp : layer.hcAttnUp;
+        const std::expected<void, herald::types::APIError> h2 = runner.runHcMixDevice(dev, hcAttnN, hcAttnNE, downW, upW);
+        if (!h2.has_value()) {
+            return h2;
+        }
+        const std::expected<void, herald::types::APIError> q2 = runner.matVec(dev, dev.bufQFull, *v.wQ, dev.bufMixed);
+        if (!q2.has_value()) {
+            return q2;
+        }
+        const std::expected<void, herald::types::APIError> k2 = runner.matVec(dev, dev.bufK, *v.wK, dev.bufMixed);
+        if (!k2.has_value()) {
+            return k2;
+        }
+        return runner.matVec(dev, dev.bufV, *v.wV, dev.bufMixed);
+    }
 
     /// @brief Runs single-token MTP HC mix + QKV + RoPE + KV append + attention (`REQ-019-01`, `REQ-020-02`).
     [[nodiscard]] static std::expected<void, herald::types::APIError> runMtpSingleCore(
@@ -590,44 +733,39 @@ struct SpecOps {
         const LayerShard* sh,
         const MtpCorePos& pos) noexcept
     {
-        const Qwen4ExpConfig& c = runner.m_config;
-        const float attnScale = 1.0F / std::sqrt(static_cast<float>(c.headDim));
-        const Compute::BufferId hcAttnN = sh ? sh->hcAttnNormDev : layer.hcAttnNormDev;
-        const std::size_t hcAttnNE = sh ? sh->hcAttnNormElems : layer.hcAttnNormElems;
-        if (const std::expected<void, herald::types::APIError> h = runner.runHcMixDevice(dev, hcAttnN, hcAttnNE, sh ? sh->hcAttnDownInject : layer.hcAttnDownInject, sh ? sh->hcAttnUp : layer.hcAttnUp); !h) {
-            return h;
+        const Qwen4ExpConfig& c                               = runner.m_config;
+        const float attnScale                                 = 1.0F / std::sqrt(static_cast<float>(c.headDim));
+        const VerifyAttnView v                                = resolveVerifyAttnView(runner, layer, sh);
+        const std::expected<void, herald::types::APIError> pr = projectMtpSingleQkv(runner, dev, v, layer, sh);
+        if (!pr.has_value()) {
+            return pr;
         }
-        if (const std::expected<void, herald::types::APIError> q = runner.matVec(dev, dev.bufQFull, sh ? sh->attnQ : layer.attnQ, dev.bufMixed); !q) {
-            return q;
+        const std::expected<void, herald::types::APIError> e7 = detail::wrapCompute(dev.backend->splitInterleaved(dev.bufQ, dev.bufQGate, dev.bufQFull, pos.heads.first, c.headDim));
+        if (!e7.has_value()) {
+            return e7;
         }
-        if (const std::expected<void, herald::types::APIError> k = runner.matVec(dev, dev.bufK, sh ? sh->attnK : layer.attnK, dev.bufMixed); !k) {
-            return k;
+        const std::expected<void, herald::types::APIError> e6 = detail::wrapCompute(dev.backend->headRmsNormRope({ dev.bufQ, dev.bufQ, v.wQN->id, pos.heads.first, c.headDim, pos.ropePos, c.ropeFreqBase, c.ropeDim, 1, c.rmsEps }));
+        if (!e6.has_value()) {
+            return e6;
         }
-        if (const std::expected<void, herald::types::APIError> v = runner.matVec(dev, dev.bufV, sh ? sh->attnV : layer.attnV, dev.bufMixed); !v) {
-            return v;
+        const std::expected<void, herald::types::APIError> e5 = detail::wrapCompute(dev.backend->headRmsNormRope({ dev.bufK, dev.bufK, v.wKN->id, pos.heads.second, c.headDim, pos.ropePos, c.ropeFreqBase, c.ropeDim, 1, c.rmsEps }));
+        if (!e5.has_value()) {
+            return e5;
         }
-        if (const std::expected<void, herald::types::APIError> e = detail::wrapCompute(dev.backend->splitInterleaved(dev.bufQ, dev.bufQGate, dev.bufQFull, pos.heads.first, c.headDim)); !e) {
-            return e;
+        const std::expected<void, herald::types::APIError> e4 = detail::wrapCompute(dev.backend->kvCacheAppend({ v.kC, v.vC, dev.bufK, dev.bufV, pos.kvPos, pos.heads.second * c.headDim, runner.m_options.kvCacheType }));
+        if (!e4.has_value()) {
+            return e4;
         }
-        if (const std::expected<void, herald::types::APIError> e = detail::wrapCompute(dev.backend->headRmsNormRope(dev.bufQ, dev.bufQ, (sh ? sh->attnQNorm : layer.attnQNorm).id, pos.heads.first, c.headDim, pos.ropePos, c.ropeFreqBase, c.ropeDim, 1, c.rmsEps)); !e) {
-            return e;
+        const std::expected<void, herald::types::APIError> e3 = detail::wrapCompute(dev.backend->gqaAttention({ dev.bufAttnOut, dev.bufQ, v.kC, v.vC, pos.heads.first, pos.heads.second, c.headDim, pos.kvPos + 1, attnScale, runner.m_options.kvCacheType }));
+        if (!e3.has_value()) {
+            return e3;
         }
-        if (const std::expected<void, herald::types::APIError> e = detail::wrapCompute(dev.backend->headRmsNormRope(dev.bufK, dev.bufK, (sh ? sh->attnKNorm : layer.attnKNorm).id, pos.heads.second, c.headDim, pos.ropePos, c.ropeFreqBase, c.ropeDim, 1, c.rmsEps)); !e) {
-            return e;
+        const std::expected<void, herald::types::APIError> e2 = detail::wrapCompute(dev.backend->sigmoidMul(dev.bufAttnOut, dev.bufAttnOut, dev.bufQGate, pos.heads.first * c.headDim));
+        if (!e2.has_value()) {
+            return e2;
         }
-        const Compute::BufferId kC = sh ? sh->kCache : layer.kCache;
-        const Compute::BufferId vC = sh ? sh->vCache : layer.vCache;
-        if (const std::expected<void, herald::types::APIError> e = detail::wrapCompute(dev.backend->kvCacheAppend(kC, vC, dev.bufK, dev.bufV, pos.kvPos, pos.heads.second * c.headDim, runner.m_options.kvCacheType)); !e) {
-            return e;
-        }
-        if (const std::expected<void, herald::types::APIError> e = detail::wrapCompute(dev.backend->gqaAttention(dev.bufAttnOut, dev.bufQ, kC, vC, pos.heads.first, pos.heads.second, c.headDim, pos.kvPos + 1, attnScale, runner.m_options.kvCacheType)); !e) {
-            return e;
-        }
-        if (const std::expected<void, herald::types::APIError> e = detail::wrapCompute(dev.backend->sigmoidMul(dev.bufAttnOut, dev.bufAttnOut, dev.bufQGate, pos.heads.first * c.headDim)); !e) {
-            return e;
-        }
-        const std::expected<void, herald::types::APIError> m = runner.matVec(dev, dev.bufBlockOut, sh ? sh->attnOutput : layer.attnOutput, dev.bufAttnOut);
-        return (m && runner.m_tensorParallel) ? detail::wrapCompute(dev.backend->flush()) : m;
+        const std::expected<void, herald::types::APIError> m = runner.matVec(dev, dev.bufBlockOut, *v.wO, dev.bufAttnOut);
+        return (m.has_value() && runner.m_tensorParallel) ? detail::wrapCompute(dev.backend->flush()) : m;
     }
 
     /// @brief Runs batched MTP attention block on one device or TP shard (`REQ-019-01`, `REQ-020-02`).
@@ -638,31 +776,68 @@ struct SpecOps {
         std::size_t rank,
         const MtpArgsAndEmb& ctx) noexcept
     {
-        const Qwen4ExpConfig& c = runner.m_config;
-        const std::size_t batch = ctx.first->tokens.size();
-        const bool isTp = runner.m_tensorParallel;
-        const LayerShard* sh = isTp ? &mtp.layer.shards[rank] : nullptr;
-        const Compute::BufferId eNormW = isTp ? mtp.eNormShards[rank] : mtp.eNormDev;
-        const Compute::BufferId hNormW = isTp ? mtp.hNormShards[rank] : mtp.hNormDev;
-        const DeviceWeight& ehProjW = isTp ? mtp.ehProjShards[rank] : mtp.ehProj;
-        const HeadCounts heads = isTp ? HeadCounts { runner.m_tpLocalQHeads, runner.m_tpLocalKVHeads } : HeadCounts { c.numQHeads, c.numKVHeads };
-        const Compute::BufferId hSrc = ctx.first->useBatchH ? dev.bufMtpBatchH : dev.bufBatchResHc;
-        if (const std::expected<void, herald::types::APIError> e = detail::wrapCompute(dev.backend->upload(dev.bufBatchMtpENorm, std::as_bytes(std::span(*ctx.second)))); !e) {
-            return e;
+        const Qwen4ExpConfig& c                               = runner.m_config;
+        const std::size_t batch                               = ctx.first->tokens.size();
+        const bool isTp                                       = runner.m_tensorParallel;
+        const LayerShard* sh                                  = isTp ? &mtp.layer.shards[rank] : nullptr;
+        const compute::BufferId eNormW                        = isTp ? mtp.eNormShards[rank] : mtp.eNormDev;
+        const compute::BufferId hNormW                        = isTp ? mtp.hNormShards[rank] : mtp.hNormDev;
+        const DeviceWeight& ehProjW                           = isTp ? mtp.ehProjShards[rank] : mtp.ehProj;
+        const HeadCounts heads                                = isTp ? HeadCounts { runner.m_tpLocalQHeads, runner.m_tpLocalKVHeads } : HeadCounts { c.numQHeads, c.numKVHeads };
+        const compute::BufferId hSrc                          = ctx.first->useBatchH ? dev.bufMtpBatchH : dev.bufBatchResHc;
+        const std::expected<void, herald::types::APIError> e5 = detail::wrapCompute(dev.backend->upload(dev.bufBatchMtpENorm, std::as_bytes(std::span(*ctx.second))));
+        if (!e5.has_value()) {
+            return e5;
         }
-        if (const std::expected<void, herald::types::APIError> e = detail::wrapCompute(dev.backend->headRmsNorm(dev.bufBatchMtpENorm, dev.bufBatchMtpENorm, eNormW, batch, c.hiddenDim, c.rmsEps)); !e) {
-            return e;
+        const std::expected<void, herald::types::APIError> e4 = detail::wrapCompute(dev.backend->headRmsNorm({ dev.bufBatchMtpENorm, dev.bufBatchMtpENorm, eNormW, batch, c.hiddenDim, c.rmsEps }));
+        if (!e4.has_value()) {
+            return e4;
         }
-        if (const std::expected<void, herald::types::APIError> e = detail::wrapCompute(dev.backend->groupedRmsNorm(dev.bufBatchHcIn, hSrc, hNormW, batch * c.hcCount, c.hiddenDim, mtp.hNormElems == c.hiddenDim, c.rmsEps, c.hcCount)); !e) {
-            return e;
+        const std::expected<void, herald::types::APIError> e3 = detail::wrapCompute(dev.backend->groupedRmsNorm({ dev.bufBatchHcIn, hSrc, hNormW, batch * c.hcCount, c.hiddenDim, mtp.hNormElems == c.hiddenDim, c.rmsEps, c.hcCount }));
+        if (!e3.has_value()) {
+            return e3;
         }
-        if (const std::expected<void, herald::types::APIError> e = detail::wrapCompute(dev.backend->mtpConcatHc(dev.bufBatchMtpEhIn, dev.bufBatchMtpENorm, dev.bufBatchHcIn, c.hcCount, c.hiddenDim, batch)); !e) {
-            return e;
+        const std::expected<void, herald::types::APIError> e2 = detail::wrapCompute(dev.backend->mtpConcatHc({ dev.bufBatchMtpEhIn, dev.bufBatchMtpENorm, dev.bufBatchHcIn, c.hcCount, c.hiddenDim, batch }));
+        if (!e2.has_value()) {
+            return e2;
         }
-        if (const std::expected<void, herald::types::APIError> m = runner.matMat(dev, dev.bufBatchResHc, ehProjW, dev.bufBatchMtpEhIn, batch * c.hcCount); !m) {
+        const std::expected<void, herald::types::APIError> m = runner.matMat(dev, dev.bufBatchResHc, ehProjW, dev.bufBatchMtpEhIn, batch * c.hcCount);
+        if (!m.has_value()) {
             return m;
         }
-        return runMtpBatchCore(runner, dev, mtp.layer, sh, { heads, ctx.first->kvPosStart, ctx.first->ropePosStart }, batch);
+        return runMtpBatchCore(runner, dev, mtp.layer, sh, { heads, ctx.first->kvPosStart, ctx.first->ropePosStart, batch });
+    }
+
+    /// @brief Runs batched MTP HC mix + QKV projection (`REQ-019-01`, `REQ-020-02`).
+    [[nodiscard]] static std::expected<void, herald::types::APIError> projectMtpBatchQkv(
+        Qwen4ExpModelRunner& runner,
+        DeviceSlot& dev,
+        const VerifyAttnView& v,
+        const Qwen4ExpModelRunner::HcMixWeights& mixW,
+        std::size_t batch) noexcept
+    {
+        const std::expected<void, herald::types::APIError> h2 = runner.runHcMixBatch(dev, mixW, batch);
+        if (!h2.has_value()) {
+            return h2;
+        }
+        const std::expected<void, herald::types::APIError> q2 = runner.matMat(dev, dev.bufBatchQFull, *v.wQ, dev.bufBatchMixed, batch);
+        if (!q2.has_value()) {
+            return q2;
+        }
+        const std::expected<void, herald::types::APIError> k2 = runner.matMat(dev, dev.bufBatchK, *v.wK, dev.bufBatchMixed, batch);
+        if (!k2.has_value()) {
+            return k2;
+        }
+        return runner.matMat(dev, dev.bufBatchV, *v.wV, dev.bufBatchMixed, batch);
+    }
+
+    /// @brief Resolves Hyper-Connection attention mix weights from shard or full layer (`REQ-019-01`, `REQ-020-02`).
+    [[nodiscard]] static Qwen4ExpModelRunner::HcMixWeights resolveMtpMixWeights(const LayerWeights& layer, const LayerShard* sh) noexcept
+    {
+        if (sh != nullptr) {
+            return Qwen4ExpModelRunner::HcMixWeights { sh->hcAttnNormDev, sh->hcAttnNormElems, &sh->hcAttnDownInject, &sh->hcAttnUp };
+        }
+        return Qwen4ExpModelRunner::HcMixWeights { layer.hcAttnNormDev, layer.hcAttnNormElems, &layer.hcAttnDownInject, &layer.hcAttnUp };
     }
 
     /// @brief Runs batched MTP HC mix + QKV + RoPE + KV append + attention (`REQ-019-01`, `REQ-020-02`).
@@ -671,46 +846,41 @@ struct SpecOps {
         DeviceSlot& dev,
         const LayerWeights& layer,
         const LayerShard* sh,
-        const MtpCorePos& pos,
-        std::size_t batch) noexcept
+        const MtpCorePos& pos) noexcept
     {
-        const Qwen4ExpConfig& c = runner.m_config;
-        const float attnScale = 1.0F / std::sqrt(static_cast<float>(c.headDim));
-        const Qwen4ExpModelRunner::HcMixWeights mixW { sh ? sh->hcAttnNormDev : layer.hcAttnNormDev, sh ? sh->hcAttnNormElems : layer.hcAttnNormElems, sh ? &sh->hcAttnDownInject : &layer.hcAttnDownInject, sh ? &sh->hcAttnUp : &layer.hcAttnUp };
-        if (const std::expected<void, herald::types::APIError> h = runner.runHcMixBatch(dev, mixW, batch); !h) {
-            return h;
+        const Qwen4ExpConfig& c                               = runner.m_config;
+        const float attnScale                                 = 1.0F / std::sqrt(static_cast<float>(c.headDim));
+        const VerifyAttnView v                                = resolveVerifyAttnView(runner, layer, sh);
+        const std::expected<void, herald::types::APIError> pr = projectMtpBatchQkv(runner, dev, v, resolveMtpMixWeights(layer, sh), pos.batch);
+        if (!pr.has_value()) {
+            return pr;
         }
-        if (const std::expected<void, herald::types::APIError> q = runner.matMat(dev, dev.bufBatchQFull, sh ? sh->attnQ : layer.attnQ, dev.bufBatchMixed, batch); !q) {
-            return q;
+        const std::expected<void, herald::types::APIError> e7 = detail::wrapCompute(dev.backend->splitInterleaved(dev.bufBatchQ, dev.bufBatchQGate, dev.bufBatchQFull, pos.batch * pos.heads.first, c.headDim));
+        if (!e7.has_value()) {
+            return e7;
         }
-        if (const std::expected<void, herald::types::APIError> k = runner.matMat(dev, dev.bufBatchK, sh ? sh->attnK : layer.attnK, dev.bufBatchMixed, batch); !k) {
-            return k;
+        const std::expected<void, herald::types::APIError> e6 = detail::wrapCompute(dev.backend->headRmsNormRope({ dev.bufBatchQ, dev.bufBatchQ, v.wQN->id, pos.heads.first, c.headDim, pos.ropePos, c.ropeFreqBase, c.ropeDim, pos.batch, c.rmsEps }));
+        if (!e6.has_value()) {
+            return e6;
         }
-        if (const std::expected<void, herald::types::APIError> v = runner.matMat(dev, dev.bufBatchV, sh ? sh->attnV : layer.attnV, dev.bufBatchMixed, batch); !v) {
-            return v;
+        const std::expected<void, herald::types::APIError> e5 = detail::wrapCompute(dev.backend->headRmsNormRope({ dev.bufBatchK, dev.bufBatchK, v.wKN->id, pos.heads.second, c.headDim, pos.ropePos, c.ropeFreqBase, c.ropeDim, pos.batch, c.rmsEps }));
+        if (!e5.has_value()) {
+            return e5;
         }
-        if (const std::expected<void, herald::types::APIError> e = detail::wrapCompute(dev.backend->splitInterleaved(dev.bufBatchQ, dev.bufBatchQGate, dev.bufBatchQFull, batch * pos.heads.first, c.headDim)); !e) {
-            return e;
+        const std::expected<void, herald::types::APIError> e4 = detail::wrapCompute(dev.backend->kvCacheAppendBatch({ v.kC, v.vC, dev.bufBatchK, dev.bufBatchV, pos.kvPos, pos.heads.second * c.headDim, pos.batch, runner.m_options.kvCacheType }));
+        if (!e4.has_value()) {
+            return e4;
         }
-        if (const std::expected<void, herald::types::APIError> e = detail::wrapCompute(dev.backend->headRmsNormRope(dev.bufBatchQ, dev.bufBatchQ, (sh ? sh->attnQNorm : layer.attnQNorm).id, pos.heads.first, c.headDim, pos.ropePos, c.ropeFreqBase, c.ropeDim, batch, c.rmsEps)); !e) {
-            return e;
+        const std::expected<void, herald::types::APIError> e3 = detail::wrapCompute(dev.backend->gqaAttentionBatch({ dev.bufBatchAttnOut, dev.bufBatchQ, v.kC, v.vC, pos.heads.first, pos.heads.second, c.headDim, pos.kvPos, pos.batch, attnScale, runner.m_options.kvCacheType }));
+        if (!e3.has_value()) {
+            return e3;
         }
-        if (const std::expected<void, herald::types::APIError> e = detail::wrapCompute(dev.backend->headRmsNormRope(dev.bufBatchK, dev.bufBatchK, (sh ? sh->attnKNorm : layer.attnKNorm).id, pos.heads.second, c.headDim, pos.ropePos, c.ropeFreqBase, c.ropeDim, batch, c.rmsEps)); !e) {
-            return e;
+        const std::expected<void, herald::types::APIError> e2 = detail::wrapCompute(dev.backend->sigmoidMul(dev.bufBatchAttnOut, dev.bufBatchAttnOut, dev.bufBatchQGate, pos.batch * pos.heads.first * c.headDim));
+        if (!e2.has_value()) {
+            return e2;
         }
-        const Compute::BufferId kC = sh ? sh->kCache : layer.kCache;
-        const Compute::BufferId vC = sh ? sh->vCache : layer.vCache;
-        if (const std::expected<void, herald::types::APIError> e = detail::wrapCompute(dev.backend->kvCacheAppendBatch(kC, vC, dev.bufBatchK, dev.bufBatchV, pos.kvPos, pos.heads.second * c.headDim, batch, runner.m_options.kvCacheType)); !e) {
-            return e;
-        }
-        if (const std::expected<void, herald::types::APIError> e = detail::wrapCompute(dev.backend->gqaAttentionBatch(dev.bufBatchAttnOut, dev.bufBatchQ, kC, vC, pos.heads.first, pos.heads.second, c.headDim, pos.kvPos, batch, attnScale, runner.m_options.kvCacheType)); !e) {
-            return e;
-        }
-        if (const std::expected<void, herald::types::APIError> e = detail::wrapCompute(dev.backend->sigmoidMul(dev.bufBatchAttnOut, dev.bufBatchAttnOut, dev.bufBatchQGate, batch * pos.heads.first * c.headDim)); !e) {
-            return e;
-        }
-        const std::expected<void, herald::types::APIError> m = runner.matMat(dev, dev.bufBatchBlockOut, sh ? sh->attnOutput : layer.attnOutput, dev.bufBatchAttnOut, batch);
-        return (m && runner.m_tensorParallel) ? detail::wrapCompute(dev.backend->flush()) : m;
+        const std::expected<void, herald::types::APIError> m = runner.matMat(dev, dev.bufBatchBlockOut, *v.wO, dev.bufBatchAttnOut, pos.batch);
+        return (m.has_value() && runner.m_tensorParallel) ? detail::wrapCompute(dev.backend->flush()) : m;
     }
 
     /// @brief Runs single-token MTP FFN + residual + optional logits (PP/TP) (`REQ-019-01`, `REQ-020-02`).
@@ -719,34 +889,72 @@ struct SpecOps {
         MtpBlock& mtp,
         bool computeLogits)
     {
-        const Qwen4ExpConfig& c = runner.m_config;
+        const Qwen4ExpConfig& c   = runner.m_config;
         const std::size_t hcBytes = static_cast<std::size_t>(c.hcCount) * c.hiddenDim * sizeof(float);
         if (!runner.m_tensorParallel) {
-            DeviceSlot& dev = runner.m_devices[mtp.layer.deviceIdx];
-            if (const std::expected<void, herald::types::APIError> e = detail::wrapCompute(dev.backend->hcResidualInjectAndNorm(dev.bufResHc, dev.bufHcIn, dev.bufBlockOut, dev.bufHcLo, mtp.layer.hcFfnNormDev, c.hcLowRank, c.hcCount, c.hiddenDim, mtp.layer.hcFfnNormElems == c.hiddenDim, c.rmsEps, c.hcCount)); !e) {
-                return e;
+            DeviceSlot& dev                                       = runner.m_devices[mtp.layer.deviceIdx];
+            const std::expected<void, herald::types::APIError> e4 = detail::wrapCompute(dev.backend->hcResidualInjectAndNorm({ dev.bufResHc, dev.bufHcIn, dev.bufBlockOut, dev.bufHcLo, mtp.layer.hcFfnNormDev, c.hcLowRank, c.hcCount, c.hiddenDim, mtp.layer.hcFfnNormElems == c.hiddenDim, c.rmsEps, c.hcCount }));
+            if (!e4) {
+                return e4;
             }
-            if (const std::expected<void, herald::types::APIError> h = runner.runHcMixPostNormDevice(dev, mtp.layer.hcFfnDownInject, mtp.layer.hcFfnUp); !h) {
-                return h;
+            const std::expected<void, herald::types::APIError> h3 = runner.runHcMixPostNormDevice(dev, mtp.layer.hcFfnDownInject, mtp.layer.hcFfnUp);
+            if (!h3) {
+                return h3;
             }
-            if (const std::expected<void, herald::types::APIError> m = runner.runMoeFfn(dev, mtp.layer); !m) {
-                return m;
+            const std::expected<void, herald::types::APIError> m2 = runner.runMoeFfn(dev, mtp.layer);
+            if (!m2) {
+                return m2;
             }
-            if (const std::expected<void, herald::types::APIError> e = detail::wrapCompute(dev.backend->hcResidualInject(dev.bufResHc, dev.bufBlockOut, dev.bufHcLo, c.hcLowRank, c.hcCount, c.hiddenDim)); !e) {
-                return e;
+            const std::expected<void, herald::types::APIError> e3 = detail::wrapCompute(dev.backend->hcResidualInject({ dev.bufResHc, dev.bufBlockOut, dev.bufHcLo, c.hcLowRank, c.hcCount, c.hiddenDim }));
+            if (!e3) {
+                return e3;
             }
-            if (const std::expected<void, herald::types::APIError> e = detail::wrapCompute(dev.backend->copyBuffer(dev.bufMtpChainHidden, dev.bufResHc, hcBytes)); !e) {
-                return e;
+            const std::expected<void, herald::types::APIError> e2 = detail::wrapCompute(dev.backend->copyBuffer(dev.bufMtpChainHidden, dev.bufResHc, hcBytes));
+            if (!e2) {
+                return e2;
             }
             if (!computeLogits) {
                 return { };
             }
-            if (const std::expected<void, herald::types::APIError> h = runner.runHcMixDevice(dev, mtp.hcHeadNormDev, mtp.hcHeadNormElems, mtp.hcHeadDown, mtp.hcHeadUp); !h) {
-                return h;
+            const std::expected<void, herald::types::APIError> h2 = runner.runHcMixDevice(dev, mtp.hcHeadNormDev, mtp.hcHeadNormElems, mtp.hcHeadDown, mtp.hcHeadUp);
+            if (!h2) {
+                return h2;
             }
             return runner.matVec(dev, dev.bufLogits, runner.m_lmHead, dev.bufMixed);
         }
         return runMtpSingleTailTp(runner, mtp, hcBytes, computeLogits);
+    }
+
+    /// @brief Runs TP single-token MTP residual copy and optional head projection (`REQ-019-01`, `REQ-020-02`).
+    [[nodiscard]] static std::expected<void, herald::types::APIError> finishMtpSingleTailTp(
+        Qwen4ExpModelRunner& runner,
+        MtpBlock& mtp,
+        std::size_t hcBytes,
+        bool computeLogits)
+    {
+        const Qwen4ExpConfig& c = runner.m_config;
+        return runner.parallelDevices([&](std::size_t r) -> std::expected<void, herald::types::APIError> {
+            DeviceSlot& dev                                       = runner.m_devices[r];
+            const std::expected<void, herald::types::APIError> e3 = detail::wrapCompute(dev.backend->hcResidualInject({ dev.bufResHc, dev.bufBlockOut, dev.bufHcLo, c.hcLowRank, c.hcCount, c.hiddenDim }));
+            if (!e3.has_value()) {
+                return e3;
+            }
+            const std::expected<void, herald::types::APIError> e2 = detail::wrapCompute(dev.backend->copyBuffer(dev.bufMtpChainHidden, dev.bufResHc, hcBytes));
+            if (!e2.has_value()) {
+                return e2;
+            }
+            if (computeLogits) {
+                const std::expected<void, herald::types::APIError> h2 = runner.runHcMixDevice(dev, mtp.hcHeadNormShards[r], mtp.hcHeadNormElems, mtp.hcHeadDownShards[r], mtp.hcHeadUpShards[r]);
+                if (!h2.has_value()) {
+                    return h2;
+                }
+                const std::expected<void, herald::types::APIError> m = runner.matVec(dev, dev.bufLogits, runner.m_lmHeadShards[r], dev.bufMixed);
+                if (!m.has_value()) {
+                    return m;
+                }
+            }
+            return detail::wrapCompute(dev.backend->flush());
+        });
     }
 
     /// @brief Runs TP single-token MTP FFN + all-reduce + optional logits (`REQ-019-01`, `REQ-020-02`).
@@ -756,46 +964,33 @@ struct SpecOps {
         std::size_t hcBytes,
         bool computeLogits)
     {
-        const Qwen4ExpConfig& c = runner.m_config;
-        if (const std::expected<void, herald::types::APIError> ar = runner.allReduceBlockOut(1); !ar) {
-            return ar;
+        const Qwen4ExpConfig& c                                = runner.m_config;
+        const std::expected<void, herald::types::APIError> ar3 = runner.allReduceBlockOut(1);
+        if (!ar3.has_value()) {
+            return ar3;
         }
-        if (const std::expected<void, herald::types::APIError> ffn = runner.parallelDevices([&](std::size_t r) -> std::expected<void, herald::types::APIError> {
-                DeviceSlot& dev = runner.m_devices[r];
-                const LayerShard& sh = mtp.layer.shards[r];
-                if (const std::expected<void, herald::types::APIError> e = detail::wrapCompute(dev.backend->hcResidualInjectAndNorm(dev.bufResHc, dev.bufHcIn, dev.bufBlockOut, dev.bufHcLo, sh.hcFfnNormDev, c.hcLowRank, c.hcCount, c.hiddenDim, sh.hcFfnNormElems == c.hiddenDim, c.rmsEps, c.hcCount)); !e) {
-                    return e;
-                }
-                if (const std::expected<void, herald::types::APIError> h = runner.runHcMixPostNormDevice(dev, sh.hcFfnDownInject, sh.hcFfnUp); !h) {
-                    return h;
-                }
-                const std::expected<void, herald::types::APIError> m = runner.runMoeFfnShard(dev, mtp.layer, sh);
-                return m ? detail::wrapCompute(dev.backend->flush()) : m;
-            });
-            !ffn) {
+        const std::expected<void, herald::types::APIError> ffn = runner.parallelDevices([&](std::size_t r) -> std::expected<void, herald::types::APIError> {
+            DeviceSlot& dev                                       = runner.m_devices[r];
+            const LayerShard& sh                                  = mtp.layer.shards[r];
+            const std::expected<void, herald::types::APIError> e2 = detail::wrapCompute(dev.backend->hcResidualInjectAndNorm({ dev.bufResHc, dev.bufHcIn, dev.bufBlockOut, dev.bufHcLo, sh.hcFfnNormDev, c.hcLowRank, c.hcCount, c.hiddenDim, sh.hcFfnNormElems == c.hiddenDim, c.rmsEps, c.hcCount }));
+            if (!e2.has_value()) {
+                return e2;
+            }
+            const std::expected<void, herald::types::APIError> h = runner.runHcMixPostNormDevice(dev, sh.hcFfnDownInject, sh.hcFfnUp);
+            if (!h.has_value()) {
+                return h;
+            }
+            const std::expected<void, herald::types::APIError> m = runner.runMoeFfnShard(dev, mtp.layer, sh);
+            return m.has_value() ? detail::wrapCompute(dev.backend->flush()) : m;
+        });
+        if (!ffn.has_value()) {
             return ffn;
         }
-        if (const std::expected<void, herald::types::APIError> ar = runner.allReduceBlockOut(1); !ar) {
-            return ar;
+        const std::expected<void, herald::types::APIError> ar2 = runner.allReduceBlockOut(1);
+        if (!ar2.has_value()) {
+            return ar2;
         }
-        return runner.parallelDevices([&](std::size_t r) -> std::expected<void, herald::types::APIError> {
-            DeviceSlot& dev = runner.m_devices[r];
-            if (const std::expected<void, herald::types::APIError> e = detail::wrapCompute(dev.backend->hcResidualInject(dev.bufResHc, dev.bufBlockOut, dev.bufHcLo, c.hcLowRank, c.hcCount, c.hiddenDim)); !e) {
-                return e;
-            }
-            if (const std::expected<void, herald::types::APIError> e = detail::wrapCompute(dev.backend->copyBuffer(dev.bufMtpChainHidden, dev.bufResHc, hcBytes)); !e) {
-                return e;
-            }
-            if (computeLogits) {
-                if (const std::expected<void, herald::types::APIError> h = runner.runHcMixDevice(dev, mtp.hcHeadNormShards[r], mtp.hcHeadNormElems, mtp.hcHeadDownShards[r], mtp.hcHeadUpShards[r]); !h) {
-                    return h;
-                }
-                if (const std::expected<void, herald::types::APIError> m = runner.matVec(dev, dev.bufLogits, runner.m_lmHeadShards[r], dev.bufMixed); !m) {
-                    return m;
-                }
-            }
-            return detail::wrapCompute(dev.backend->flush());
-        });
+        return finishMtpSingleTailTp(runner, mtp, hcBytes, computeLogits);
     }
 
     /// @brief Runs batched MTP FFN + residual + optional logits (PP/TP) (`REQ-019-01`, `REQ-020-02`).
@@ -805,34 +1000,41 @@ struct SpecOps {
         std::size_t batch,
         bool computeLogits)
     {
-        const Qwen4ExpConfig& c = runner.m_config;
-        const std::size_t hcDim = static_cast<std::size_t>(c.hcCount) * c.hiddenDim;
+        const Qwen4ExpConfig& c   = runner.m_config;
+        const std::size_t hcDim   = static_cast<std::size_t>(c.hcCount) * c.hiddenDim;
         const std::size_t lastOff = (batch - 1) * hcDim;
         if (!runner.m_tensorParallel) {
-            DeviceSlot& dev = runner.m_devices[mtp.layer.deviceIdx];
-            if (const std::expected<void, herald::types::APIError> e = detail::wrapCompute(dev.backend->hcResidualInjectAndNorm(dev.bufBatchResHc, dev.bufBatchHcIn, dev.bufBatchBlockOut, dev.bufBatchHcLo, mtp.layer.hcFfnNormDev, c.hcLowRank, c.hcCount, c.hiddenDim, mtp.layer.hcFfnNormElems == c.hiddenDim, c.rmsEps, c.hcCount, batch)); !e) {
-                return e;
+            DeviceSlot& dev                                       = runner.m_devices[mtp.layer.deviceIdx];
+            const std::expected<void, herald::types::APIError> e5 = detail::wrapCompute(dev.backend->hcResidualInjectAndNorm({ dev.bufBatchResHc, dev.bufBatchHcIn, dev.bufBatchBlockOut, dev.bufBatchHcLo, mtp.layer.hcFfnNormDev, c.hcLowRank, c.hcCount, c.hiddenDim, mtp.layer.hcFfnNormElems == c.hiddenDim, c.rmsEps, c.hcCount, batch }));
+            if (!e5) {
+                return e5;
             }
-            if (const std::expected<void, herald::types::APIError> h = runner.runHcMixPostNormBatch(dev, mtp.layer.hcFfnDownInject, mtp.layer.hcFfnUp, batch); !h) {
-                return h;
+            const std::expected<void, herald::types::APIError> h3 = runner.runHcMixPostNormBatch(dev, mtp.layer.hcFfnDownInject, mtp.layer.hcFfnUp, batch);
+            if (!h3) {
+                return h3;
             }
-            if (const std::expected<void, herald::types::APIError> m = runner.runMoeFfnBatch(dev, mtp.layer, batch); !m) {
-                return m;
+            const std::expected<void, herald::types::APIError> m2 = runner.runMoeFfnBatch(dev, mtp.layer, batch);
+            if (!m2) {
+                return m2;
             }
-            if (const std::expected<void, herald::types::APIError> e = detail::wrapCompute(dev.backend->hcResidualInject(dev.bufBatchResHc, dev.bufBatchBlockOut, dev.bufBatchHcLo, c.hcLowRank, c.hcCount, c.hiddenDim, batch)); !e) {
-                return e;
+            const std::expected<void, herald::types::APIError> e4 = detail::wrapCompute(dev.backend->hcResidualInject({ dev.bufBatchResHc, dev.bufBatchBlockOut, dev.bufBatchHcLo, c.hcLowRank, c.hcCount, c.hiddenDim, batch }));
+            if (!e4) {
+                return e4;
             }
-            if (const std::expected<void, herald::types::APIError> e = detail::wrapCompute(dev.backend->copyFloatSlice(dev.bufMtpChainHidden, dev.bufBatchResHc, lastOff, hcDim)); !e) {
-                return e;
+            const std::expected<void, herald::types::APIError> e3 = detail::wrapCompute(dev.backend->copyFloatSlice(dev.bufMtpChainHidden, dev.bufBatchResHc, lastOff, hcDim));
+            if (!e3) {
+                return e3;
             }
             if (!computeLogits) {
                 return { };
             }
-            if (const std::expected<void, herald::types::APIError> e = detail::wrapCompute(dev.backend->copyBuffer(dev.bufResHc, dev.bufMtpChainHidden, hcDim * sizeof(float))); !e) {
-                return e;
+            const std::expected<void, herald::types::APIError> e2 = detail::wrapCompute(dev.backend->copyBuffer(dev.bufResHc, dev.bufMtpChainHidden, hcDim * sizeof(float)));
+            if (!e2) {
+                return e2;
             }
-            if (const std::expected<void, herald::types::APIError> h = runner.runHcMixDevice(dev, mtp.hcHeadNormDev, mtp.hcHeadNormElems, mtp.hcHeadDown, mtp.hcHeadUp); !h) {
-                return h;
+            const std::expected<void, herald::types::APIError> h2 = runner.runHcMixDevice(dev, mtp.hcHeadNormDev, mtp.hcHeadNormElems, mtp.hcHeadDown, mtp.hcHeadUp);
+            if (!h2) {
+                return h2;
             }
             return runner.matVec(dev, dev.bufLogits, runner.m_lmHead, dev.bufMixed);
         }
@@ -846,21 +1048,24 @@ struct SpecOps {
     {
         if (runner.m_tensorParallel) {
             for (std::size_t r = 0; r < runner.m_devices.size(); ++r) {
-                if (const std::expected<void, herald::types::APIError> ok = ensureBufferAllocated(*runner.m_devices[r].backend, runner.m_devices[r].bufVerifyLogits, Qwen4ExpModelRunner::kMaxSpecBatch * runner.m_lmHeadShards[r].rows * sizeof(float), "Failed to allocate TP speculative verify logits"); !ok) {
+                const std::expected<void, herald::types::APIError> ok = ensureBufferAllocated(*runner.m_devices[r].backend, runner.m_devices[r].bufVerifyLogits, Qwen4ExpModelRunner::kMaxSpecBatch * runner.m_lmHeadShards[r].rows * sizeof(float), "Failed to allocate TP speculative verify logits");
+                if (!ok) {
                     return ok;
                 }
             }
             return allocTpSpecLayerSnaps(runner, bytes);
         }
-        DeviceSlot& outDev = runner.m_devices[runner.m_outputDeviceIdx];
-        if (const std::expected<void, herald::types::APIError> ok = ensureBufferAllocated(*outDev.backend, outDev.bufVerifyLogits, Qwen4ExpModelRunner::kMaxSpecBatch * runner.m_config.vocabSize * sizeof(float), "Failed to allocate speculative verify logits"); !ok) {
-            return ok;
+        DeviceSlot& outDev                                     = runner.m_devices[runner.m_outputDeviceIdx];
+        const std::expected<void, herald::types::APIError> ok2 = ensureBufferAllocated(*outDev.backend, outDev.bufVerifyLogits, Qwen4ExpModelRunner::kMaxSpecBatch * runner.m_config.vocabSize * sizeof(float), "Failed to allocate speculative verify logits");
+        if (!ok2) {
+            return ok2;
         }
-        for (LayerWeights& l : runner.m_layers) {
-            if (!l.isRecurrent) {
+        for (LayerWeights& layer : runner.m_layers) {
+            if (!layer.isRecurrent) {
                 continue;
             }
-            if (const std::expected<void, herald::types::APIError> ok = allocSnapPairArray(*runner.m_devices[l.deviceIdx].backend, l.convStateSnaps, l.ssmStateSnaps, bytes, "Failed to allocate speculative snapshots"); !ok) {
+            const std::expected<void, herald::types::APIError> ok = allocSnapPairArray(*runner.m_devices[layer.deviceIdx].backend, layer.convStateSnaps, layer.ssmStateSnaps, bytes, "Failed to allocate speculative snapshots");
+            if (!ok) {
                 return ok;
             }
         }
@@ -872,12 +1077,13 @@ struct SpecOps {
         Qwen4ExpModelRunner& runner,
         ConvSsmBytes bytes)
     {
-        for (LayerWeights& l : runner.m_layers) {
-            if (!l.isRecurrent) {
+        for (LayerWeights& layer : runner.m_layers) {
+            if (!layer.isRecurrent) {
                 continue;
             }
-            for (LayerShard& sh : l.shards) {
-                if (const std::expected<void, herald::types::APIError> ok = allocSnapPairArray(*runner.m_devices[sh.deviceIdx].backend, sh.convStateSnaps, sh.ssmStateSnaps, bytes, "Failed to allocate TP speculative snapshots"); !ok) {
+            for (LayerShard& sh : layer.shards) {
+                const std::expected<void, herald::types::APIError> ok = allocSnapPairArray(*runner.m_devices[sh.deviceIdx].backend, sh.convStateSnaps, sh.ssmStateSnaps, bytes, "Failed to allocate TP speculative snapshots");
+                if (!ok) {
                     return ok;
                 }
             }
@@ -893,24 +1099,26 @@ struct SpecOps {
     {
         if (runner.m_tensorParallel) {
             return runner.parallelDevices([&](std::size_t r) -> std::expected<void, herald::types::APIError> {
-                Compute::Backend& b = *runner.m_devices[r].backend;
-                for (LayerWeights& l : runner.m_layers) {
-                    if (!l.isRecurrent) {
+                compute::Backend& b = *runner.m_devices[r].backend;
+                for (LayerWeights& layer : runner.m_layers) {
+                    if (!layer.isRecurrent) {
                         continue;
                     }
-                    const LayerShard& sh = l.shards[r];
-                    if (const std::expected<void, herald::types::APIError> cp = copySnapPair(b, { sh.convState, sh.convStateSnaps[accepted], sh.ssmState, sh.ssmStateSnaps[accepted] }, bytes); !cp) {
+                    const LayerShard& sh                                  = layer.shards[r];
+                    const std::expected<void, herald::types::APIError> cp = copySnapPair(b, { sh.convState, sh.convStateSnaps[accepted], sh.ssmState, sh.ssmStateSnaps[accepted] }, bytes);
+                    if (!cp) {
                         return cp;
                     }
                 }
                 return { };
             });
         }
-        for (LayerWeights& l : runner.m_layers) {
-            if (!l.isRecurrent) {
+        for (LayerWeights& layer : runner.m_layers) {
+            if (!layer.isRecurrent) {
                 continue;
             }
-            if (const std::expected<void, herald::types::APIError> cp = copySnapPair(*runner.m_devices[l.deviceIdx].backend, { l.convState, l.convStateSnaps[accepted], l.ssmState, l.ssmStateSnaps[accepted] }, bytes); !cp) {
+            const std::expected<void, herald::types::APIError> cp = copySnapPair(*runner.m_devices[layer.deviceIdx].backend, { layer.convState, layer.convStateSnaps[accepted], layer.ssmState, layer.ssmStateSnaps[accepted] }, bytes);
+            if (!cp) {
                 return cp;
             }
         }
@@ -921,11 +1129,12 @@ struct SpecOps {
     [[nodiscard]] static std::expected<void, herald::types::APIError> ensurePpBatchBuffers(Qwen4ExpModelRunner& runner) noexcept
     {
         for (std::size_t d = 0; d < runner.m_devices.size(); ++d) {
-            if (runner.m_perDeviceLayerCounts[d] == 0 && d != runner.m_outputDeviceIdx) {
+            if ((runner.m_perDeviceLayerCounts[d] == 0) && (d != runner.m_outputDeviceIdx)) {
                 continue;
             }
-            const bool needsPle = std::any_of(runner.m_layers.begin(), runner.m_layers.end(), [&](const LayerWeights& l) { return l.deviceIdx == d && l.hasPle; });
-            if (const std::expected<void, herald::types::APIError> ok = runner.ensureBatchBuffers(runner.m_devices[d], needsPle); !ok) {
+            const bool needsPle                                   = std::any_of(runner.m_layers.begin(), runner.m_layers.end(), [&](const LayerWeights& layer) { return (layer.deviceIdx == d) && layer.hasPle; });
+            const std::expected<void, herald::types::APIError> ok = runner.ensureBatchBuffers(runner.m_devices[d], needsPle);
+            if (!ok) {
                 return ok;
             }
         }
@@ -939,7 +1148,8 @@ struct SpecOps {
             return runner.ensureBatchBuffers(runner.m_devices[runner.m_mtp->layer.deviceIdx], false);
         }
         for (std::size_t r = 0; r < runner.m_tpSize; ++r) {
-            if (const std::expected<void, herald::types::APIError> ok = runner.ensureBatchBuffers(runner.m_devices[r], false); !ok) {
+            const std::expected<void, herald::types::APIError> ok = runner.ensureBatchBuffers(runner.m_devices[r], false);
+            if (!ok) {
                 return ok;
             }
         }
@@ -969,7 +1179,7 @@ struct SpecOps {
     /// @brief Returns `true` when a speculative verify batch size is out of bounds (`REQ-020-02`).
     [[nodiscard]] static bool isInvalidSpecBatch(std::size_t batch) noexcept
     {
-        return batch < 2 || batch > Qwen4ExpModelRunner::kMaxSpecBatch;
+        return (batch < 2) || (batch > Qwen4ExpModelRunner::kMaxSpecBatch);
     }
 
     /// @brief Runs all PP speculative verify layers returning final device index (`REQ-020-02`).
@@ -982,10 +1192,11 @@ struct SpecOps {
         bool normReady = false;
         for (std::size_t il = 0; il < runner.m_layers.size(); ++il) {
             if (runner.m_layers[il].deviceIdx != curDev) {
-                if (const std::expected<void, herald::types::APIError> tr = transferBatchResidual(runner, curDev, runner.m_layers[il].deviceIdx); !tr) {
+                const std::expected<void, herald::types::APIError> tr = transferBatchResidual(runner, curDev, runner.m_layers[il].deviceIdx);
+                if (!tr) {
                     return std::unexpected(tr.error());
                 }
-                curDev = runner.m_layers[il].deviceIdx;
+                curDev    = runner.m_layers[il].deviceIdx;
                 normReady = false;
             }
             const std::expected<bool, herald::types::APIError> next = runVerifyLayerPp(runner, il, tokens, startPos, normReady);
@@ -997,8 +1208,8 @@ struct SpecOps {
         return curDev;
     }
 
-    /// @brief Runs TP batched MTP FFN + all-reduce + optional logits (`REQ-019-01`, `REQ-020-02`).
-    [[nodiscard]] static std::expected<void, herald::types::APIError> runMtpBatchTailTp(
+    /// @brief Runs TP batched MTP residual slice copy and optional head projection (`REQ-019-01`, `REQ-020-02`).
+    [[nodiscard]] static std::expected<void, herald::types::APIError> finishMtpBatchTailTp(
         Qwen4ExpModelRunner& runner,
         MtpBlock& mtp,
         PosBatch offBatch,
@@ -1007,48 +1218,69 @@ struct SpecOps {
         const Qwen4ExpConfig& c = runner.m_config;
         const std::size_t hcDim = static_cast<std::size_t>(c.hcCount) * c.hiddenDim;
         const std::size_t batch = offBatch.second;
-        if (const std::expected<void, herald::types::APIError> ar = runner.allReduceBlockOut(batch); !ar) {
-            return ar;
-        }
-        if (const std::expected<void, herald::types::APIError> ffn = runner.parallelDevices([&](std::size_t r) -> std::expected<void, herald::types::APIError> {
-                DeviceSlot& dev = runner.m_devices[r];
-                const LayerShard& sh = mtp.layer.shards[r];
-                if (const std::expected<void, herald::types::APIError> e = detail::wrapCompute(dev.backend->hcResidualInjectAndNorm(dev.bufBatchResHc, dev.bufBatchHcIn, dev.bufBatchBlockOut, dev.bufBatchHcLo, sh.hcFfnNormDev, c.hcLowRank, c.hcCount, c.hiddenDim, sh.hcFfnNormElems == c.hiddenDim, c.rmsEps, c.hcCount, batch)); !e) {
-                    return e;
-                }
-                if (const std::expected<void, herald::types::APIError> h = runner.runHcMixPostNormBatch(dev, sh.hcFfnDownInject, sh.hcFfnUp, batch); !h) {
-                    return h;
-                }
-                const std::expected<void, herald::types::APIError> m = runner.runMoeFfnBatchShard(dev, mtp.layer, sh, batch);
-                return m ? detail::wrapCompute(dev.backend->flush()) : m;
-            });
-            !ffn) {
-            return ffn;
-        }
-        if (const std::expected<void, herald::types::APIError> ar = runner.allReduceBlockOut(batch); !ar) {
-            return ar;
-        }
         return runner.parallelDevices([&](std::size_t r) -> std::expected<void, herald::types::APIError> {
-            DeviceSlot& dev = runner.m_devices[r];
-            if (const std::expected<void, herald::types::APIError> e = detail::wrapCompute(dev.backend->hcResidualInject(dev.bufBatchResHc, dev.bufBatchBlockOut, dev.bufBatchHcLo, c.hcLowRank, c.hcCount, c.hiddenDim, batch)); !e) {
-                return e;
+            DeviceSlot& dev                                       = runner.m_devices[r];
+            const std::expected<void, herald::types::APIError> e4 = detail::wrapCompute(dev.backend->hcResidualInject({ dev.bufBatchResHc, dev.bufBatchBlockOut, dev.bufBatchHcLo, c.hcLowRank, c.hcCount, c.hiddenDim, batch }));
+            if (!e4.has_value()) {
+                return e4;
             }
-            if (const std::expected<void, herald::types::APIError> e = detail::wrapCompute(dev.backend->copyFloatSlice(dev.bufMtpChainHidden, dev.bufBatchResHc, offBatch.first, hcDim)); !e) {
-                return e;
+            const std::expected<void, herald::types::APIError> e3 = detail::wrapCompute(dev.backend->copyFloatSlice(dev.bufMtpChainHidden, dev.bufBatchResHc, offBatch.first, hcDim));
+            if (!e3.has_value()) {
+                return e3;
             }
             if (computeLogits) {
-                if (const std::expected<void, herald::types::APIError> e = detail::wrapCompute(dev.backend->copyBuffer(dev.bufResHc, dev.bufMtpChainHidden, hcDim * sizeof(float))); !e) {
-                    return e;
+                const std::expected<void, herald::types::APIError> e2 = detail::wrapCompute(dev.backend->copyBuffer(dev.bufResHc, dev.bufMtpChainHidden, hcDim * sizeof(float)));
+                if (!e2.has_value()) {
+                    return e2;
                 }
-                if (const std::expected<void, herald::types::APIError> h = runner.runHcMixDevice(dev, mtp.hcHeadNormShards[r], mtp.hcHeadNormElems, mtp.hcHeadDownShards[r], mtp.hcHeadUpShards[r]); !h) {
-                    return h;
+                const std::expected<void, herald::types::APIError> h2 = runner.runHcMixDevice(dev, mtp.hcHeadNormShards[r], mtp.hcHeadNormElems, mtp.hcHeadDownShards[r], mtp.hcHeadUpShards[r]);
+                if (!h2.has_value()) {
+                    return h2;
                 }
-                if (const std::expected<void, herald::types::APIError> m = runner.matVec(dev, dev.bufLogits, runner.m_lmHeadShards[r], dev.bufMixed); !m) {
+                const std::expected<void, herald::types::APIError> m = runner.matVec(dev, dev.bufLogits, runner.m_lmHeadShards[r], dev.bufMixed);
+                if (!m.has_value()) {
                     return m;
                 }
             }
             return detail::wrapCompute(dev.backend->flush());
         });
+    }
+
+    /// @brief Runs TP batched MTP FFN + all-reduce + optional logits (`REQ-019-01`, `REQ-020-02`).
+    [[nodiscard]] static std::expected<void, herald::types::APIError> runMtpBatchTailTp(
+        Qwen4ExpModelRunner& runner,
+        MtpBlock& mtp,
+        PosBatch offBatch,
+        bool computeLogits)
+    {
+        const Qwen4ExpConfig& c                                = runner.m_config;
+        const std::size_t batch                                = offBatch.second;
+        const std::expected<void, herald::types::APIError> ar3 = runner.allReduceBlockOut(batch);
+        if (!ar3.has_value()) {
+            return ar3;
+        }
+        const std::expected<void, herald::types::APIError> ffn = runner.parallelDevices([&](std::size_t r) -> std::expected<void, herald::types::APIError> {
+            DeviceSlot& dev                                       = runner.m_devices[r];
+            const LayerShard& sh                                  = mtp.layer.shards[r];
+            const std::expected<void, herald::types::APIError> e2 = detail::wrapCompute(dev.backend->hcResidualInjectAndNorm({ dev.bufBatchResHc, dev.bufBatchHcIn, dev.bufBatchBlockOut, dev.bufBatchHcLo, sh.hcFfnNormDev, c.hcLowRank, c.hcCount, c.hiddenDim, sh.hcFfnNormElems == c.hiddenDim, c.rmsEps, c.hcCount, batch }));
+            if (!e2.has_value()) {
+                return e2;
+            }
+            const std::expected<void, herald::types::APIError> h = runner.runHcMixPostNormBatch(dev, sh.hcFfnDownInject, sh.hcFfnUp, batch);
+            if (!h.has_value()) {
+                return h;
+            }
+            const std::expected<void, herald::types::APIError> m = runner.runMoeFfnBatchShard(dev, mtp.layer, sh, batch);
+            return m.has_value() ? detail::wrapCompute(dev.backend->flush()) : m;
+        });
+        if (!ffn.has_value()) {
+            return ffn;
+        }
+        const std::expected<void, herald::types::APIError> ar2 = runner.allReduceBlockOut(batch);
+        if (!ar2.has_value()) {
+            return ar2;
+        }
+        return finishMtpBatchTailTp(runner, mtp, offBatch, computeLogits);
     }
 };
 /// @endcond
@@ -1058,8 +1290,9 @@ std::expected<void, herald::types::APIError> Qwen4ExpModelRunner::ensureSpecBuff
     if (m_specAllocated) {
         return { };
     }
-    const ConvSsmBytes bytes = SpecOps::computeRecurrentBytes(*this);
-    if (const std::expected<void, herald::types::APIError> ok = SpecOps::allocAllSpecSnapshots(*this, bytes); !ok) {
+    const ConvSsmBytes bytes                              = SpecOps::computeRecurrentBytes(*this);
+    const std::expected<void, herald::types::APIError> ok = SpecOps::allocAllSpecSnapshots(*this, bytes);
+    if (!ok) {
         return ok;
     }
     m_specAllocated = true;
@@ -1070,18 +1303,19 @@ std::expected<void, herald::types::APIError> Qwen4ExpModelRunner::restoreSpecSte
     std::size_t accepted,
     std::size_t batch) noexcept
 {
-    if (accepted >= kMaxSpecBatch - 1 || batch < 2) {
+    if ((accepted >= kMaxSpecBatch - 1) || (batch < 2)) {
         return std::unexpected(detail::runnerError("Invalid speculative rollback index", "invalid_rollback"));
     }
-    const ConvSsmBytes bytes = SpecOps::computeRecurrentBytes(*this);
-    if (const std::expected<void, herald::types::APIError> ok = SpecOps::restoreRecurrentSpecSnaps(*this, accepted, bytes); !ok) {
+    const ConvSsmBytes bytes                              = SpecOps::computeRecurrentBytes(*this);
+    const std::expected<void, herald::types::APIError> ok = SpecOps::restoreRecurrentSpecSnaps(*this, accepted, bytes);
+    if (!ok) {
         return ok;
     }
-    for (LayerWeights& l : m_layers) {
-        if (l.hasPle && accepted < l.pleConvHistorySnaps.size()) {
-            l.pleConvHistory = l.pleConvHistorySnaps[accepted];
-            l.pleRingOnDevice = false;
-            l.pleRingHead = 0;
+    for (LayerWeights& layer : m_layers) {
+        if (layer.hasPle && (accepted < layer.pleConvHistorySnaps.size())) {
+            layer.pleConvHistory  = layer.pleConvHistorySnaps[accepted];
+            layer.pleRingOnDevice = false;
+            layer.pleRingHead     = 0;
         }
     }
     const std::size_t drop = (batch - 1) - accepted;
@@ -1100,17 +1334,21 @@ std::expected<void, herald::types::APIError> Qwen4ExpModelRunner::forwardBatchVe
     if (SpecOps::isInvalidSpecBatch(batch)) {
         return std::unexpected(detail::runnerError("Invalid speculative verify batch size", "invalid_batch"));
     }
-    if (const std::expected<void, herald::types::APIError> sp = ensureSpecBuffers(); !sp) {
-        return sp;
+    const std::expected<void, herald::types::APIError> sp2 = ensureSpecBuffers();
+    if (!sp2) {
+        return sp2;
     }
-    if (const std::expected<void, herald::types::APIError> bb = SpecOps::ensurePpBatchBuffers(*this); !bb) {
-        return bb;
+    const std::expected<void, herald::types::APIError> bb2 = SpecOps::ensurePpBatchBuffers(*this);
+    if (!bb2) {
+        return bb2;
     }
-    if (const std::expected<void, herald::types::APIError> em = SpecOps::embedBatchTokens(*this, tokens); !em) {
-        return em;
+    const std::expected<void, herald::types::APIError> em2 = SpecOps::embedBatchTokens(*this, tokens);
+    if (!em2) {
+        return em2;
     }
-    const std::size_t initDev = m_layers.empty() ? m_outputDeviceIdx : m_layers[0].deviceIdx;
-    if (const std::expected<void, herald::types::APIError> up = detail::wrapCompute(m_devices[initDev].backend->upload(m_devices[initDev].bufBatchResHc, std::as_bytes(std::span(m_hBatchResHc)))); !up) {
+    const std::size_t initDev                             = m_layers.empty() ? m_outputDeviceIdx : m_layers[0].deviceIdx;
+    const std::expected<void, herald::types::APIError> up = detail::wrapCompute(m_devices[initDev].backend->upload(m_devices[initDev].bufBatchResHc, std::as_bytes(std::span(m_hBatchResHc))));
+    if (!up) {
         return up;
     }
     const std::expected<std::size_t, herald::types::APIError> endDev = SpecOps::runAllVerifyLayersPp(*this, tokens, startPos, initDev);
@@ -1121,7 +1359,8 @@ std::expected<void, herald::types::APIError> Qwen4ExpModelRunner::forwardBatchVe
         m_tokHistory.push_back(tok);
     }
     if (*endDev != m_outputDeviceIdx) {
-        if (const std::expected<void, herald::types::APIError> tr = SpecOps::transferBatchResidual(*this, *endDev, m_outputDeviceIdx); !tr) {
+        const std::expected<void, herald::types::APIError> tr = SpecOps::transferBatchResidual(*this, *endDev, m_outputDeviceIdx);
+        if (!tr) {
             return tr;
         }
     }
@@ -1136,19 +1375,23 @@ std::expected<void, herald::types::APIError> Qwen4ExpModelRunner::forwardBatchVe
     if (SpecOps::isInvalidSpecBatch(batch)) {
         return std::unexpected(detail::runnerError("Invalid speculative verify batch size", "invalid_batch"));
     }
-    if (const std::expected<void, herald::types::APIError> sp = ensureSpecBuffers(); !sp) {
-        return sp;
+    const std::expected<void, herald::types::APIError> sp2 = ensureSpecBuffers();
+    if (!sp2) {
+        return sp2;
     }
     for (std::size_t r = 0; r < m_tpSize; ++r) {
-        const bool needsPle = (r == 0) && std::any_of(m_layers.begin(), m_layers.end(), [](const LayerWeights& l) { return l.hasPle; });
-        if (const std::expected<void, herald::types::APIError> ok = ensureBatchBuffers(m_devices[r], needsPle); !ok) {
+        const bool needsPle                                   = (r == 0) && std::any_of(m_layers.begin(), m_layers.end(), [](const LayerWeights& layer) { return layer.hasPle; });
+        const std::expected<void, herald::types::APIError> ok = ensureBatchBuffers(m_devices[r], needsPle);
+        if (!ok) {
             return ok;
         }
     }
-    if (const std::expected<void, herald::types::APIError> em = SpecOps::embedBatchTokens(*this, tokens); !em) {
-        return em;
+    const std::expected<void, herald::types::APIError> em2 = SpecOps::embedBatchTokens(*this, tokens);
+    if (!em2) {
+        return em2;
     }
-    if (const std::expected<void, herald::types::APIError> up = parallelDevices([&](std::size_t r) -> std::expected<void, herald::types::APIError> { return detail::wrapCompute(m_devices[r].backend->upload(m_devices[r].bufBatchResHc, std::as_bytes(std::span(m_hBatchResHc)))); }); !up) {
+    const std::expected<void, herald::types::APIError> up = parallelDevices([&](std::size_t r) -> std::expected<void, herald::types::APIError> { return detail::wrapCompute(m_devices[r].backend->upload(m_devices[r].bufBatchResHc, std::as_bytes(std::span(m_hBatchResHc)))); });
+    if (!up) {
         return up;
     }
     bool normReady = false;
@@ -1167,24 +1410,24 @@ std::expected<void, herald::types::APIError> Qwen4ExpModelRunner::forwardBatchVe
 
 std::expected<void, herald::types::APIError> Qwen4ExpModelRunner::forwardMtpToken(
     std::uint32_t tokenId,
-    Compute::BufferId hBuf,
+    compute::BufferId hBuf,
     std::size_t kvPos,
     std::size_t ropePos,
     bool computeLogits)
 {
     (void)hBuf;
-    return runMtpForward(MtpForwardArgs { std::span(&tokenId, 1), false, false, kvPos, ropePos, computeLogits });
+    return this->runMtpForward(MtpForwardArgs { std::span(&tokenId, 1), false, false, kvPos, ropePos, computeLogits });
 }
 
 std::expected<void, herald::types::APIError> Qwen4ExpModelRunner::forwardMtpBatch(
     std::span<const std::uint32_t> tokens,
-    Compute::BufferId hBuf,
+    compute::BufferId hBuf,
     std::size_t kvPosStart,
     std::size_t ropePosStart,
     bool computeLogits)
 {
     (void)hBuf;
-    return runMtpForward(MtpForwardArgs { tokens, true, false, kvPosStart, ropePosStart, computeLogits });
+    return this->runMtpForward(MtpForwardArgs { tokens, true, false, kvPosStart, ropePosStart, computeLogits });
 }
 
 std::expected<void, herald::types::APIError> Qwen4ExpModelRunner::runMtpForward(const MtpForwardArgs& args)
@@ -1197,8 +1440,9 @@ std::expected<void, herald::types::APIError> Qwen4ExpModelRunner::runMtpForward(
         return std::unexpected(detail::runnerError("MTP batch size exceeds kMaxPrefillBatch", "invalid_batch"));
     }
     std::vector<float> embHost;
-    if (const std::expected<void, herald::types::APIError> em = SpecOps::embedMtpTokens(*this, args.tokens, embHost); !em) {
-        return em;
+    const std::expected<void, herald::types::APIError> em2 = SpecOps::embedMtpTokens(*this, args.tokens, embHost);
+    if (!em2) {
+        return em2;
     }
     const SpecOps::MtpArgsAndEmb ctx { &args, &embHost };
     if (batch == 1) {
@@ -1207,7 +1451,8 @@ std::expected<void, herald::types::APIError> Qwen4ExpModelRunner::runMtpForward(
             : SpecOps::runMtpSingleAttn(*this, m_devices[m_mtp->layer.deviceIdx], *m_mtp, 0, ctx);
         return attn ? SpecOps::runMtpSingleTail(*this, *m_mtp, args.computeLogits) : attn;
     }
-    if (const std::expected<void, herald::types::APIError> bb = SpecOps::ensureMtpBatchBuffers(*this); !bb) {
+    const std::expected<void, herald::types::APIError> bb = SpecOps::ensureMtpBatchBuffers(*this);
+    if (!bb) {
         return bb;
     }
     const std::expected<void, herald::types::APIError> attn = m_tensorParallel

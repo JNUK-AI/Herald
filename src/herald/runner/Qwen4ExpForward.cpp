@@ -18,8 +18,8 @@ namespace herald::runner {
 
 namespace {
 
-    using DimPair = std::pair<std::size_t, std::size_t>;
-    using TopKIds = std::array<std::size_t, 16>;
+    using DimPair     = std::pair<std::size_t, std::size_t>;
+    using TopKIds     = std::array<std::size_t, 16>;
     using TopKWeights = std::array<float, 16>;
 
     /// @brief Returns `true` when routed expert quantization supports fused SwiGLU (`REQ-019-04`).
@@ -27,14 +27,14 @@ namespace {
     /// @param[in] upType Up tensor quantization type.
     /// @return `true` if `gateType == upType` and matches `Q4_K`, `Q5_K`, or `IQ4_XS`.
     /// @throws None (noexcept).
-    [[nodiscard]] bool supportsFusedMoeSwiGlu(Gguf::TensorType gateType, Gguf::TensorType upType) noexcept
+    [[nodiscard]] bool supportsFusedMoeSwiGlu(gguf::TensorType gateType, gguf::TensorType upType) noexcept
     {
         if (gateType != upType) {
             return false;
         }
-        return gateType == Gguf::TensorType::Q4_K
-            || gateType == Gguf::TensorType::Q5_K
-            || gateType == Gguf::TensorType::IQ4_XS;
+        return (gateType == gguf::TensorType::Q4_K)
+            || (gateType == gguf::TensorType::Q5_K)
+            || (gateType == gguf::TensorType::IQ4_XS);
     }
 
     /// @brief Builds the causal PLE n-gram context window ending at `tokenId` (`REQ-019-04`).
@@ -51,13 +51,13 @@ namespace {
         std::uint64_t eos) noexcept
     {
         std::array<std::uint64_t, 8> ctx { };
-        ctx[0] = tokenId;
+        ctx[0]   = tokenId;
         bool cut = false;
-        for (std::size_t s = 1; s < nGram && s < ctx.size(); ++s) {
-            const bool outOfBounds = cut || s > history.size();
+        for (std::size_t s = 1; (s < nGram) && (s < ctx.size()); ++s) {
+            const bool outOfBounds   = cut || (s > history.size());
             const std::uint32_t prev = outOfBounds ? static_cast<std::uint32_t>(eos) : history[history.size() - s];
-            cut = outOfBounds || (prev == eos);
-            ctx[s] = cut ? eos : prev;
+            cut                      = outOfBounds || (prev == eos);
+            ctx[s]                   = cut ? eos : prev;
         }
         return ctx;
     }
@@ -72,12 +72,12 @@ namespace {
     /// @return Backend status or `NotSupported`.
     /// @throws None (noexcept).
     struct MatVecCall {
-        Compute::BufferId dst { Compute::invalidBufferId };
-        Compute::BufferId id { Compute::invalidBufferId };
-        Gguf::TensorType type { Gguf::TensorType::F32 };
+        compute::BufferId dst { compute::invalidBufferId };
+        compute::BufferId id { compute::invalidBufferId };
+        gguf::TensorType type { gguf::TensorType::F32 };
         std::size_t rows { 0 };
         std::size_t cols { 0 };
-        Compute::BufferId vec { Compute::invalidBufferId };
+        compute::BufferId vec { compute::invalidBufferId };
     };
 
     /// @brief Dispatches `F32`/`F16`/`Q8_0` `matVec` variants (`REQ-019-04`).
@@ -85,19 +85,19 @@ namespace {
     /// @param[in] call Matrix-vector descriptor.
     /// @return Compute backend result, or `NotSupported` if `call.type` is not handled here.
     /// @throws None (noexcept).
-    [[nodiscard]] std::expected<void, Compute::ErrorCode> dispatchMatVecBase(
-        Compute::Backend& backend,
+    [[nodiscard]] std::expected<void, compute::ErrorCode> dispatchMatVecBase(
+        compute::Backend& backend,
         const MatVecCall& call) noexcept
     {
         switch (call.type) {
-        case Gguf::TensorType::F32:
+        case gguf::TensorType::F32:
             return backend.matVecF32(call.dst, call.id, call.vec, call.rows, call.cols);
-        case Gguf::TensorType::F16:
+        case gguf::TensorType::F16:
             return backend.matVecF16(call.dst, call.id, call.vec, call.rows, call.cols);
-        case Gguf::TensorType::Q8_0:
+        case gguf::TensorType::Q8_0:
             return backend.matVecQ80(call.dst, call.id, call.vec, call.rows, call.cols);
         default:
-            return std::unexpected(Compute::ErrorCode::NotSupported);
+            return std::unexpected(compute::ErrorCode::NotSupported);
         }
     }
 
@@ -106,19 +106,19 @@ namespace {
     /// @param[in] call Matrix-vector descriptor.
     /// @return Compute backend result, or `NotSupported` if `call.type` is unsupported.
     /// @throws None (noexcept).
-    [[nodiscard]] std::expected<void, Compute::ErrorCode> dispatchMatVecKQuant(
-        Compute::Backend& backend,
+    [[nodiscard]] std::expected<void, compute::ErrorCode> dispatchMatVecKQuant(
+        compute::Backend& backend,
         const MatVecCall& call) noexcept
     {
         switch (call.type) {
-        case Gguf::TensorType::Q4_K:
+        case gguf::TensorType::Q4_K:
             return backend.matVecQ4K(call.dst, call.id, call.vec, call.rows, call.cols);
-        case Gguf::TensorType::Q5_K:
+        case gguf::TensorType::Q5_K:
             return backend.matVecQ5K(call.dst, call.id, call.vec, call.rows, call.cols);
-        case Gguf::TensorType::Q6_K:
+        case gguf::TensorType::Q6_K:
             return backend.matVecQ6K(call.dst, call.id, call.vec, call.rows, call.cols);
         default:
-            return std::unexpected(Compute::ErrorCode::NotSupported);
+            return std::unexpected(compute::ErrorCode::NotSupported);
         }
     }
 
@@ -160,14 +160,14 @@ namespace {
         float topSum = 0.0F;
         for (std::size_t k = 0; k < topK; ++k) {
             std::size_t bestIdx = 0;
-            float bestProb = -1.0F;
+            float bestProb      = -1.0F;
             for (std::size_t e = 0; e < count; ++e) {
                 if (probs[e] > bestProb) {
                     bestProb = probs[e];
-                    bestIdx = e;
+                    bestIdx  = e;
                 }
             }
-            topIds[k] = bestIdx;
+            topIds[k]     = bestIdx;
             topWeights[k] = bestProb;
             topSum += bestProb;
             probs[bestIdx] = -1.0F;
@@ -193,9 +193,9 @@ namespace {
         std::size_t gRowBytes { 0 };
         std::size_t uRowBytes { 0 };
         std::size_t dRowBytes { 0 };
-        Gguf::TensorType gType { Gguf::TensorType::F32 };
-        Gguf::TensorType uType { Gguf::TensorType::F32 };
-        Gguf::TensorType dType { Gguf::TensorType::F32 };
+        gguf::TensorType gType { gguf::TensorType::F32 };
+        gguf::TensorType uType { gguf::TensorType::F32 };
+        gguf::TensorType dType { gguf::TensorType::F32 };
     };
 
     void runOneHostExpert(
@@ -206,14 +206,14 @@ namespace {
         float* out) noexcept
     {
         const std::size_t hidden = dims.first;
-        const std::size_t ff = dims.second;
+        const std::size_t ff     = dims.second;
         for (std::size_t r = 0; r < ff; ++r) {
-            const float g = Compute::dotQuantizedRow(ex.gBase + r * ex.gRowBytes, ex.gType, mixed, hidden);
-            const float u = Compute::dotQuantizedRow(ex.uBase + r * ex.uRowBytes, ex.uType, mixed, hidden);
-            inter[r] = detail::silu(g) * u;
+            const float g = compute::dotQuantizedRow(ex.gBase + r * ex.gRowBytes, ex.gType, mixed, hidden);
+            const float u = compute::dotQuantizedRow(ex.uBase + r * ex.uRowBytes, ex.uType, mixed, hidden);
+            inter[r]      = detail::silu(g) * u;
         }
         for (std::size_t r = 0; r < hidden; ++r) {
-            out[r] = Compute::dotQuantizedRow(ex.dBase + r * ex.dRowBytes, ex.dType, inter, ff);
+            out[r] = compute::dotQuantizedRow(ex.dBase + r * ex.dRowBytes, ex.dType, inter, ff);
         }
     }
 
@@ -232,17 +232,17 @@ namespace {
         std::vector<float>& gated) noexcept
     {
         const std::size_t hc = dims.first;
-        const std::size_t h = dims.second;
-        const float scale = 1.0F / std::sqrt(static_cast<float>(h));
+        const std::size_t h  = dims.second;
+        const float scale    = 1.0F / std::sqrt(static_cast<float>(h));
         for (std::size_t s = 0; s < hc; ++s) {
             const std::size_t base = s * h;
-            float dot = 0.0F;
+            float dot              = 0.0F;
             for (std::size_t d = 0; d < h; ++d) {
                 dot += key[base + d] * query[base + d];
             }
             dot *= scale;
-            const float mag = std::sqrt(std::max(std::abs(dot), 1e-6F));
-            const float sgn = (dot > 0.0F) ? 1.0F : ((dot < 0.0F) ? -1.0F : 0.0F);
+            const float mag  = std::sqrt(std::max(std::abs(dot), 1e-6F));
+            const float sgn  = (dot > 0.0F) ? 1.0F : ((dot < 0.0F) ? -1.0F : 0.0F);
             const float gate = detail::sigmoid(sgn * mag);
             for (std::size_t d = 0; d < h; ++d) {
                 gated[base + d] = val[d] * gate;
@@ -269,7 +269,7 @@ namespace {
 
     void applyPleConvAndShift(const PleConvArgs& args, std::vector<float>& resHc) noexcept
     {
-        const std::size_t hcDim = resHc.size();
+        const std::size_t hcDim   = resHc.size();
         const std::size_t histLen = (args.kern - 1) * args.dil;
         for (std::size_t c = 0; c < hcDim; ++c) {
             float acc = (*args.conv1d)[c * args.kern + (args.kern - 1)] * (*args.convIn)[c];
@@ -289,7 +289,7 @@ namespace {
 /// @cond INTERNAL
 /// @brief Friend helper namespace struct decomposing single-token forward execution (`REQ-019-04`).
 struct ForwardOps {
-    using DeviceSlot = Qwen4ExpModelRunner::DeviceSlot;
+    using DeviceSlot   = Qwen4ExpModelRunner::DeviceSlot;
     using LayerWeights = Qwen4ExpModelRunner::LayerWeights;
     using DeviceWeight = Qwen4ExpModelRunner::DeviceWeight;
 
@@ -302,9 +302,9 @@ struct ForwardOps {
         Qwen4ExpModelRunner& runner,
         std::uint32_t tokenId)
     {
-        const std::size_t nGram = runner.m_config.pleNgramSize;
-        const std::size_t perGram = runner.m_config.pleHeadsPerNgram;
-        const std::size_t headDim = runner.m_config.pleEmbedDim;
+        const std::size_t nGram                = runner.m_config.pleNgramSize;
+        const std::size_t perGram              = runner.m_config.pleHeadsPerNgram;
+        const std::size_t headDim              = runner.m_config.pleEmbedDim;
         const std::array<std::uint64_t, 8> ctx = buildPleContext(runner.m_tokHistory, tokenId, nGram, runner.m_config.pleEosTokenId);
         for (std::size_t n = 2; n <= nGram; ++n) {
             std::uint64_t mixed = ctx[0] * runner.m_config.pleMultipliers[0];
@@ -313,14 +313,13 @@ struct ForwardOps {
             }
             const std::size_t baseHead = (n - 2) * perGram;
             for (std::size_t g = 0; g < perGram; ++g) {
-                const std::size_t hi = baseHead + g;
+                const std::size_t hi    = baseHead + g;
                 const std::uint64_t row = (mixed % runner.m_config.pleHeadVocabSizes[hi]) + runner.m_config.pleHeadOffsets[hi];
                 if (row >= runner.m_pleTable.ne1) {
                     return std::unexpected(detail::runnerError("PLE row index out of range", "invalid_ple_row"));
                 }
-                const std::byte* rowPtr = runner.m_pleTable.data + static_cast<std::size_t>(row) * runner.m_pleTable.rowBytes;
-                if (!detail::dequantizeRow(rowPtr, runner.m_pleTable.type, headDim, runner.m_hPleEmb.data() + hi * headDim)) {
-                    return std::unexpected(detail::runnerError("Unsupported PLE table format", "unsupported_type"));
+                if (!runner.dequantizePleRow(row, headDim, runner.m_hPleEmb.data() + hi * headDim)) {
+                    return std::unexpected(detail::runnerError("Unsupported or unreadable PLE table row", "unsupported_type"));
                 }
             }
         }
@@ -338,11 +337,11 @@ struct ForwardOps {
         DeviceSlot& dev,
         const LayerWeights& layer) noexcept
     {
-        const std::size_t topK = runner.m_config.expertUsedCount;
-        const std::size_t hidden = runner.m_config.hiddenDim;
-        const std::size_t ff = runner.m_config.expertFfnDim;
-        const bool useTiered = (layer.expertRemapDev != Compute::invalidBufferId);
-        const bool canFuse = supportsFusedMoeSwiGlu(layer.gateExps.type, layer.upExps.type);
+        const std::size_t topK                          = runner.m_config.expertUsedCount;
+        const std::size_t hidden                        = runner.m_config.hiddenDim;
+        const std::size_t ff                            = runner.m_config.expertFfnDim;
+        const bool useTiered                            = (layer.expertRemapDev != compute::invalidBufferId);
+        const bool canFuse                              = supportsFusedMoeSwiGlu(layer.gateExps.type, layer.upExps.type);
         std::expected<void, herald::types::APIError> ok = canFuse
             ? runDeviceMoeFused(dev, layer, useTiered, runner.m_config)
             : runDeviceMoeUnfused(dev, layer, useTiered, runner.m_config);
@@ -350,8 +349,8 @@ struct ForwardOps {
             return ok;
         }
         return useTiered
-            ? detail::wrapCompute(dev.backend->moeMatVecTiered(dev.bufMoeOut, layer.downExpsDev, layer.downExpsHost, layer.expertRemapDev, layer.downExps.type, dev.bufMoeGate, dev.bufExpIds, hidden, ff, topK, true))
-            : detail::wrapCompute(dev.backend->moeMatVec(dev.bufMoeOut, layer.downExpsDev, layer.downExps.type, dev.bufMoeGate, dev.bufExpIds, hidden, ff, topK, true));
+            ? detail::wrapCompute(dev.backend->moeMatVecTiered({ dev.bufMoeOut, layer.downExpsDev, layer.downExpsHost, layer.expertRemapDev, layer.downExps.type, dev.bufMoeGate, dev.bufExpIds, hidden, ff, topK, true }))
+            : detail::wrapCompute(dev.backend->moeMatVec({ dev.bufMoeOut, layer.downExpsDev, layer.downExps.type, dev.bufMoeGate, dev.bufExpIds, hidden, ff, topK, true }));
     }
 
     /// @brief Runs fused `moeFusedSwiGlu` (tiered or resident) (`REQ-019-04`).
@@ -362,8 +361,8 @@ struct ForwardOps {
         const Qwen4ExpConfig& cfg) noexcept
     {
         return useTiered
-            ? detail::wrapCompute(dev.backend->moeFusedSwiGluTiered(dev.bufMoeGate, layer.gateExpsDev, layer.gateExpsHost, layer.upExpsDev, layer.upExpsHost, layer.expertRemapDev, layer.gateExps.type, dev.bufMixed, dev.bufExpIds, cfg.expertFfnDim, cfg.hiddenDim, cfg.expertUsedCount))
-            : detail::wrapCompute(dev.backend->moeFusedSwiGlu(dev.bufMoeGate, layer.gateExpsDev, layer.upExpsDev, layer.gateExps.type, dev.bufMixed, dev.bufExpIds, cfg.expertFfnDim, cfg.hiddenDim, cfg.expertUsedCount));
+            ? detail::wrapCompute(dev.backend->moeFusedSwiGluTiered({ dev.bufMoeGate, layer.gateExpsDev, layer.gateExpsHost, layer.upExpsDev, layer.upExpsHost, layer.expertRemapDev, layer.gateExps.type, dev.bufMixed, dev.bufExpIds, cfg.expertFfnDim, cfg.hiddenDim, cfg.expertUsedCount }))
+            : detail::wrapCompute(dev.backend->moeFusedSwiGlu({ dev.bufMoeGate, layer.gateExpsDev, layer.upExpsDev, layer.gateExps.type, dev.bufMixed, dev.bufExpIds, cfg.expertFfnDim, cfg.hiddenDim, cfg.expertUsedCount }));
     }
 
     /// @brief Runs unfused gate, up, and `siluMul` MoE projections (`REQ-019-04`).
@@ -373,22 +372,44 @@ struct ForwardOps {
         bool useTiered,
         const Qwen4ExpConfig& cfg) noexcept
     {
-        const std::size_t ff = cfg.expertFfnDim;
-        const std::size_t hidden = cfg.hiddenDim;
-        const std::size_t topK = cfg.expertUsedCount;
-        const std::expected<void, Compute::ErrorCode> g = useTiered
-            ? dev.backend->moeMatVecTiered(dev.bufMoeGate, layer.gateExpsDev, layer.gateExpsHost, layer.expertRemapDev, layer.gateExps.type, dev.bufMixed, dev.bufExpIds, ff, hidden, topK, false)
-            : dev.backend->moeMatVec(dev.bufMoeGate, layer.gateExpsDev, layer.gateExps.type, dev.bufMixed, dev.bufExpIds, ff, hidden, topK, false);
+        const std::size_t ff                            = cfg.expertFfnDim;
+        const std::size_t hidden                        = cfg.hiddenDim;
+        const std::size_t topK                          = cfg.expertUsedCount;
+        const std::expected<void, compute::ErrorCode> g = useTiered
+            ? dev.backend->moeMatVecTiered({ dev.bufMoeGate, layer.gateExpsDev, layer.gateExpsHost, layer.expertRemapDev, layer.gateExps.type, dev.bufMixed, dev.bufExpIds, ff, hidden, topK, false })
+            : dev.backend->moeMatVec({ dev.bufMoeGate, layer.gateExpsDev, layer.gateExps.type, dev.bufMixed, dev.bufExpIds, ff, hidden, topK, false });
         if (!g) {
             return detail::wrapCompute(g);
         }
-        const std::expected<void, Compute::ErrorCode> u = useTiered
-            ? dev.backend->moeMatVecTiered(dev.bufMoeUp, layer.upExpsDev, layer.upExpsHost, layer.expertRemapDev, layer.upExps.type, dev.bufMixed, dev.bufExpIds, ff, hidden, topK, false)
-            : dev.backend->moeMatVec(dev.bufMoeUp, layer.upExpsDev, layer.upExps.type, dev.bufMixed, dev.bufExpIds, ff, hidden, topK, false);
+        const std::expected<void, compute::ErrorCode> u = useTiered
+            ? dev.backend->moeMatVecTiered({ dev.bufMoeUp, layer.upExpsDev, layer.upExpsHost, layer.expertRemapDev, layer.upExps.type, dev.bufMixed, dev.bufExpIds, ff, hidden, topK, false })
+            : dev.backend->moeMatVec({ dev.bufMoeUp, layer.upExpsDev, layer.upExps.type, dev.bufMixed, dev.bufExpIds, ff, hidden, topK, false });
         if (!u) {
             return detail::wrapCompute(u);
         }
         return detail::wrapCompute(dev.backend->siluMul(dev.bufMoeGate, dev.bufMoeGate, dev.bufMoeUp, topK * ff));
+    }
+
+    /// @brief Dispatches a fused shared-expert SwiGLU kernel matching `type` (`REQ-019-04`).
+    [[nodiscard]] static std::expected<void, compute::ErrorCode> dispatchFusedSwiGlu(
+        compute::Backend& backend,
+        gguf::TensorType type,
+        const compute::FusedSwiGluParams& params) noexcept
+    {
+        const bool kAligned = (params.cols % 256) == 0;
+        if ((type == gguf::TensorType::Q8_0) && ((params.cols % 32) == 0)) {
+            return backend.fusedSwiGluQ80(params);
+        }
+        if (kAligned && (type == gguf::TensorType::Q4_K)) {
+            return backend.fusedSwiGluQ4K(params);
+        }
+        if (kAligned && (type == gguf::TensorType::Q5_K)) {
+            return backend.fusedSwiGluQ5K(params);
+        }
+        if (kAligned && (type == gguf::TensorType::Q6_K)) {
+            return backend.fusedSwiGluQ6K(params);
+        }
+        return std::unexpected(compute::ErrorCode::NotSupported);
     }
 
     /// @brief Dispatches fused shared-expert SwiGLU when supported (`REQ-019-04`).
@@ -398,27 +419,18 @@ struct ForwardOps {
         std::size_t sharedFf,
         std::size_t hidden) noexcept
     {
-        if (layer.gateShexp.type != layer.upShexp.type || layer.gateShexp.cols != hidden) {
+        if ((layer.gateShexp.type != layer.upShexp.type) || (layer.gateShexp.cols != hidden)) {
             return false;
         }
-        std::expected<void, Compute::ErrorCode> fr = std::unexpected(Compute::ErrorCode::NotSupported);
-        const bool kAligned = (hidden % 256) == 0;
-        if (layer.gateShexp.type == Gguf::TensorType::Q8_0 && (hidden % 32) == 0) {
-            fr = dev.backend->fusedSwiGluQ80(dev.bufShGate, layer.gateShexp.id, layer.upShexp.id, dev.bufMixed, sharedFf, hidden);
-        } else if (kAligned && layer.gateShexp.type == Gguf::TensorType::Q4_K) {
-            fr = dev.backend->fusedSwiGluQ4K(dev.bufShGate, layer.gateShexp.id, layer.upShexp.id, dev.bufMixed, sharedFf, hidden);
-        } else if (kAligned && layer.gateShexp.type == Gguf::TensorType::Q5_K) {
-            fr = dev.backend->fusedSwiGluQ5K(dev.bufShGate, layer.gateShexp.id, layer.upShexp.id, dev.bufMixed, sharedFf, hidden);
-        } else if (kAligned && layer.gateShexp.type == Gguf::TensorType::Q6_K) {
-            fr = dev.backend->fusedSwiGluQ6K(dev.bufShGate, layer.gateShexp.id, layer.upShexp.id, dev.bufMixed, sharedFf, hidden);
-        }
-        if (fr) {
+        const compute::FusedSwiGluParams params { dev.bufShGate, layer.gateShexp.id, layer.upShexp.id, dev.bufMixed, sharedFf, hidden };
+        const std::expected<void, compute::ErrorCode> fr = dispatchFusedSwiGlu(*dev.backend, layer.gateShexp.type, params);
+        if (fr.has_value()) {
             return true;
         }
-        if (fr.error() == Compute::ErrorCode::NotSupported) {
+        if (fr.error() == compute::ErrorCode::NotSupported) {
             return false;
         }
-        return std::unexpected(detail::runnerError(std::string(Compute::describeError(fr.error()))));
+        return std::unexpected(detail::runnerError(std::string(compute::describeError(fr.error()))));
     }
 
     /// @brief Runs full on-device Sparse MoE and gated shared expert (`REQ-019-04`).
@@ -427,35 +439,41 @@ struct ForwardOps {
         DeviceSlot& dev,
         const LayerWeights& layer) noexcept
     {
-        const std::size_t nExp = runner.m_config.expertCount;
-        const std::size_t topK = runner.m_config.expertUsedCount;
-        const std::size_t hidden = runner.m_config.hiddenDim;
-        const std::size_t shFf = runner.m_config.sharedExpertFfnDim;
-        if (const std::expected<void, herald::types::APIError> r = runner.matVec(dev, dev.bufRouterLogits, layer.routerWeightDev, dev.bufMixed); !r) {
-            return r;
+        const std::size_t nExp                                = runner.m_config.expertCount;
+        const std::size_t topK                                = runner.m_config.expertUsedCount;
+        const std::size_t hidden                              = runner.m_config.hiddenDim;
+        const std::size_t shFf                                = runner.m_config.sharedExpertFfnDim;
+        const std::expected<void, herald::types::APIError> r2 = runner.matVec(dev, dev.bufRouterLogits, layer.routerWeightDev, dev.bufMixed);
+        if (!r2) {
+            return r2;
         }
-        if (const std::expected<void, herald::types::APIError> tk = detail::wrapCompute(dev.backend->moeTopKRouter(dev.bufExpIds, dev.bufExpWeights, dev.bufRouterLogits, nExp, topK)); !tk) {
-            return tk;
+        const std::expected<void, herald::types::APIError> tk2 = detail::wrapCompute(dev.backend->moeTopKRouter({ dev.bufExpIds, dev.bufExpWeights, dev.bufRouterLogits, nExp, topK }));
+        if (!tk2) {
+            return tk2;
         }
-        if (const std::expected<void, herald::types::APIError> ex = runDeviceMoeExperts(runner, dev, layer); !ex) {
-            return ex;
+        const std::expected<void, herald::types::APIError> ex2 = runDeviceMoeExperts(runner, dev, layer);
+        if (!ex2) {
+            return ex2;
         }
         const std::expected<bool, herald::types::APIError> fused = tryFusedSharedSwiGlu(dev, layer, shFf, hidden);
         if (!fused) {
             return std::unexpected(fused.error());
         }
         if (!*fused) {
-            if (const std::expected<void, herald::types::APIError> s = runSharedExpertUnfused(runner, dev, layer, shFf); !s) {
+            const std::expected<void, herald::types::APIError> s = runSharedExpertUnfused(runner, dev, layer, shFf);
+            if (!s) {
                 return s;
             }
         }
-        if (const std::expected<void, herald::types::APIError> d = runner.matVec(dev, dev.bufBlockOut, layer.downShexp, dev.bufShGate); !d) {
-            return d;
+        const std::expected<void, herald::types::APIError> d2 = runner.matVec(dev, dev.bufBlockOut, layer.downShexp, dev.bufShGate);
+        if (!d2) {
+            return d2;
         }
-        if (const std::expected<void, herald::types::APIError> sg = runner.matVec(dev, dev.bufShGateScalar, layer.sharedGateWeightDev, dev.bufMixed); !sg) {
+        const std::expected<void, herald::types::APIError> sg = runner.matVec(dev, dev.bufShGateScalar, layer.sharedGateWeightDev, dev.bufMixed);
+        if (!sg) {
             return sg;
         }
-        return detail::wrapCompute(dev.backend->moeWeightedCombine(dev.bufBlockOut, dev.bufMoeOut, dev.bufExpWeights, dev.bufBlockOut, dev.bufShGateScalar, hidden, topK));
+        return detail::wrapCompute(dev.backend->moeWeightedCombine({ dev.bufBlockOut, dev.bufMoeOut, dev.bufExpWeights, dev.bufBlockOut, dev.bufShGateScalar, hidden, topK }));
     }
 
     /// @brief Runs unfused shared expert gate, up, and `siluMul` (`REQ-019-04`).
@@ -465,10 +483,12 @@ struct ForwardOps {
         const LayerWeights& layer,
         std::size_t shFf) noexcept
     {
-        if (const std::expected<void, herald::types::APIError> g = runner.matVec(dev, dev.bufShGate, layer.gateShexp, dev.bufMixed); !g) {
-            return g;
+        const std::expected<void, herald::types::APIError> g2 = runner.matVec(dev, dev.bufShGate, layer.gateShexp, dev.bufMixed);
+        if (!g2) {
+            return g2;
         }
-        if (const std::expected<void, herald::types::APIError> u = runner.matVec(dev, dev.bufShUp, layer.upShexp, dev.bufMixed); !u) {
+        const std::expected<void, herald::types::APIError> u = runner.matVec(dev, dev.bufShUp, layer.upShexp, dev.bufMixed);
+        if (!u) {
             return u;
         }
         return detail::wrapCompute(dev.backend->siluMul(dev.bufShGate, dev.bufShGate, dev.bufShUp, shFf));
@@ -480,22 +500,25 @@ struct ForwardOps {
         DeviceSlot& dev,
         const LayerWeights& layer)
     {
-        const std::size_t nExp = runner.m_config.expertCount;
-        const std::size_t topK = runner.m_config.expertUsedCount;
-        const std::size_t hidden = runner.m_config.hiddenDim;
-        const std::size_t ff = runner.m_config.expertFfnDim;
-        if (const std::expected<void, herald::types::APIError> s = runSharedExpertUnfused(runner, dev, layer, runner.m_config.sharedExpertFfnDim); !s) {
-            return s;
+        const std::size_t nExp                                = runner.m_config.expertCount;
+        const std::size_t topK                                = runner.m_config.expertUsedCount;
+        const std::size_t hidden                              = runner.m_config.hiddenDim;
+        const std::size_t ff                                  = runner.m_config.expertFfnDim;
+        const std::expected<void, herald::types::APIError> s2 = runSharedExpertUnfused(runner, dev, layer, runner.m_config.sharedExpertFfnDim);
+        if (!s2) {
+            return s2;
         }
-        if (const std::expected<void, herald::types::APIError> d = runner.matVec(dev, dev.bufBlockOut, layer.downShexp, dev.bufShGate); !d) {
-            return d;
+        const std::expected<void, herald::types::APIError> d2 = runner.matVec(dev, dev.bufBlockOut, layer.downShexp, dev.bufShGate);
+        if (!d2) {
+            return d2;
         }
-        if (const std::expected<void, herald::types::APIError> dl = detail::wrapCompute(dev.backend->download(dev.bufMixed, std::as_writable_bytes(std::span(runner.m_hMixed)))); !dl) {
+        const std::expected<void, herald::types::APIError> dl = detail::wrapCompute(dev.backend->download(dev.bufMixed, std::as_writable_bytes(std::span(runner.m_hMixed))));
+        if (!dl) {
             return dl;
         }
         for (std::size_t e = 0; e < nExp; ++e) {
             const float* w = layer.routerWeight.data() + e * hidden;
-            float dot = 0.0F;
+            float dot      = 0.0F;
             for (std::size_t idx = 0; idx < hidden; ++idx) {
                 dot += w[idx] * runner.m_hMixed[idx];
             }
@@ -518,7 +541,7 @@ struct ForwardOps {
         DimPair dims) noexcept
     {
         const std::size_t hidden = dims.first;
-        const std::size_t ff = dims.second;
+        const std::size_t ff     = dims.second;
         runner.m_expertPool.parallelFor(topK, [&](std::size_t k) {
             const std::size_t e = topIds[k];
             const HostExpertSlice ex {
@@ -544,11 +567,12 @@ struct ForwardOps {
         const std::array<float, 16>& topWeights,
         std::size_t topK) noexcept
     {
-        if (const std::expected<void, herald::types::APIError> dl = detail::wrapCompute(dev.backend->download(dev.bufBlockOut, std::as_writable_bytes(std::span(runner.m_hShOut)))); !dl) {
+        const std::expected<void, herald::types::APIError> dl = detail::wrapCompute(dev.backend->download(dev.bufBlockOut, std::as_writable_bytes(std::span(runner.m_hShOut))));
+        if (!dl) {
             return dl;
         }
         const std::size_t hidden = runner.m_config.hiddenDim;
-        float shDot = 0.0F;
+        float shDot              = 0.0F;
         for (std::size_t d = 0; d < hidden; ++d) {
             shDot += layer.sharedGateWeight[d] * runner.m_hMixed[d];
         }
@@ -570,8 +594,8 @@ struct ForwardOps {
     {
         std::size_t match = layers.size();
         for (std::size_t il = 0; il < layers.size(); ++il) {
-            const LayerWeights& l = layers[il];
-            if (l.hasPle && l.pleConvRingDev != Compute::invalidBufferId && l.deviceIdx == curDev) {
+            const LayerWeights& layer = layers[il];
+            if (layer.hasPle && layer.pleConvRingDev != compute::invalidBufferId && (layer.deviceIdx == curDev)) {
                 if (match != layers.size()) {
                     return layers.size();
                 }
@@ -585,105 +609,124 @@ struct ForwardOps {
     [[nodiscard]] static std::expected<void, herald::types::APIError> runRecurrentSublayer(
         const Qwen4ExpModelRunner& runner,
         DeviceSlot& dev,
-        LayerWeights& l) noexcept
+        LayerWeights& layer) noexcept
     {
-        const Qwen4ExpConfig& c = runner.m_config;
-        const std::size_t keyDim = static_cast<std::size_t>(c.ssmGroupCount) * c.ssmStateSize;
-        const std::size_t valDim = static_cast<std::size_t>(c.ssmTimeStepRank) * c.ssmStateSize;
-        const std::size_t convDim = keyDim * 2 + valDim;
-        if (const std::expected<void, herald::types::APIError> ok = runner.matVec(dev, dev.bufQkvGate, l.attnQkvGate, dev.bufMixed); !ok) {
-            return ok;
+        const Qwen4ExpConfig& c                                = runner.m_config;
+        const std::size_t keyDim                               = static_cast<std::size_t>(c.ssmGroupCount) * c.ssmStateSize;
+        const std::size_t valDim                               = static_cast<std::size_t>(c.ssmTimeStepRank) * c.ssmStateSize;
+        const std::size_t convDim                              = keyDim * 2 + valDim;
+        const std::expected<void, herald::types::APIError> ok7 = runner.matVec(dev, dev.bufQkvGate, layer.attnQkvGate, dev.bufMixed);
+        if (!ok7) {
+            return ok7;
         }
-        if (const std::expected<void, herald::types::APIError> ok = runner.matVec(dev, dev.bufBetaAlpha, l.ssmBetaAlpha, dev.bufMixed); !ok) {
-            return ok;
+        const std::expected<void, herald::types::APIError> ok6 = runner.matVec(dev, dev.bufBetaAlpha, layer.ssmBetaAlpha, dev.bufMixed);
+        if (!ok6) {
+            return ok6;
         }
-        if (const std::expected<void, herald::types::APIError> ok = detail::wrapCompute(dev.backend->causalConv1dSilu(dev.bufConvOut, l.convState, dev.bufQkvGate, l.ssmConv1d.id, convDim, c.ssmConvKernel)); !ok) {
-            return ok;
+        const std::expected<void, herald::types::APIError> ok5 = detail::wrapCompute(dev.backend->causalConv1dSilu({ dev.bufConvOut, layer.convState, dev.bufQkvGate, layer.ssmConv1d.id, convDim, c.ssmConvKernel }));
+        if (!ok5) {
+            return ok5;
         }
-        if (const std::expected<void, herald::types::APIError> ok = detail::wrapCompute(dev.backend->deltaNetPrepare(dev.bufGdnQ, dev.bufGdnK, dev.bufGdnV, dev.bufDecay, dev.bufBeta, dev.bufConvOut, dev.bufBetaAlpha, dev.bufBetaAlpha, l.ssmDtBias.id, l.ssmA.id, c.ssmGroupCount, c.ssmTimeStepRank, c.ssmStateSize, c.rmsEps, c.ssmTimeStepRank)); !ok) {
-            return ok;
+        const std::expected<void, herald::types::APIError> ok4 = detail::wrapCompute(dev.backend->deltaNetPrepare({ dev.bufGdnQ, dev.bufGdnK, dev.bufGdnV, dev.bufDecay, dev.bufBeta, dev.bufConvOut, dev.bufBetaAlpha, dev.bufBetaAlpha, layer.ssmDtBias.id, layer.ssmA.id, c.ssmGroupCount, c.ssmTimeStepRank, c.ssmStateSize, c.rmsEps, c.ssmTimeStepRank }));
+        if (!ok4) {
+            return ok4;
         }
-        if (const std::expected<void, herald::types::APIError> ok = detail::wrapCompute(dev.backend->gatedDeltaNetStep(dev.bufGdnOut, l.ssmState, dev.bufGdnQ, dev.bufGdnK, dev.bufGdnV, dev.bufDecay, dev.bufBeta, c.ssmTimeStepRank, c.ssmStateSize)); !ok) {
-            return ok;
+        const std::expected<void, herald::types::APIError> ok3 = detail::wrapCompute(dev.backend->gatedDeltaNetStep({ dev.bufGdnOut, layer.ssmState, dev.bufGdnQ, dev.bufGdnK, dev.bufGdnV, dev.bufDecay, dev.bufBeta, c.ssmTimeStepRank, c.ssmStateSize }));
+        if (!ok3) {
+            return ok3;
         }
-        if (const std::expected<void, herald::types::APIError> ok = detail::wrapCompute(dev.backend->headRmsNormSigmoidMul(dev.bufGdnOut, dev.bufGdnOut, dev.bufQkvGate, l.ssmNorm.id, c.ssmTimeStepRank, c.ssmStateSize, c.rmsEps, convDim)); !ok) {
-            return ok;
+        const std::expected<void, herald::types::APIError> ok2 = detail::wrapCompute(dev.backend->headRmsNormSigmoidMul({ dev.bufGdnOut, dev.bufGdnOut, dev.bufQkvGate, layer.ssmNorm.id, c.ssmTimeStepRank, c.ssmStateSize, c.rmsEps, convDim }));
+        if (!ok2) {
+            return ok2;
         }
-        return runner.matVec(dev, dev.bufBlockOut, l.ssmOut, dev.bufGdnOut);
+        return runner.matVec(dev, dev.bufBlockOut, layer.ssmOut, dev.bufGdnOut);
     }
 
     /// @brief Runs QSA sparse or dense attention core for one full-attention layer (`REQ-019-04`).
     [[nodiscard]] static std::expected<void, herald::types::APIError> runAttentionCore(
         const Qwen4ExpModelRunner& runner,
         DeviceSlot& dev,
-        LayerWeights& l,
+        LayerWeights& layer,
         std::size_t position,
         float attnScale) noexcept
     {
         const Qwen4ExpConfig& c = runner.m_config;
-        if (!l.hasQsa) {
-            return detail::wrapCompute(dev.backend->gqaAttention(dev.bufAttnOut, dev.bufQ, l.kCache, l.vCache, c.numQHeads, c.numKVHeads, c.headDim, position + 1, attnScale, runner.m_options.kvCacheType));
+        if (!layer.hasQsa) {
+            return detail::wrapCompute(dev.backend->gqaAttention({ dev.bufAttnOut, dev.bufQ, layer.kCache, layer.vCache, c.numQHeads, c.numKVHeads, c.headDim, position + 1, attnScale, runner.m_options.kvCacheType }));
         }
-        const std::size_t idxDim = c.indexerKeyLength;
-        const std::size_t idxHeads = c.indexerHeadCount;
-        const std::size_t cr = c.indexerCompressRatio;
-        const std::size_t maxSel = (c.indexerTopK / cr) * cr + (cr - 1);
-        if (const std::expected<void, herald::types::APIError> ok = runner.matVec(dev, dev.bufIdxKRaw, l.indexKProj, dev.bufMixed); !ok) {
-            return ok;
+        const std::size_t idxDim                               = c.indexerKeyLength;
+        const std::size_t idxHeads                             = c.indexerHeadCount;
+        const std::size_t cr                                   = c.indexerCompressRatio;
+        const std::size_t maxSel                               = (c.indexerTopK / cr) * cr + (cr - 1);
+        const std::expected<void, herald::types::APIError> ok6 = runner.matVec(dev, dev.bufIdxKRaw, layer.indexKProj, dev.bufMixed);
+        if (!ok6) {
+            return ok6;
         }
-        if (const std::expected<void, herald::types::APIError> ok = detail::wrapCompute(dev.backend->qsaAppendAndPoolKeys(l.idxKPoolCache, l.idxKRawRing, dev.bufIdxKRaw, l.indexKNorm.id, position, 1, idxDim, cr, 0, c.ropeFreqBase, c.ropeDim, c.rmsEps)); !ok) {
-            return ok;
+        const std::expected<void, herald::types::APIError> ok5 = detail::wrapCompute(dev.backend->qsaAppendAndPoolKeys({ layer.idxKPoolCache, layer.idxKRawRing, dev.bufIdxKRaw, layer.indexKNorm.id, position, 1, idxDim, cr, 0, c.ropeFreqBase, c.ropeDim, c.rmsEps }));
+        if (!ok5) {
+            return ok5;
         }
         if (position + 1 <= c.indexerTopK) {
-            return detail::wrapCompute(dev.backend->gqaAttention(dev.bufAttnOut, dev.bufQ, l.kCache, l.vCache, c.numQHeads, c.numKVHeads, c.headDim, position + 1, attnScale, runner.m_options.kvCacheType));
+            return detail::wrapCompute(dev.backend->gqaAttention({ dev.bufAttnOut, dev.bufQ, layer.kCache, layer.vCache, c.numQHeads, c.numKVHeads, c.headDim, position + 1, attnScale, runner.m_options.kvCacheType }));
         }
-        if (const std::expected<void, herald::types::APIError> ok = runner.matVec(dev, dev.bufIdxQ, l.indexQProj, dev.bufMixed); !ok) {
-            return ok;
+        const std::expected<void, herald::types::APIError> ok4 = runner.matVec(dev, dev.bufIdxQ, layer.indexQProj, dev.bufMixed);
+        if (!ok4) {
+            return ok4;
         }
-        if (const std::expected<void, herald::types::APIError> ok = detail::wrapCompute(dev.backend->headRmsNormRope(dev.bufIdxQ, dev.bufIdxQ, l.indexQNorm.id, idxHeads, idxDim, position, c.ropeFreqBase, c.ropeDim, 1, c.rmsEps)); !ok) {
-            return ok;
+        const std::expected<void, herald::types::APIError> ok3 = detail::wrapCompute(dev.backend->headRmsNormRope({ dev.bufIdxQ, dev.bufIdxQ, layer.indexQNorm.id, idxHeads, idxDim, position, c.ropeFreqBase, c.ropeDim, 1, c.rmsEps }));
+        if (!ok3) {
+            return ok3;
         }
-        if (const std::expected<void, herald::types::APIError> ok = detail::wrapCompute(dev.backend->qsaScoreAndSelectTopK(dev.bufQsaSelIdx, dev.bufQsaSelCnt, dev.bufIdxQ, l.idxKPoolCache, position, 1, idxHeads, idxDim, cr, c.indexerTopK)); !ok) {
-            return ok;
+        const std::expected<void, herald::types::APIError> ok2 = detail::wrapCompute(dev.backend->qsaScoreAndSelectTopK({ dev.bufQsaSelIdx, dev.bufQsaSelCnt, dev.bufIdxQ, layer.idxKPoolCache, position, 1, idxHeads, idxDim, cr, c.indexerTopK }));
+        if (!ok2) {
+            return ok2;
         }
-        return detail::wrapCompute(dev.backend->gqaAttentionSparse(dev.bufAttnOut, dev.bufQ, l.kCache, l.vCache, dev.bufQsaSelIdx, dev.bufQsaSelCnt, c.numQHeads, c.numKVHeads, c.headDim, maxSel, attnScale, runner.m_options.kvCacheType));
+        return detail::wrapCompute(dev.backend->gqaAttentionSparse({ dev.bufAttnOut, dev.bufQ, layer.kCache, layer.vCache, dev.bufQsaSelIdx, dev.bufQsaSelCnt, c.numQHeads, c.numKVHeads, c.headDim, maxSel, attnScale, runner.m_options.kvCacheType }));
     }
 
     /// @brief Runs single-token full GQA/QSA attention sublayer (`REQ-019-04`).
     [[nodiscard]] static std::expected<void, herald::types::APIError> runAttentionSublayer(
         const Qwen4ExpModelRunner& runner,
         DeviceSlot& dev,
-        LayerWeights& l,
+        LayerWeights& layer,
         std::size_t position,
         float attnScale) noexcept
     {
-        const Qwen4ExpConfig& c = runner.m_config;
-        const std::size_t qDim = static_cast<std::size_t>(c.numQHeads) * c.headDim;
-        if (const std::expected<void, herald::types::APIError> ok = runner.matVec(dev, dev.bufQFull, l.attnQ, dev.bufMixed); !ok) {
-            return ok;
+        const Qwen4ExpConfig& c                                = runner.m_config;
+        const std::size_t qDim                                 = static_cast<std::size_t>(c.numQHeads) * c.headDim;
+        const std::expected<void, herald::types::APIError> ok9 = runner.matVec(dev, dev.bufQFull, layer.attnQ, dev.bufMixed);
+        if (!ok9) {
+            return ok9;
         }
-        if (const std::expected<void, herald::types::APIError> ok = runner.matVec(dev, dev.bufK, l.attnK, dev.bufMixed); !ok) {
-            return ok;
+        const std::expected<void, herald::types::APIError> ok8 = runner.matVec(dev, dev.bufK, layer.attnK, dev.bufMixed);
+        if (!ok8) {
+            return ok8;
         }
-        if (const std::expected<void, herald::types::APIError> ok = runner.matVec(dev, dev.bufV, l.attnV, dev.bufMixed); !ok) {
-            return ok;
+        const std::expected<void, herald::types::APIError> ok7 = runner.matVec(dev, dev.bufV, layer.attnV, dev.bufMixed);
+        if (!ok7) {
+            return ok7;
         }
-        if (const std::expected<void, herald::types::APIError> ok = detail::wrapCompute(dev.backend->splitInterleaved(dev.bufQ, dev.bufQGate, dev.bufQFull, c.numQHeads, c.headDim)); !ok) {
-            return ok;
+        const std::expected<void, herald::types::APIError> ok6 = detail::wrapCompute(dev.backend->splitInterleaved(dev.bufQ, dev.bufQGate, dev.bufQFull, c.numQHeads, c.headDim));
+        if (!ok6) {
+            return ok6;
         }
-        if (const std::expected<void, herald::types::APIError> ok = detail::wrapCompute(dev.backend->headRmsNormRope(dev.bufQ, dev.bufQ, l.attnQNorm.id, c.numQHeads, c.headDim, position, c.ropeFreqBase, c.ropeDim, 1, c.rmsEps)); !ok) {
-            return ok;
+        const std::expected<void, herald::types::APIError> ok5 = detail::wrapCompute(dev.backend->headRmsNormRope({ dev.bufQ, dev.bufQ, layer.attnQNorm.id, c.numQHeads, c.headDim, position, c.ropeFreqBase, c.ropeDim, 1, c.rmsEps }));
+        if (!ok5) {
+            return ok5;
         }
-        if (const std::expected<void, herald::types::APIError> ok = detail::wrapCompute(dev.backend->kNormRopeKvStore(l.kCache, l.vCache, dev.bufK, dev.bufV, l.attnKNorm.id, c.numKVHeads, c.headDim, position, c.ropeFreqBase, c.ropeDim, 1, c.rmsEps, runner.m_options.kvCacheType)); !ok) {
-            return ok;
+        const std::expected<void, herald::types::APIError> ok4 = detail::wrapCompute(dev.backend->kNormRopeKvStore({ layer.kCache, layer.vCache, dev.bufK, dev.bufV, layer.attnKNorm.id, c.numKVHeads, c.headDim, position, c.ropeFreqBase, c.ropeDim, 1, c.rmsEps, runner.m_options.kvCacheType }));
+        if (!ok4) {
+            return ok4;
         }
-        if (const std::expected<void, herald::types::APIError> ok = runAttentionCore(runner, dev, l, position, attnScale); !ok) {
-            return ok;
+        const std::expected<void, herald::types::APIError> ok3 = runAttentionCore(runner, dev, layer, position, attnScale);
+        if (!ok3) {
+            return ok3;
         }
-        if (const std::expected<void, herald::types::APIError> ok = detail::wrapCompute(dev.backend->sigmoidMul(dev.bufAttnOut, dev.bufAttnOut, dev.bufQGate, qDim)); !ok) {
-            return ok;
+        const std::expected<void, herald::types::APIError> ok2 = detail::wrapCompute(dev.backend->sigmoidMul(dev.bufAttnOut, dev.bufAttnOut, dev.bufQGate, qDim));
+        if (!ok2) {
+            return ok2;
         }
-        return runner.matVec(dev, dev.bufBlockOut, l.attnOutput, dev.bufAttnOut);
+        return runner.matVec(dev, dev.bufBlockOut, layer.attnOutput, dev.bufAttnOut);
     }
 
     /// @brief Injects FFN residual and fuses next norm when staying on device (`REQ-019-04`).
@@ -695,20 +738,20 @@ struct ForwardOps {
         bool computeLogits) noexcept
     {
         const Qwen4ExpConfig& c = runner.m_config;
-        const bool hasNextSame = (il + 1 < runner.m_layers.size())
+        const bool hasNextSame  = (il + 1 < runner.m_layers.size())
             && (runner.m_layers[il + 1].deviceIdx == curDev)
             && !runner.m_layers[il + 1].hasPle;
         if (hasNextSame) {
-            const LayerWeights& next = runner.m_layers[il + 1];
-            const std::expected<void, herald::types::APIError> ok = detail::wrapCompute(dev.backend->hcResidualInjectAndNorm(dev.bufResHc, dev.bufHcIn, dev.bufBlockOut, dev.bufHcLo, next.hcAttnNormDev, c.hcLowRank, c.hcCount, c.hiddenDim, next.hcAttnNormElems == c.hiddenDim, c.rmsEps, c.hcCount));
+            const LayerWeights& next                              = runner.m_layers[il + 1];
+            const std::expected<void, herald::types::APIError> ok = detail::wrapCompute(dev.backend->hcResidualInjectAndNorm({ dev.bufResHc, dev.bufHcIn, dev.bufBlockOut, dev.bufHcLo, next.hcAttnNormDev, c.hcLowRank, c.hcCount, c.hiddenDim, next.hcAttnNormElems == c.hiddenDim, c.rmsEps, c.hcCount }));
             return ok ? std::expected<bool, herald::types::APIError>(true) : std::unexpected(ok.error());
         }
         const bool fuseOut = (il + 1 == runner.m_layers.size()) && computeLogits && (curDev == runner.m_outputDeviceIdx);
         if (fuseOut) {
-            const std::expected<void, herald::types::APIError> ok = detail::wrapCompute(dev.backend->hcResidualInjectAndNorm(dev.bufResHc, dev.bufHcIn, dev.bufBlockOut, dev.bufHcLo, runner.m_outputHcNormDev, c.hcLowRank, c.hcCount, c.hiddenDim, runner.m_outputHcNormElems == c.hiddenDim, c.rmsEps, c.hcCount));
+            const std::expected<void, herald::types::APIError> ok = detail::wrapCompute(dev.backend->hcResidualInjectAndNorm({ dev.bufResHc, dev.bufHcIn, dev.bufBlockOut, dev.bufHcLo, runner.m_outputHcNormDev, c.hcLowRank, c.hcCount, c.hiddenDim, runner.m_outputHcNormElems == c.hiddenDim, c.rmsEps, c.hcCount }));
             return ok ? std::expected<bool, herald::types::APIError>(true) : std::unexpected(ok.error());
         }
-        const std::expected<void, herald::types::APIError> ok = detail::wrapCompute(dev.backend->hcResidualInject(dev.bufResHc, dev.bufBlockOut, dev.bufHcLo, c.hcLowRank, c.hcCount, c.hiddenDim));
+        const std::expected<void, herald::types::APIError> ok = detail::wrapCompute(dev.backend->hcResidualInject({ dev.bufResHc, dev.bufBlockOut, dev.bufHcLo, c.hcLowRank, c.hcCount, c.hiddenDim }));
         return ok ? std::expected<bool, herald::types::APIError>(false) : std::unexpected(ok.error());
     }
 
@@ -718,7 +761,8 @@ struct ForwardOps {
         std::size_t srcDev,
         std::size_t dstDev) noexcept
     {
-        if (const std::expected<void, herald::types::APIError> dl = detail::wrapCompute(runner.m_devices[srcDev].backend->download(runner.m_devices[srcDev].bufResHc, std::as_writable_bytes(std::span(runner.m_hResHc)))); !dl) {
+        const std::expected<void, herald::types::APIError> dl = detail::wrapCompute(runner.m_devices[srcDev].backend->download(runner.m_devices[srcDev].bufResHc, std::as_writable_bytes(std::span(runner.m_hResHc))));
+        if (!dl) {
             return dl;
         }
         return detail::wrapCompute(runner.m_devices[dstDev].backend->upload(runner.m_devices[dstDev].bufResHc, std::as_bytes(std::span(runner.m_hResHc))));
@@ -728,20 +772,47 @@ struct ForwardOps {
     [[nodiscard]] static std::expected<void, herald::types::APIError> runLayerPleIfPresent(
         Qwen4ExpModelRunner& runner,
         DeviceSlot& dev,
-        LayerWeights& l,
+        LayerWeights& layer,
         std::uint32_t tokenId,
         bool preUploaded)
     {
-        if (l.pleConvRingDev != Compute::invalidBufferId) {
-            return runner.runPleLayerDevice(dev, l, tokenId, preUploaded);
+        if (layer.pleConvRingDev != compute::invalidBufferId) {
+            return runner.runPleLayerDevice(dev, layer, tokenId, preUploaded);
         }
-        if (const std::expected<void, herald::types::APIError> dl = detail::wrapCompute(dev.backend->download(dev.bufResHc, std::as_writable_bytes(std::span(runner.m_hResHc)))); !dl) {
-            return dl;
+        const std::expected<void, herald::types::APIError> dl2 = detail::wrapCompute(dev.backend->download(dev.bufResHc, std::as_writable_bytes(std::span(runner.m_hResHc))));
+        if (!dl2) {
+            return dl2;
         }
-        if (const std::expected<void, herald::types::APIError> p = runner.runPleLayer(dev, runner.m_hResHc, l, tokenId); !p) {
+        const std::expected<void, herald::types::APIError> p = runner.runPleLayer(dev, runner.m_hResHc, layer, tokenId);
+        if (!p) {
             return p;
         }
         return detail::wrapCompute(dev.backend->upload(dev.bufResHc, std::as_bytes(std::span(runner.m_hResHc))));
+    }
+
+    /// @brief Runs optional DFlash2 tap and PLE injection before a single-token layer (`REQ-019-04`).
+    [[nodiscard]] static std::expected<bool, herald::types::APIError> prepareSingleLayer(
+        Qwen4ExpModelRunner& runner,
+        DeviceSlot& dev,
+        std::size_t il,
+        std::uint32_t tokenId,
+        std::pair<bool, bool> preUpAndNorm)
+    {
+        LayerWeights& layer = runner.m_layers[il];
+        if ((runner.m_dflash != nullptr) && (il < runner.m_dflashLayerSlot.size()) && (runner.m_dflashLayerSlot[il] >= 0)) {
+            const std::expected<void, herald::types::APIError> t = runner.tapDflashLayer(dev, il, dev.bufResHc, 1);
+            if (!t) {
+                return std::unexpected(t.error());
+            }
+        }
+        if (layer.hasPle) {
+            const std::expected<void, herald::types::APIError> p = runLayerPleIfPresent(runner, dev, layer, tokenId, preUpAndNorm.first);
+            if (!p) {
+                return std::unexpected(p.error());
+            }
+            return false;
+        }
+        return preUpAndNorm.second;
     }
 
     /// @brief Executes one trunk layer during single-token forward pass (`REQ-019-04`).
@@ -752,47 +823,40 @@ struct ForwardOps {
         std::size_t position,
         std::pair<std::size_t, std::size_t>& statePair)
     {
-        LayerWeights& l = runner.m_layers[il];
-        const bool preUp = (il == statePair.second);
-        const bool computeLogits = (statePair.first & 2U) != 0U;
-        bool normReady = (statePair.first & 1U) != 0U;
-        DeviceSlot& dev = runner.m_devices[l.deviceIdx];
-        if (runner.m_dflash && il < runner.m_dflashLayerSlot.size() && runner.m_dflashLayerSlot[il] >= 0) {
-            if (const std::expected<void, herald::types::APIError> t = runner.tapDflashLayer(dev, il, dev.bufResHc, 1); !t) {
-                return t;
-            }
+        LayerWeights& layer                                          = runner.m_layers[il];
+        DeviceSlot& dev                                              = runner.m_devices[layer.deviceIdx];
+        const std::expected<bool, herald::types::APIError> normReady = prepareSingleLayer(runner, dev, il, tokenId, { il == statePair.second, (statePair.first & 1U) != 0U });
+        if (!normReady.has_value()) {
+            return std::unexpected(normReady.error());
         }
-        if (l.hasPle) {
-            if (const std::expected<void, herald::types::APIError> p = runLayerPleIfPresent(runner, dev, l, tokenId, preUp); !p) {
-                return p;
-            }
-            normReady = false;
-        }
-        const std::expected<void, herald::types::APIError> mix = normReady
-            ? runner.runHcMixPostNormDevice(dev, l.hcAttnDownInject, l.hcAttnUp)
-            : runner.runHcMixDevice(dev, l.hcAttnNormDev, l.hcAttnNormElems, l.hcAttnDownInject, l.hcAttnUp);
+        const std::expected<void, herald::types::APIError> mix = *normReady
+            ? runner.runHcMixPostNormDevice(dev, layer.hcAttnDownInject, layer.hcAttnUp)
+            : runner.runHcMixDevice(dev, layer.hcAttnNormDev, layer.hcAttnNormElems, layer.hcAttnDownInject, layer.hcAttnUp);
         if (!mix) {
             return mix;
         }
-        const float attnScale = 1.0F / std::sqrt(static_cast<float>(runner.m_config.headDim));
-        const std::expected<void, herald::types::APIError> sub = l.isRecurrent
-            ? runRecurrentSublayer(runner, dev, l)
-            : runAttentionSublayer(runner, dev, l, position, attnScale);
+        const float attnScale                                  = 1.0F / std::sqrt(static_cast<float>(runner.m_config.headDim));
+        const std::expected<void, herald::types::APIError> sub = layer.isRecurrent
+            ? runRecurrentSublayer(runner, dev, layer)
+            : runAttentionSublayer(runner, dev, layer, position, attnScale);
         if (!sub) {
             return sub;
         }
-        const Qwen4ExpConfig& c = runner.m_config;
-        if (const std::expected<void, herald::types::APIError> rn = detail::wrapCompute(dev.backend->hcResidualInjectAndNorm(dev.bufResHc, dev.bufHcIn, dev.bufBlockOut, dev.bufHcLo, l.hcFfnNormDev, c.hcLowRank, c.hcCount, c.hiddenDim, l.hcFfnNormElems == c.hiddenDim, c.rmsEps, c.hcCount)); !rn) {
-            return rn;
+        const Qwen4ExpConfig& c                                = runner.m_config;
+        const std::expected<void, herald::types::APIError> rn2 = detail::wrapCompute(dev.backend->hcResidualInjectAndNorm({ dev.bufResHc, dev.bufHcIn, dev.bufBlockOut, dev.bufHcLo, layer.hcFfnNormDev, c.hcLowRank, c.hcCount, c.hiddenDim, layer.hcFfnNormElems == c.hiddenDim, c.rmsEps, c.hcCount }));
+        if (!rn2) {
+            return rn2;
         }
-        if (const std::expected<void, herald::types::APIError> fm = runner.runHcMixPostNormDevice(dev, l.hcFfnDownInject, l.hcFfnUp); !fm) {
-            return fm;
+        const std::expected<void, herald::types::APIError> fm2 = runner.runHcMixPostNormDevice(dev, layer.hcFfnDownInject, layer.hcFfnUp);
+        if (!fm2) {
+            return fm2;
         }
-        if (const std::expected<void, herald::types::APIError> moe = runner.runMoeFfn(dev, l); !moe) {
+        const std::expected<void, herald::types::APIError> moe = runner.runMoeFfn(dev, layer);
+        if (!moe) {
             return moe;
         }
-        const std::expected<bool, herald::types::APIError> nextNorm = injectResidualAndMaybeNorm(runner, dev, il, l.deviceIdx, computeLogits);
-        if (!nextNorm) {
+        const std::expected<bool, herald::types::APIError> nextNorm = injectResidualAndMaybeNorm(runner, dev, il, layer.deviceIdx, (statePair.first & 2U) != 0U);
+        if (!nextNorm.has_value()) {
             return std::unexpected(nextNorm.error());
         }
         statePair.first = (statePair.first & ~1ULL) | (*nextNorm ? 1ULL : 0ULL);
@@ -806,22 +870,25 @@ struct ForwardOps {
         std::size_t curDev)
     {
         const std::size_t hidden = runner.m_config.hiddenDim;
-        const std::byte* embRow = runner.m_tokEmbd.data + static_cast<std::size_t>(tokenId) * runner.m_tokEmbd.rowBytes;
+        const std::byte* embRow  = runner.m_tokEmbd.data + static_cast<std::size_t>(tokenId) * runner.m_tokEmbd.rowBytes;
         if (!detail::dequantizeRow(embRow, runner.m_tokEmbd.type, hidden, runner.m_hResHc.data())) {
             return std::unexpected(detail::runnerError("Unsupported token_embd type", "unsupported_type"));
         }
         for (std::size_t s = 1; s < runner.m_config.hcCount; ++s) {
             std::memcpy(runner.m_hResHc.data() + s * hidden, runner.m_hResHc.data(), hidden * sizeof(float));
         }
-        if (const std::expected<void, herald::types::APIError> up = detail::wrapCompute(runner.m_devices[curDev].backend->upload(runner.m_devices[curDev].bufResHc, std::as_bytes(std::span(runner.m_hResHc)))); !up) {
+        const std::expected<void, herald::types::APIError> up = detail::wrapCompute(runner.m_devices[curDev].backend->upload(runner.m_devices[curDev].bufResHc, std::as_bytes(std::span(runner.m_hResHc))));
+        if (!up) {
             return std::unexpected(up.error());
         }
         const std::size_t prePle = findPreUploadedPleLayer(runner.m_layers, curDev);
         if (prePle < runner.m_layers.size()) {
-            if (const std::expected<void, herald::types::APIError> p = runner.preparePleEmbeddingHost(tokenId); !p) {
-                return std::unexpected(p.error());
+            const std::expected<void, herald::types::APIError> p2 = runner.preparePleEmbeddingHost(tokenId);
+            if (!p2) {
+                return std::unexpected(p2.error());
             }
-            if (const std::expected<void, herald::types::APIError> pu = detail::wrapCompute(runner.m_devices[curDev].backend->upload(runner.m_devices[curDev].bufPleEmb, std::as_bytes(std::span(runner.m_hPleEmb)))); !pu) {
+            const std::expected<void, herald::types::APIError> pu = detail::wrapCompute(runner.m_devices[curDev].backend->upload(runner.m_devices[curDev].bufPleEmb, std::as_bytes(std::span(runner.m_hPleEmb))));
+            if (!pu) {
                 return std::unexpected(pu.error());
             }
         }
@@ -839,17 +906,19 @@ struct ForwardOps {
         std::size_t layersOnCurDev = 0;
         for (std::size_t il = 0; il < runner.m_layers.size(); ++il) {
             if (runner.m_layers[il].deviceIdx != curDev) {
-                if (const std::expected<void, herald::types::APIError> tr = transferResidual(runner, curDev, runner.m_layers[il].deviceIdx); !tr) {
+                const std::expected<void, herald::types::APIError> tr = transferResidual(runner, curDev, runner.m_layers[il].deviceIdx);
+                if (!tr) {
                     return std::unexpected(tr.error());
                 }
                 curDev = runner.m_layers[il].deviceIdx;
                 statePair.first &= ~1ULL;
                 layersOnCurDev = 0;
             }
-            if (const std::expected<void, herald::types::APIError> st = runSingleLayerStep(runner, il, tokenId, position, statePair); !st) {
+            const std::expected<void, herald::types::APIError> st = runSingleLayerStep(runner, il, tokenId, position, statePair);
+            if (!st) {
                 return std::unexpected(st.error());
             }
-            if (layersOnCurDev == 0 || (layersOnCurDev % 4) == 0) {
+            if ((layersOnCurDev == 0) || ((layersOnCurDev % 4) == 0)) {
                 (void)runner.m_devices[curDev].backend->flush();
             }
             ++layersOnCurDev;
@@ -873,19 +942,22 @@ struct ForwardOps {
             if (!mix) {
                 return mix;
             }
-            if (const std::expected<void, herald::types::APIError> lm = runner.matVec(outDev, outDev.bufLogits, runner.m_lmHead, outDev.bufMixed); !lm) {
+            const std::expected<void, herald::types::APIError> lm = runner.matVec(outDev, outDev.bufLogits, runner.m_lmHead, outDev.bufMixed);
+            if (!lm) {
                 return lm;
             }
         }
         if (!runner.m_mtpActive || !runner.m_mtp) {
             return { };
         }
-        const std::size_t hcBytes = static_cast<std::size_t>(runner.m_config.hcCount) * runner.m_config.hiddenDim * sizeof(float);
-        if (const std::expected<void, herald::types::APIError> c0 = detail::wrapCompute(outDev.backend->copyBuffer(outDev.bufMtpChainHidden, outDev.bufResHc, hcBytes)); !c0) {
+        const std::size_t hcBytes                             = static_cast<std::size_t>(runner.m_config.hcCount) * runner.m_config.hiddenDim * sizeof(float);
+        const std::expected<void, herald::types::APIError> c0 = detail::wrapCompute(outDev.backend->copyBuffer(outDev.bufMtpChainHidden, outDev.bufResHc, hcBytes));
+        if (!c0) {
             return c0;
         }
         if (position > 0) {
-            if (const std::expected<void, herald::types::APIError> m = runner.runMtpForward(Qwen4ExpModelRunner::MtpForwardArgs { std::span(&tokenId, 1), false, false, position - 1, position, false }); !m) {
+            const std::expected<void, herald::types::APIError> m = runner.runMtpForward(Qwen4ExpModelRunner::MtpForwardArgs { std::span(&tokenId, 1), false, false, position - 1, position, false });
+            if (!m) {
                 return m;
             }
         }
@@ -896,16 +968,16 @@ struct ForwardOps {
 
 std::expected<void, herald::types::APIError> Qwen4ExpModelRunner::matVec(
     DeviceSlot& dev,
-    Compute::BufferId dst,
+    compute::BufferId dst,
     const DeviceWeight& w,
-    Compute::BufferId vec) const noexcept
+    compute::BufferId vec) const noexcept
 {
     const MatVecCall call { dst, w.id, w.type, w.rows, w.cols, vec };
-    std::expected<void, Compute::ErrorCode> res = dispatchMatVecBase(*dev.backend, call);
-    if (!res && res.error() == Compute::ErrorCode::NotSupported) {
+    std::expected<void, compute::ErrorCode> res = dispatchMatVecBase(*dev.backend, call);
+    if (!res && (res.error() == compute::ErrorCode::NotSupported)) {
         res = dispatchMatVecKQuant(*dev.backend, call);
     }
-    if (!res && res.error() == Compute::ErrorCode::NotSupported) {
+    if (!res && (res.error() == compute::ErrorCode::NotSupported)) {
         return std::unexpected(detail::runnerError("Unsupported device matVec weight type", "unsupported_type"));
     }
     return detail::wrapCompute(res, "matvec_failed");
@@ -914,46 +986,50 @@ std::expected<void, herald::types::APIError> Qwen4ExpModelRunner::matVec(
 std::expected<void, herald::types::APIError> Qwen4ExpModelRunner::runHcMixPostNormDevice(
     DeviceSlot& dev,
     const DeviceWeight& downInject,
-    const DeviceWeight& up) noexcept
+    const DeviceWeight& up) const noexcept
 {
-    const std::size_t hc = m_config.hcCount;
-    const std::size_t h = m_config.hiddenDim;
-    const std::size_t loDim = m_config.hcLowRank;
-    if (const std::expected<void, herald::types::APIError> ok = matVec(dev, dev.bufHcLo, downInject, dev.bufHcIn); !ok) {
-        return ok;
+    const std::size_t hc                                   = m_config.hcCount;
+    const std::size_t h                                    = m_config.hiddenDim;
+    const std::size_t loDim                                = m_config.hcLowRank;
+    const std::expected<void, herald::types::APIError> ok2 = this->matVec(dev, dev.bufHcLo, downInject, dev.bufHcIn);
+    if (!ok2) {
+        return ok2;
     }
-    if (up.type == Gguf::TensorType::Q8_0 && (loDim % 32) == 0) {
-        const std::expected<void, Compute::ErrorCode> fr = dev.backend->hcUpCombineQ80(dev.bufMixed, dev.bufHcIn, up.id, dev.bufHcLo, hc, h, loDim, 1);
+    if ((up.type == gguf::TensorType::Q8_0) && ((loDim % 32) == 0)) {
+        const std::expected<void, compute::ErrorCode> fr = dev.backend->hcUpCombineQ80({ dev.bufMixed, dev.bufHcIn, up.id, dev.bufHcLo, hc, h, loDim, 1 });
         if (fr) {
             return { };
         }
-        if (fr.error() != Compute::ErrorCode::NotSupported) {
+        if (fr.error() != compute::ErrorCode::NotSupported) {
             return detail::wrapCompute(fr);
         }
     }
-    if (const std::expected<void, herald::types::APIError> act = detail::wrapCompute(dev.backend->hcActivateLo(dev.bufHcLo, loDim, hc)); !act) {
-        return act;
+    const std::expected<void, herald::types::APIError> act2 = detail::wrapCompute(dev.backend->hcActivateLo(dev.bufHcLo, loDim, hc));
+    if (!act2) {
+        return act2;
     }
-    if (const std::expected<void, herald::types::APIError> u = matVec(dev, dev.bufHcGate, up, dev.bufHcLo); !u) {
+    const std::expected<void, herald::types::APIError> u = matVec(dev, dev.bufHcGate, up, dev.bufHcLo);
+    if (!u) {
         return u;
     }
-    return detail::wrapCompute(dev.backend->hcCombineStreams(dev.bufMixed, dev.bufHcIn, dev.bufHcGate, hc, h));
+    return detail::wrapCompute(dev.backend->hcCombineStreams({ dev.bufMixed, dev.bufHcIn, dev.bufHcGate, hc, h }));
 }
 
 std::expected<void, herald::types::APIError> Qwen4ExpModelRunner::runHcMixDevice(
     DeviceSlot& dev,
-    Compute::BufferId normWeightDev,
+    compute::BufferId normWeightDev,
     std::size_t normElems,
     const DeviceWeight& downInject,
-    const DeviceWeight& up) noexcept
+    const DeviceWeight& up) const noexcept
 {
-    const std::size_t hc = m_config.hcCount;
-    const std::size_t h = m_config.hiddenDim;
-    const bool broadcast = (normElems == h);
-    if (const std::expected<void, herald::types::APIError> n = detail::wrapCompute(dev.backend->groupedRmsNorm(dev.bufHcIn, dev.bufResHc, normWeightDev, hc, h, broadcast, m_config.rmsEps)); !n) {
+    const std::size_t hc                                 = m_config.hcCount;
+    const std::size_t h                                  = m_config.hiddenDim;
+    const bool broadcast                                 = (normElems == h);
+    const std::expected<void, herald::types::APIError> n = detail::wrapCompute(dev.backend->groupedRmsNorm({ dev.bufHcIn, dev.bufResHc, normWeightDev, hc, h, broadcast, m_config.rmsEps }));
+    if (!n) {
         return n;
     }
-    return runHcMixPostNormDevice(dev, downInject, up);
+    return this->runHcMixPostNormDevice(dev, downInject, up);
 }
 
 std::expected<void, herald::types::APIError> Qwen4ExpModelRunner::runPleLayer(
@@ -962,22 +1038,28 @@ std::expected<void, herald::types::APIError> Qwen4ExpModelRunner::runPleLayer(
     LayerWeights& layer,
     std::uint32_t tokenId)
 {
-    if (const std::expected<void, herald::types::APIError> ok = ForwardOps::lookupPleRows(*this, tokenId); !ok) {
-        return ok;
+    const std::expected<void, herald::types::APIError> ok2 = ForwardOps::lookupPleRows(*this, tokenId);
+    if (!ok2) {
+        return ok2;
     }
-    if (const std::expected<void, herald::types::APIError> up = detail::wrapCompute(dev.backend->upload(dev.bufPleEmb, std::as_bytes(std::span(m_hPleEmb)))); !up) {
-        return up;
+    const std::expected<void, herald::types::APIError> up2 = detail::wrapCompute(dev.backend->upload(dev.bufPleEmb, std::as_bytes(std::span(m_hPleEmb))));
+    if (!up2) {
+        return up2;
     }
-    if (const std::expected<void, herald::types::APIError> k = matVec(dev, dev.bufPleKey, layer.pleKey, dev.bufPleEmb); !k) {
-        return k;
+    const std::expected<void, herald::types::APIError> k2 = matVec(dev, dev.bufPleKey, layer.pleKey, dev.bufPleEmb);
+    if (!k2) {
+        return k2;
     }
-    if (const std::expected<void, herald::types::APIError> v = matVec(dev, dev.bufPleVal, layer.pleValue, dev.bufPleEmb); !v) {
-        return v;
+    const std::expected<void, herald::types::APIError> v2 = matVec(dev, dev.bufPleVal, layer.pleValue, dev.bufPleEmb);
+    if (!v2) {
+        return v2;
     }
-    if (const std::expected<void, herald::types::APIError> dk = detail::wrapCompute(dev.backend->download(dev.bufPleKey, std::as_writable_bytes(std::span(m_hPleKey)))); !dk) {
-        return dk;
+    const std::expected<void, herald::types::APIError> dk2 = detail::wrapCompute(dev.backend->download(dev.bufPleKey, std::as_writable_bytes(std::span(m_hPleKey))));
+    if (!dk2) {
+        return dk2;
     }
-    if (const std::expected<void, herald::types::APIError> dv = detail::wrapCompute(dev.backend->download(dev.bufPleVal, std::as_writable_bytes(std::span(m_hPleVal)))); !dv) {
+    const std::expected<void, herald::types::APIError> dv = detail::wrapCompute(dev.backend->download(dev.bufPleVal, std::as_writable_bytes(std::span(m_hPleVal))));
+    if (!dv) {
         return dv;
     }
     const detail::GroupedNormShape shape { m_config.hcCount, m_config.hiddenDim, m_config.rmsEps };
@@ -1012,10 +1094,11 @@ std::expected<void, herald::types::APIError> Qwen4ExpModelRunner::forwardToken(
     if (tokenId >= m_config.vocabSize) {
         return std::unexpected(detail::runnerError("Token ID out of range", "invalid_token"));
     }
-    if (const std::expected<void, herald::types::APIError> kv = ensureKvCapacity(position + 1); !kv) {
+    const std::expected<void, herald::types::APIError> kv = ensureKvCapacity(position + 1);
+    if (!kv) {
         return kv;
     }
-    const std::size_t initDev = m_layers.empty() ? m_outputDeviceIdx : m_layers[0].deviceIdx;
+    const std::size_t initDev                                        = m_layers.empty() ? m_outputDeviceIdx : m_layers[0].deviceIdx;
     const std::expected<std::size_t, herald::types::APIError> prePle = ForwardOps::embedAndUploadToken(*this, tokenId, initDev);
     if (!prePle) {
         return std::unexpected(prePle.error());
@@ -1031,7 +1114,8 @@ std::expected<void, herald::types::APIError> Qwen4ExpModelRunner::forwardToken(
     }
     bool normReady = res->second;
     if (res->first != m_outputDeviceIdx) {
-        if (const std::expected<void, herald::types::APIError> tr = ForwardOps::transferResidual(*this, res->first, m_outputDeviceIdx); !tr) {
+        const std::expected<void, herald::types::APIError> tr = ForwardOps::transferResidual(*this, res->first, m_outputDeviceIdx);
+        if (!tr) {
             return tr;
         }
         normReady = false;

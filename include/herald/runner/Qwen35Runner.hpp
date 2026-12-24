@@ -58,10 +58,10 @@ struct Qwen35RunnerOptions {
     bool enableThinking { false }; ///< Leaves `<think>\n` open when `true`; closes empty block when `false`.
     bool enableMtp { true }; ///< Enables Multi-Token Prediction speculative decoding when weights exist (`REQ-009`).
     std::size_t mtpDraftTokens { 2 }; ///< Speculative tokens drafted per verification step (`[1, 3]`).
-    Speculative::NgramConfig specConfig { }; ///< Optional draftless SAM/PLD or n-gram speculative decoding (`REQ-020-01`).
+    speculative::NgramConfig specConfig { }; ///< Optional draftless SAM/PLD or n-gram speculative decoding (`REQ-020-01`).
     std::size_t prefixCacheSlots { 4 }; ///< Maximum cached prefix snapshots (`0` disables prefix caching).
     herald::types::PrefixCachePrecision prefixCachePrecision { herald::types::PrefixCachePrecision::F16 }; ///< Quantization format for cached prefix snapshots.
-    Compute::KvCacheType kvCacheType { Compute::KvCacheType::F16 }; ///< Active on-device KV cache storage format (`F16`, `Q8_0`, `Q4_0`, `F32`).
+    compute::KvCacheType kvCacheType { compute::KvCacheType::F16 }; ///< Active on-device KV cache storage format (`F16`, `Q8_0`, `Q4_0`, `F32`).
     std::optional<std::uint64_t> seed { std::nullopt }; ///< Optional deterministic PRNG seed for sampling.
 };
 
@@ -74,9 +74,9 @@ struct PrefixCacheStats {
     std::size_t cachedBytes { 0 }; ///< Total packed byte footprint of resident snapshots.
 };
 
-/// @brief Production Qwen3.5 hybrid Gated DeltaNet + full GQA `ModelRunner` over `Compute::Backend` (`REQ-005-03`..`REQ-009`).
+/// @brief Production Qwen3.5 hybrid Gated DeltaNet + full GQA `ModelRunner` over `compute::Backend` (`REQ-005-03`..`REQ-009`).
 /// @details Loads GGUF v3 weights (`F32`, `Q4_K`, `Q5_K`, `Q6_K`), embeds the standalone `lib/tokenizer`
-///          BPE encoder/decoder, executes every trunk layer on the supplied `Compute::Backend`
+///          BPE encoder/decoder, executes every trunk layer on the supplied `compute::Backend`
 ///          (CPU reference or live OpenCL `gfx1200`), and releases all backend buffers deterministically.
 class Qwen35ModelRunner final : public ModelRunner {
 public:
@@ -88,7 +88,7 @@ public:
     /// @param[in] backend Compute backend instance.
     /// @param[in] options Runner options.
     /// @throws None (noexcept).
-    Qwen35ModelRunner(PassKey key, std::shared_ptr<Compute::Backend> backend, Qwen35RunnerOptions options);
+    Qwen35ModelRunner(PassKey key, std::shared_ptr<compute::Backend> backend, Qwen35RunnerOptions options);
 
     /// @brief Loads a Qwen3.5 GGUF v3 model file from disk (`REQ-009`).
     /// @param[in] path Path to the GGUF v3 model artifact.
@@ -98,13 +98,13 @@ public:
     /// @throws std::bad_alloc if internal tables fail to allocate.
     [[nodiscard]] static std::expected<std::unique_ptr<Qwen35ModelRunner>, herald::types::APIError> loadFromFile(
         std::string_view path,
-        std::shared_ptr<Compute::Backend> backend,
+        std::shared_ptr<compute::Backend> backend,
         Qwen35RunnerOptions options = { })
     {
         if (!backend) {
-            return std::unexpected(herald::types::makeApiError(Http::StatusCode::InternalServerError, "Compute backend is null", "server_error", "invalid_backend"));
+            return std::unexpected(herald::types::makeApiError(http::StatusCode::InternalServerError, "Compute backend is null", "server_error", "invalid_backend"));
         }
-        std::unique_ptr<Qwen35ModelRunner> runner = std::make_unique<Qwen35ModelRunner>(PassKey { }, std::move(backend), options);
+        std::unique_ptr<Qwen35ModelRunner> runner       = std::make_unique<Qwen35ModelRunner>(PassKey { }, std::move(backend), options);
         std::expected<void, herald::types::APIError> ok = runner->initializeFromFile(path);
         if (!ok) {
             return std::unexpected(ok.error());
@@ -122,13 +122,13 @@ public:
     /// @throws std::bad_alloc if internal tables fail to allocate.
     [[nodiscard]] static std::expected<std::unique_ptr<Qwen35ModelRunner>, herald::types::APIError> loadFromBuffer(
         std::span<const std::byte> buffer,
-        std::shared_ptr<Compute::Backend> backend,
+        std::shared_ptr<compute::Backend> backend,
         Qwen35RunnerOptions options = { })
     {
         if (!backend) {
-            return std::unexpected(herald::types::makeApiError(Http::StatusCode::InternalServerError, "Compute backend is null", "server_error", "invalid_backend"));
+            return std::unexpected(herald::types::makeApiError(http::StatusCode::InternalServerError, "Compute backend is null", "server_error", "invalid_backend"));
         }
-        std::unique_ptr<Qwen35ModelRunner> runner = std::make_unique<Qwen35ModelRunner>(PassKey { }, std::move(backend), options);
+        std::unique_ptr<Qwen35ModelRunner> runner       = std::make_unique<Qwen35ModelRunner>(PassKey { }, std::move(backend), options);
         std::expected<void, herald::types::APIError> ok = runner->initialize(buffer);
         if (!ok) {
             return std::unexpected(ok.error());
@@ -136,7 +136,7 @@ public:
         return runner;
     }
 
-    /// @brief Frees every allocated `Compute::BufferId` before releasing the backend reference.
+    /// @brief Frees every allocated `compute::BufferId` before releasing the backend reference.
     /// @throws None (noexcept).
     ~Qwen35ModelRunner() noexcept override;
 
@@ -155,9 +155,9 @@ public:
     [[nodiscard]] const Qwen35Config& config() const noexcept { return m_config; }
 
     /// @brief Returns the active compute backend metadata.
-    /// @return Const reference to `Compute::BackendInfo`.
+    /// @return Const reference to `compute::BackendInfo`.
     /// @throws None (noexcept).
-    [[nodiscard]] const Compute::BackendInfo& backendInfo() const noexcept { return m_backend->info(); }
+    [[nodiscard]] const compute::BackendInfo& backendInfo() const noexcept { return m_backend->info(); }
 
     /// @brief Reports whether the MTP speculative draft head is loaded and active (`REQ-009`).
     /// @return `true` if `blk.<numLayers>` MTP tensors were loaded and enabled.
@@ -170,9 +170,9 @@ public:
     [[nodiscard]] MtpStats lastMtpStats() const noexcept { return m_lastMtpStats; }
 
     /// @brief Returns draftless speculative counters from the most recent `generate`/`generateStreaming` call (`REQ-020-01`).
-    /// @return `Speculative::ProposerStats` record.
+    /// @return `speculative::ProposerStats` record.
     /// @throws None (noexcept).
-    [[nodiscard]] Speculative::ProposerStats lastSpecStats() const noexcept { return m_lastSpecStats; }
+    [[nodiscard]] speculative::ProposerStats lastSpecStats() const noexcept { return m_lastSpecStats; }
 
     /// @brief Returns cumulative prefix state cache statistics (`REQ-009`).
     /// @return `PrefixCacheStats` snapshot.
@@ -212,8 +212,8 @@ public:
 private:
     /// @brief Uploaded weight tensor descriptor bound to a backend buffer handle.
     struct WeightTensor {
-        Compute::BufferId id { Compute::invalidBufferId }; ///< Allocated backend buffer handle.
-        Gguf::TensorType type { Gguf::TensorType::F32 }; ///< Storage format (`F32`, `Q4_K`, `Q5_K`, `Q6_K`).
+        compute::BufferId id { compute::invalidBufferId }; ///< Allocated backend buffer handle.
+        gguf::TensorType type { gguf::TensorType::F32 }; ///< Storage format (`F32`, `Q4_K`, `Q5_K`, `Q6_K`).
         std::size_t rows { 0 }; ///< Matrix row count (output dimension).
         std::size_t cols { 0 }; ///< Matrix column count (input dimension).
     };
@@ -237,10 +237,10 @@ private:
         WeightTensor ssmA; ///< `-exp(A_log)` factors `[timeStepRank]`.
         WeightTensor ssmNorm; ///< Per-head DeltaNet output RMSNorm `[stateSize]`.
         WeightTensor ssmOut; ///< DeltaNet output projection `[hiddenDim, innerSize]`.
-        Compute::BufferId convState { Compute::invalidBufferId }; ///< Mutable on-device conv1d rolling window `[convDim * (convKernel - 1)]`.
-        Compute::BufferId ssmState { Compute::invalidBufferId }; ///< Mutable on-device recurrent state `[timeStepRank * stateSize * stateSize]`.
-        std::array<Compute::BufferId, 3> convStateSnaps { Compute::invalidBufferId, Compute::invalidBufferId, Compute::invalidBufferId }; ///< MTP rollback snapshots for `convState`.
-        std::array<Compute::BufferId, 3> ssmStateSnaps { Compute::invalidBufferId, Compute::invalidBufferId, Compute::invalidBufferId }; ///< MTP rollback snapshots for `ssmState`.
+        compute::BufferId convState { compute::invalidBufferId }; ///< Mutable on-device conv1d rolling window `[convDim * (convKernel - 1)]`.
+        compute::BufferId ssmState { compute::invalidBufferId }; ///< Mutable on-device recurrent state `[timeStepRank * stateSize * stateSize]`.
+        std::array<compute::BufferId, 3> convStateSnaps { compute::invalidBufferId, compute::invalidBufferId, compute::invalidBufferId }; ///< MTP rollback snapshots for `convState`.
+        std::array<compute::BufferId, 3> ssmStateSnaps { compute::invalidBufferId, compute::invalidBufferId, compute::invalidBufferId }; ///< MTP rollback snapshots for `ssmState`.
 
         // Full GQA gated attention tensors (populated when `isRecurrent == false`).
         WeightTensor attnQ; ///< Double-width interleaved Q+gate projection `[numQHeads * headDim * 2, hiddenDim]`.
@@ -249,8 +249,8 @@ private:
         WeightTensor attnQNorm; ///< Per-head query RMSNorm `[headDim]`.
         WeightTensor attnKNorm; ///< Per-head key RMSNorm `[headDim]`.
         WeightTensor attnOutput; ///< Attention output projection `[hiddenDim, numQHeads * headDim]`.
-        Compute::BufferId kCache { Compute::invalidBufferId }; ///< KV cache keys `[maxContextTokens, numKVHeads, headDim]`.
-        Compute::BufferId vCache { Compute::invalidBufferId }; ///< KV cache values `[maxContextTokens, numKVHeads, headDim]`.
+        compute::BufferId kCache { compute::invalidBufferId }; ///< KV cache keys `[maxContextTokens, numKVHeads, headDim]`.
+        compute::BufferId vCache { compute::invalidBufferId }; ///< KV cache values `[maxContextTokens, numKVHeads, headDim]`.
     };
 
     /// @brief Weights and KV cache for the Qwen3.5 NextN/MTP speculative draft layer (`blk.<numLayers>`, `REQ-009`).
@@ -271,8 +271,8 @@ private:
         WeightTensor ffnGate; ///< SwiGLU gate projection `[ffnDim, hiddenDim]`.
         WeightTensor ffnUp; ///< SwiGLU up projection `[ffnDim, hiddenDim]`.
         WeightTensor ffnDown; ///< SwiGLU down projection `[hiddenDim, ffnDim]`.
-        Compute::BufferId kCache { Compute::invalidBufferId }; ///< MTP KV cache keys `[maxContextTokens, numKVHeads, headDim]`.
-        Compute::BufferId vCache { Compute::invalidBufferId }; ///< MTP KV cache values `[maxContextTokens, numKVHeads, headDim]`.
+        compute::BufferId kCache { compute::invalidBufferId }; ///< MTP KV cache keys `[maxContextTokens, numKVHeads, headDim]`.
+        compute::BufferId vCache { compute::invalidBufferId }; ///< MTP KV cache values `[maxContextTokens, numKVHeads, headDim]`.
     };
 
     /// @brief Maps a GGUF file from disk and invokes `initialize` (`REQ-009`).
@@ -296,7 +296,7 @@ private:
     /// @param[out] dst Output buffer identifier.
     /// @return `true` on success, `false` on allocation failure.
     /// @throws std::bad_alloc if tracking vector fails to grow.
-    [[nodiscard]] bool allocF32(std::size_t count, Compute::BufferId& dst);
+    [[nodiscard]] bool allocF32(std::size_t count, compute::BufferId& dst);
 
     /// @brief Parses and validates `m_config` from `m_ggufView` (`REQ-009`).
     /// @return Empty expected on success, or `APIError`.
@@ -363,7 +363,7 @@ private:
     /// @param[in] nextNormId Next layer's `attnNorm` (or `outputNorm`), or `invalidBufferId` to skip.
     /// @return Empty expected on success, or `APIError`.
     /// @throws None (noexcept).
-    [[nodiscard]] std::expected<void, herald::types::APIError> forwardTokenFfn(const LayerData& layer, Compute::BufferId nextNormId) noexcept;
+    [[nodiscard]] std::expected<void, herald::types::APIError> forwardTokenFfn(const LayerData& layer, compute::BufferId nextNormId) noexcept;
 
     /// @brief Runs batched recurrent DeltaNet sub-block for `layer` (`REQ-009`).
     /// @param[in,out] layer Active recurrent layer.
@@ -388,7 +388,7 @@ private:
     /// @param[in] nextNormId Next layer's `attnNorm` (or `outputNorm`), or `invalidBufferId` to skip.
     /// @return Empty expected on success, or `APIError`.
     /// @throws None (noexcept).
-    [[nodiscard]] std::expected<void, herald::types::APIError> forwardBatchFfn(const LayerData& layer, std::size_t batch, Compute::BufferId nextNormId) noexcept;
+    [[nodiscard]] std::expected<void, herald::types::APIError> forwardBatchFfn(const LayerData& layer, std::size_t batch, compute::BufferId nextNormId) noexcept;
 
     /// @brief Runs MTP attention sub-block for a single token (`REQ-009`).
     /// @param[in] mtpPos KV cache slot index.
@@ -403,7 +403,7 @@ private:
     /// @param[in] hPrevBatchBuf Previous hidden states `[batch, hiddenDim]`.
     /// @return Empty expected on success, or `APIError`.
     /// @throws None (noexcept).
-    [[nodiscard]] std::expected<void, herald::types::APIError> forwardMtpBatchFusion(std::span<const std::uint32_t> tokenIds, Compute::BufferId hPrevBatchBuf) noexcept;
+    [[nodiscard]] std::expected<void, herald::types::APIError> forwardMtpBatchFusion(std::span<const std::uint32_t> tokenIds, compute::BufferId hPrevBatchBuf) noexcept;
 
     /// @brief Runs batched MTP attention sub-block (`REQ-009`).
     /// @param[in] mtpPosStart First KV cache slot index.
@@ -420,9 +420,9 @@ private:
 
     /// @brief Allocates a backend buffer and tracks it for deterministic cleanup.
     /// @param[in] byteSize Positive allocation byte size.
-    /// @return Allocated `Compute::BufferId` or `APIError`.
+    /// @return Allocated `compute::BufferId` or `APIError`.
     /// @throws std::bad_alloc if tracking vector fails to grow.
-    [[nodiscard]] std::expected<Compute::BufferId, herald::types::APIError> allocTracked(std::size_t byteSize);
+    [[nodiscard]] std::expected<compute::BufferId, herald::types::APIError> allocTracked(std::size_t byteSize);
 
     /// @brief Uploads a required tensor from `m_ggufView` into the compute backend.
     /// @param[in] name Exact GGUF tensor name.
@@ -441,7 +441,7 @@ private:
     /// @return Empty expected on success, or `APIError`.
     /// @throws None (noexcept).
     [[nodiscard]] std::expected<void, herald::types::APIError> embeddingLookup(
-        Compute::BufferId dst,
+        compute::BufferId dst,
         std::uint32_t tokenId) noexcept;
 
     /// @brief Looks up and dequantizes `batch` token embedding rows on-device (`REQ-009`).
@@ -451,8 +451,8 @@ private:
     /// @return Empty expected on success, or `APIError`.
     /// @throws None (noexcept).
     [[nodiscard]] std::expected<void, herald::types::APIError> embeddingLookupBatch(
-        Compute::BufferId dst,
-        Compute::BufferId tokenIds,
+        compute::BufferId dst,
+        compute::BufferId tokenIds,
         std::size_t batch) noexcept;
 
     /// @brief Dispatches matrix-vector multiply over `F32`, `Q4_K`, `Q5_K`, or `Q6_K` weights.
@@ -462,9 +462,9 @@ private:
     /// @return Empty expected on success, or `APIError`.
     /// @throws None (noexcept).
     [[nodiscard]] std::expected<void, herald::types::APIError> matVec(
-        Compute::BufferId dst,
+        compute::BufferId dst,
         const WeightTensor& w,
-        Compute::BufferId vec) noexcept;
+        compute::BufferId vec) noexcept;
 
     /// @brief Dispatches batched matrix multiply over `F32`, `Q4_K`, `Q5_K`, or `Q6_K` weights.
     /// @param[in] dst Output float buffer (`batch * w.rows` floats).
@@ -474,9 +474,9 @@ private:
     /// @return Empty expected on success, or `APIError`.
     /// @throws None (noexcept).
     [[nodiscard]] std::expected<void, herald::types::APIError> matMat(
-        Compute::BufferId dst,
+        compute::BufferId dst,
         const WeightTensor& w,
-        Compute::BufferId mat,
+        compute::BufferId mat,
         std::size_t batch) noexcept;
 
     /// @brief Parses configuration, validates/uploads weights, and allocates scratch/state buffers.
@@ -526,7 +526,7 @@ private:
     /// @throws None (noexcept).
     [[nodiscard]] std::expected<void, herald::types::APIError> forwardMtpToken(
         std::uint32_t tokenId,
-        Compute::BufferId hPrevBuf,
+        compute::BufferId hPrevBuf,
         std::size_t mtpPos,
         std::size_t ropePos,
         bool computeLogits);
@@ -541,7 +541,7 @@ private:
     /// @throws None (noexcept).
     [[nodiscard]] std::expected<void, herald::types::APIError> forwardMtpBatch(
         std::span<const std::uint32_t> tokenIds,
-        Compute::BufferId hPrevBatchBuf,
+        compute::BufferId hPrevBatchBuf,
         std::size_t mtpPosStart,
         std::size_t ropePosStart,
         bool computeLastLogits);
@@ -595,7 +595,7 @@ private:
         const std::unordered_set<std::uint32_t>& seenTokens,
         std::span<const std::uint32_t> extraSeen,
         std::vector<SampleCandidate>& outCandidates,
-        const Json::JsonConstraint* constraint = nullptr);
+        const json::JsonConstraint* constraint = nullptr);
 
     /// @brief Builds a normalized `top_p` / `top_k` / `presence_penalty` distribution from `m_bufLogits` (`REQ-009`, `REQ-015-02`).
     /// @param[in] params Active sampling hyperparameters.
@@ -610,11 +610,11 @@ private:
         const std::unordered_set<std::uint32_t>& seenTokens,
         std::span<const std::uint32_t> extraSeen,
         std::vector<std::pair<std::uint32_t, double>>& distOut,
-        const Json::JsonConstraint* constraint = nullptr);
+        const json::JsonConstraint* constraint = nullptr);
 
     /// @brief Samples the next token directly from on-device `m_bufLogits` (`REQ-009`, `REQ-015-02`).
     /// @details Applies `presence_penalty`, `top_k`, `temperature`, `top_p`, and optional
-    ///          `Json::JsonConstraint` masking consistently across greedy and sampled decoding.
+    ///          `json::JsonConstraint` masking consistently across greedy and sampled decoding.
     /// @param[in] params Active sampling hyperparameters.
     /// @param[in] seenTokens Distinct tokens already emitted in the current completion.
     /// @param[in] extraSeen Additional speculative draft tokens preceding the current position.
@@ -627,14 +627,14 @@ private:
         const std::unordered_set<std::uint32_t>& seenTokens,
         std::span<const std::uint32_t> extraSeen,
         std::mt19937_64& rng,
-        const Json::JsonConstraint* constraint = nullptr);
+        const json::JsonConstraint* constraint = nullptr);
 
     /// @brief Checks whether a candidate token passes the optional JSON constraint (`REQ-015-02`).
     /// @param[in] id Vocabulary token ID.
     /// @param[in] constraint Optional active JSON constraint automaton.
     /// @return `true` if allowed.
     /// @throws None (noexcept).
-    [[nodiscard]] bool isTokenAllowedByConstraint(std::uint32_t id, const Json::JsonConstraint* constraint) const noexcept;
+    [[nodiscard]] bool isTokenAllowedByConstraint(std::uint32_t id, const json::JsonConstraint* constraint) const noexcept;
 
     /// @brief Uploads unique seen token IDs and applies penalties on-device (`REQ-009`).
     /// @param[in] params Sampling parameters.
@@ -663,7 +663,7 @@ private:
         const SamplingParams* params { nullptr }; ///< Active sampling parameters.
         const std::unordered_set<std::uint32_t>* seenTokens { nullptr }; ///< Emitted token set.
         std::span<const std::uint32_t> extraSeen { }; ///< Speculative draft prefix.
-        const Json::JsonConstraint* constraint { nullptr }; ///< Optional JSON constraint.
+        const json::JsonConstraint* constraint { nullptr }; ///< Optional JSON constraint.
         std::size_t targetCap { 1 }; ///< Candidate retention limit.
         bool hasPenalty { false }; ///< Presence penalty active.
         bool hasRepPenalty { false }; ///< Repetition penalty active.
@@ -701,10 +701,10 @@ private:
     /// @return Packed byte size added, or `APIError`.
     /// @throws std::bad_alloc if staging allocation fails.
     [[nodiscard]] std::expected<std::size_t, herald::types::APIError> downloadAndPackTensor(
-        Compute::BufferId buf,
+        compute::BufferId buf,
         std::size_t count,
         PackedTensor& dst,
-        std::vector<float>& scratch);
+        std::vector<float>& scratch) const;
 
     /// @brief Downloads raw encoded KV bytes into a `PackedTensor` (`REQ-009`).
     /// @param[in] buf Source device buffer.
@@ -713,9 +713,9 @@ private:
     /// @return Byte count added, or `APIError`.
     /// @throws std::bad_alloc if destination buffer fails to resize.
     [[nodiscard]] std::expected<std::size_t, herald::types::APIError> downloadRawKvTensor(
-        Compute::BufferId buf,
+        compute::BufferId buf,
         std::size_t byteCount,
-        PackedTensor& dst);
+        PackedTensor& dst) const;
 
     /// @brief Evicts least-recently-used prefix cache entries while at capacity (`REQ-009`).
     /// @throws None (noexcept).
@@ -743,7 +743,7 @@ private:
         bool stopLoop { false }; ///< Set on stop token, stop sequence, or cancellation.
         bool constraintActive { false }; ///< `true` once thinking ends or is disabled.
         std::optional<herald::types::StreamingToolCallParser> toolParser; ///< Optional tool-call XML parser.
-        std::optional<Json::JsonConstraint> jsonConstraint; ///< Optional JSON Schema constraint.
+        std::optional<json::JsonConstraint> jsonConstraint; ///< Optional JSON Schema constraint.
         herald::types::StreamingThinkingParser thinkingParser { false }; ///< Reasoning tag parser.
         std::optional<std::chrono::steady_clock::time_point> decodeStart; ///< Start of decode clock.
     };
@@ -774,7 +774,7 @@ private:
         std::size_t offset,
         std::span<const std::size_t> checkpoints);
 
-    /// @brief Initialises optional `Json::JsonConstraint` for `ctx` (`REQ-015-02`).
+    /// @brief Initialises optional `json::JsonConstraint` for `ctx` (`REQ-015-02`).
     /// @param[in,out] ctx Generation context.
     /// @param[in] toolsActive `true` when tool calls suppress JSON response constraints.
     /// @param[in] effectiveThinking `true` when reasoning precedes constrained JSON.
@@ -891,7 +891,7 @@ private:
     [[nodiscard]] std::expected<void, herald::types::APIError> snapshotTrunkLayers(
         std::size_t kvBytes,
         PrefixSnapshot& snap,
-        std::vector<float>& scratch);
+        std::vector<float>& scratch) const;
 
     /// @brief Executes one prefill step of length `1` (`REQ-009`).
     /// @param[in,out] ctx Generation context.
@@ -928,7 +928,7 @@ private:
         GenerateCtx& ctx,
         std::uint32_t t0,
         const std::vector<std::uint32_t>& proposal,
-        Speculative::NgramProposer& proposer);
+        speculative::NgramProposer& proposer);
 
     /// @brief Runs one MTP draft+verify+emit cycle (`REQ-009`).
     /// @param[in,out] ctx Generation context.
@@ -962,15 +962,15 @@ private:
     /// @throws std::bad_alloc if cache allocation fails.
     void ensureVocabPiecesCached();
 
-    std::shared_ptr<Compute::Backend> m_backend; ///< Active compute backend (CPU or OpenCL).
+    std::shared_ptr<compute::Backend> m_backend; ///< Active compute backend (CPU or OpenCL).
     Qwen35RunnerOptions m_options; ///< Runtime limits and formatting flags.
     AdmissionQueue m_admission; ///< Bounded FIFO request admission queue (`REQ-014-02`).
     std::mutex m_execMutex; ///< Serializes access to mutable layer states and scratch buffers.
-    std::optional<Gguf::MappedFile> m_mappedFile { }; ///< Optional mmap backing storage.
-    std::optional<Gguf::FileView> m_ggufView { }; ///< Parsed GGUF v3 view.
-    std::optional<Tokenizer::BpeTokenizer> m_tokenizer { }; ///< Loaded BPE tokenizer.
+    std::optional<gguf::MappedFile> m_mappedFile { }; ///< Optional mmap backing storage.
+    std::optional<gguf::FileView> m_ggufView { }; ///< Parsed GGUF v3 view.
+    std::optional<tokenizer::BpeTokenizer> m_tokenizer { }; ///< Loaded BPE tokenizer.
     Qwen35Config m_config { }; ///< Model hyperparameters.
-    std::vector<Compute::BufferId> m_ownedBuffers { }; ///< All backend buffers released in destructor.
+    std::vector<compute::BufferId> m_ownedBuffers { }; ///< All backend buffers released in destructor.
 
     WeightTensor m_tokenEmbd; ///< On-device `token_embd.weight` (aliases `m_lmHead` when tied).
     WeightTensor m_lmHead; ///< Explicit `output.weight` or tied `token_embd.weight`.
@@ -981,63 +981,63 @@ private:
     MtpStats m_lastMtpStats { }; ///< Draft acceptance counters from the last request.
 
     // Reusable scratch buffers shared across layers during forwardToken().
-    Compute::BufferId m_bufX { Compute::invalidBufferId }; ///< Residual stream `[hiddenDim]`.
-    Compute::BufferId m_bufNorm { Compute::invalidBufferId }; ///< Normalized hidden state `[hiddenDim]`.
-    Compute::BufferId m_bufProj { Compute::invalidBufferId }; ///< Layer output projection `[hiddenDim]`.
-    Compute::BufferId m_bufFfnGate { Compute::invalidBufferId }; ///< FFN gate `[ffnDim]`.
-    Compute::BufferId m_bufFfnUp { Compute::invalidBufferId }; ///< FFN up `[ffnDim]`.
-    Compute::BufferId m_bufQkv { Compute::invalidBufferId }; ///< DeltaNet QKV projection `[convDim]`.
-    Compute::BufferId m_bufConvOut { Compute::invalidBufferId }; ///< DeltaNet conv1d+SiLU output `[convDim]`.
-    Compute::BufferId m_bufZGate { Compute::invalidBufferId }; ///< DeltaNet output gate `[innerSize]`.
-    Compute::BufferId m_bufAlpha { Compute::invalidBufferId }; ///< DeltaNet alpha `[timeStepRank]`.
-    Compute::BufferId m_bufBeta { Compute::invalidBufferId }; ///< DeltaNet beta `[timeStepRank]`.
-    Compute::BufferId m_bufDecay { Compute::invalidBufferId }; ///< DeltaNet decay `[timeStepRank]`.
-    Compute::BufferId m_bufGdnQ { Compute::invalidBufferId }; ///< Tiled DeltaNet Q `[innerSize]`.
-    Compute::BufferId m_bufGdnK { Compute::invalidBufferId }; ///< Tiled DeltaNet K `[innerSize]`.
-    Compute::BufferId m_bufGdnV { Compute::invalidBufferId }; ///< DeltaNet V `[innerSize]`.
-    Compute::BufferId m_bufGdnOut { Compute::invalidBufferId }; ///< DeltaNet output `[innerSize]`.
-    Compute::BufferId m_bufQFull { Compute::invalidBufferId }; ///< Full-attn double-width Q+gate `[numQHeads * headDim * 2]`.
-    Compute::BufferId m_bufQ { Compute::invalidBufferId }; ///< Full-attn Q `[numQHeads * headDim]`.
-    Compute::BufferId m_bufQGate { Compute::invalidBufferId }; ///< Full-attn output gate `[numQHeads * headDim]`.
-    Compute::BufferId m_bufK { Compute::invalidBufferId }; ///< Full-attn K `[numKVHeads * headDim]`.
-    Compute::BufferId m_bufV { Compute::invalidBufferId }; ///< Full-attn V `[numKVHeads * headDim]`.
-    Compute::BufferId m_bufAttnOut { Compute::invalidBufferId }; ///< Full-attn output `[numQHeads * headDim]`.
-    Compute::BufferId m_bufLogits { Compute::invalidBufferId }; ///< LM head output logits `[vocabSize]`.
+    compute::BufferId m_bufX { compute::invalidBufferId }; ///< Residual stream `[hiddenDim]`.
+    compute::BufferId m_bufNorm { compute::invalidBufferId }; ///< Normalized hidden state `[hiddenDim]`.
+    compute::BufferId m_bufProj { compute::invalidBufferId }; ///< Layer output projection `[hiddenDim]`.
+    compute::BufferId m_bufFfnGate { compute::invalidBufferId }; ///< FFN gate `[ffnDim]`.
+    compute::BufferId m_bufFfnUp { compute::invalidBufferId }; ///< FFN up `[ffnDim]`.
+    compute::BufferId m_bufQkv { compute::invalidBufferId }; ///< DeltaNet QKV projection `[convDim]`.
+    compute::BufferId m_bufConvOut { compute::invalidBufferId }; ///< DeltaNet conv1d+SiLU output `[convDim]`.
+    compute::BufferId m_bufZGate { compute::invalidBufferId }; ///< DeltaNet output gate `[innerSize]`.
+    compute::BufferId m_bufAlpha { compute::invalidBufferId }; ///< DeltaNet alpha `[timeStepRank]`.
+    compute::BufferId m_bufBeta { compute::invalidBufferId }; ///< DeltaNet beta `[timeStepRank]`.
+    compute::BufferId m_bufDecay { compute::invalidBufferId }; ///< DeltaNet decay `[timeStepRank]`.
+    compute::BufferId m_bufGdnQ { compute::invalidBufferId }; ///< Tiled DeltaNet Q `[innerSize]`.
+    compute::BufferId m_bufGdnK { compute::invalidBufferId }; ///< Tiled DeltaNet K `[innerSize]`.
+    compute::BufferId m_bufGdnV { compute::invalidBufferId }; ///< DeltaNet V `[innerSize]`.
+    compute::BufferId m_bufGdnOut { compute::invalidBufferId }; ///< DeltaNet output `[innerSize]`.
+    compute::BufferId m_bufQFull { compute::invalidBufferId }; ///< Full-attn double-width Q+gate `[numQHeads * headDim * 2]`.
+    compute::BufferId m_bufQ { compute::invalidBufferId }; ///< Full-attn Q `[numQHeads * headDim]`.
+    compute::BufferId m_bufQGate { compute::invalidBufferId }; ///< Full-attn output gate `[numQHeads * headDim]`.
+    compute::BufferId m_bufK { compute::invalidBufferId }; ///< Full-attn K `[numKVHeads * headDim]`.
+    compute::BufferId m_bufV { compute::invalidBufferId }; ///< Full-attn V `[numKVHeads * headDim]`.
+    compute::BufferId m_bufAttnOut { compute::invalidBufferId }; ///< Full-attn output `[numQHeads * headDim]`.
+    compute::BufferId m_bufLogits { compute::invalidBufferId }; ///< LM head output logits `[vocabSize]`.
 
     // On-device logit reduction scratch buffers (avoids 1 MB/tok PCIe download).
-    Compute::BufferId m_bufArgmaxVal { Compute::invalidBufferId }; ///< Max logit scalar `[1]`.
-    Compute::BufferId m_bufArgmaxIdx { Compute::invalidBufferId }; ///< Argmax token ID scalar `[1]`.
-    Compute::BufferId m_bufTopVals { Compute::invalidBufferId }; ///< Filtered candidate logits `[512]`.
-    Compute::BufferId m_bufTopIds { Compute::invalidBufferId }; ///< Filtered candidate IDs `[512]`.
-    Compute::BufferId m_bufTopCount { Compute::invalidBufferId }; ///< Filtered match count `[1]`.
-    Compute::BufferId m_bufSeenTokens { Compute::invalidBufferId }; ///< Unique generated token IDs for on-device penalties (`REQ-009`).
+    compute::BufferId m_bufArgmaxVal { compute::invalidBufferId }; ///< Max logit scalar `[1]`.
+    compute::BufferId m_bufArgmaxIdx { compute::invalidBufferId }; ///< Argmax token ID scalar `[1]`.
+    compute::BufferId m_bufTopVals { compute::invalidBufferId }; ///< Filtered candidate logits `[512]`.
+    compute::BufferId m_bufTopIds { compute::invalidBufferId }; ///< Filtered candidate IDs `[512]`.
+    compute::BufferId m_bufTopCount { compute::invalidBufferId }; ///< Filtered match count `[1]`.
+    compute::BufferId m_bufSeenTokens { compute::invalidBufferId }; ///< Unique generated token IDs for on-device penalties (`REQ-009`).
     std::size_t m_seenTokensCap { 0 }; ///< Capacity of `m_bufSeenTokens` in `std::uint32_t` entries.
 
     // Reusable batched prefill scratch buffers (`maxPrefillBatch = 128`).
     static constexpr std::size_t maxPrefillBatch { 128 }; ///< Maximum prompt chunk size for GEMM prefill.
     static constexpr std::size_t maxMtpDrafts { 3 }; ///< Maximum speculative draft tokens per verify step.
-    Compute::BufferId m_bufTokenIds { Compute::invalidBufferId }; ///< Uploaded batch token IDs `[128]`.
-    Compute::BufferId m_bufBX { Compute::invalidBufferId }; ///< Batched residual stream `[B * hiddenDim]`.
-    Compute::BufferId m_bufBNorm { Compute::invalidBufferId }; ///< Batched normalized hidden `[B * hiddenDim]`.
-    Compute::BufferId m_bufBProj { Compute::invalidBufferId }; ///< Batched output projection `[B * hiddenDim]`.
-    Compute::BufferId m_bufBFfnGate { Compute::invalidBufferId }; ///< Batched FFN gate `[B * ffnDim]`.
-    Compute::BufferId m_bufBFfnUp { Compute::invalidBufferId }; ///< Batched FFN up `[B * ffnDim]`.
-    Compute::BufferId m_bufBQkv { Compute::invalidBufferId }; ///< Batched DeltaNet QKV `[B * convDim]`.
-    Compute::BufferId m_bufBConvOut { Compute::invalidBufferId }; ///< Batched DeltaNet conv1d output `[B * convDim]`.
-    Compute::BufferId m_bufBZGate { Compute::invalidBufferId }; ///< Batched DeltaNet output gate `[B * innerSize]`.
-    Compute::BufferId m_bufBAlpha { Compute::invalidBufferId }; ///< Batched DeltaNet alpha `[B * timeStepRank]`.
-    Compute::BufferId m_bufBBeta { Compute::invalidBufferId }; ///< Batched DeltaNet beta `[B * timeStepRank]`.
-    Compute::BufferId m_bufBDecay { Compute::invalidBufferId }; ///< Batched DeltaNet decay `[B * timeStepRank]`.
-    Compute::BufferId m_bufBGdnQ { Compute::invalidBufferId }; ///< Batched tiled DeltaNet Q `[B * innerSize]`.
-    Compute::BufferId m_bufBGdnK { Compute::invalidBufferId }; ///< Batched tiled DeltaNet K `[B * innerSize]`.
-    Compute::BufferId m_bufBGdnV { Compute::invalidBufferId }; ///< Batched DeltaNet V `[B * innerSize]`.
-    Compute::BufferId m_bufBGdnOut { Compute::invalidBufferId }; ///< Batched DeltaNet output `[B * innerSize]`.
-    Compute::BufferId m_bufBQFull { Compute::invalidBufferId }; ///< Batched full-attn Q+gate `[B * numQHeads * headDim * 2]`.
-    Compute::BufferId m_bufBQ { Compute::invalidBufferId }; ///< Batched full-attn Q `[B * numQHeads * headDim]`.
-    Compute::BufferId m_bufBQGate { Compute::invalidBufferId }; ///< Batched full-attn gate `[B * numQHeads * headDim]`.
-    Compute::BufferId m_bufBK { Compute::invalidBufferId }; ///< Batched full-attn K `[B * numKVHeads * headDim]`.
-    Compute::BufferId m_bufBV { Compute::invalidBufferId }; ///< Batched full-attn V `[B * numKVHeads * headDim]`.
-    Compute::BufferId m_bufBAttnOut { Compute::invalidBufferId }; ///< Batched full-attn output `[B * numQHeads * headDim]`.
+    compute::BufferId m_bufTokenIds { compute::invalidBufferId }; ///< Uploaded batch token IDs `[128]`.
+    compute::BufferId m_bufBX { compute::invalidBufferId }; ///< Batched residual stream `[B * hiddenDim]`.
+    compute::BufferId m_bufBNorm { compute::invalidBufferId }; ///< Batched normalized hidden `[B * hiddenDim]`.
+    compute::BufferId m_bufBProj { compute::invalidBufferId }; ///< Batched output projection `[B * hiddenDim]`.
+    compute::BufferId m_bufBFfnGate { compute::invalidBufferId }; ///< Batched FFN gate `[B * ffnDim]`.
+    compute::BufferId m_bufBFfnUp { compute::invalidBufferId }; ///< Batched FFN up `[B * ffnDim]`.
+    compute::BufferId m_bufBQkv { compute::invalidBufferId }; ///< Batched DeltaNet QKV `[B * convDim]`.
+    compute::BufferId m_bufBConvOut { compute::invalidBufferId }; ///< Batched DeltaNet conv1d output `[B * convDim]`.
+    compute::BufferId m_bufBZGate { compute::invalidBufferId }; ///< Batched DeltaNet output gate `[B * innerSize]`.
+    compute::BufferId m_bufBAlpha { compute::invalidBufferId }; ///< Batched DeltaNet alpha `[B * timeStepRank]`.
+    compute::BufferId m_bufBBeta { compute::invalidBufferId }; ///< Batched DeltaNet beta `[B * timeStepRank]`.
+    compute::BufferId m_bufBDecay { compute::invalidBufferId }; ///< Batched DeltaNet decay `[B * timeStepRank]`.
+    compute::BufferId m_bufBGdnQ { compute::invalidBufferId }; ///< Batched tiled DeltaNet Q `[B * innerSize]`.
+    compute::BufferId m_bufBGdnK { compute::invalidBufferId }; ///< Batched tiled DeltaNet K `[B * innerSize]`.
+    compute::BufferId m_bufBGdnV { compute::invalidBufferId }; ///< Batched DeltaNet V `[B * innerSize]`.
+    compute::BufferId m_bufBGdnOut { compute::invalidBufferId }; ///< Batched DeltaNet output `[B * innerSize]`.
+    compute::BufferId m_bufBQFull { compute::invalidBufferId }; ///< Batched full-attn Q+gate `[B * numQHeads * headDim * 2]`.
+    compute::BufferId m_bufBQ { compute::invalidBufferId }; ///< Batched full-attn Q `[B * numQHeads * headDim]`.
+    compute::BufferId m_bufBQGate { compute::invalidBufferId }; ///< Batched full-attn gate `[B * numQHeads * headDim]`.
+    compute::BufferId m_bufBK { compute::invalidBufferId }; ///< Batched full-attn K `[B * numKVHeads * headDim]`.
+    compute::BufferId m_bufBV { compute::invalidBufferId }; ///< Batched full-attn V `[B * numKVHeads * headDim]`.
+    compute::BufferId m_bufBAttnOut { compute::invalidBufferId }; ///< Batched full-attn output `[B * numQHeads * headDim]`.
 
     /// @brief Host-packed tensor payload stored inside a `PrefixSnapshot` (`REQ-009`, `GGUF-003`).
     struct PackedTensor {
@@ -1088,7 +1088,7 @@ private:
     std::atomic<std::size_t> m_prefixCacheBytesAtomic { 0 }; ///< Lock-free cache byte gauge (`REQ-018-04`).
     std::atomic<std::uint64_t> m_mtpDraftsProposedTotal { 0 }; ///< Lock-free cumulative MTP proposed drafts (`REQ-018-04`).
     std::atomic<std::uint64_t> m_mtpDraftsAcceptedTotal { 0 }; ///< Lock-free cumulative MTP accepted drafts (`REQ-018-04`).
-    Speculative::ProposerStats m_lastSpecStats { }; ///< Draftless speculative counters from the last request (`REQ-020-01`).
+    speculative::ProposerStats m_lastSpecStats { }; ///< Draftless speculative counters from the last request (`REQ-020-01`).
     std::atomic<std::uint64_t> m_specDraftsProposedTotal { 0 }; ///< Lock-free cumulative draftless proposed drafts (`REQ-018-04`, `REQ-020-01`).
     std::atomic<std::uint64_t> m_specDraftsAcceptedTotal { 0 }; ///< Lock-free cumulative draftless accepted drafts (`REQ-018-04`, `REQ-020-01`).
     std::atomic<std::uint64_t> m_specDraftsExaminedTotal { 0 }; ///< Lock-free cumulative draftless examined drafts (`REQ-018-04`, `REQ-020-01`).
@@ -1099,14 +1099,14 @@ private:
     std::optional<std::uint32_t> m_thinkCloseTokenId { }; ///< Cached token ID for `</think>` (`REQ-015-02`).
 
     // Optional MTP speculative decoding scratch buffers (`m_mtp.loaded == true`).
-    Compute::BufferId m_bufMtpLastHidden { Compute::invalidBufferId }; ///< Saved last trunk hidden state across prefill chunks `[hiddenDim]`.
-    Compute::BufferId m_bufMtpHidden { Compute::invalidBufferId }; ///< Running MTP hidden state for chained drafts `[hiddenDim]`.
-    Compute::BufferId m_bufMtpEmb { Compute::invalidBufferId }; ///< Single-token MTP embedding scratch `[hiddenDim]`.
-    Compute::BufferId m_bufMtpConcat { Compute::invalidBufferId }; ///< Single-token `[enorm(e), hnorm(h)]` `[2 * hiddenDim]`.
-    Compute::BufferId m_bufMtpBEmb { Compute::invalidBufferId }; ///< Batched MTP embedding scratch `[B * hiddenDim]`.
-    Compute::BufferId m_bufMtpBConcat { Compute::invalidBufferId }; ///< Batched `[enorm(e), hnorm(h)]` `[B * 2 * hiddenDim]`.
-    Compute::BufferId m_bufMtpBH { Compute::invalidBufferId }; ///< Pending teacher-forced trunk hidden states `[(maxMtpDrafts + 2) * hiddenDim]`.
-    Compute::BufferId m_bufVerifyLogits { Compute::invalidBufferId }; ///< Verification logits `[(maxMtpDrafts + 1) * vocabSize]`.
+    compute::BufferId m_bufMtpLastHidden { compute::invalidBufferId }; ///< Saved last trunk hidden state across prefill chunks `[hiddenDim]`.
+    compute::BufferId m_bufMtpHidden { compute::invalidBufferId }; ///< Running MTP hidden state for chained drafts `[hiddenDim]`.
+    compute::BufferId m_bufMtpEmb { compute::invalidBufferId }; ///< Single-token MTP embedding scratch `[hiddenDim]`.
+    compute::BufferId m_bufMtpConcat { compute::invalidBufferId }; ///< Single-token `[enorm(e), hnorm(h)]` `[2 * hiddenDim]`.
+    compute::BufferId m_bufMtpBEmb { compute::invalidBufferId }; ///< Batched MTP embedding scratch `[B * hiddenDim]`.
+    compute::BufferId m_bufMtpBConcat { compute::invalidBufferId }; ///< Batched `[enorm(e), hnorm(h)]` `[B * 2 * hiddenDim]`.
+    compute::BufferId m_bufMtpBH { compute::invalidBufferId }; ///< Pending teacher-forced trunk hidden states `[(maxMtpDrafts + 2) * hiddenDim]`.
+    compute::BufferId m_bufVerifyLogits { compute::invalidBufferId }; ///< Verification logits `[(maxMtpDrafts + 1) * vocabSize]`.
 };
 
 } // namespace herald::runner

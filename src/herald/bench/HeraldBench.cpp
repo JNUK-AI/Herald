@@ -24,32 +24,32 @@
 #include <utility>
 #include <vector>
 
-/// @brief Standalone HAL-level roofline microbenchmark over `Compute::Backend` (`REQ-007-01`, `REQ-008`).
+/// @brief Standalone HAL-level roofline microbenchmark over `compute::Backend` (`REQ-007-01`, `REQ-008`).
 namespace herald::bench {
 
 /// @brief Monotonic clock alias for benchmark latency timing (`REQ-008`).
 using SteadyClock = std::chrono::steady_clock;
 
-/// @brief Releases a `Compute::Backend` device buffer and resets its handle (`REQ-008`).
+/// @brief Releases a `compute::Backend` device buffer and resets its handle (`REQ-008`).
 /// @param[in,out] backend Active compute backend owning the buffer.
-/// @param[in,out] id Buffer identifier to release; reset to `Compute::invalidBufferId`.
+/// @param[in,out] id Buffer identifier to release; reset to `compute::invalidBufferId`.
 /// @throws None (noexcept).
-inline void releaseComputeBuffer(Compute::Backend& backend, Compute::BufferId& id) noexcept
+inline void releaseComputeBuffer(compute::Backend& backend, compute::BufferId& id) noexcept
 {
-    if (id != Compute::invalidBufferId) {
-        // misra-cpp23-exempt: MISRA-M23-004 (compute-hal-buffer-free) - Compute::Backend HAL virtual method
+    if (id != compute::invalidBufferId) {
+        // misra-cpp23-exempt: MISRA-M23-004 (compute-hal-buffer-free) - compute::Backend HAL virtual method
         (void)backend.free(id);
-        id = Compute::invalidBufferId;
+        id = compute::invalidBufferId;
     }
 }
 
-/// @brief Releases a `Compute::Backend` device buffer passed by value (`REQ-008`).
+/// @brief Releases a `compute::Backend` device buffer passed by value (`REQ-008`).
 /// @param[in,out] backend Active compute backend owning the buffer.
 /// @param[in] id Buffer identifier to release if valid.
 /// @throws None (noexcept).
-inline void releaseComputeBufferId(Compute::Backend& backend, Compute::BufferId id) noexcept
+inline void releaseComputeBufferId(compute::Backend& backend, compute::BufferId id) noexcept
 {
-    Compute::BufferId localId = id;
+    compute::BufferId localId = id;
     releaseComputeBuffer(backend, localId);
 }
 
@@ -57,9 +57,9 @@ inline void releaseComputeBufferId(Compute::Backend& backend, Compute::BufferId 
 /// @param[in,out] backend Active compute backend.
 /// @param[in] ids Buffer handles to release.
 /// @throws None (noexcept).
-inline void releaseComputeBuffers(Compute::Backend& backend, std::span<const Compute::BufferId> ids) noexcept
+inline void releaseComputeBuffers(compute::Backend& backend, std::span<const compute::BufferId> ids) noexcept
 {
-    for (const Compute::BufferId id : ids) {
+    for (const compute::BufferId id : ids) {
         releaseComputeBufferId(backend, id);
     }
 }
@@ -74,7 +74,7 @@ enum class BackendMode : std::uint8_t {
 /// @brief Parsed command-line options for `herald_bench`.
 struct BenchOptions {
     BackendMode backendMode { BackendMode::Auto }; ///< Backend selection mode.
-    Compute::KernelProfile kernelProfile { Compute::KernelProfile::Auto }; ///< Kernel hierarchy mode.
+    compute::KernelProfile kernelProfile { compute::KernelProfile::Auto }; ///< Kernel hierarchy mode.
     std::string profileOverride { }; ///< Optional explicit profile override string.
     std::size_t deviceIndex { 0 }; ///< OpenCL device index.
     std::size_t targetMib { 256 }; ///< Target bytes read per timed burst.
@@ -114,10 +114,10 @@ struct MatrixShape {
 
 /// @brief Arguments for a single dense `matVec` or `matMat` dispatch.
 struct DenseDispatchArgs {
-    Compute::BufferId dst { Compute::invalidBufferId }; ///< Output buffer.
-    Compute::BufferId weights { Compute::invalidBufferId }; ///< Weight buffer.
-    Compute::BufferId input { Compute::invalidBufferId }; ///< Input buffer.
-    Gguf::TensorType type { Gguf::TensorType::F32 }; ///< Quantization format.
+    compute::BufferId dst { compute::invalidBufferId }; ///< Output buffer.
+    compute::BufferId weights { compute::invalidBufferId }; ///< Weight buffer.
+    compute::BufferId input { compute::invalidBufferId }; ///< Input buffer.
+    gguf::TensorType type { gguf::TensorType::F32 }; ///< Quantization format.
     std::size_t rows { 0 }; ///< Output row count.
     std::size_t cols { 0 }; ///< Input column count.
     std::size_t batch { 1 }; ///< Batch size.
@@ -163,17 +163,17 @@ void printUsage()
 [[nodiscard]] bool parseKernelProfile(std::string_view prof, BenchOptions& opts)
 {
     if (prof == "auto") {
-        opts.kernelProfile = Compute::KernelProfile::Auto;
+        opts.kernelProfile = compute::KernelProfile::Auto;
         opts.profileOverride.clear();
         return true;
     }
     if (prof == "generic") {
-        opts.kernelProfile = Compute::KernelProfile::Generic;
+        opts.kernelProfile   = compute::KernelProfile::Generic;
         opts.profileOverride = "generic";
         return true;
     }
-    if (prof == "x86_64/generic" || prof == "amd/zen3" || prof == "amd/gfx1200") {
-        opts.kernelProfile = Compute::KernelProfile::Auto;
+    if ((prof == "x86_64/generic") || (prof == "amd/zen3") || (prof == "amd/gfx1200")) {
+        opts.kernelProfile   = compute::KernelProfile::Auto;
         opts.profileOverride = std::string(prof);
         return true;
     }
@@ -188,12 +188,12 @@ void printUsage()
 /// @throws None (noexcept).
 [[nodiscard]] bool parseSizeValue(std::string_view text, bool requirePositive, std::size_t& out) noexcept
 {
-    std::size_t val = 0;
+    std::size_t val                  = 0;
     const std::from_chars_result res = std::from_chars(text.data(), text.data() + text.size(), val);
-    if (res.ec != std::errc { } || res.ptr != text.data() + text.size()) {
+    if ((res.ec != std::errc { }) || (res.ptr != text.data() + text.size())) {
         return false;
     }
-    if (requirePositive && val == 0) {
+    if (requirePositive && (val == 0)) {
         return false;
     }
     out = val;
@@ -241,7 +241,7 @@ void printUsage()
     BenchOptions opts;
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg(argv[i]);
-        if (arg == "--help" || arg == "-h") {
+        if ((arg == "--help") || (arg == "-h")) {
             opts.showHelp = true;
             return opts;
         }
@@ -261,38 +261,38 @@ void printUsage()
 /// @param[in] cols Inner dimension.
 /// @return Row byte size, or `0` if unsupported.
 /// @throws None (noexcept).
-[[nodiscard]] std::size_t tensorRowBytes(Gguf::TensorType type, std::size_t cols) noexcept
+[[nodiscard]] std::size_t tensorRowBytes(gguf::TensorType type, std::size_t cols) noexcept
 {
-    const std::expected<std::uint64_t, Gguf::ErrorCode> sz = Gguf::computeTensorByteSize(type, std::array<std::uint64_t, 1> { cols });
+    const std::expected<std::uint64_t, gguf::ErrorCode> sz = gguf::computeTensorByteSize(type, std::array<std::uint64_t, 1> { cols });
     return sz.value_or(0);
 }
 
-/// @brief Returns a short display label for `Gguf::TensorType`.
+/// @brief Returns a short display label for `gguf::TensorType`.
 /// @param[in] type Quantization type.
 /// @return Static string view.
 /// @throws None (noexcept).
-[[nodiscard]] std::string_view typeLabel(Gguf::TensorType type) noexcept
+[[nodiscard]] std::string_view typeLabel(gguf::TensorType type) noexcept
 {
-    static constexpr std::array<std::pair<Gguf::TensorType, std::string_view>, 17> labels { {
-        { Gguf::TensorType::F32, "F32" },
-        { Gguf::TensorType::F16, "F16" },
-        { Gguf::TensorType::BF16, "BF16" },
-        { Gguf::TensorType::Q4_0, "Q4_0" },
-        { Gguf::TensorType::Q4_1, "Q4_1" },
-        { Gguf::TensorType::Q5_0, "Q5_0" },
-        { Gguf::TensorType::Q5_1, "Q5_1" },
-        { Gguf::TensorType::Q8_0, "Q8_0" },
-        { Gguf::TensorType::Q8_1, "Q8_1" },
-        { Gguf::TensorType::Q2_K, "Q2_K" },
-        { Gguf::TensorType::Q3_K, "Q3_K" },
-        { Gguf::TensorType::Q4_K, "Q4_K" },
-        { Gguf::TensorType::Q5_K, "Q5_K" },
-        { Gguf::TensorType::Q6_K, "Q6_K" },
-        { Gguf::TensorType::Q8_K, "Q8_K" },
-        { Gguf::TensorType::IQ4_NL, "IQ4_NL" },
-        { Gguf::TensorType::IQ4_XS, "IQ4_XS" },
+    static constexpr std::array<std::pair<gguf::TensorType, std::string_view>, 17> labels { {
+        { gguf::TensorType::F32, "F32" },
+        { gguf::TensorType::F16, "F16" },
+        { gguf::TensorType::BF16, "BF16" },
+        { gguf::TensorType::Q4_0, "Q4_0" },
+        { gguf::TensorType::Q4_1, "Q4_1" },
+        { gguf::TensorType::Q5_0, "Q5_0" },
+        { gguf::TensorType::Q5_1, "Q5_1" },
+        { gguf::TensorType::Q8_0, "Q8_0" },
+        { gguf::TensorType::Q8_1, "Q8_1" },
+        { gguf::TensorType::Q2_K, "Q2_K" },
+        { gguf::TensorType::Q3_K, "Q3_K" },
+        { gguf::TensorType::Q4_K, "Q4_K" },
+        { gguf::TensorType::Q5_K, "Q5_K" },
+        { gguf::TensorType::Q6_K, "Q6_K" },
+        { gguf::TensorType::Q8_K, "Q8_K" },
+        { gguf::TensorType::IQ4_NL, "IQ4_NL" },
+        { gguf::TensorType::IQ4_XS, "IQ4_XS" },
     } };
-    for (const std::pair<Gguf::TensorType, std::string_view>& entry : labels) {
+    for (const std::pair<gguf::TensorType, std::string_view>& entry : labels) {
         if (entry.first == type) {
             return entry.second;
         }
@@ -312,7 +312,7 @@ void printUsage()
     }
     std::size_t pos = 0;
     while (pos <= filter.size()) {
-        const std::size_t comma = filter.find(',', pos);
+        const std::size_t comma    = filter.find(',', pos);
         const std::string_view tok = (comma == std::string_view::npos)
             ? filter.substr(pos)
             : filter.substr(pos, comma - pos);
@@ -359,19 +359,19 @@ void fillDeterministicPattern(std::vector<std::byte>& bytes) noexcept
 /// @param[in] scale Value amplitude.
 /// @return Allocated `BufferId` on success, or `invalidBufferId` on error.
 /// @throws std::bad_alloc if host staging allocation fails.
-[[nodiscard]] Compute::BufferId allocFilledFloats(Compute::Backend& backend, std::size_t count, float scale = 0.1F)
+[[nodiscard]] compute::BufferId allocFilledFloats(compute::Backend& backend, std::size_t count, float scale = 0.1F)
 {
     std::vector<float> host(count);
     for (std::size_t i = 0; i < count; ++i) {
         host[i] = scale * std::sin(static_cast<float>(i % 1021U) * 0.031F + 0.17F);
     }
-    const std::expected<Compute::BufferId, Compute::ErrorCode> id = backend.allocate(count * sizeof(float));
+    const std::expected<compute::BufferId, compute::ErrorCode> id = backend.allocate(count * sizeof(float));
     if (!id) {
-        return Compute::invalidBufferId;
+        return compute::invalidBufferId;
     }
     if (!backend.upload(*id, std::as_bytes(std::span(host)))) {
         releaseComputeBufferId(backend, *id);
-        return Compute::invalidBufferId;
+        return compute::invalidBufferId;
     }
     return *id;
 }
@@ -382,10 +382,10 @@ void fillDeterministicPattern(std::vector<std::byte>& bytes) noexcept
 /// @param[in] totalBytes Total encoded byte count.
 /// @return Allocated `BufferId` on success, or `invalidBufferId` on error.
 /// @throws std::bad_alloc if host staging allocation fails.
-[[nodiscard]] Compute::BufferId allocFilledWeights(Compute::Backend& backend, Gguf::TensorType type, std::size_t totalBytes)
+[[nodiscard]] compute::BufferId allocFilledWeights(compute::Backend& backend, gguf::TensorType type, std::size_t totalBytes)
 {
     std::vector<std::byte> host(totalBytes);
-    if (type == Gguf::TensorType::F32) {
+    if (type == gguf::TensorType::F32) {
         const std::size_t n = totalBytes / sizeof(float);
         for (std::size_t i = 0; i < n; ++i) {
             const float val = 0.02F * std::cos(static_cast<float>(i % 997U) * 0.019F);
@@ -394,13 +394,13 @@ void fillDeterministicPattern(std::vector<std::byte>& bytes) noexcept
     } else {
         fillDeterministicPattern(host);
     }
-    const std::expected<Compute::BufferId, Compute::ErrorCode> id = backend.allocate(totalBytes);
+    const std::expected<compute::BufferId, compute::ErrorCode> id = backend.allocate(totalBytes);
     if (!id) {
-        return Compute::invalidBufferId;
+        return compute::invalidBufferId;
     }
     if (!backend.upload(*id, host)) {
         releaseComputeBufferId(backend, *id);
-        return Compute::invalidBufferId;
+        return compute::invalidBufferId;
     }
     return *id;
 }
@@ -416,8 +416,8 @@ void fillDeterministicPattern(std::vector<std::byte>& bytes) noexcept
 /// @throws None (assumes `fn` does not throw).
 template <typename Fn>
 [[nodiscard]] double timeKernelBurst(
-    Compute::Backend& backend,
-    Compute::BufferId syncBuf,
+    compute::Backend& backend,
+    compute::BufferId syncBuf,
     std::size_t warmupIters,
     std::size_t timedIters,
     Fn&& fn) noexcept
@@ -442,7 +442,7 @@ template <typename Fn>
         return -1.0;
     }
     const SteadyClock::time_point t1 = SteadyClock::now();
-    const double us = std::chrono::duration<double, std::micro>(t1 - t0).count();
+    const double us                  = std::chrono::duration<double, std::micro>(t1 - t0).count();
     return us / static_cast<double>(timedIters);
 }
 
@@ -452,7 +452,7 @@ template <typename Fn>
 /// @throws std::bad_alloc if vector push fails.
 void recordAndPrint(BenchReport& report, BenchRecord rec)
 {
-    if (report.bwMaxGbps > 0.0 && rec.gbps > 0.0) {
+    if ((report.bwMaxGbps > 0.0) && (rec.gbps > 0.0)) {
         rec.pctBwMax = (rec.gbps / report.bwMaxGbps) * 100.0;
     }
     std::cout << std::left << std::setw(10) << rec.suite
@@ -471,20 +471,20 @@ void recordAndPrint(BenchReport& report, BenchRecord rec)
 /// @param[in] targetBytes Target total bytes per burst.
 /// @param[in,out] report Report accumulator receiving `bwMaxGbps`.
 /// @throws std::bad_alloc if staging allocation fails.
-void runBandwidthSuite(Compute::Backend& backend, std::size_t targetBytes, BenchReport& report)
+void runBandwidthSuite(compute::Backend& backend, std::size_t targetBytes, BenchReport& report)
 {
-    constexpr std::size_t bufBytes = 64ULL * 1024ULL * 1024ULL;
-    constexpr std::size_t elems = bufBytes / sizeof(float);
-    const Compute::BufferId a = allocFilledFloats(backend, elems, 0.25F);
-    const Compute::BufferId b = allocFilledFloats(backend, elems, 0.5F);
-    const std::expected<Compute::BufferId, Compute::ErrorCode> c = backend.allocate(bufBytes);
-    if (a == Compute::invalidBufferId || b == Compute::invalidBufferId || !c) {
+    constexpr std::size_t bufBytes                               = 64ULL * 1024ULL * 1024ULL;
+    constexpr std::size_t elems                                  = bufBytes / sizeof(float);
+    const compute::BufferId a                                    = allocFilledFloats(backend, elems, 0.25F);
+    const compute::BufferId b                                    = allocFilledFloats(backend, elems, 0.5F);
+    const std::expected<compute::BufferId, compute::ErrorCode> c = backend.allocate(bufBytes);
+    if ((a == compute::invalidBufferId) || (b == compute::invalidBufferId) || !c) {
         std::cerr << "bw suite: allocation failed\n";
         return;
     }
 
     const std::size_t copyIters = itersFor(bufBytes * 2, targetBytes * 4, 4, 64);
-    const double copyUs = timeKernelBurst(backend, *c, 2, copyIters, [&]() {
+    const double copyUs         = timeKernelBurst(backend, *c, 2, copyIters, [&]() {
         return backend.copyBuffer(*c, a, bufBytes).has_value();
     });
     if (copyUs > 0.0) {
@@ -493,7 +493,7 @@ void runBandwidthSuite(Compute::Backend& backend, std::size_t targetBytes, Bench
     }
 
     const std::size_t addIters = itersFor(bufBytes * 3, targetBytes * 4, 4, 64);
-    const double addUs = timeKernelBurst(backend, *c, 2, addIters, [&]() {
+    const double addUs         = timeKernelBurst(backend, *c, 2, addIters, [&]() {
         return backend.add(*c, a, b, elems).has_value();
     });
     if (addUs > 0.0) {
@@ -502,7 +502,7 @@ void runBandwidthSuite(Compute::Backend& backend, std::size_t targetBytes, Bench
     }
 
     report.bwMaxGbps = std::max(report.bwMaxCopyGbps, report.bwMaxAddGbps);
-    const std::array<Compute::BufferId, 3> toFree { a, b, *c };
+    const std::array<compute::BufferId, 3> toFree { a, b, *c };
     releaseComputeBuffers(backend, toFree);
 }
 
@@ -511,18 +511,18 @@ void runBandwidthSuite(Compute::Backend& backend, std::size_t targetBytes, Bench
 /// @param[in] args Dispatch parameters.
 /// @return `true` if backend dispatch succeeded.
 /// @throws None (noexcept).
-[[nodiscard]] bool dispatchDenseVec(Compute::Backend& backend, const DenseDispatchArgs& args) noexcept
+[[nodiscard]] bool dispatchDenseVec(compute::Backend& backend, const DenseDispatchArgs& args) noexcept
 {
     switch (args.type) {
-    case Gguf::TensorType::F32:
+    case gguf::TensorType::F32:
         return backend.matVecF32(args.dst, args.weights, args.input, args.rows, args.cols).has_value();
-    case Gguf::TensorType::Q4_K:
+    case gguf::TensorType::Q4_K:
         return backend.matVecQ4K(args.dst, args.weights, args.input, args.rows, args.cols).has_value();
-    case Gguf::TensorType::Q5_K:
+    case gguf::TensorType::Q5_K:
         return backend.matVecQ5K(args.dst, args.weights, args.input, args.rows, args.cols).has_value();
-    case Gguf::TensorType::Q6_K:
+    case gguf::TensorType::Q6_K:
         return backend.matVecQ6K(args.dst, args.weights, args.input, args.rows, args.cols).has_value();
-    case Gguf::TensorType::Q8_0:
+    case gguf::TensorType::Q8_0:
         return backend.matVecQ80(args.dst, args.weights, args.input, args.rows, args.cols).has_value();
     default:
         return false;
@@ -534,19 +534,19 @@ void runBandwidthSuite(Compute::Backend& backend, std::size_t targetBytes, Bench
 /// @param[in] args Dispatch parameters.
 /// @return `true` if backend dispatch succeeded.
 /// @throws None (noexcept).
-[[nodiscard]] bool dispatchDenseMat(Compute::Backend& backend, const DenseDispatchArgs& args) noexcept
+[[nodiscard]] bool dispatchDenseMat(compute::Backend& backend, const DenseDispatchArgs& args) noexcept
 {
     switch (args.type) {
-    case Gguf::TensorType::F32:
-        return backend.matMatF32(args.dst, args.weights, args.input, args.rows, args.cols, args.batch).has_value();
-    case Gguf::TensorType::Q4_K:
-        return backend.matMatQ4K(args.dst, args.weights, args.input, args.rows, args.cols, args.batch).has_value();
-    case Gguf::TensorType::Q5_K:
-        return backend.matMatQ5K(args.dst, args.weights, args.input, args.rows, args.cols, args.batch).has_value();
-    case Gguf::TensorType::Q6_K:
-        return backend.matMatQ6K(args.dst, args.weights, args.input, args.rows, args.cols, args.batch).has_value();
-    case Gguf::TensorType::Q8_0:
-        return backend.matMatQ80(args.dst, args.weights, args.input, args.rows, args.cols, args.batch).has_value();
+    case gguf::TensorType::F32:
+        return backend.matMatF32({ args.dst, args.weights, args.input, args.rows, args.cols, args.batch }).has_value();
+    case gguf::TensorType::Q4_K:
+        return backend.matMatQ4K({ args.dst, args.weights, args.input, args.rows, args.cols, args.batch }).has_value();
+    case gguf::TensorType::Q5_K:
+        return backend.matMatQ5K({ args.dst, args.weights, args.input, args.rows, args.cols, args.batch }).has_value();
+    case gguf::TensorType::Q6_K:
+        return backend.matMatQ6K({ args.dst, args.weights, args.input, args.rows, args.cols, args.batch }).has_value();
+    case gguf::TensorType::Q8_0:
+        return backend.matMatQ80({ args.dst, args.weights, args.input, args.rows, args.cols, args.batch }).has_value();
     default:
         return false;
     }
@@ -557,7 +557,7 @@ void runBandwidthSuite(Compute::Backend& backend, std::size_t targetBytes, Bench
 /// @param[in] args Dispatch parameters.
 /// @return `true` if backend dispatch succeeded.
 /// @throws None (noexcept).
-[[nodiscard]] bool dispatchDense(Compute::Backend& backend, const DenseDispatchArgs& args) noexcept
+[[nodiscard]] bool dispatchDense(compute::Backend& backend, const DenseDispatchArgs& args) noexcept
 {
     return (args.batch == 1) ? dispatchDenseVec(backend, args) : dispatchDenseMat(backend, args);
 }
@@ -570,20 +570,20 @@ void runBandwidthSuite(Compute::Backend& backend, std::size_t targetBytes, Bench
 /// @param[in,out] report Report accumulator.
 /// @throws std::bad_alloc if staging allocation fails.
 void benchDenseTypeSweep(
-    Compute::Backend& backend,
+    compute::Backend& backend,
     const MatrixShape& sh,
-    Gguf::TensorType ty,
+    gguf::TensorType ty,
     std::size_t targetBytes,
     BenchReport& report)
 {
     static constexpr std::array<std::size_t, 6> batches { 1, 2, 4, 8, 32, 128 };
-    const std::string shapeStr = std::to_string(sh.rows) + "x" + std::to_string(sh.cols);
-    const std::size_t wBytes = sh.rows * tensorRowBytes(ty, sh.cols);
-    const Compute::BufferId x = allocFilledFloats(backend, batches.back() * sh.cols, 0.1F);
-    const std::expected<Compute::BufferId, Compute::ErrorCode> y = backend.allocate(batches.back() * sh.rows * sizeof(float));
-    const Compute::BufferId w = allocFilledWeights(backend, ty, wBytes);
-    if (x == Compute::invalidBufferId || !y || w == Compute::invalidBufferId) {
-        const std::array<Compute::BufferId, 3> toFree { x, y.value_or(Compute::invalidBufferId), w };
+    const std::string shapeStr                                   = std::to_string(sh.rows) + "x" + std::to_string(sh.cols);
+    const std::size_t wBytes                                     = sh.rows * tensorRowBytes(ty, sh.cols);
+    const compute::BufferId x                                    = allocFilledFloats(backend, batches.back() * sh.cols, 0.1F);
+    const std::expected<compute::BufferId, compute::ErrorCode> y = backend.allocate(batches.back() * sh.rows * sizeof(float));
+    const compute::BufferId w                                    = allocFilledWeights(backend, ty, wBytes);
+    if ((x == compute::invalidBufferId) || !y || (w == compute::invalidBufferId)) {
+        const std::array<compute::BufferId, 3> toFree { x, y.value_or(compute::invalidBufferId), w };
         releaseComputeBuffers(backend, toFree);
         return;
     }
@@ -594,13 +594,13 @@ void benchDenseTypeSweep(
             return dispatchDense(backend, args);
         });
         if (us > 0.0) {
-            const double sec = us * 1e-6;
-            const double gbps = static_cast<double>(wBytes) / sec / 1e9;
+            const double sec    = us * 1e-6;
+            const double gbps   = static_cast<double>(wBytes) / sec / 1e9;
             const double gflops = (2.0 * static_cast<double>(sh.rows) * static_cast<double>(sh.cols) * static_cast<double>(b)) / sec / 1e9;
             recordAndPrint(report, BenchRecord { .suite = "dense", .name = std::string(typeLabel(ty)) + (b == 1 ? "_matvec" : "_matmat"), .shape = shapeStr, .batch = b, .usPerIter = us, .gbps = gbps, .gflops = gflops });
         }
     }
-    const std::array<Compute::BufferId, 3> toFree { w, x, *y };
+    const std::array<compute::BufferId, 3> toFree { w, x, *y };
     releaseComputeBuffers(backend, toFree);
 }
 
@@ -612,38 +612,40 @@ void benchDenseTypeSweep(
 /// @param[in,out] report Report accumulator.
 /// @throws std::bad_alloc if staging allocation fails.
 void benchDenseSingleDecode(
-    Compute::Backend& backend,
+    compute::Backend& backend,
     const MatrixShape& sh,
-    Gguf::TensorType ty,
+    gguf::TensorType ty,
     std::size_t targetBytes,
     BenchReport& report)
 {
-    const std::size_t wBytes = (ty == Gguf::TensorType::F32)
+    const std::size_t wBytes                                     = (ty == gguf::TensorType::F32)
         ? (sh.rows * sh.cols * sizeof(float))
         : (sh.rows * tensorRowBytes(ty, sh.cols));
-    const Compute::BufferId w = allocFilledWeights(backend, ty, wBytes);
-    const Compute::BufferId x = allocFilledFloats(backend, sh.cols, 0.1F);
-    const std::expected<Compute::BufferId, Compute::ErrorCode> y = backend.allocate(sh.rows * sizeof(float));
-    if (w == Compute::invalidBufferId || x == Compute::invalidBufferId || !y) {
-        const std::array<Compute::BufferId, 3> toFree { w, x, y.value_or(Compute::invalidBufferId) };
+    const compute::BufferId w                                    = allocFilledWeights(backend, ty, wBytes);
+    const compute::BufferId x                                    = allocFilledFloats(backend, sh.cols, 0.1F);
+    const std::expected<compute::BufferId, compute::ErrorCode> y = backend.allocate(sh.rows * sizeof(float));
+    if ((w == compute::invalidBufferId) || (x == compute::invalidBufferId) || !y) {
+        const std::array<compute::BufferId, 3> toFree { w, x, y.value_or(compute::invalidBufferId) };
         releaseComputeBuffers(backend, toFree);
         return;
     }
     const std::size_t maxIters = (sh.rows > 100000) ? 20U : 120U;
     const std::size_t minIters = (sh.rows > 100000) ? 3U : 10U;
-    const std::size_t iters = itersFor(wBytes, (sh.rows > 100000) ? (targetBytes * 2) : targetBytes, minIters, maxIters);
+    const std::size_t iters    = itersFor(wBytes, (sh.rows > 100000) ? (targetBytes * 2) : targetBytes, minIters, maxIters);
+
     const DenseDispatchArgs args { .dst = *y, .weights = w, .input = x, .type = ty, .rows = sh.rows, .cols = sh.cols, .batch = 1 };
+
     const double us = timeKernelBurst(backend, *y, (sh.rows > 100000) ? 2U : 4U, iters, [&]() {
         return dispatchDenseVec(backend, args);
     });
     if (us > 0.0) {
-        const double sec = us * 1e-6;
-        const double gbps = static_cast<double>(wBytes) / sec / 1e9;
-        const double gflops = (2.0 * static_cast<double>(sh.rows) * static_cast<double>(sh.cols)) / sec / 1e9;
+        const double sec           = us * 1e-6;
+        const double gbps          = static_cast<double>(wBytes) / sec / 1e9;
+        const double gflops        = (2.0 * static_cast<double>(sh.rows) * static_cast<double>(sh.cols)) / sec / 1e9;
         const std::string shapeStr = std::to_string(sh.rows) + "x" + std::to_string(sh.cols);
         recordAndPrint(report, BenchRecord { .suite = "dense", .name = std::string(typeLabel(ty)) + "_matvec", .shape = shapeStr, .batch = 1, .usPerIter = us, .gbps = gbps, .gflops = gflops });
     }
-    const std::array<Compute::BufferId, 3> toFree { w, x, *y };
+    const std::array<compute::BufferId, 3> toFree { w, x, *y };
     releaseComputeBuffers(backend, toFree);
 }
 
@@ -652,28 +654,28 @@ void benchDenseSingleDecode(
 /// @param[in] targetBytes Target memory traffic per burst.
 /// @param[in,out] report Report accumulator.
 /// @throws std::bad_alloc if staging allocation fails.
-void benchFusedSwiGluQ80(Compute::Backend& backend, std::size_t targetBytes, BenchReport& report)
+void benchFusedSwiGluQ80(compute::Backend& backend, std::size_t targetBytes, BenchReport& report)
 {
-    constexpr std::size_t rows = 512;
-    constexpr std::size_t cols = 2048;
-    const std::size_t wBytes = rows * tensorRowBytes(Gguf::TensorType::Q8_0, cols);
-    const Compute::BufferId wg = allocFilledWeights(backend, Gguf::TensorType::Q8_0, wBytes);
-    const Compute::BufferId wu = allocFilledWeights(backend, Gguf::TensorType::Q8_0, wBytes);
-    const Compute::BufferId x = allocFilledFloats(backend, cols, 0.1F);
-    const std::expected<Compute::BufferId, Compute::ErrorCode> y = backend.allocate(rows * sizeof(float));
-    if (wg != Compute::invalidBufferId && wu != Compute::invalidBufferId && x != Compute::invalidBufferId && y) {
+    constexpr std::size_t rows                                   = 512;
+    constexpr std::size_t cols                                   = 2048;
+    const std::size_t wBytes                                     = rows * tensorRowBytes(gguf::TensorType::Q8_0, cols);
+    const compute::BufferId wg                                   = allocFilledWeights(backend, gguf::TensorType::Q8_0, wBytes);
+    const compute::BufferId wu                                   = allocFilledWeights(backend, gguf::TensorType::Q8_0, wBytes);
+    const compute::BufferId x                                    = allocFilledFloats(backend, cols, 0.1F);
+    const std::expected<compute::BufferId, compute::ErrorCode> y = backend.allocate(rows * sizeof(float));
+    if ((wg != compute::invalidBufferId) && (wu != compute::invalidBufferId) && (x != compute::invalidBufferId) && y.has_value()) {
         const std::size_t iters = itersFor(wBytes * 2, targetBytes, 10, 120);
-        const double us = timeKernelBurst(backend, *y, 4, iters, [&]() {
-            return backend.fusedSwiGluQ80(*y, wg, wu, x, rows, cols).has_value();
+        const double us         = timeKernelBurst(backend, *y, 4, iters, [&]() {
+            return backend.fusedSwiGluQ80({ *y, wg, wu, x, rows, cols }).has_value();
         });
         if (us > 0.0) {
-            const double sec = us * 1e-6;
-            const double gbps = static_cast<double>(wBytes * 2) / sec / 1e9;
+            const double sec    = us * 1e-6;
+            const double gbps   = static_cast<double>(wBytes * 2) / sec / 1e9;
             const double gflops = (4.0 * static_cast<double>(rows) * static_cast<double>(cols)) / sec / 1e9;
             recordAndPrint(report, BenchRecord { .suite = "dense", .name = "Q8_0_fused_swiglu", .shape = "512x2048", .batch = 1, .usPerIter = us, .gbps = gbps, .gflops = gflops });
         }
     }
-    const std::array<Compute::BufferId, 4> toFree { wg, wu, x, y.value_or(Compute::invalidBufferId) };
+    const std::array<compute::BufferId, 4> toFree { wg, wu, x, y.value_or(compute::invalidBufferId) };
     releaseComputeBuffers(backend, toFree);
 }
 
@@ -682,41 +684,41 @@ void benchFusedSwiGluQ80(Compute::Backend& backend, std::size_t targetBytes, Ben
 /// @param[in] targetBytes Target memory traffic per burst.
 /// @param[in,out] report Report accumulator.
 /// @throws std::bad_alloc if staging allocation fails.
-void benchDenseWave2Ops(Compute::Backend& backend, std::size_t targetBytes, BenchReport& report)
+void benchDenseWave2Ops(compute::Backend& backend, std::size_t targetBytes, BenchReport& report)
 {
-    constexpr std::size_t hc = 4;
-    constexpr std::size_t hidden = 2048;
-    constexpr std::size_t loDim = 256;
-    const std::size_t upBytes = hc * hidden * tensorRowBytes(Gguf::TensorType::Q8_0, loDim);
-    const Compute::BufferId resHc = allocFilledFloats(backend, hc * hidden, 0.1F);
-    const Compute::BufferId loInj = allocFilledFloats(backend, loDim + hc, 0.1F);
-    const Compute::BufferId upW = allocFilledWeights(backend, Gguf::TensorType::Q8_0, upBytes);
-    const std::expected<Compute::BufferId, Compute::ErrorCode> dst = backend.allocate(hidden * sizeof(float));
-    if (resHc != Compute::invalidBufferId && loInj != Compute::invalidBufferId && upW != Compute::invalidBufferId && dst) {
+    constexpr std::size_t hc                                       = 4;
+    constexpr std::size_t hidden                                   = 2048;
+    constexpr std::size_t loDim                                    = 256;
+    const std::size_t upBytes                                      = hc * hidden * tensorRowBytes(gguf::TensorType::Q8_0, loDim);
+    const compute::BufferId resHc                                  = allocFilledFloats(backend, hc * hidden, 0.1F);
+    const compute::BufferId loInj                                  = allocFilledFloats(backend, loDim + hc, 0.1F);
+    const compute::BufferId upW                                    = allocFilledWeights(backend, gguf::TensorType::Q8_0, upBytes);
+    const std::expected<compute::BufferId, compute::ErrorCode> dst = backend.allocate(hidden * sizeof(float));
+    if ((resHc != compute::invalidBufferId) && (loInj != compute::invalidBufferId) && (upW != compute::invalidBufferId) && dst.has_value()) {
         const double us = timeKernelBurst(backend, *dst, 4, itersFor(upBytes, targetBytes, 10, 120), [&]() {
-            return backend.hcUpCombineQ80(*dst, resHc, upW, loInj, hc, hidden, loDim, 1).has_value();
+            return backend.hcUpCombineQ80({ *dst, resHc, upW, loInj, hc, hidden, loDim, 1 }).has_value();
         });
         if (us > 0.0) {
             recordAndPrint(report, BenchRecord { .suite = "dense", .name = "hc_up_combine_q8_0", .shape = "4x2048x256", .batch = 1, .usPerIter = us, .gbps = static_cast<double>(upBytes) / (us * 1e-6) / 1e9 });
         }
     }
-    const std::array<Compute::BufferId, 4> hcFree { resHc, loInj, upW, dst.value_or(Compute::invalidBufferId) };
+    const std::array<compute::BufferId, 4> hcFree { resHc, loInj, upW, dst.value_or(compute::invalidBufferId) };
     releaseComputeBuffers(backend, hcFree);
 
-    constexpr std::size_t nExp = 256;
-    constexpr std::size_t topK = 8;
-    const Compute::BufferId rLogits = allocFilledFloats(backend, nExp, 1.0F);
-    const std::expected<Compute::BufferId, Compute::ErrorCode> rIds = backend.allocate(topK * sizeof(std::uint32_t));
-    const std::expected<Compute::BufferId, Compute::ErrorCode> rWs = backend.allocate(topK * sizeof(float));
-    if (rLogits != Compute::invalidBufferId && rIds && rWs) {
+    constexpr std::size_t nExp                                      = 256;
+    constexpr std::size_t topK                                      = 8;
+    const compute::BufferId rLogits                                 = allocFilledFloats(backend, nExp, 1.0F);
+    const std::expected<compute::BufferId, compute::ErrorCode> rIds = backend.allocate(topK * sizeof(std::uint32_t));
+    const std::expected<compute::BufferId, compute::ErrorCode> rWs  = backend.allocate(topK * sizeof(float));
+    if ((rLogits != compute::invalidBufferId) && rIds.has_value() && rWs.has_value()) {
         const double us = timeKernelBurst(backend, *rWs, 8, 200, [&]() {
-            return backend.moeTopKRouter(*rIds, *rWs, rLogits, nExp, topK, 1).has_value();
+            return backend.moeTopKRouter({ *rIds, *rWs, rLogits, nExp, topK, 1 }).has_value();
         });
         if (us > 0.0) {
             recordAndPrint(report, BenchRecord { .suite = "dense", .name = "moe_topk_router", .shape = "256->8", .batch = 1, .usPerIter = us });
         }
     }
-    const std::array<Compute::BufferId, 3> rFree { rLogits, rIds.value_or(Compute::invalidBufferId), rWs.value_or(Compute::invalidBufferId) };
+    const std::array<compute::BufferId, 3> rFree { rLogits, rIds.value_or(compute::invalidBufferId), rWs.value_or(compute::invalidBufferId) };
     releaseComputeBuffers(backend, rFree);
 }
 
@@ -725,42 +727,42 @@ void benchDenseWave2Ops(Compute::Backend& backend, std::size_t targetBytes, Benc
 /// @param[in] targetBytes Target memory traffic per burst.
 /// @param[in,out] report Report accumulator.
 /// @throws std::bad_alloc if staging allocation fails.
-void benchDenseNormAndArgmax(Compute::Backend& backend, std::size_t targetBytes, BenchReport& report)
+void benchDenseNormAndArgmax(compute::Backend& backend, std::size_t targetBytes, BenchReport& report)
 {
-    constexpr std::size_t hc = 4;
-    constexpr std::size_t hidden = 2048;
-    constexpr std::size_t loDim = 256;
-    const Compute::BufferId resHc = allocFilledFloats(backend, hc * hidden, 0.05F);
-    const std::expected<Compute::BufferId, Compute::ErrorCode> normOut = backend.allocate(hc * hidden * sizeof(float));
-    const Compute::BufferId blkOut = allocFilledFloats(backend, hidden, 0.05F);
-    const Compute::BufferId loInj = allocFilledFloats(backend, loDim + hc, 0.05F);
-    const Compute::BufferId nw = allocFilledFloats(backend, hc * hidden, 0.5F);
-    if (resHc != Compute::invalidBufferId && normOut && blkOut != Compute::invalidBufferId && loInj != Compute::invalidBufferId && nw != Compute::invalidBufferId) {
+    constexpr std::size_t hc                                           = 4;
+    constexpr std::size_t hidden                                       = 2048;
+    constexpr std::size_t loDim                                        = 256;
+    const compute::BufferId resHc                                      = allocFilledFloats(backend, hc * hidden, 0.05F);
+    const std::expected<compute::BufferId, compute::ErrorCode> normOut = backend.allocate(hc * hidden * sizeof(float));
+    const compute::BufferId blkOut                                     = allocFilledFloats(backend, hidden, 0.05F);
+    const compute::BufferId loInj                                      = allocFilledFloats(backend, loDim + hc, 0.05F);
+    const compute::BufferId nw                                         = allocFilledFloats(backend, hc * hidden, 0.5F);
+    if ((resHc != compute::invalidBufferId) && normOut.has_value() && (blkOut != compute::invalidBufferId) && (loInj != compute::invalidBufferId) && (nw != compute::invalidBufferId)) {
         const std::size_t bytes = (hc * hidden * 3 + hidden) * sizeof(float);
-        const double us = timeKernelBurst(backend, *normOut, 8, 200, [&]() {
-            return backend.hcResidualInjectAndNorm(*normOut, *normOut, blkOut, loInj, nw, loDim, hc, hidden, false, 1e-6F, hc, 1).has_value();
+        const double us         = timeKernelBurst(backend, *normOut, 8, 200, [&]() {
+            return backend.hcResidualInjectAndNorm({ *normOut, *normOut, blkOut, loInj, nw, loDim, hc, hidden, false, 1e-6F, hc, 1 }).has_value();
         });
         if (us > 0.0) {
             recordAndPrint(report, BenchRecord { .suite = "dense", .name = "hc_inj_and_norm", .shape = "4x2048", .batch = 1, .usPerIter = us, .gbps = static_cast<double>(bytes) / (us * 1e-6) / 1e9 });
         }
     }
-    const std::array<Compute::BufferId, 5> nFree { resHc, normOut.value_or(Compute::invalidBufferId), blkOut, loInj, nw };
+    const std::array<compute::BufferId, 5> nFree { resHc, normOut.value_or(compute::invalidBufferId), blkOut, loInj, nw };
     releaseComputeBuffers(backend, nFree);
 
-    constexpr std::size_t vocab = 248320;
-    const Compute::BufferId logits = allocFilledFloats(backend, vocab, 0.25F);
-    const std::expected<Compute::BufferId, Compute::ErrorCode> outVal = backend.allocate(sizeof(float));
-    const std::expected<Compute::BufferId, Compute::ErrorCode> outIdx = backend.allocate(sizeof(std::uint32_t));
-    if (logits != Compute::invalidBufferId && outVal && outIdx) {
+    constexpr std::size_t vocab                                       = 248320;
+    const compute::BufferId logits                                    = allocFilledFloats(backend, vocab, 0.25F);
+    const std::expected<compute::BufferId, compute::ErrorCode> outVal = backend.allocate(sizeof(float));
+    const std::expected<compute::BufferId, compute::ErrorCode> outIdx = backend.allocate(sizeof(std::uint32_t));
+    if ((logits != compute::invalidBufferId) && outVal.has_value() && outIdx.has_value()) {
         const std::size_t bytes = vocab * sizeof(float);
-        const double us = timeKernelBurst(backend, *outIdx, 4, itersFor(bytes, targetBytes, 10, 120), [&]() {
+        const double us         = timeKernelBurst(backend, *outIdx, 4, itersFor(bytes, targetBytes, 10, 120), [&]() {
             return backend.argmax(*outVal, *outIdx, logits, vocab).has_value();
         });
         if (us > 0.0) {
             recordAndPrint(report, BenchRecord { .suite = "dense", .name = "argmax", .shape = "248320", .batch = 1, .usPerIter = us, .gbps = static_cast<double>(bytes) / (us * 1e-6) / 1e9 });
         }
     }
-    const std::array<Compute::BufferId, 3> aFree { logits, outVal.value_or(Compute::invalidBufferId), outIdx.value_or(Compute::invalidBufferId) };
+    const std::array<compute::BufferId, 3> aFree { logits, outVal.value_or(compute::invalidBufferId), outIdx.value_or(compute::invalidBufferId) };
     releaseComputeBuffers(backend, aFree);
 }
 
@@ -769,14 +771,14 @@ void benchDenseNormAndArgmax(Compute::Backend& backend, std::size_t targetBytes,
 /// @param[in] targetBytes Target total bytes per burst.
 /// @param[in,out] report Report accumulator.
 /// @throws std::bad_alloc if host staging allocation fails.
-void runDenseSuite(Compute::Backend& backend, std::size_t targetBytes, BenchReport& report)
+void runDenseSuite(compute::Backend& backend, std::size_t targetBytes, BenchReport& report)
 {
     static constexpr std::array<MatrixShape, 3> shapes { { { 4096, 2048 }, { 8192, 2048 }, { 32768, 2048 } } };
-    static constexpr std::array<Gguf::TensorType, 4> types {
-        Gguf::TensorType::Q4_K, Gguf::TensorType::Q5_K, Gguf::TensorType::Q6_K, Gguf::TensorType::Q8_0
+    static constexpr std::array<gguf::TensorType, 4> types {
+        gguf::TensorType::Q4_K, gguf::TensorType::Q5_K, gguf::TensorType::Q6_K, gguf::TensorType::Q8_0
     };
     for (const MatrixShape& sh : shapes) {
-        for (const Gguf::TensorType ty : types) {
+        for (const gguf::TensorType ty : types) {
             benchDenseTypeSweep(backend, sh, ty, targetBytes, report);
         }
     }
@@ -791,11 +793,11 @@ void runDenseSuite(Compute::Backend& backend, std::size_t targetBytes, BenchRepo
         { 248320, 2048 },
     } };
     for (const MatrixShape& sh : q8DecodeShapes) {
-        benchDenseSingleDecode(backend, sh, Gguf::TensorType::Q8_0, targetBytes, report);
+        benchDenseSingleDecode(backend, sh, gguf::TensorType::Q8_0, targetBytes, report);
     }
     benchFusedSwiGluQ80(backend, targetBytes, report);
-    benchDenseSingleDecode(backend, MatrixShape { 256, 2048 }, Gguf::TensorType::F32, targetBytes, report);
-    benchDenseSingleDecode(backend, MatrixShape { 1, 2048 }, Gguf::TensorType::F32, targetBytes, report);
+    benchDenseSingleDecode(backend, MatrixShape { 256, 2048 }, gguf::TensorType::F32, targetBytes, report);
+    benchDenseSingleDecode(backend, MatrixShape { 1, 2048 }, gguf::TensorType::F32, targetBytes, report);
     benchDenseWave2Ops(backend, targetBytes, report);
     benchDenseNormAndArgmax(backend, targetBytes, report);
 }
@@ -810,20 +812,20 @@ struct MoeShape {
 
 /// @brief Device buffers allocated for one MoE shape sweep.
 struct MoeBuffers {
-    Compute::BufferId x { Compute::invalidBufferId }; ///< Input activations.
-    Compute::BufferId dst { Compute::invalidBufferId }; ///< Output activations.
-    Compute::BufferId expIds { Compute::invalidBufferId }; ///< Expert ID table.
-    Compute::BufferId expOff { Compute::invalidBufferId }; ///< CSR expert offsets.
-    Compute::BufferId sortedSlots { Compute::invalidBufferId }; ///< CSR sorted slot map.
+    compute::BufferId x { compute::invalidBufferId }; ///< Input activations.
+    compute::BufferId dst { compute::invalidBufferId }; ///< Output activations.
+    compute::BufferId expIds { compute::invalidBufferId }; ///< Expert ID table.
+    compute::BufferId expOff { compute::invalidBufferId }; ///< CSR expert offsets.
+    compute::BufferId sortedSlots { compute::invalidBufferId }; ///< CSR sorted slot map.
 };
 
 /// @brief Parameters bundled for one MoE `(shape, type)` sweep.
 struct MoeSweepParams {
     const MoeShape* shape { nullptr }; ///< MoE shape descriptor.
     const MoeBuffers* bufs { nullptr }; ///< Shared device buffers.
-    Gguf::TensorType type { Gguf::TensorType::Q4_K }; ///< Quantization format.
-    Compute::BufferId wGate { Compute::invalidBufferId }; ///< Gate weight buffer.
-    Compute::BufferId wUp { Compute::invalidBufferId }; ///< Optional up weight buffer.
+    gguf::TensorType type { gguf::TensorType::Q4_K }; ///< Quantization format.
+    compute::BufferId wGate { compute::invalidBufferId }; ///< Gate weight buffer.
+    compute::BufferId wUp { compute::invalidBufferId }; ///< Optional up weight buffer.
     const std::vector<std::uint32_t>* idsHost { nullptr }; ///< Host expert assignment table.
     std::size_t targetBytes { 0 }; ///< Target memory traffic per burst.
 };
@@ -852,33 +854,33 @@ struct MoeSweepParams {
 /// @param[in] p Bundled sweep parameters.
 /// @param[in,out] report Report accumulator.
 /// @throws std::bad_alloc if host tracking fails.
-void benchMoeTypeBatch(Compute::Backend& backend, const MoeSweepParams& p, BenchReport& report)
+void benchMoeTypeBatch(compute::Backend& backend, const MoeSweepParams& p, BenchReport& report)
 {
     constexpr std::size_t nExp = 256;
     constexpr std::size_t topK = 8;
     static constexpr std::array<std::size_t, 5> batches { 1, 2, 4, 8, 128 };
-    const MoeShape& sh = *p.shape;
-    const MoeBuffers& bufs = *p.bufs;
+    const MoeShape& sh            = *p.shape;
+    const MoeBuffers& bufs        = *p.bufs;
     const std::size_t oneExpBytes = sh.rows * tensorRowBytes(p.type, sh.cols);
     for (const std::size_t b : batches) {
-        const std::size_t active = b * topK;
+        const std::size_t active    = b * topK;
         const std::size_t readBytes = countUniqueExperts(*p.idsHost, active, nExp) * oneExpBytes * (sh.isGateUp ? 2ULL : 1ULL);
-        const std::size_t iters = itersFor(readBytes, p.targetBytes, 3, 60);
+        const std::size_t iters     = itersFor(readBytes, p.targetBytes, 3, 60);
         if (b >= 2) {
             (void)backend.moeBuildExpertSchedule(bufs.expOff, bufs.sortedSlots, bufs.expIds, active, nExp);
         }
         const double us = timeKernelBurst(backend, bufs.dst, 2, iters, [&]() {
             if (b == 1) {
                 return sh.isGateUp
-                    ? backend.moeFusedSwiGlu(bufs.dst, p.wGate, p.wUp, p.type, bufs.x, bufs.expIds, sh.rows, sh.cols, active, topK).has_value()
-                    : backend.moeMatVec(bufs.dst, p.wGate, p.type, bufs.x, bufs.expIds, sh.rows, sh.cols, active, true, 1).has_value();
+                    ? backend.moeFusedSwiGlu({ bufs.dst, p.wGate, p.wUp, p.type, bufs.x, bufs.expIds, sh.rows, sh.cols, active, topK }).has_value()
+                    : backend.moeMatVec({ bufs.dst, p.wGate, p.type, bufs.x, bufs.expIds, sh.rows, sh.cols, active, true, 1 }).has_value();
             }
             return sh.isGateUp
-                ? backend.moeGroupedFusedSwiGlu(bufs.dst, p.wGate, p.wUp, p.type, bufs.x, bufs.expIds, bufs.expOff, bufs.sortedSlots, sh.rows, sh.cols, nExp, active, topK).has_value()
-                : backend.moeGroupedMatMul(bufs.dst, p.wGate, p.type, bufs.x, bufs.expIds, bufs.expOff, bufs.sortedSlots, sh.rows, sh.cols, nExp, active, 1).has_value();
+                ? backend.moeGroupedFusedSwiGlu({ bufs.dst, p.wGate, p.wUp, p.type, bufs.x, bufs.expIds, bufs.expOff, bufs.sortedSlots, sh.rows, sh.cols, nExp, active, topK }).has_value()
+                : backend.moeGroupedMatMul({ bufs.dst, p.wGate, p.type, bufs.x, bufs.expIds, bufs.expOff, bufs.sortedSlots, sh.rows, sh.cols, nExp, active, 1 }).has_value();
         });
         if (us > 0.0) {
-            const double gbps = static_cast<double>(readBytes) / (us * 1e-6) / 1e9;
+            const double gbps  = static_cast<double>(readBytes) / (us * 1e-6) / 1e9;
             const double flops = 2.0 * static_cast<double>(sh.rows) * static_cast<double>(sh.cols) * static_cast<double>(active) * (sh.isGateUp ? 2.0 : 1.0);
             recordAndPrint(report, BenchRecord { .suite = "moe", .name = std::string(typeLabel(p.type)) + (sh.isGateUp ? "_swiglu" : "_down"), .shape = std::string(sh.label), .batch = b, .usPerIter = us, .gbps = gbps, .gflops = flops / (us * 1e-6) / 1e9 });
         }
@@ -893,43 +895,43 @@ void benchMoeTypeBatch(Compute::Backend& backend, const MoeSweepParams& p, Bench
 /// @param[in,out] report Report accumulator.
 /// @throws std::bad_alloc if staging allocation fails.
 void benchMoeShape(
-    Compute::Backend& backend,
+    compute::Backend& backend,
     const MoeShape& sh,
     const std::vector<std::uint32_t>& idsHost,
     std::size_t targetBytes,
     BenchReport& report)
 {
-    constexpr std::size_t nExp = 256;
-    constexpr std::size_t maxBatch = 128;
+    constexpr std::size_t nExp      = 256;
+    constexpr std::size_t maxBatch  = 128;
     constexpr std::size_t maxActive = maxBatch * 8;
-    static constexpr std::array<Gguf::TensorType, 4> types {
-        Gguf::TensorType::Q4_K, Gguf::TensorType::Q5_K, Gguf::TensorType::Q6_K, Gguf::TensorType::IQ4_XS
+    static constexpr std::array<gguf::TensorType, 4> types {
+        gguf::TensorType::Q4_K, gguf::TensorType::Q5_K, gguf::TensorType::Q6_K, gguf::TensorType::IQ4_XS
     };
     const MoeBuffers bufs {
-        .x = allocFilledFloats(backend, (sh.isGateUp ? maxBatch : maxActive) * sh.cols, 0.1F),
-        .dst = backend.allocate(maxActive * sh.rows * sizeof(float)).value_or(Compute::invalidBufferId),
-        .expIds = backend.allocate(maxActive * sizeof(std::uint32_t)).value_or(Compute::invalidBufferId),
-        .expOff = backend.allocate((nExp + 1) * sizeof(std::uint32_t)).value_or(Compute::invalidBufferId),
-        .sortedSlots = backend.allocate(maxActive * sizeof(std::uint32_t)).value_or(Compute::invalidBufferId),
+        .x           = allocFilledFloats(backend, (sh.isGateUp ? maxBatch : maxActive) * sh.cols, 0.1F),
+        .dst         = backend.allocate(maxActive * sh.rows * sizeof(float)).value_or(compute::invalidBufferId),
+        .expIds      = backend.allocate(maxActive * sizeof(std::uint32_t)).value_or(compute::invalidBufferId),
+        .expOff      = backend.allocate((nExp + 1) * sizeof(std::uint32_t)).value_or(compute::invalidBufferId),
+        .sortedSlots = backend.allocate(maxActive * sizeof(std::uint32_t)).value_or(compute::invalidBufferId),
     };
-    const std::array<Compute::BufferId, 5> toFree { bufs.x, bufs.dst, bufs.expIds, bufs.expOff, bufs.sortedSlots };
-    if (std::any_of(toFree.begin(), toFree.end(), [](Compute::BufferId id) noexcept { return id == Compute::invalidBufferId; })) {
+    const std::array<compute::BufferId, 5> toFree { bufs.x, bufs.dst, bufs.expIds, bufs.expOff, bufs.sortedSlots };
+    if (std::any_of(toFree.begin(), toFree.end(), [](compute::BufferId id) noexcept { return id == compute::invalidBufferId; })) {
         releaseComputeBuffers(backend, toFree);
         return;
     }
     (void)backend.upload(bufs.expIds, std::as_bytes(std::span(idsHost)));
-    for (const Gguf::TensorType ty : types) {
-        if (sh.isGateUp && ty == Gguf::TensorType::Q6_K) {
+    for (const gguf::TensorType ty : types) {
+        if (sh.isGateUp && (ty == gguf::TensorType::Q6_K)) {
             continue;
         }
-        const std::size_t totalW = nExp * sh.rows * tensorRowBytes(ty, sh.cols);
-        const Compute::BufferId wGate = allocFilledWeights(backend, ty, totalW);
-        const Compute::BufferId wUp = sh.isGateUp ? allocFilledWeights(backend, ty, totalW) : Compute::invalidBufferId;
-        if (wGate != Compute::invalidBufferId && (!sh.isGateUp || wUp != Compute::invalidBufferId)) {
+        const std::size_t totalW      = nExp * sh.rows * tensorRowBytes(ty, sh.cols);
+        const compute::BufferId wGate = allocFilledWeights(backend, ty, totalW);
+        const compute::BufferId wUp   = sh.isGateUp ? allocFilledWeights(backend, ty, totalW) : compute::invalidBufferId;
+        if (wGate != compute::invalidBufferId && (!sh.isGateUp || wUp != compute::invalidBufferId)) {
             const MoeSweepParams p { .shape = &sh, .bufs = &bufs, .type = ty, .wGate = wGate, .wUp = wUp, .idsHost = &idsHost, .targetBytes = targetBytes };
             benchMoeTypeBatch(backend, p, report);
         }
-        const std::array<Compute::BufferId, 2> wFree { wGate, wUp };
+        const std::array<compute::BufferId, 2> wFree { wGate, wUp };
         releaseComputeBuffers(backend, wFree);
     }
     releaseComputeBuffers(backend, toFree);
@@ -940,10 +942,10 @@ void benchMoeShape(
 /// @param[in] targetBytes Target total bytes per burst.
 /// @param[in,out] report Report accumulator.
 /// @throws std::bad_alloc if host staging allocation fails.
-void runMoeSuite(Compute::Backend& backend, std::size_t targetBytes, BenchReport& report)
+void runMoeSuite(compute::Backend& backend, std::size_t targetBytes, BenchReport& report)
 {
-    constexpr std::size_t nExp = 256;
-    constexpr std::size_t topK = 8;
+    constexpr std::size_t nExp      = 256;
+    constexpr std::size_t topK      = 8;
     constexpr std::size_t maxActive = 128 * topK;
     static constexpr std::array<MoeShape, 4> shapes { {
         { "pp_gu_512x2048", 512, 2048, true },
@@ -969,28 +971,28 @@ struct AttnCfg {
 
 /// @brief Device buffers allocated for one attention configuration sweep.
 struct AttnBuffers {
-    Compute::BufferId kCache { Compute::invalidBufferId }; ///< Quantised key cache.
-    Compute::BufferId vCache { Compute::invalidBufferId }; ///< Quantised value cache.
-    Compute::BufferId qDec { Compute::invalidBufferId }; ///< Decode query vector.
-    Compute::BufferId outDec { Compute::invalidBufferId }; ///< Decode output vector.
-    Compute::BufferId qPre { Compute::invalidBufferId }; ///< Prefill query matrix.
-    Compute::BufferId outPre { Compute::invalidBufferId }; ///< Prefill output matrix.
-    Compute::BufferId idxKRaw { Compute::invalidBufferId }; ///< Raw QSA index keys.
-    Compute::BufferId idxQPre { Compute::invalidBufferId }; ///< Prefill QSA index queries.
-    Compute::BufferId idxKNorm { Compute::invalidBufferId }; ///< QSA key norm weights.
-    Compute::BufferId idxRing { Compute::invalidBufferId }; ///< QSA pooling ring buffer.
-    Compute::BufferId idxPool { Compute::invalidBufferId }; ///< Pooled QSA key buffer.
-    Compute::BufferId selIdx { Compute::invalidBufferId }; ///< Selected sparse block indices.
-    Compute::BufferId selCnt { Compute::invalidBufferId }; ///< Selected sparse block counts.
+    compute::BufferId kCache { compute::invalidBufferId }; ///< Quantised key cache.
+    compute::BufferId vCache { compute::invalidBufferId }; ///< Quantised value cache.
+    compute::BufferId qDec { compute::invalidBufferId }; ///< Decode query vector.
+    compute::BufferId outDec { compute::invalidBufferId }; ///< Decode output vector.
+    compute::BufferId qPre { compute::invalidBufferId }; ///< Prefill query matrix.
+    compute::BufferId outPre { compute::invalidBufferId }; ///< Prefill output matrix.
+    compute::BufferId idxKRaw { compute::invalidBufferId }; ///< Raw QSA index keys.
+    compute::BufferId idxQPre { compute::invalidBufferId }; ///< Prefill QSA index queries.
+    compute::BufferId idxKNorm { compute::invalidBufferId }; ///< QSA key norm weights.
+    compute::BufferId idxRing { compute::invalidBufferId }; ///< QSA pooling ring buffer.
+    compute::BufferId idxPool { compute::invalidBufferId }; ///< Pooled QSA key buffer.
+    compute::BufferId selIdx { compute::invalidBufferId }; ///< Selected sparse block indices.
+    compute::BufferId selCnt { compute::invalidBufferId }; ///< Selected sparse block counts.
 };
 
 /// @brief Releases all buffers inside `AttnBuffers`.
 /// @param[in,out] backend Active compute backend.
 /// @param[in] b Buffer bundle.
 /// @throws None (noexcept).
-void freeAttnBuffers(Compute::Backend& backend, const AttnBuffers& b) noexcept
+void freeAttnBuffers(compute::Backend& backend, const AttnBuffers& b) noexcept
 {
-    const std::array<Compute::BufferId, 13> all {
+    const std::array<compute::BufferId, 13> all {
         b.kCache, b.vCache, b.qDec, b.outDec, b.qPre, b.outPre,
         b.idxKRaw, b.idxQPre, b.idxKNorm, b.idxRing, b.idxPool, b.selIdx, b.selCnt
     };
@@ -1003,11 +1005,11 @@ void freeAttnBuffers(Compute::Backend& backend, const AttnBuffers& b) noexcept
 /// @throws None (noexcept).
 [[nodiscard]] bool attnBuffersValid(const AttnBuffers& b) noexcept
 {
-    const std::array<Compute::BufferId, 13> all {
+    const std::array<compute::BufferId, 13> all {
         b.kCache, b.vCache, b.qDec, b.outDec, b.qPre, b.outPre,
         b.idxKRaw, b.idxQPre, b.idxKNorm, b.idxRing, b.idxPool, b.selIdx, b.selCnt
     };
-    return std::all_of(all.begin(), all.end(), [](Compute::BufferId id) noexcept { return id != Compute::invalidBufferId; });
+    return std::all_of(all.begin(), all.end(), [](compute::BufferId id) noexcept { return id != compute::invalidBufferId; });
 }
 
 /// @brief Runs decode attention kernels for one `(cfg, sl)` point.
@@ -1018,33 +1020,33 @@ void freeAttnBuffers(Compute::Backend& backend, const AttnBuffers& b) noexcept
 /// @param[in,out] report Report accumulator.
 /// @throws std::bad_alloc if formatting shape labels fails.
 void benchAttentionDecode(
-    Compute::Backend& backend,
+    compute::Backend& backend,
     const AttnCfg& cfg,
     const AttnBuffers& b,
     std::size_t sl,
     BenchReport& report)
 {
     constexpr std::size_t headDim = 256;
-    constexpr std::size_t cr = 4;
-    constexpr std::size_t topK = 2048;
-    constexpr std::size_t maxSel = (topK / cr) * cr + (cr - 1);
-    const std::size_t rowBytes = Compute::kvCacheRowBytes(Compute::KvCacheType::Q4_0, cfg.kvHeads * headDim);
-    const float scale = 1.0F / std::sqrt(static_cast<float>(headDim));
-    const std::string sh = std::string(cfg.label) + "_s" + std::to_string(sl);
-    const double dUs = timeKernelBurst(backend, b.outDec, 2, 10, [&]() {
-        return backend.gqaAttention(b.outDec, b.qDec, b.kCache, b.vCache, cfg.qHeads, cfg.kvHeads, headDim, sl, scale, Compute::KvCacheType::Q4_0).has_value();
+    constexpr std::size_t cr      = 4;
+    constexpr std::size_t topK    = 2048;
+    constexpr std::size_t maxSel  = (topK / cr) * cr + (cr - 1);
+    const std::size_t rowBytes    = compute::kvCacheRowBytes(compute::KvCacheType::Q4_0, cfg.kvHeads * headDim);
+    const float scale             = 1.0F / std::sqrt(static_cast<float>(headDim));
+    const std::string sh          = std::string(cfg.label) + "_s" + std::to_string(sl);
+    const double dUs              = timeKernelBurst(backend, b.outDec, 2, 10, [&]() {
+        return backend.gqaAttention({ b.outDec, b.qDec, b.kCache, b.vCache, cfg.qHeads, cfg.kvHeads, headDim, sl, scale, compute::KvCacheType::Q4_0 }).has_value();
     });
     if (dUs > 0.0) {
         recordAndPrint(report, BenchRecord { .suite = "attn", .name = "decode_dense_q4_0", .shape = sh, .batch = 1, .usPerIter = dUs, .gbps = (static_cast<double>(sl * rowBytes) * 2.0) / (dUs * 1e-6) / 1e9 });
     }
     const double qsUs = timeKernelBurst(backend, b.selCnt, 2, 10, [&]() {
-        return backend.qsaScoreAndSelectTopK(b.selIdx, b.selCnt, b.idxQPre, b.idxPool, sl - 1, 1, 4, 128, cr, topK).has_value();
+        return backend.qsaScoreAndSelectTopK({ b.selIdx, b.selCnt, b.idxQPre, b.idxPool, sl - 1, 1, 4, 128, cr, topK }).has_value();
     });
     if (qsUs > 0.0) {
         recordAndPrint(report, BenchRecord { .suite = "attn", .name = "qsa_score_topk_dec", .shape = sh, .batch = 1, .usPerIter = qsUs });
     }
     const double spUs = timeKernelBurst(backend, b.outDec, 2, 10, [&]() {
-        return backend.gqaAttentionSparse(b.outDec, b.qDec, b.kCache, b.vCache, b.selIdx, b.selCnt, cfg.qHeads, cfg.kvHeads, headDim, maxSel, scale, Compute::KvCacheType::Q4_0).has_value();
+        return backend.gqaAttentionSparse({ b.outDec, b.qDec, b.kCache, b.vCache, b.selIdx, b.selCnt, cfg.qHeads, cfg.kvHeads, headDim, maxSel, scale, compute::KvCacheType::Q4_0 }).has_value();
     });
     if (spUs > 0.0) {
         recordAndPrint(report, BenchRecord { .suite = "attn", .name = "decode_sparse_q4_0", .shape = sh, .batch = 1, .usPerIter = spUs, .gbps = (static_cast<double>(topK * rowBytes) * 2.0) / (spUs * 1e-6) / 1e9 });
@@ -1059,38 +1061,38 @@ void benchAttentionDecode(
 /// @param[in,out] report Report accumulator.
 /// @throws std::bad_alloc if formatting shape labels fails.
 void benchAttentionPrefill(
-    Compute::Backend& backend,
+    compute::Backend& backend,
     const AttnCfg& cfg,
     const AttnBuffers& b,
     std::size_t sl,
     BenchReport& report)
 {
     constexpr std::size_t headDim = 256;
-    constexpr std::size_t cr = 4;
-    constexpr std::size_t topK = 2048;
-    constexpr std::size_t maxSel = (topK / cr) * cr + (cr - 1);
-    const float scale = 1.0F / std::sqrt(static_cast<float>(headDim));
-    const std::string sh = std::string(cfg.label) + "_s" + std::to_string(sl);
-    const double pdUs = timeKernelBurst(backend, b.outPre, 1, 3, [&]() {
-        return backend.gqaAttentionBatch(b.outPre, b.qPre, b.kCache, b.vCache, cfg.qHeads, cfg.kvHeads, headDim, sl, 512, scale, Compute::KvCacheType::Q4_0).has_value();
+    constexpr std::size_t cr      = 4;
+    constexpr std::size_t topK    = 2048;
+    constexpr std::size_t maxSel  = (topK / cr) * cr + (cr - 1);
+    const float scale             = 1.0F / std::sqrt(static_cast<float>(headDim));
+    const std::string sh          = std::string(cfg.label) + "_s" + std::to_string(sl);
+    const double pdUs             = timeKernelBurst(backend, b.outPre, 1, 3, [&]() {
+        return backend.gqaAttentionBatch({ b.outPre, b.qPre, b.kCache, b.vCache, cfg.qHeads, cfg.kvHeads, headDim, sl, 512, scale, compute::KvCacheType::Q4_0 }).has_value();
     });
     if (pdUs > 0.0) {
         recordAndPrint(report, BenchRecord { .suite = "attn", .name = "prefill_dense_q4_0", .shape = sh, .batch = 512, .usPerIter = pdUs });
     }
     const double ppUs = timeKernelBurst(backend, b.idxPool, 1, 5, [&]() {
-        return backend.qsaAppendAndPoolKeys(b.idxPool, b.idxRing, b.idxKRaw, b.idxKNorm, sl, 512, 128, cr, 0, 10000000.0F, 64, 1e-6F).has_value();
+        return backend.qsaAppendAndPoolKeys({ b.idxPool, b.idxRing, b.idxKRaw, b.idxKNorm, sl, 512, 128, cr, 0, 10000000.0F, 64, 1e-6F }).has_value();
     });
     if (ppUs > 0.0) {
         recordAndPrint(report, BenchRecord { .suite = "attn", .name = "qsa_pool_keys", .shape = sh, .batch = 512, .usPerIter = ppUs });
     }
     const double psUs = timeKernelBurst(backend, b.selCnt, 1, 3, [&]() {
-        return backend.qsaScoreAndSelectTopK(b.selIdx, b.selCnt, b.idxQPre, b.idxPool, sl, 512, 4, 128, cr, topK).has_value();
+        return backend.qsaScoreAndSelectTopK({ b.selIdx, b.selCnt, b.idxQPre, b.idxPool, sl, 512, 4, 128, cr, topK }).has_value();
     });
     if (psUs > 0.0) {
         recordAndPrint(report, BenchRecord { .suite = "attn", .name = "qsa_score_topk_pre", .shape = sh, .batch = 512, .usPerIter = psUs });
     }
     const double pSpUs = timeKernelBurst(backend, b.outPre, 1, 3, [&]() {
-        return backend.gqaAttentionBatchSparse(b.outPre, b.qPre, b.kCache, b.vCache, b.selIdx, b.selCnt, maxSel, cfg.qHeads, cfg.kvHeads, headDim, 512, scale, Compute::KvCacheType::Q4_0).has_value();
+        return backend.gqaAttentionBatchSparse({ b.outPre, b.qPre, b.kCache, b.vCache, b.selIdx, b.selCnt, maxSel, cfg.qHeads, cfg.kvHeads, headDim, 512, scale, compute::KvCacheType::Q4_0 }).has_value();
     });
     if (pSpUs > 0.0) {
         recordAndPrint(report, BenchRecord { .suite = "attn", .name = "prefill_sparse_q4_0", .shape = sh, .batch = 512, .usPerIter = pSpUs });
@@ -1105,7 +1107,7 @@ void benchAttentionPrefill(
 /// @param[in,out] report Report accumulator.
 /// @throws std::bad_alloc if formatting shape labels fails.
 void benchAttentionPoint(
-    Compute::Backend& backend,
+    compute::Backend& backend,
     const AttnCfg& cfg,
     const AttnBuffers& b,
     std::size_t sl,
@@ -1119,34 +1121,34 @@ void benchAttentionPoint(
 /// @param[in,out] backend Active compute backend.
 /// @param[in,out] report Report accumulator.
 /// @throws std::bad_alloc if host staging allocation fails.
-void runAttentionSuite(Compute::Backend& backend, BenchReport& report)
+void runAttentionSuite(compute::Backend& backend, BenchReport& report)
 {
-    constexpr std::size_t headDim = 256;
+    constexpr std::size_t headDim  = 256;
     constexpr std::size_t idxHeads = 4;
-    constexpr std::size_t idxDim = 128;
-    constexpr std::size_t cr = 4;
-    constexpr std::size_t maxSel = (2048 / cr) * cr + (cr - 1);
-    constexpr std::size_t maxSeq = 32768 + 512;
+    constexpr std::size_t idxDim   = 128;
+    constexpr std::size_t cr       = 4;
+    constexpr std::size_t maxSel   = (2048 / cr) * cr + (cr - 1);
+    constexpr std::size_t maxSeq   = static_cast<unsigned long>(32768 + 512);
     constexpr std::size_t maxPools = maxSeq / cr + 1;
     static constexpr std::array<AttnCfg, 2> cfgs { { { "pp_16q2kv", 16, 2 }, { "tp_8q1kv", 8, 1 } } };
     static constexpr std::array<std::size_t, 3> seqLens { 8192, 16384, 32768 };
 
     for (const AttnCfg& cfg : cfgs) {
-        const std::size_t rowBytes = Compute::kvCacheRowBytes(Compute::KvCacheType::Q4_0, cfg.kvHeads * headDim);
+        const std::size_t rowBytes = compute::kvCacheRowBytes(compute::KvCacheType::Q4_0, cfg.kvHeads * headDim);
         const AttnBuffers b {
-            .kCache = allocFilledWeights(backend, Gguf::TensorType::Q4_0, maxSeq * rowBytes),
-            .vCache = allocFilledWeights(backend, Gguf::TensorType::Q4_0, maxSeq * rowBytes),
-            .qDec = allocFilledFloats(backend, cfg.qHeads * headDim, 0.1F),
-            .outDec = backend.allocate(cfg.qHeads * headDim * sizeof(float)).value_or(Compute::invalidBufferId),
-            .qPre = allocFilledFloats(backend, 512 * cfg.qHeads * headDim, 0.1F),
-            .outPre = backend.allocate(512 * cfg.qHeads * headDim * sizeof(float)).value_or(Compute::invalidBufferId),
-            .idxKRaw = allocFilledFloats(backend, 512 * idxDim, 0.1F),
-            .idxQPre = allocFilledFloats(backend, 512 * idxHeads * idxDim, 0.1F),
+            .kCache   = allocFilledWeights(backend, gguf::TensorType::Q4_0, maxSeq * rowBytes),
+            .vCache   = allocFilledWeights(backend, gguf::TensorType::Q4_0, maxSeq * rowBytes),
+            .qDec     = allocFilledFloats(backend, cfg.qHeads * headDim, 0.1F),
+            .outDec   = backend.allocate(cfg.qHeads * headDim * sizeof(float)).value_or(compute::invalidBufferId),
+            .qPre     = allocFilledFloats(backend, 512 * cfg.qHeads * headDim, 0.1F),
+            .outPre   = backend.allocate(512 * cfg.qHeads * headDim * sizeof(float)).value_or(compute::invalidBufferId),
+            .idxKRaw  = allocFilledFloats(backend, 512 * idxDim, 0.1F),
+            .idxQPre  = allocFilledFloats(backend, 512 * idxHeads * idxDim, 0.1F),
             .idxKNorm = allocFilledFloats(backend, idxDim, 1.0F),
-            .idxRing = allocFilledFloats(backend, 16 * idxDim, 0.1F),
-            .idxPool = allocFilledWeights(backend, Gguf::TensorType::F16, maxPools * idxDim * sizeof(std::uint16_t)),
-            .selIdx = backend.allocate(512 * maxSel * sizeof(std::uint32_t)).value_or(Compute::invalidBufferId),
-            .selCnt = backend.allocate(512 * sizeof(std::uint32_t)).value_or(Compute::invalidBufferId),
+            .idxRing  = allocFilledFloats(backend, 16 * idxDim, 0.1F),
+            .idxPool  = allocFilledWeights(backend, gguf::TensorType::F16, maxPools * idxDim * sizeof(std::uint16_t)),
+            .selIdx   = backend.allocate(512 * maxSel * sizeof(std::uint32_t)).value_or(compute::invalidBufferId),
+            .selCnt   = backend.allocate(512 * sizeof(std::uint32_t)).value_or(compute::invalidBufferId),
         };
         if (attnBuffersValid(b)) {
             for (const std::size_t sl : seqLens) {
@@ -1162,26 +1164,26 @@ void runAttentionSuite(Compute::Backend& backend, BenchReport& report)
 /// @param[in] nh Head count.
 /// @param[in,out] report Report accumulator.
 /// @throws std::bad_alloc if staging allocation fails.
-void benchDeltaNetHeads(Compute::Backend& backend, std::size_t nh, BenchReport& report)
+void benchDeltaNetHeads(compute::Backend& backend, std::size_t nh, BenchReport& report)
 {
     constexpr std::size_t headDim = 128;
     static constexpr std::array<std::size_t, 4> batches { 1, 4, 64, 512 };
-    const std::size_t maxB = batches.back();
-    const Compute::BufferId state = allocFilledFloats(backend, nh * headDim * headDim, 0.05F);
-    const Compute::BufferId q = allocFilledFloats(backend, maxB * nh * headDim, 0.1F);
-    const Compute::BufferId k = allocFilledFloats(backend, maxB * nh * headDim, 0.1F);
-    const Compute::BufferId v = allocFilledFloats(backend, maxB * nh * headDim, 0.1F);
-    const Compute::BufferId dec = allocFilledFloats(backend, maxB * nh, 0.9F);
-    const Compute::BufferId beta = allocFilledFloats(backend, maxB * nh, 0.2F);
-    const Compute::BufferId out = backend.allocate(maxB * nh * headDim * sizeof(float)).value_or(Compute::invalidBufferId);
-    const std::array<Compute::BufferId, 7> all { state, q, k, v, dec, beta, out };
-    if (std::all_of(all.begin(), all.end(), [](Compute::BufferId id) noexcept { return id != Compute::invalidBufferId; })) {
+    const std::size_t maxB        = batches.back();
+    const compute::BufferId state = allocFilledFloats(backend, nh * headDim * headDim, 0.05F);
+    const compute::BufferId q     = allocFilledFloats(backend, maxB * nh * headDim, 0.1F);
+    const compute::BufferId k     = allocFilledFloats(backend, maxB * nh * headDim, 0.1F);
+    const compute::BufferId v     = allocFilledFloats(backend, maxB * nh * headDim, 0.1F);
+    const compute::BufferId dec   = allocFilledFloats(backend, maxB * nh, 0.9F);
+    const compute::BufferId beta  = allocFilledFloats(backend, maxB * nh, 0.2F);
+    const compute::BufferId out   = backend.allocate(maxB * nh * headDim * sizeof(float)).value_or(compute::invalidBufferId);
+    const std::array<compute::BufferId, 7> all { state, q, k, v, dec, beta, out };
+    if (std::all_of(all.begin(), all.end(), [](compute::BufferId id) noexcept { return id != compute::invalidBufferId; })) {
         const std::string sh = std::to_string(nh) + "hxd" + std::to_string(headDim);
         for (const std::size_t b : batches) {
             const double us = timeKernelBurst(backend, out, 2, (b >= 64) ? 5U : 20U, [&]() {
                 return (b == 1)
-                    ? backend.gatedDeltaNetStep(out, state, q, k, v, dec, beta, nh, headDim).has_value()
-                    : backend.gatedDeltaNetBatch(out, state, q, k, v, dec, beta, nh, headDim, b).has_value();
+                    ? backend.gatedDeltaNetStep({ out, state, q, k, v, dec, beta, nh, headDim }).has_value()
+                    : backend.gatedDeltaNetBatch({ out, state, q, k, v, dec, beta, nh, headDim, b }).has_value();
             });
             if (us > 0.0) {
                 const double stateBytes = static_cast<double>(nh * headDim * headDim * sizeof(float)) * 2.0;
@@ -1196,7 +1198,7 @@ void benchDeltaNetHeads(Compute::Backend& backend, std::size_t nh, BenchReport& 
 /// @param[in,out] backend Active compute backend.
 /// @param[in,out] report Report accumulator.
 /// @throws std::bad_alloc if host staging allocation fails.
-void runDeltaNetSuite(Compute::Backend& backend, BenchReport& report)
+void runDeltaNetSuite(compute::Backend& backend, BenchReport& report)
 {
     benchDeltaNetHeads(backend, 32, report);
     benchDeltaNetHeads(backend, 16, report);
@@ -1206,7 +1208,7 @@ void runDeltaNetSuite(Compute::Backend& backend, BenchReport& report)
 /// @param[in,out] backend Active compute backend.
 /// @param[in,out] report Report accumulator.
 /// @throws std::bad_alloc if host staging allocation fails.
-void runPcieSuite(Compute::Backend& backend, BenchReport& report)
+void runPcieSuite(compute::Backend& backend, BenchReport& report)
 {
     static constexpr std::array<std::size_t, 6> sizes {
         8ULL * 1024ULL, 32ULL * 1024ULL, 256ULL * 1024ULL,
@@ -1214,7 +1216,7 @@ void runPcieSuite(Compute::Backend& backend, BenchReport& report)
     };
     for (const std::size_t sz : sizes) {
         std::vector<std::byte> host(sz, std::byte { 0x42 });
-        const std::expected<Compute::BufferId, Compute::ErrorCode> dev = backend.allocate(sz);
+        const std::expected<compute::BufferId, compute::ErrorCode> dev = backend.allocate(sz);
         if (!dev) {
             continue;
         }
@@ -1250,28 +1252,28 @@ void runPcieSuite(Compute::Backend& backend, BenchReport& report)
 /// @param[in,out] report Benchmark report accumulator.
 /// @throws std::bad_alloc if staging allocation fails.
 void benchF16Shape(
-    Compute::Backend& backend,
+    compute::Backend& backend,
     const MatrixShape& sh,
     std::size_t batch,
     std::size_t targetBytes,
     BenchReport& report)
 {
-    const std::size_t wBytes = sh.rows * sh.cols * sizeof(std::uint16_t);
-    const Compute::BufferId w = allocFilledWeights(backend, Gguf::TensorType::F16, wBytes);
-    const Compute::BufferId x = allocFilledFloats(backend, batch * sh.cols);
-    const Compute::BufferId y = backend.allocate(batch * sh.rows * sizeof(float)).value_or(Compute::invalidBufferId);
-    const std::array<Compute::BufferId, 3> all { w, x, y };
-    if (w != Compute::invalidBufferId && x != Compute::invalidBufferId && y != Compute::invalidBufferId) {
+    const std::size_t wBytes  = sh.rows * sh.cols * sizeof(std::uint16_t);
+    const compute::BufferId w = allocFilledWeights(backend, gguf::TensorType::F16, wBytes);
+    const compute::BufferId x = allocFilledFloats(backend, batch * sh.cols);
+    const compute::BufferId y = backend.allocate(batch * sh.rows * sizeof(float)).value_or(compute::invalidBufferId);
+    const std::array<compute::BufferId, 3> all { w, x, y };
+    if (w != compute::invalidBufferId && x != compute::invalidBufferId && y != compute::invalidBufferId) {
         const std::size_t traffic = wBytes + (batch * (sh.cols + sh.rows) * sizeof(float));
-        const double flops = 2.0 * static_cast<double>(batch) * static_cast<double>(sh.rows) * static_cast<double>(sh.cols);
-        const double us = timeKernelBurst(backend, y, 3, itersFor(traffic, targetBytes, 5, 200), [&]() {
+        const double flops        = 2.0 * static_cast<double>(batch) * static_cast<double>(sh.rows) * static_cast<double>(sh.cols);
+        const double us           = timeKernelBurst(backend, y, 3, itersFor(traffic, targetBytes, 5, 200), [&]() {
             return (batch == 1)
                 ? backend.matVecF16(y, w, x, sh.rows, sh.cols).has_value()
-                : backend.matMatF16(y, w, x, sh.rows, sh.cols, batch).has_value();
+                : backend.matMatF16({ y, w, x, sh.rows, sh.cols, batch }).has_value();
         });
         if (us > 0.0) {
-            const double sec = us * 1e-6;
-            const double gbps = static_cast<double>(traffic) / sec / 1e9;
+            const double sec        = us * 1e-6;
+            const double gbps       = static_cast<double>(traffic) / sec / 1e9;
             const std::string label = std::to_string(sh.rows) + "x" + std::to_string(sh.cols);
             recordAndPrint(report, BenchRecord { .suite = "f16hc", .name = (batch == 1 ? "matvec_f16" : "matmat_f16"), .shape = label, .batch = batch, .usPerIter = us, .gbps = gbps, .gflops = flops / sec / 1e9 });
         }
@@ -1284,29 +1286,29 @@ void benchF16Shape(
 /// @param[in] targetBytes Target memory traffic per burst in bytes.
 /// @param[in,out] report Benchmark report collecting results.
 /// @throws std::bad_alloc if host staging allocation fails.
-void runF16HcSuite(Compute::Backend& backend, std::size_t targetBytes, BenchReport& report)
+void runF16HcSuite(compute::Backend& backend, std::size_t targetBytes, BenchReport& report)
 {
     benchF16Shape(backend, MatrixShape { 2048, 2048 }, 1, targetBytes, report);
     benchF16Shape(backend, MatrixShape { 2048, 2048 }, 512, targetBytes, report);
     benchF16Shape(backend, MatrixShape { 8192, 2048 }, 512, targetBytes, report);
 
-    constexpr std::size_t hcCount = 4;
+    constexpr std::size_t hcCount   = 4;
     constexpr std::size_t hiddenDim = 2048;
-    constexpr std::size_t loDim = 32;
-    constexpr std::size_t loStride = 36;
+    constexpr std::size_t loDim     = 32;
+    constexpr std::size_t loStride  = 36;
     static constexpr std::array<std::size_t, 2> batches { 1, 512 };
     for (const std::size_t batch : batches) {
-        const std::size_t wBytes = hcCount * hiddenDim * loDim * sizeof(std::uint16_t);
-        const Compute::BufferId w = allocFilledWeights(backend, Gguf::TensorType::F16, wBytes);
-        const Compute::BufferId rh = allocFilledFloats(backend, batch * hcCount * hiddenDim);
-        const Compute::BufferId lo = allocFilledFloats(backend, batch * loStride);
-        const Compute::BufferId dst = backend.allocate(batch * hiddenDim * sizeof(float)).value_or(Compute::invalidBufferId);
-        const std::array<Compute::BufferId, 4> all { w, rh, lo, dst };
-        if (w != Compute::invalidBufferId && rh != Compute::invalidBufferId && lo != Compute::invalidBufferId && dst != Compute::invalidBufferId) {
+        const std::size_t wBytes    = hcCount * hiddenDim * loDim * sizeof(std::uint16_t);
+        const compute::BufferId w   = allocFilledWeights(backend, gguf::TensorType::F16, wBytes);
+        const compute::BufferId rh  = allocFilledFloats(backend, batch * hcCount * hiddenDim);
+        const compute::BufferId lo  = allocFilledFloats(backend, batch * loStride);
+        const compute::BufferId dst = backend.allocate(batch * hiddenDim * sizeof(float)).value_or(compute::invalidBufferId);
+        const std::array<compute::BufferId, 4> all { w, rh, lo, dst };
+        if (w != compute::invalidBufferId && rh != compute::invalidBufferId && lo != compute::invalidBufferId && dst != compute::invalidBufferId) {
             const std::size_t traffic = wBytes + (batch * (hcCount + 1) * hiddenDim + batch * loDim) * sizeof(float);
-            const double flops = 2.0 * static_cast<double>(batch) * static_cast<double>(hcCount) * static_cast<double>(hiddenDim) * static_cast<double>(loDim);
-            const double us = timeKernelBurst(backend, dst, 3, itersFor(traffic, targetBytes, 5, 200), [&]() {
-                return backend.hcUpCombine(dst, rh, w, lo, hcCount, hiddenDim, loDim, loStride, batch).has_value();
+            const double flops        = 2.0 * static_cast<double>(batch) * static_cast<double>(hcCount) * static_cast<double>(hiddenDim) * static_cast<double>(loDim);
+            const double us           = timeKernelBurst(backend, dst, 3, itersFor(traffic, targetBytes, 5, 200), [&]() {
+                return backend.hcUpCombine({ dst, rh, w, lo, hcCount, hiddenDim, loDim, loStride, batch }).has_value();
             });
             if (us > 0.0) {
                 const double sec = us * 1e-6;
@@ -1322,22 +1324,22 @@ void runF16HcSuite(Compute::Backend& backend, std::size_t targetBytes, BenchRepo
 /// @param[in] targetBytes Target memory traffic per burst.
 /// @param[in,out] report Benchmark report accumulator.
 /// @throws std::bad_alloc if staging allocation fails.
-void benchTieredMoeDecode(Compute::Backend& backend, std::size_t targetBytes, BenchReport& report)
+void benchTieredMoeDecode(compute::Backend& backend, std::size_t targetBytes, BenchReport& report)
 {
-    constexpr std::size_t numExp = 256;
-    constexpr std::size_t topK = 8;
-    constexpr std::size_t rows = 512;
-    constexpr std::size_t cols = 2048;
+    constexpr std::size_t numExp   = 256;
+    constexpr std::size_t topK     = 8;
+    constexpr std::size_t rows     = 512;
+    constexpr std::size_t cols     = 2048;
     constexpr std::size_t expBytes = rows * (cols / 256) * 144ULL;
-    constexpr std::size_t halfExp = numExp / 2;
-    const Compute::BufferId wVram = allocFilledWeights(backend, Gguf::TensorType::Q4_K, halfExp * expBytes);
-    const Compute::BufferId wHost = backend.allocateTiered(halfExp * expBytes, Compute::MemoryTier::PinnedHostZeroCopy, true).value_or(Compute::invalidBufferId);
-    const Compute::BufferId x = allocFilledFloats(backend, cols);
-    const Compute::BufferId y = backend.allocate(topK * rows * sizeof(float)).value_or(Compute::invalidBufferId);
-    const Compute::BufferId idsBuf = backend.allocate(topK * sizeof(std::uint32_t)).value_or(Compute::invalidBufferId);
-    const Compute::BufferId rmBuf = backend.allocate(numExp * sizeof(std::int32_t)).value_or(Compute::invalidBufferId);
-    const std::array<Compute::BufferId, 6> all { wVram, wHost, x, y, idsBuf, rmBuf };
-    if (std::all_of(all.begin(), all.end(), [](Compute::BufferId id) noexcept { return id != Compute::invalidBufferId; })) {
+    constexpr std::size_t halfExp  = numExp / 2;
+    const compute::BufferId wVram  = allocFilledWeights(backend, gguf::TensorType::Q4_K, halfExp * expBytes);
+    const compute::BufferId wHost  = backend.allocateTiered(halfExp * expBytes, compute::MemoryTier::PinnedHostZeroCopy, true).value_or(compute::invalidBufferId);
+    const compute::BufferId x      = allocFilledFloats(backend, cols);
+    const compute::BufferId y      = backend.allocate(topK * rows * sizeof(float)).value_or(compute::invalidBufferId);
+    const compute::BufferId idsBuf = backend.allocate(topK * sizeof(std::uint32_t)).value_or(compute::invalidBufferId);
+    const compute::BufferId rmBuf  = backend.allocate(numExp * sizeof(std::int32_t)).value_or(compute::invalidBufferId);
+    const std::array<compute::BufferId, 6> all { wVram, wHost, x, y, idsBuf, rmBuf };
+    if (std::all_of(all.begin(), all.end(), [](compute::BufferId id) noexcept { return id != compute::invalidBufferId; })) {
         std::vector<std::byte> tmp(halfExp * expBytes);
         fillDeterministicPattern(tmp);
         (void)backend.upload(wHost, tmp);
@@ -1349,8 +1351,8 @@ void benchTieredMoeDecode(Compute::Backend& backend, std::size_t targetBytes, Be
         (void)backend.upload(idsBuf, std::as_bytes(std::span(eids)));
         (void)backend.upload(rmBuf, std::as_bytes(std::span(remap)));
         const std::size_t traffic = topK * expBytes + (cols + topK * rows) * sizeof(float);
-        const double us = timeKernelBurst(backend, y, 3, itersFor(traffic, targetBytes, 5, 100), [&]() {
-            return backend.moeMatVecTiered(y, wVram, wHost, rmBuf, Gguf::TensorType::Q4_K, x, idsBuf, rows, cols, topK, false).has_value();
+        const double us           = timeKernelBurst(backend, y, 3, itersFor(traffic, targetBytes, 5, 100), [&]() {
+            return backend.moeMatVecTiered({ y, wVram, wHost, rmBuf, gguf::TensorType::Q4_K, x, idsBuf, rows, cols, topK, false }).has_value();
         });
         if (us > 0.0) {
             recordAndPrint(report, BenchRecord { .suite = "ple_moe", .name = "moe_tiered_decode", .shape = "256e_50pct_Q4K", .batch = topK, .usPerIter = us, .gbps = static_cast<double>(traffic) / (us * 1e-6) / 1e9 });
@@ -1364,32 +1366,32 @@ void benchTieredMoeDecode(Compute::Backend& backend, std::size_t targetBytes, Be
 /// @param[in] targetBytes Target memory traffic per burst in bytes.
 /// @param[in,out] report Benchmark report collecting results.
 /// @throws std::bad_alloc if host staging allocation fails.
-void runTieredPleSuite(Compute::Backend& backend, std::size_t targetBytes, BenchReport& report)
+void runTieredPleSuite(compute::Backend& backend, std::size_t targetBytes, BenchReport& report)
 {
     benchTieredMoeDecode(backend, targetBytes, report);
-    constexpr std::size_t hc = 4;
-    constexpr std::size_t h = 2048;
-    constexpr std::size_t hcDim = hc * h;
-    constexpr std::size_t kern = 4;
-    constexpr std::size_t dil = 3;
+    constexpr std::size_t hc      = 4;
+    constexpr std::size_t h       = 2048;
+    constexpr std::size_t hcDim   = hc * h;
+    constexpr std::size_t kern    = 4;
+    constexpr std::size_t dil     = 3;
     constexpr std::size_t histLen = (kern - 1) * dil;
     static constexpr std::array<std::size_t, 2> batches { 1, 512 };
     for (const std::size_t batch : batches) {
-        const Compute::BufferId resHc = allocFilledFloats(backend, batch * hcDim);
-        const Compute::BufferId key = allocFilledFloats(backend, batch * hcDim);
-        const Compute::BufferId val = allocFilledFloats(backend, batch * h);
-        const Compute::BufferId kn = allocFilledFloats(backend, hcDim);
-        const Compute::BufferId qn = allocFilledFloats(backend, hcDim);
-        const Compute::BufferId gated = backend.allocate(batch * hcDim * sizeof(float)).value_or(Compute::invalidBufferId);
-        const Compute::BufferId convIn = allocFilledFloats(backend, batch * hcDim);
-        const Compute::BufferId ring = allocFilledFloats(backend, histLen * hcDim);
-        const Compute::BufferId cw = allocFilledFloats(backend, hcDim * kern);
-        const std::array<Compute::BufferId, 9> all { resHc, key, val, kn, qn, gated, convIn, ring, cw };
-        if (std::all_of(all.begin(), all.end(), [](Compute::BufferId id) noexcept { return id != Compute::invalidBufferId; })) {
+        const compute::BufferId resHc  = allocFilledFloats(backend, batch * hcDim);
+        const compute::BufferId key    = allocFilledFloats(backend, batch * hcDim);
+        const compute::BufferId val    = allocFilledFloats(backend, batch * h);
+        const compute::BufferId kn     = allocFilledFloats(backend, hcDim);
+        const compute::BufferId qn     = allocFilledFloats(backend, hcDim);
+        const compute::BufferId gated  = backend.allocate(batch * hcDim * sizeof(float)).value_or(compute::invalidBufferId);
+        const compute::BufferId convIn = allocFilledFloats(backend, batch * hcDim);
+        const compute::BufferId ring   = allocFilledFloats(backend, histLen * hcDim);
+        const compute::BufferId cw     = allocFilledFloats(backend, hcDim * kern);
+        const std::array<compute::BufferId, 9> all { resHc, key, val, kn, qn, gated, convIn, ring, cw };
+        if (std::all_of(all.begin(), all.end(), [](compute::BufferId id) noexcept { return id != compute::invalidBufferId; })) {
             const std::size_t traffic = (batch * hcDim * 6 + hcDim * kern + histLen * hcDim) * sizeof(float);
-            const double us = timeKernelBurst(backend, resHc, 3, itersFor(traffic, targetBytes, 5, 100), [&]() {
-                return backend.pleNormGate(gated, resHc, key, val, kn, qn, hc, h, batch, 1e-6F).has_value()
-                    && backend.pleCircularConv1dAdd(resHc, gated, convIn, ring, cw, hcDim, histLen, 0, kern, dil, batch).has_value();
+            const double us           = timeKernelBurst(backend, resHc, 3, itersFor(traffic, targetBytes, 5, 100), [&]() {
+                return backend.pleNormGate({ gated, resHc, key, val, kn, qn, hc, h, batch, 1e-6F }).has_value()
+                    && backend.pleCircularConv1dAdd({ resHc, gated, convIn, ring, cw, hcDim, histLen, 0, kern, dil, batch }).has_value();
             });
             if (us > 0.0) {
                 recordAndPrint(report, BenchRecord { .suite = "ple_moe", .name = "ple_on_device", .shape = "4x2048_k4d3", .batch = batch, .usPerIter = us, .gbps = static_cast<double>(traffic) / (us * 1e-6) / 1e9 });
@@ -1438,25 +1440,25 @@ void runTieredPleSuite(Compute::Backend& backend, std::size_t targetBytes, Bench
 /// @param[in] opts Parsed benchmark options.
 /// @return Shared backend handle, or `nullptr` if OpenCL was required but unavailable.
 /// @throws std::bad_alloc if backend allocation fails.
-[[nodiscard]] std::shared_ptr<Compute::Backend> createBenchBackend(const BenchOptions& opts)
+[[nodiscard]] std::shared_ptr<compute::Backend> createBenchBackend(const BenchOptions& opts)
 {
     if (opts.backendMode != BackendMode::Cpu) {
-        const OpenCL::DeviceSelection sel {
-            .deviceIndex = opts.deviceIndex,
-            .kernelProfile = opts.kernelProfile,
+        const opencl::DeviceSelection sel {
+            .deviceIndex     = opts.deviceIndex,
+            .kernelProfile   = opts.kernelProfile,
             .profileOverride = opts.profileOverride
         };
-        std::expected<std::unique_ptr<OpenCL::OpenCLBackend>, Compute::ErrorCode> ocl = OpenCL::OpenCLBackend::create(sel);
+        std::expected<std::unique_ptr<opencl::OpenCLBackend>, compute::ErrorCode> ocl = opencl::OpenCLBackend::create(sel);
         if (ocl) {
-            return std::shared_ptr<Compute::Backend>(std::move(*ocl));
+            return std::shared_ptr<compute::Backend>(std::move(*ocl));
         }
         if (opts.backendMode == BackendMode::OpenCL) {
             std::cerr << "OpenCL backend requested but unavailable\n";
             return nullptr;
         }
     }
-    return std::make_shared<Compute::CpuBackend>(Compute::CpuOptions {
-        .profile = opts.kernelProfile,
+    return std::make_shared<compute::CpuBackend>(compute::CpuOptions {
+        .profile         = opts.kernelProfile,
         .profileOverride = opts.profileOverride });
 }
 
@@ -1465,7 +1467,7 @@ void runTieredPleSuite(Compute::Backend& backend, std::size_t targetBytes, Bench
 /// @param[in,out] backend Active compute backend.
 /// @param[in,out] report Benchmark report accumulator.
 /// @throws std::bad_alloc if staging allocation fails.
-void runSelectedSuites(const BenchOptions& opts, Compute::Backend& backend, BenchReport& report)
+void runSelectedSuites(const BenchOptions& opts, compute::Backend& backend, BenchReport& report)
 {
     const std::size_t targetBytes = opts.targetMib * 1024ULL * 1024ULL;
     if (suiteEnabled(opts.suite, "bw")) {
@@ -1498,12 +1500,14 @@ void runSelectedSuites(const BenchOptions& opts, Compute::Backend& backend, Benc
 /// @param[in] backend Active compute backend.
 /// @return Count of still-live device buffers.
 /// @throws None (noexcept).
-[[nodiscard]] std::size_t leakedBufferCount(Compute::Backend& backend) noexcept
+[[nodiscard]] std::size_t leakedBufferCount(const compute::Backend& backend) noexcept
 {
-    if (OpenCL::OpenCLBackend* const ocl = dynamic_cast<OpenCL::OpenCLBackend*>(&backend)) {
+    const opencl::OpenCLBackend* const ocl = dynamic_cast<const opencl::OpenCLBackend*>(&backend);
+    if (ocl != nullptr) {
         return ocl->liveBufferCount();
     }
-    if (Compute::CpuBackend* const cpu = dynamic_cast<Compute::CpuBackend*>(&backend)) {
+    const compute::CpuBackend* const cpu = dynamic_cast<const compute::CpuBackend*>(&backend);
+    if (cpu != nullptr) {
         return cpu->liveBufferCount();
     }
     return 0;
@@ -1523,13 +1527,13 @@ int main(int argc, char* argv[])
         herald::bench::printUsage();
         return opts ? EXIT_SUCCESS : EXIT_FAILURE;
     }
-    std::shared_ptr<Compute::Backend> backend = herald::bench::createBenchBackend(*opts);
+    std::shared_ptr<compute::Backend> backend = herald::bench::createBenchBackend(*opts);
     if (!backend) {
         return EXIT_FAILURE;
     }
     herald::bench::BenchReport report;
-    report.backendName = backend->info().name;
-    report.deviceName = backend->info().deviceName;
+    report.backendName   = backend->info().name;
+    report.deviceName    = backend->info().deviceName;
     report.kernelProfile = backend->info().kernelProfile;
     std::cout << "herald_bench backend=" << report.backendName
               << " device=" << report.deviceName
@@ -1544,7 +1548,7 @@ int main(int argc, char* argv[])
               << std::setw(8) << "%MAX"
               << std::setw(15) << "COMPUTE" << "\n";
     herald::bench::runSelectedSuites(*opts, *backend, report);
-    if (opts->jsonPath && !herald::bench::writeJson(report, *opts->jsonPath)) {
+    if (opts->jsonPath.has_value() && !herald::bench::writeJson(report, *opts->jsonPath)) {
         std::cerr << "Failed to write JSON report to " << *opts->jsonPath << '\n';
         return EXIT_FAILURE;
     }

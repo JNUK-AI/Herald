@@ -70,11 +70,11 @@ namespace {
         std::size_t maxCtx) noexcept
     {
         const std::size_t maxSz = std::numeric_limits<std::size_t>::max();
-        std::size_t cap = curCap;
-        while (cap < required && cap < maxCtx) {
-            const std::size_t byStep = (cap <= maxSz - growStep) ? (cap + growStep) : maxCtx;
-            const std::size_t byDouble = (cap > 0 && cap <= maxSz / 2) ? (cap * 2) : byStep;
-            cap = std::max(byStep, byDouble);
+        std::size_t cap         = curCap;
+        while ((cap < required) && (cap < maxCtx)) {
+            const std::size_t byStep   = (cap <= maxSz - growStep) ? (cap + growStep) : maxCtx;
+            const std::size_t byDouble = ((cap > 0) && (cap <= maxSz / 2)) ? (cap * 2) : byStep;
+            cap                        = std::max(byStep, byDouble);
         }
         return std::min<std::size_t>(cap, maxCtx);
     }
@@ -86,12 +86,12 @@ namespace {
     /// @param[in] byteCount Number of bytes to upload.
     /// @throws None (noexcept).
     void zeroDeviceBuffer(
-        Compute::Backend& backend,
-        Compute::BufferId buf,
+        compute::Backend& backend,
+        compute::BufferId buf,
         const std::vector<std::byte>& zeros,
         std::size_t byteCount) noexcept
     {
-        if (buf != Compute::invalidBufferId && byteCount > 0) {
+        if (buf != compute::invalidBufferId && (byteCount > 0)) {
             (void)backend.upload(buf, std::span<const std::byte>(zeros.data(), byteCount));
         }
     }
@@ -105,8 +105,8 @@ namespace {
     /// @return Empty expected on success, or `APIError`.
     /// @throws std::bad_alloc if allocation fails.
     [[nodiscard]] std::expected<void, herald::types::APIError> downloadKvDelta(
-        const Compute::Backend& backend,
-        std::pair<Compute::BufferId, Compute::BufferId> pair,
+        const compute::Backend& backend,
+        std::pair<compute::BufferId, compute::BufferId> pair,
         std::pair<std::size_t, std::size_t> byteRange,
         std::vector<std::vector<std::byte>>& outK,
         std::vector<std::vector<std::byte>>& outV)
@@ -114,11 +114,13 @@ namespace {
         std::vector<std::byte> kRaw(byteRange.second);
         std::vector<std::byte> vRaw(byteRange.second);
         if (byteRange.second > 0) {
-            if (const std::expected<void, herald::types::APIError> ok = detail::wrapCompute(backend.download(pair.first, kRaw, byteRange.first)); !ok) {
-                return ok;
+            const std::expected<void, herald::types::APIError> ok3 = detail::wrapCompute(backend.download(pair.first, kRaw, byteRange.first));
+            if (!ok3) {
+                return ok3;
             }
-            if (const std::expected<void, herald::types::APIError> ok = detail::wrapCompute(backend.download(pair.second, vRaw, byteRange.first)); !ok) {
-                return ok;
+            const std::expected<void, herald::types::APIError> ok2 = detail::wrapCompute(backend.download(pair.second, vRaw, byteRange.first));
+            if (!ok2) {
+                return ok2;
             }
         }
         outK.push_back(std::move(kRaw));
@@ -133,7 +135,7 @@ namespace {
     /// @throws None (noexcept).
     [[nodiscard]] std::size_t mulSaturate(std::size_t a, std::size_t b) noexcept
     {
-        if (a == 0 || b == 0) {
+        if ((a == 0) || (b == 0)) {
             return 0;
         }
         const std::size_t maxSz = std::numeric_limits<std::size_t>::max();
@@ -149,8 +151,8 @@ namespace {
     /// @return Empty expected on success, or `APIError`.
     /// @throws None (noexcept).
     [[nodiscard]] std::expected<void, herald::types::APIError> uploadKvPairIfNeeded(
-        Compute::Backend& backend,
-        std::pair<Compute::BufferId, Compute::BufferId> pair,
+        compute::Backend& backend,
+        std::pair<compute::BufferId, compute::BufferId> pair,
         const std::vector<std::byte>& kData,
         const std::vector<std::byte>& vData,
         bool skip) noexcept
@@ -158,7 +160,8 @@ namespace {
         if (skip || kData.empty()) {
             return { };
         }
-        if (const std::expected<void, herald::types::APIError> ok = detail::wrapCompute(backend.upload(pair.first, kData)); !ok) {
+        const std::expected<void, herald::types::APIError> ok = detail::wrapCompute(backend.upload(pair.first, kData));
+        if (!ok) {
             return ok;
         }
         return detail::wrapCompute(backend.upload(pair.second, vData));
@@ -170,19 +173,19 @@ namespace {
     /// @param[in] tier Target memory tier.
     /// @return Pair of allocated handles or `invalidBufferId` on failure.
     /// @throws None (noexcept).
-    [[nodiscard]] std::pair<Compute::BufferId, Compute::BufferId> allocateKvPair(
-        Compute::Backend& backend,
+    [[nodiscard]] std::pair<compute::BufferId, compute::BufferId> allocateKvPair(
+        compute::Backend& backend,
         std::size_t layerKvBytes,
-        Compute::MemoryTier tier) noexcept
+        compute::MemoryTier tier) noexcept
     {
-        const std::expected<Compute::BufferId, Compute::ErrorCode> k = backend.allocateTiered(layerKvBytes, tier, false);
+        const std::expected<compute::BufferId, compute::ErrorCode> k = backend.allocateTiered(layerKvBytes, tier, false);
         if (!k) {
-            return { Compute::invalidBufferId, Compute::invalidBufferId };
+            return { compute::invalidBufferId, compute::invalidBufferId };
         }
-        const std::expected<Compute::BufferId, Compute::ErrorCode> v = backend.allocateTiered(layerKvBytes, tier, false);
+        const std::expected<compute::BufferId, compute::ErrorCode> v = backend.allocateTiered(layerKvBytes, tier, false);
         if (!v) {
             detail::releaseComputeBufferId(backend, *k);
-            return { Compute::invalidBufferId, Compute::invalidBufferId };
+            return { compute::invalidBufferId, compute::invalidBufferId };
         }
         return { *k, *v };
     }
@@ -192,9 +195,9 @@ namespace {
 /// @cond INTERNAL
 /// @brief Friend helper struct decomposing state reset, snapshots, and KV growth (`REQ-019-03`).
 struct StateOps {
-    using DeviceSlot = Qwen4ExpModelRunner::DeviceSlot;
-    using LayerWeights = Qwen4ExpModelRunner::LayerWeights;
-    using LayerShard = Qwen4ExpModelRunner::LayerShard;
+    using DeviceSlot     = Qwen4ExpModelRunner::DeviceSlot;
+    using LayerWeights   = Qwen4ExpModelRunner::LayerWeights;
+    using LayerShard     = Qwen4ExpModelRunner::LayerShard;
     using PrefixSnapshot = Qwen4ExpModelRunner::PrefixSnapshot;
 
     /// @brief Staged snapshot vectors committed atomically after all D2H transfers succeed (`REQ-019-03`).
@@ -226,37 +229,37 @@ struct StateOps {
     /// @brief Computes `SnapshotDims` for the current runner configuration (`REQ-019-03`).
     [[nodiscard]] static SnapshotDims computeDims(const Qwen4ExpModelRunner& runner, std::size_t seqLen, std::size_t parentLen, bool useParent) noexcept
     {
-        const std::size_t effSsmG = runner.m_tensorParallel ? runner.m_tpLocalSsmG : static_cast<std::size_t>(runner.m_config.ssmGroupCount);
-        const std::size_t effSsmV = runner.m_tensorParallel ? runner.m_tpLocalSsmV : static_cast<std::size_t>(runner.m_config.ssmTimeStepRank);
+        const std::size_t effSsmG    = runner.m_tensorParallel ? runner.m_tpLocalSsmG : static_cast<std::size_t>(runner.m_config.ssmGroupCount);
+        const std::size_t effSsmV    = runner.m_tensorParallel ? runner.m_tpLocalSsmV : static_cast<std::size_t>(runner.m_config.ssmTimeStepRank);
         const std::size_t effKvHeads = runner.m_tensorParallel ? runner.m_tpLocalKVHeads : static_cast<std::size_t>(runner.m_config.numKVHeads);
-        const std::size_t convDim = effSsmG * runner.m_config.ssmStateSize * 2 + effSsmV * runner.m_config.ssmStateSize;
+        const std::size_t convDim    = effSsmG * runner.m_config.ssmStateSize * 2 + effSsmV * runner.m_config.ssmStateSize;
         return SnapshotDims {
-            .seqLen = seqLen,
-            .parentLen = parentLen,
-            .convBytes = convDim * (runner.m_config.ssmConvKernel - 1) * sizeof(float),
-            .ssmElems = effSsmV * runner.m_config.ssmStateSize * runner.m_config.ssmStateSize,
-            .kvRowBytes = Compute::kvCacheRowBytes(runner.m_options.kvCacheType, effKvHeads * runner.m_config.headDim),
-            .useParent = useParent,
-            .packF16 = runner.m_options.prefixCachePrecision != herald::types::PrefixCachePrecision::F32
+            .seqLen     = seqLen,
+            .parentLen  = parentLen,
+            .convBytes  = convDim * (runner.m_config.ssmConvKernel - 1) * sizeof(float),
+            .ssmElems   = effSsmV * runner.m_config.ssmStateSize * runner.m_config.ssmStateSize,
+            .kvRowBytes = compute::kvCacheRowBytes(runner.m_options.kvCacheType, effKvHeads * runner.m_config.headDim),
+            .useParent  = useParent,
+            .packF16    = runner.m_options.prefixCachePrecision != herald::types::PrefixCachePrecision::F32
         };
     }
 
     /// @brief Ensures `snapDev->bufSsmSnapF16` holds at least `ssmElems` FP16 values (`REQ-019-03`).
     static void ensureSnapF16Buffer(DeviceSlot& snapDev, std::size_t ssmElems) noexcept
     {
-        if (snapDev.bufSsmSnapF16 != Compute::invalidBufferId && snapDev.ssmSnapF16Elems >= ssmElems) {
+        if (snapDev.bufSsmSnapF16 != compute::invalidBufferId && (snapDev.ssmSnapF16Elems >= ssmElems)) {
             return;
         }
         detail::releaseComputeBuffer(*snapDev.backend, snapDev.bufSsmSnapF16);
-        const std::expected<Compute::BufferId, Compute::ErrorCode> id = snapDev.backend->allocate(ssmElems * sizeof(std::uint16_t));
+        const std::expected<compute::BufferId, compute::ErrorCode> id = snapDev.backend->allocate(ssmElems * sizeof(std::uint16_t));
         if (id) {
-            snapDev.bufSsmSnapF16 = *id;
+            snapDev.bufSsmSnapF16   = *id;
             snapDev.ssmSnapF16Elems = ssmElems;
         }
     }
 
     /// @brief Finds the index of the `DeviceSlot` matching `backend` (`REQ-019-03`).
-    [[nodiscard]] static std::size_t findDeviceSlotIdx(const Qwen4ExpModelRunner& runner, const Compute::Backend& backend) noexcept
+    [[nodiscard]] static std::size_t findDeviceSlotIdx(const Qwen4ExpModelRunner& runner, const compute::Backend& backend) noexcept
     {
         for (std::size_t i = 0; i < runner.m_devices.size(); ++i) {
             if (runner.m_devices[i].backend.get() == &backend) {
@@ -269,14 +272,15 @@ struct StateOps {
     /// @brief Downloads and optionally FP16-packs one recurrent `ssmState` (`REQ-019-03`).
     [[nodiscard]] static std::expected<void, herald::types::APIError> captureSsmState(
         Qwen4ExpModelRunner& runner,
-        const Compute::Backend& backend,
-        Compute::BufferId ssmSt,
+        const compute::Backend& backend,
+        compute::BufferId ssmSt,
         const SnapshotDims& dims,
         CaptureStaging& out)
     {
         if (!dims.packF16) {
             std::vector<std::byte> raw(dims.ssmElems * sizeof(float));
-            if (const std::expected<void, herald::types::APIError> ok = detail::wrapCompute(backend.download(ssmSt, raw)); !ok) {
+            const std::expected<void, herald::types::APIError> ok = detail::wrapCompute(backend.download(ssmSt, raw));
+            if (!ok) {
                 return ok;
             }
             out.ssmStates.push_back(std::move(raw));
@@ -284,22 +288,23 @@ struct StateOps {
         }
         std::vector<std::byte> packed(dims.ssmElems * sizeof(std::uint16_t));
         const std::size_t slotIdx = findDeviceSlotIdx(runner, backend);
-        DeviceSlot* snapDev = (slotIdx < runner.m_devices.size()) ? &runner.m_devices[slotIdx] : nullptr;
-        if (snapDev && backend.info().kind != Compute::BackendKind::CpuReference) {
+        DeviceSlot* snapDev       = (slotIdx < runner.m_devices.size()) ? &runner.m_devices[slotIdx] : nullptr;
+        if ((snapDev != nullptr) && (backend.info().kind != compute::BackendKind::CpuReference)) {
             ensureSnapF16Buffer(*snapDev, dims.ssmElems);
-            if (snapDev->bufSsmSnapF16 != Compute::invalidBufferId
-                && snapDev->backend->f32ToF16(snapDev->bufSsmSnapF16, ssmSt, dims.ssmElems)
-                && snapDev->backend->download(snapDev->bufSsmSnapF16, packed)) {
+            if ((snapDev->bufSsmSnapF16 != compute::invalidBufferId)
+                && snapDev->backend->f32ToF16(snapDev->bufSsmSnapF16, ssmSt, dims.ssmElems).has_value()
+                && snapDev->backend->download(snapDev->bufSsmSnapF16, packed).has_value()) {
                 out.ssmStates.push_back(std::move(packed));
                 return { };
             }
         }
         out.ssmTmp.resize(dims.ssmElems);
-        if (const std::expected<void, herald::types::APIError> ok = detail::wrapCompute(backend.download(ssmSt, std::as_writable_bytes(std::span(out.ssmTmp)))); !ok) {
-            return ok;
+        const std::expected<void, herald::types::APIError> ok2 = detail::wrapCompute(backend.download(ssmSt, std::as_writable_bytes(std::span(out.ssmTmp))));
+        if (!ok2) {
+            return ok2;
         }
         for (std::size_t i = 0; i < dims.ssmElems; ++i) {
-            const std::uint16_t h = Gguf::float32ToFp16(out.ssmTmp[i]);
+            const std::uint16_t h = gguf::float32ToFp16(out.ssmTmp[i]);
             std::memcpy(packed.data() + i * 2, &h, 2);
         }
         out.ssmStates.push_back(std::move(packed));
@@ -309,20 +314,21 @@ struct StateOps {
     /// @brief Captures one recurrent or full-attention layer/shard (`REQ-019-03`).
     [[nodiscard]] static std::expected<void, herald::types::APIError> captureOneSlot(
         Qwen4ExpModelRunner& runner,
-        const Compute::Backend& backend,
+        const compute::Backend& backend,
         bool isRecurrent,
-        const std::array<Compute::BufferId, 4>& bufs,
+        const std::array<compute::BufferId, 4>& bufs,
         const std::pair<const SnapshotDims*, CaptureStaging*>& state)
     {
         const SnapshotDims& dims = *state.first;
-        CaptureStaging& out = *state.second;
+        CaptureStaging& out      = *state.second;
         if (!isRecurrent) {
-            const std::size_t oldKv = dims.useParent ? (dims.parentLen * dims.kvRowBytes) : 0;
+            const std::size_t oldKv   = dims.useParent ? (dims.parentLen * dims.kvRowBytes) : 0;
             const std::size_t deltaKv = (dims.seqLen * dims.kvRowBytes) - oldKv;
             return downloadKvDelta(backend, { bufs[2], bufs[3] }, { oldKv, deltaKv }, out.kCaches, out.vCaches);
         }
         std::vector<std::byte> conv(dims.convBytes);
-        if (const std::expected<void, herald::types::APIError> ok = detail::wrapCompute(backend.download(bufs[0], conv)); !ok) {
+        const std::expected<void, herald::types::APIError> ok = detail::wrapCompute(backend.download(bufs[0], conv));
+        if (!ok) {
             return ok;
         }
         out.convStates.push_back(std::move(conv));
@@ -332,23 +338,25 @@ struct StateOps {
     /// @brief Captures QSA ring and pooled cache delta for one slot (`REQ-019-03`).
     [[nodiscard]] static std::expected<void, herald::types::APIError> captureQsaSlot(
         const Qwen4ExpModelRunner& runner,
-        const Compute::Backend& backend,
-        std::pair<Compute::BufferId, Compute::BufferId> bufs,
+        const compute::Backend& backend,
+        std::pair<compute::BufferId, compute::BufferId> bufs,
         const SnapshotDims& dims,
         CaptureStaging& out)
     {
-        const std::size_t idxDim = runner.m_config.indexerKeyLength;
-        const std::size_t cr = runner.m_config.indexerCompressRatio;
+        const std::size_t idxDim    = runner.m_config.indexerKeyLength;
+        const std::size_t cr        = runner.m_config.indexerCompressRatio;
         const std::size_t ringBytes = 16ULL * idxDim * sizeof(float);
-        const std::size_t oldPool = dims.useParent ? ((dims.parentLen / cr) * idxDim * sizeof(std::uint16_t)) : 0;
+        const std::size_t oldPool   = dims.useParent ? ((dims.parentLen / cr) * idxDim * sizeof(std::uint16_t)) : 0;
         const std::size_t deltaPool = ((dims.seqLen / cr) * idxDim * sizeof(std::uint16_t)) - oldPool;
         std::vector<std::byte> rBuf(ringBytes);
         std::vector<std::byte> pBuf(deltaPool);
-        if (const std::expected<void, herald::types::APIError> ok = detail::wrapCompute(backend.download(bufs.first, rBuf)); !ok) {
-            return ok;
+        const std::expected<void, herald::types::APIError> ok2 = detail::wrapCompute(backend.download(bufs.first, rBuf));
+        if (!ok2) {
+            return ok2;
         }
         if (deltaPool > 0) {
-            if (const std::expected<void, herald::types::APIError> ok = detail::wrapCompute(backend.download(bufs.second, pBuf, oldPool)); !ok) {
+            const std::expected<void, herald::types::APIError> ok = detail::wrapCompute(backend.download(bufs.second, pBuf, oldPool));
+            if (!ok) {
                 return ok;
             }
         }
@@ -360,53 +368,57 @@ struct StateOps {
     /// @brief Captures all trunk layers into `staging` (`REQ-019-03`).
     [[nodiscard]] static std::expected<void, herald::types::APIError> captureTrunkLayer(
         Qwen4ExpModelRunner& runner,
-        LayerWeights& l,
+        LayerWeights& layer,
         const SnapshotDims& dims,
         CaptureStaging& staging)
     {
         const std::pair<const SnapshotDims*, CaptureStaging*> st { &dims, &staging };
         if (runner.m_tensorParallel) {
-            for (const LayerShard& sh : l.shards) {
-                const std::array<Compute::BufferId, 4> bufs { sh.convState, sh.ssmState, sh.kCache, sh.vCache };
-                if (const std::expected<void, herald::types::APIError> ok = captureOneSlot(runner, *runner.m_devices[sh.deviceIdx].backend, l.isRecurrent, bufs, st); !ok) {
+            for (const LayerShard& sh : layer.shards) {
+                const std::array<compute::BufferId, 4> bufs { sh.convState, sh.ssmState, sh.kCache, sh.vCache };
+                const std::expected<void, herald::types::APIError> ok = captureOneSlot(runner, *runner.m_devices[sh.deviceIdx].backend, layer.isRecurrent, bufs, st);
+                if (!ok) {
                     return ok;
                 }
             }
         } else {
-            const std::array<Compute::BufferId, 4> bufs { l.convState, l.ssmState, l.kCache, l.vCache };
-            if (const std::expected<void, herald::types::APIError> ok = captureOneSlot(runner, *runner.m_devices[l.deviceIdx].backend, l.isRecurrent, bufs, st); !ok) {
+            const std::array<compute::BufferId, 4> bufs { layer.convState, layer.ssmState, layer.kCache, layer.vCache };
+            const std::expected<void, herald::types::APIError> ok = captureOneSlot(runner, *runner.m_devices[layer.deviceIdx].backend, layer.isRecurrent, bufs, st);
+            if (!ok) {
                 return ok;
             }
         }
-        if (l.hasPle) {
-            if (l.pleRingOnDevice) {
-                if (const std::expected<void, herald::types::APIError> ok = runner.syncPleRingToHost(runner.m_devices[l.deviceIdx], l); !ok) {
+        if (layer.hasPle) {
+            if (layer.pleRingOnDevice) {
+                const std::expected<void, herald::types::APIError> ok = runner.syncPleRingToHost(runner.m_devices[layer.deviceIdx], layer);
+                if (!ok) {
                     return ok;
                 }
             }
-            staging.pleHistories.push_back(l.pleConvHistory);
+            staging.pleHistories.push_back(layer.pleConvHistory);
         }
-        return captureLayerQsa(runner, l, dims, staging);
+        return captureLayerQsa(runner, layer, dims, staging);
     }
 
     /// @brief Captures QSA rings/pools for `l` when active (`REQ-019-03`).
     [[nodiscard]] static std::expected<void, herald::types::APIError> captureLayerQsa(
         const Qwen4ExpModelRunner& runner,
-        const LayerWeights& l,
+        const LayerWeights& layer,
         const SnapshotDims& dims,
         CaptureStaging& staging)
     {
-        if (!l.hasQsa || runner.m_config.indexerCompressRatio == 0) {
+        if (!layer.hasQsa || (runner.m_config.indexerCompressRatio == 0)) {
             return { };
         }
         if (!runner.m_tensorParallel) {
-            return captureQsaSlot(runner, *runner.m_devices[l.deviceIdx].backend, { l.idxKRawRing, l.idxKPoolCache }, dims, staging);
+            return captureQsaSlot(runner, *runner.m_devices[layer.deviceIdx].backend, { layer.idxKRawRing, layer.idxKPoolCache }, dims, staging);
         }
-        for (const LayerShard& sh : l.shards) {
+        for (const LayerShard& sh : layer.shards) {
             if (!sh.hasQsa) {
                 continue;
             }
-            if (const std::expected<void, herald::types::APIError> ok = captureQsaSlot(runner, *runner.m_devices[sh.deviceIdx].backend, { sh.idxKRawRing, sh.idxKPoolCache }, dims, staging); !ok) {
+            const std::expected<void, herald::types::APIError> ok = captureQsaSlot(runner, *runner.m_devices[sh.deviceIdx].backend, { sh.idxKRawRing, sh.idxKPoolCache }, dims, staging);
+            if (!ok) {
                 return ok;
             }
         }
@@ -422,16 +434,18 @@ struct StateOps {
         if (!runner.m_mtpActive || !runner.m_mtp) {
             return { };
         }
-        const std::size_t oldMtp = (dims.useParent && dims.parentLen > 1) ? ((dims.parentLen - 1) * dims.kvRowBytes) : 0;
+        const std::size_t oldMtp   = (dims.useParent && (dims.parentLen > 1)) ? ((dims.parentLen - 1) * dims.kvRowBytes) : 0;
         const std::size_t deltaMtp = ((dims.seqLen > 1) ? ((dims.seqLen - 1) * dims.kvRowBytes) : 0) - oldMtp;
         if (runner.m_tensorParallel) {
             for (const LayerShard& sh : runner.m_mtp->layer.shards) {
-                if (const std::expected<void, herald::types::APIError> ok = downloadKvDelta(*runner.m_devices[sh.deviceIdx].backend, { sh.kCache, sh.vCache }, { oldMtp, deltaMtp }, staging.mtpKCaches, staging.mtpVCaches); !ok) {
+                const std::expected<void, herald::types::APIError> ok = downloadKvDelta(*runner.m_devices[sh.deviceIdx].backend, { sh.kCache, sh.vCache }, { oldMtp, deltaMtp }, staging.mtpKCaches, staging.mtpVCaches);
+                if (!ok) {
                     return ok;
                 }
             }
         } else {
-            if (const std::expected<void, herald::types::APIError> ok = downloadKvDelta(*runner.m_devices[runner.m_mtp->layer.deviceIdx].backend, { runner.m_mtp->layer.kCache, runner.m_mtp->layer.vCache }, { oldMtp, deltaMtp }, staging.mtpKCaches, staging.mtpVCaches); !ok) {
+            const std::expected<void, herald::types::APIError> ok = downloadKvDelta(*runner.m_devices[runner.m_mtp->layer.deviceIdx].backend, { runner.m_mtp->layer.kCache, runner.m_mtp->layer.vCache }, { oldMtp, deltaMtp }, staging.mtpKCaches, staging.mtpVCaches);
+            if (!ok) {
                 return ok;
             }
         }
@@ -466,11 +480,11 @@ struct StateOps {
         std::size_t parentLen = 0;
         for (std::size_t i = 0; i < runner.m_prefixCache.size(); ++i) {
             const PrefixSnapshot& s = runner.m_prefixCache[i];
-            const std::size_t len = s.tokens.size();
-            if (len == prefixTokens.size() && std::equal(s.tokens.begin(), s.tokens.end(), prefixTokens.begin())) {
+            const std::size_t len   = s.tokens.size();
+            if ((len == prefixTokens.size()) && std::equal(s.tokens.begin(), s.tokens.end(), prefixTokens.begin())) {
                 return { true, i };
             }
-            if (len > parentLen && len < prefixTokens.size() && std::equal(s.tokens.begin(), s.tokens.end(), prefixTokens.begin())) {
+            if ((len > parentLen) && (len < prefixTokens.size()) && std::equal(s.tokens.begin(), s.tokens.end(), prefixTokens.begin())) {
                 parentIdx = i;
                 parentLen = len;
             }
@@ -488,7 +502,7 @@ struct StateOps {
         if (!hasParent) {
             return false;
         }
-        return parentLen >= 4096ULL || (cacheSize >= cacheSlots && parentLen >= 256ULL);
+        return (parentLen >= 4096ULL) || ((cacheSize >= cacheSlots) && (parentLen >= 256ULL));
     }
 
     /// @brief Commits staged snapshot data in-place or as a new LRU entry (`REQ-019-03`).
@@ -499,28 +513,28 @@ struct StateOps {
         bool extendInPlace,
         CaptureStaging& staging)
     {
-        if (extendInPlace && parent) {
+        if (extendInPlace && (parent != nullptr)) {
             parent->tokens.assign(prefixTokens.begin(), prefixTokens.end());
-            parent->lastUsedTick = ++runner.m_prefixCacheTick;
-            parent->tokHistory = runner.m_tokHistory;
-            parent->convStates = std::move(staging.convStates);
-            parent->ssmStates = std::move(staging.ssmStates);
+            parent->lastUsedTick     = ++runner.m_prefixCacheTick;
+            parent->tokHistory       = runner.m_tokHistory;
+            parent->convStates       = std::move(staging.convStates);
+            parent->ssmStates        = std::move(staging.ssmStates);
             parent->pleConvHistories = std::move(staging.pleHistories);
-            parent->qsaRawRings = std::move(staging.qsaRawRings);
-            parent->mtpLastHidden = std::move(staging.mtpLastHidden);
+            parent->qsaRawRings      = std::move(staging.qsaRawRings);
+            parent->mtpLastHidden    = std::move(staging.mtpLastHidden);
             appendDeltaLists(*parent, staging);
             parent->totalBytes = computeSnapBytes(*parent);
             return;
         }
         PrefixSnapshot snap;
         snap.tokens.assign(prefixTokens.begin(), prefixTokens.end());
-        snap.lastUsedTick = ++runner.m_prefixCacheTick;
-        snap.tokHistory = runner.m_tokHistory;
-        snap.convStates = std::move(staging.convStates);
-        snap.ssmStates = std::move(staging.ssmStates);
+        snap.lastUsedTick     = ++runner.m_prefixCacheTick;
+        snap.tokHistory       = runner.m_tokHistory;
+        snap.convStates       = std::move(staging.convStates);
+        snap.ssmStates        = std::move(staging.ssmStates);
         snap.pleConvHistories = std::move(staging.pleHistories);
-        snap.qsaRawRings = std::move(staging.qsaRawRings);
-        snap.mtpLastHidden = std::move(staging.mtpLastHidden);
+        snap.qsaRawRings      = std::move(staging.qsaRawRings);
+        snap.mtpLastHidden    = std::move(staging.mtpLastHidden);
         populateSnapCaches(snap, parent, staging);
         snap.totalBytes = computeSnapBytes(snap);
         if (runner.m_prefixCache.size() >= runner.m_options.prefixCacheSlots) {
@@ -535,14 +549,14 @@ struct StateOps {
     /// @brief Appends delta KV/QSA/MTP vectors into `parent` (`REQ-019-03`).
     static void appendDeltaLists(PrefixSnapshot& parent, const CaptureStaging& staging)
     {
-        for (std::size_t i = 0; i < parent.kCaches.size() && i < staging.kCaches.size(); ++i) {
+        for (std::size_t i = 0; (i < parent.kCaches.size()) && (i < staging.kCaches.size()); ++i) {
             appendBytes(parent.kCaches[i], staging.kCaches[i]);
             appendBytes(parent.vCaches[i], staging.vCaches[i]);
         }
-        for (std::size_t i = 0; i < parent.qsaPoolCaches.size() && i < staging.qsaPoolCaches.size(); ++i) {
+        for (std::size_t i = 0; (i < parent.qsaPoolCaches.size()) && (i < staging.qsaPoolCaches.size()); ++i) {
             appendBytes(parent.qsaPoolCaches[i], staging.qsaPoolCaches[i]);
         }
-        for (std::size_t i = 0; i < parent.mtpKCaches.size() && i < staging.mtpKCaches.size(); ++i) {
+        for (std::size_t i = 0; (i < parent.mtpKCaches.size()) && (i < staging.mtpKCaches.size()); ++i) {
             appendBytes(parent.mtpKCaches[i], staging.mtpKCaches[i]);
             appendBytes(parent.mtpVCaches[i], staging.mtpVCaches[i]);
         }
@@ -551,22 +565,22 @@ struct StateOps {
     /// @brief Populates `snap`'s KV/QSA/MTP vectors by merging with `parent` or moving deltas (`REQ-019-03`).
     static void populateSnapCaches(PrefixSnapshot& snap, const PrefixSnapshot* parent, CaptureStaging& staging)
     {
-        if (!parent) {
-            snap.kCaches = std::move(staging.kCaches);
-            snap.vCaches = std::move(staging.vCaches);
+        if (!(parent != nullptr)) {
+            snap.kCaches       = std::move(staging.kCaches);
+            snap.vCaches       = std::move(staging.vCaches);
             snap.qsaPoolCaches = std::move(staging.qsaPoolCaches);
-            snap.mtpKCaches = std::move(staging.mtpKCaches);
-            snap.mtpVCaches = std::move(staging.mtpVCaches);
+            snap.mtpKCaches    = std::move(staging.mtpKCaches);
+            snap.mtpVCaches    = std::move(staging.mtpVCaches);
             return;
         }
-        for (std::size_t i = 0; i < parent->kCaches.size() && i < staging.kCaches.size(); ++i) {
+        for (std::size_t i = 0; (i < parent->kCaches.size()) && (i < staging.kCaches.size()); ++i) {
             snap.kCaches.push_back(concatBytes(parent->kCaches[i], staging.kCaches[i]));
             snap.vCaches.push_back(concatBytes(parent->vCaches[i], staging.vCaches[i]));
         }
-        for (std::size_t i = 0; i < parent->qsaPoolCaches.size() && i < staging.qsaPoolCaches.size(); ++i) {
+        for (std::size_t i = 0; (i < parent->qsaPoolCaches.size()) && (i < staging.qsaPoolCaches.size()); ++i) {
             snap.qsaPoolCaches.push_back(concatBytes(parent->qsaPoolCaches[i], staging.qsaPoolCaches[i]));
         }
-        for (std::size_t i = 0; i < parent->mtpKCaches.size() && i < staging.mtpKCaches.size(); ++i) {
+        for (std::size_t i = 0; (i < parent->mtpKCaches.size()) && (i < staging.mtpKCaches.size()); ++i) {
             snap.mtpKCaches.push_back(concatBytes(parent->mtpKCaches[i], staging.mtpKCaches[i]));
             snap.mtpVCaches.push_back(concatBytes(parent->mtpVCaches[i], staging.mtpVCaches[i]));
         }
@@ -575,8 +589,8 @@ struct StateOps {
     /// @brief Restores one recurrent `ssmState` from packed FP16 or raw FP32 bytes (`REQ-019-03`).
     [[nodiscard]] static std::expected<void, herald::types::APIError> restoreSsmState(
         Qwen4ExpModelRunner& runner,
-        Compute::Backend& backend,
-        Compute::BufferId ssmSt,
+        compute::Backend& backend,
+        compute::BufferId ssmSt,
         const std::vector<std::byte>& packed,
         std::vector<float>& ssmTmp)
     {
@@ -584,15 +598,15 @@ struct StateOps {
         if (!packF16) {
             return detail::wrapCompute(backend.upload(ssmSt, packed));
         }
-        const std::size_t effSsmV = runner.m_tensorParallel ? runner.m_tpLocalSsmV : static_cast<std::size_t>(runner.m_config.ssmTimeStepRank);
+        const std::size_t effSsmV  = runner.m_tensorParallel ? runner.m_tpLocalSsmV : static_cast<std::size_t>(runner.m_config.ssmTimeStepRank);
         const std::size_t ssmElems = effSsmV * runner.m_config.ssmStateSize * runner.m_config.ssmStateSize;
-        const std::size_t slotIdx = findDeviceSlotIdx(runner, backend);
-        DeviceSlot* snapDev = (slotIdx < runner.m_devices.size()) ? &runner.m_devices[slotIdx] : nullptr;
-        if (snapDev && backend.info().kind != Compute::BackendKind::CpuReference) {
+        const std::size_t slotIdx  = findDeviceSlotIdx(runner, backend);
+        DeviceSlot* snapDev        = (slotIdx < runner.m_devices.size()) ? &runner.m_devices[slotIdx] : nullptr;
+        if ((snapDev != nullptr) && (backend.info().kind != compute::BackendKind::CpuReference)) {
             ensureSnapF16Buffer(*snapDev, ssmElems);
-            if (snapDev->bufSsmSnapF16 != Compute::invalidBufferId
-                && snapDev->backend->upload(snapDev->bufSsmSnapF16, packed)
-                && snapDev->backend->f16ToF32(ssmSt, snapDev->bufSsmSnapF16, ssmElems)) {
+            if ((snapDev->bufSsmSnapF16 != compute::invalidBufferId)
+                && snapDev->backend->upload(snapDev->bufSsmSnapF16, packed).has_value()
+                && snapDev->backend->f16ToF32(ssmSt, snapDev->bufSsmSnapF16, ssmElems).has_value()) {
                 return { };
             }
         }
@@ -600,7 +614,7 @@ struct StateOps {
         for (std::size_t i = 0; i < ssmElems; ++i) {
             std::uint16_t h = 0;
             std::memcpy(&h, packed.data() + i * 2, 2);
-            ssmTmp[i] = Gguf::fp16ToFloat32(h);
+            ssmTmp[i] = gguf::fp16ToFloat32(h);
         }
         return detail::wrapCompute(backend.upload(ssmSt, std::as_bytes(std::span(ssmTmp))));
     }
@@ -616,9 +630,9 @@ struct StateOps {
     /// @brief Restores one layer/shard during `restorePrefixSnapshot` (`REQ-019-03`).
     [[nodiscard]] static std::expected<void, herald::types::APIError> restoreOneSlot(
         Qwen4ExpModelRunner& runner,
-        Compute::Backend& backend,
+        compute::Backend& backend,
         bool isRecurrent,
-        const std::array<Compute::BufferId, 4>& bufs,
+        const std::array<compute::BufferId, 4>& bufs,
         RestoreSlotCtx& ctx)
     {
         const PrefixSnapshot& snap = *ctx.snap;
@@ -626,8 +640,9 @@ struct StateOps {
             const std::size_t idx = ctx.cursors[1]++;
             return uploadKvPairIfNeeded(backend, { bufs[2], bufs[3] }, snap.kCaches[idx], snap.vCaches[idx], ctx.skipAppendOnly);
         }
-        const std::size_t idx = ctx.cursors[0]++;
-        if (const std::expected<void, herald::types::APIError> ok = detail::wrapCompute(backend.upload(bufs[0], snap.convStates[idx])); !ok) {
+        const std::size_t idx                                 = ctx.cursors[0]++;
+        const std::expected<void, herald::types::APIError> ok = detail::wrapCompute(backend.upload(bufs[0], snap.convStates[idx]));
+        if (!ok) {
             return ok;
         }
         return restoreSsmState(runner, backend, bufs[1], snap.ssmStates[idx], *ctx.ssmTmp);
@@ -643,21 +658,23 @@ struct StateOps {
             return { };
         }
         std::size_t qIdx = 0;
-        for (LayerWeights& l : runner.m_layers) {
-            if (!l.hasQsa) {
+        for (LayerWeights& layer : runner.m_layers) {
+            if (!layer.hasQsa) {
                 continue;
             }
-            if (!runner.m_tensorParallel && qIdx < snap.qsaRawRings.size()) {
-                if (const std::expected<void, herald::types::APIError> ok = restoreQsaOne(*runner.m_devices[l.deviceIdx].backend, { l.idxKRawRing, l.idxKPoolCache }, snap, qIdx++, skipAppendOnly); !ok) {
+            if (!runner.m_tensorParallel && (qIdx < snap.qsaRawRings.size())) {
+                const std::expected<void, herald::types::APIError> ok = restoreQsaOne(*runner.m_devices[layer.deviceIdx].backend, { layer.idxKRawRing, layer.idxKPoolCache }, snap, qIdx++, skipAppendOnly);
+                if (!ok) {
                     return ok;
                 }
                 continue;
             }
-            for (LayerShard& sh : l.shards) {
-                if (!sh.hasQsa || qIdx >= snap.qsaRawRings.size()) {
+            for (LayerShard& sh : layer.shards) {
+                if (!sh.hasQsa || (qIdx >= snap.qsaRawRings.size())) {
                     continue;
                 }
-                if (const std::expected<void, herald::types::APIError> ok = restoreQsaOne(*runner.m_devices[sh.deviceIdx].backend, { sh.idxKRawRing, sh.idxKPoolCache }, snap, qIdx++, skipAppendOnly); !ok) {
+                const std::expected<void, herald::types::APIError> ok = restoreQsaOne(*runner.m_devices[sh.deviceIdx].backend, { sh.idxKRawRing, sh.idxKPoolCache }, snap, qIdx++, skipAppendOnly);
+                if (!ok) {
                     return ok;
                 }
             }
@@ -667,13 +684,14 @@ struct StateOps {
 
     /// @brief Restores one QSA ring/pool pair (`REQ-019-03`).
     [[nodiscard]] static std::expected<void, herald::types::APIError> restoreQsaOne(
-        Compute::Backend& backend,
-        std::pair<Compute::BufferId, Compute::BufferId> bufs,
+        compute::Backend& backend,
+        std::pair<compute::BufferId, compute::BufferId> bufs,
         const PrefixSnapshot& snap,
         std::size_t qIdx,
         bool skipAppendOnly) noexcept
     {
-        if (const std::expected<void, herald::types::APIError> ok = detail::wrapCompute(backend.upload(bufs.first, snap.qsaRawRings[qIdx])); !ok) {
+        const std::expected<void, herald::types::APIError> ok = detail::wrapCompute(backend.upload(bufs.first, snap.qsaRawRings[qIdx]));
+        if (!ok) {
             return ok;
         }
         if (skipAppendOnly || snap.qsaPoolCaches[qIdx].empty()) {
@@ -695,20 +713,23 @@ struct StateOps {
             if (snap.mtpKCaches.empty()) {
                 return { };
             }
-            Compute::Backend& b = *runner.m_devices[runner.m_mtp->layer.deviceIdx].backend;
-            if (const std::expected<void, herald::types::APIError> ok = uploadKvPairIfNeeded(b, { runner.m_mtp->layer.kCache, runner.m_mtp->layer.vCache }, snap.mtpKCaches[0], snap.mtpVCaches[0], skipAppendOnly); !ok) {
+            compute::Backend& b                                   = *runner.m_devices[runner.m_mtp->layer.deviceIdx].backend;
+            const std::expected<void, herald::types::APIError> ok = uploadKvPairIfNeeded(b, { runner.m_mtp->layer.kCache, runner.m_mtp->layer.vCache }, snap.mtpKCaches[0], snap.mtpVCaches[0], skipAppendOnly);
+            if (!ok) {
                 return ok;
             }
             return detail::wrapCompute(runner.m_devices[runner.m_outputDeviceIdx].backend->upload(runner.m_devices[runner.m_outputDeviceIdx].bufMtpLastHidden, std::as_bytes(std::span(snap.mtpLastHidden))));
         }
-        for (std::size_t r = 0; r < runner.m_mtp->layer.shards.size() && r < snap.mtpKCaches.size(); ++r) {
-            LayerShard& sh = runner.m_mtp->layer.shards[r];
-            Compute::Backend& b = *runner.m_devices[sh.deviceIdx].backend;
-            if (const std::expected<void, herald::types::APIError> ok = uploadKvPairIfNeeded(b, { sh.kCache, sh.vCache }, snap.mtpKCaches[r], snap.mtpVCaches[r], skipAppendOnly); !ok) {
-                return ok;
+        for (std::size_t r = 0; (r < runner.m_mtp->layer.shards.size()) && (r < snap.mtpKCaches.size()); ++r) {
+            LayerShard& sh                                         = runner.m_mtp->layer.shards[r];
+            compute::Backend& b                                    = *runner.m_devices[sh.deviceIdx].backend;
+            const std::expected<void, herald::types::APIError> ok3 = uploadKvPairIfNeeded(b, { sh.kCache, sh.vCache }, snap.mtpKCaches[r], snap.mtpVCaches[r], skipAppendOnly);
+            if (!ok3) {
+                return ok3;
             }
-            if (const std::expected<void, herald::types::APIError> ok = detail::wrapCompute(b.upload(runner.m_devices[sh.deviceIdx].bufMtpLastHidden, std::as_bytes(std::span(snap.mtpLastHidden)))); !ok) {
-                return ok;
+            const std::expected<void, herald::types::APIError> ok2 = detail::wrapCompute(b.upload(runner.m_devices[sh.deviceIdx].bufMtpLastHidden, std::as_bytes(std::span(snap.mtpLastHidden))));
+            if (!ok2) {
+                return ok2;
             }
         }
         return { };
@@ -717,35 +738,35 @@ struct StateOps {
     /// @brief Grows one full-attention layer's KV cache preserving existing contents (`REQ-019-03`).
     [[nodiscard]] static std::expected<void, herald::types::APIError> growLayerKv(
         Qwen4ExpModelRunner& runner,
-        LayerWeights& l,
+        LayerWeights& layer,
         std::size_t newCap,
         std::size_t kvRowBytes) noexcept
     {
-        Compute::Backend& devB = *runner.m_devices[l.deviceIdx].backend;
-        const bool isCpu = (devB.info().kind == Compute::BackendKind::CpuReference);
-        const std::size_t layerKvBytes = mulSaturate(newCap, kvRowBytes);
-        const std::size_t tempPeakBytes = mulSaturate(layerKvBytes, 2ULL);
-        Compute::MemoryTier tier = selectKvCacheTier(runner.m_options.kvStreaming, isCpu, devB.deviceTopology().freeMemBytes, tempPeakBytes);
-        std::pair<Compute::BufferId, Compute::BufferId> kv = allocateKvPair(devB, layerKvBytes, tier);
-        if (kv.first == Compute::invalidBufferId && tier == Compute::MemoryTier::DeviceLocal && runner.m_options.kvStreaming && !isCpu) {
-            tier = Compute::MemoryTier::PinnedHostZeroCopy;
-            kv = allocateKvPair(devB, layerKvBytes, tier);
+        compute::Backend& devB                             = *runner.m_devices[layer.deviceIdx].backend;
+        const bool isCpu                                   = (devB.info().kind == compute::BackendKind::CpuReference);
+        const std::size_t layerKvBytes                     = mulSaturate(newCap, kvRowBytes);
+        const std::size_t tempPeakBytes                    = mulSaturate(layerKvBytes, 2ULL);
+        compute::MemoryTier tier                           = selectKvCacheTier(runner.m_options.kvStreaming, isCpu, devB.deviceTopology().freeMemBytes, tempPeakBytes);
+        std::pair<compute::BufferId, compute::BufferId> kv = allocateKvPair(devB, layerKvBytes, tier);
+        if ((kv.first == compute::invalidBufferId) && (tier == compute::MemoryTier::DeviceLocal) && runner.m_options.kvStreaming && !isCpu) {
+            tier = compute::MemoryTier::PinnedHostZeroCopy;
+            kv   = allocateKvPair(devB, layerKvBytes, tier);
         }
-        if (kv.first == Compute::invalidBufferId) {
+        if (kv.first == compute::invalidBufferId) {
             return std::unexpected(detail::runnerError("Failed to grow KV cache", "alloc_failed"));
         }
-        const std::size_t oldBytes = l.kvCapacity * kvRowBytes;
-        if (oldBytes > 0 && (!devB.copyBuffer(kv.first, l.kCache, oldBytes, 0, 0) || !devB.copyBuffer(kv.second, l.vCache, oldBytes, 0, 0))) {
+        const std::size_t oldBytes = layer.kvCapacity * kvRowBytes;
+        if ((oldBytes > 0) && (!devB.copyBuffer(kv.first, layer.kCache, oldBytes, 0, 0) || !devB.copyBuffer(kv.second, layer.vCache, oldBytes, 0, 0))) {
             detail::releaseComputeBufferId(devB, kv.first);
             detail::releaseComputeBufferId(devB, kv.second);
             return std::unexpected(detail::runnerError("Failed to copy KV cache during growth", "copy_failed"));
         }
-        detail::releaseComputeBufferId(devB, l.kCache);
-        detail::releaseComputeBufferId(devB, l.vCache);
-        l.kCache.value = kv.first.value;
-        l.vCache.value = kv.second.value;
-        l.kvCapacity = newCap;
-        l.kvInHost = (tier == Compute::MemoryTier::PinnedHostZeroCopy);
+        detail::releaseComputeBufferId(devB, layer.kCache);
+        detail::releaseComputeBufferId(devB, layer.vCache);
+        layer.kCache.value = kv.first.value;
+        layer.vCache.value = kv.second.value;
+        layer.kvCapacity   = newCap;
+        layer.kvInHost     = (tier == compute::MemoryTier::PinnedHostZeroCopy);
         return { };
     }
 
@@ -753,21 +774,23 @@ struct StateOps {
     static void resetTpLayers(Qwen4ExpModelRunner& runner, std::size_t qsaRingBytes) noexcept
     {
         const std::size_t localConvDim = (runner.m_tpLocalSsmG * 2 + runner.m_tpLocalSsmV) * runner.m_config.ssmStateSize;
-        const std::size_t convBytes = localConvDim * (runner.m_config.ssmConvKernel - 1) * sizeof(float);
-        const std::size_t ssmBytes = runner.m_tpLocalSsmV * runner.m_config.ssmStateSize * runner.m_config.ssmStateSize * sizeof(float);
+        const std::size_t convBytes    = localConvDim * (runner.m_config.ssmConvKernel - 1) * sizeof(float);
+        const std::size_t ssmBytes     = runner.m_tpLocalSsmV * runner.m_config.ssmStateSize * runner.m_config.ssmStateSize * sizeof(float);
         const std::vector<std::byte> zeros(std::max({ convBytes, ssmBytes, qsaRingBytes }), std::byte { 0 });
-        for (LayerWeights& l : runner.m_layers) {
-            for (LayerShard& sh : l.shards) {
-                Compute::Backend& b = *runner.m_devices[sh.deviceIdx].backend;
-                if (l.isRecurrent) {
+        for (LayerWeights& layer : runner.m_layers) {
+            for (LayerShard& sh : layer.shards) {
+                compute::Backend& b = *runner.m_devices[sh.deviceIdx].backend;
+                if (layer.isRecurrent) {
                     zeroDeviceBuffer(b, sh.convState, zeros, convBytes);
                     zeroDeviceBuffer(b, sh.ssmState, zeros, ssmBytes);
-                } else if (l.hasQsa && sh.hasQsa) {
+                } else if (layer.hasQsa && sh.hasQsa) {
                     zeroDeviceBuffer(b, sh.idxKRawRing, zeros, qsaRingBytes);
+                } else {
+                    // Non-recurrent shards without QSA carry no ring state to zero.
                 }
             }
-            if (l.hasPle) {
-                std::fill(l.pleConvHistory.begin(), l.pleConvHistory.end(), 0.0F);
+            if (layer.hasPle) {
+                std::fill(layer.pleConvHistory.begin(), layer.pleConvHistory.end(), 0.0F);
             }
         }
     }
@@ -775,25 +798,27 @@ struct StateOps {
     /// @brief Resets all layers in single/pipeline-parallel mode (`REQ-019-03`).
     static void resetPpLayers(Qwen4ExpModelRunner& runner, std::size_t qsaRingBytes) noexcept
     {
-        const std::size_t convDim = (static_cast<std::size_t>(runner.m_config.ssmGroupCount) * 2 + runner.m_config.ssmTimeStepRank) * runner.m_config.ssmStateSize;
+        const std::size_t convDim   = (static_cast<std::size_t>(runner.m_config.ssmGroupCount) * 2 + runner.m_config.ssmTimeStepRank) * runner.m_config.ssmStateSize;
         const std::size_t convBytes = convDim * (runner.m_config.ssmConvKernel - 1) * sizeof(float);
-        const std::size_t ssmBytes = static_cast<std::size_t>(runner.m_config.ssmTimeStepRank) * runner.m_config.ssmStateSize * runner.m_config.ssmStateSize * sizeof(float);
+        const std::size_t ssmBytes  = static_cast<std::size_t>(runner.m_config.ssmTimeStepRank) * runner.m_config.ssmStateSize * runner.m_config.ssmStateSize * sizeof(float);
         const std::vector<std::byte> zeros(std::max({ convBytes, ssmBytes, qsaRingBytes }), std::byte { 0 });
-        for (LayerWeights& l : runner.m_layers) {
-            Compute::Backend& b = *runner.m_devices[l.deviceIdx].backend;
-            if (l.isRecurrent) {
-                zeroDeviceBuffer(b, l.convState, zeros, convBytes);
-                zeroDeviceBuffer(b, l.ssmState, zeros, ssmBytes);
-            } else if (l.hasQsa) {
-                zeroDeviceBuffer(b, l.idxKRawRing, zeros, qsaRingBytes);
+        for (LayerWeights& layer : runner.m_layers) {
+            compute::Backend& b = *runner.m_devices[layer.deviceIdx].backend;
+            if (layer.isRecurrent) {
+                zeroDeviceBuffer(b, layer.convState, zeros, convBytes);
+                zeroDeviceBuffer(b, layer.ssmState, zeros, ssmBytes);
+            } else if (layer.hasQsa) {
+                zeroDeviceBuffer(b, layer.idxKRawRing, zeros, qsaRingBytes);
+            } else {
+                // Non-recurrent layers without QSA carry no ring state to zero.
             }
-            if (l.hasPle) {
-                std::fill(l.pleConvHistory.begin(), l.pleConvHistory.end(), 0.0F);
-                l.pleRingHead = 0;
-                l.pleRingOnDevice = (l.pleConvRingDev != Compute::invalidBufferId);
-                if (l.pleRingOnDevice) {
-                    const std::vector<std::byte> ringZeros(l.pleConvHistory.size() * sizeof(float), std::byte { 0 });
-                    (void)b.upload(l.pleConvRingDev, ringZeros);
+            if (layer.hasPle) {
+                std::fill(layer.pleConvHistory.begin(), layer.pleConvHistory.end(), 0.0F);
+                layer.pleRingHead     = 0;
+                layer.pleRingOnDevice = (layer.pleConvRingDev != compute::invalidBufferId);
+                if (layer.pleRingOnDevice) {
+                    const std::vector<std::byte> ringZeros(layer.pleConvHistory.size() * sizeof(float), std::byte { 0 });
+                    (void)b.upload(layer.pleConvRingDev, ringZeros);
                 }
             }
         }
@@ -811,7 +836,7 @@ void Qwen4ExpModelRunner::resetState() noexcept
     }
     m_tokHistory.clear();
     m_liveTokens.clear();
-    if (!m_tensorParallel && m_dflash) {
+    if (!m_tensorParallel && (m_dflash != nullptr)) {
         m_dflash->reset();
     }
 }
@@ -820,24 +845,24 @@ std::expected<void, herald::types::APIError> Qwen4ExpModelRunner::ensureDflashTa
     DeviceSlot& dev,
     std::size_t batch) noexcept
 {
-    if (!m_dflash || batch == 0 || batch <= dev.dflashBufBatchCap) {
+    if (!m_dflash || (batch == 0) || (batch <= dev.dflashBufBatchCap)) {
         return { };
     }
-    const std::size_t hidden = m_config.hiddenDim;
+    const std::size_t hidden  = m_config.hiddenDim;
     const std::size_t nTarget = m_dflash->config().targetLayers.size();
-    const bool isOutDev = (&dev == &m_devices[m_outputDeviceIdx]);
+    const bool isOutDev       = (&dev == &m_devices[m_outputDeviceIdx]);
     detail::releaseComputeBuffer(*dev.backend, dev.bufDflashMeanTmp);
     if (isOutDev) {
         detail::releaseComputeBuffer(*dev.backend, dev.bufDflashConcat);
     }
-    const std::expected<Compute::BufferId, Compute::ErrorCode> meanId = dev.backend->allocate(batch * hidden * sizeof(float));
+    const std::expected<compute::BufferId, compute::ErrorCode> meanId = dev.backend->allocate(batch * hidden * sizeof(float));
     if (!meanId) {
         dev.dflashBufBatchCap = 0;
         return std::unexpected(detail::runnerError("Failed to allocate DFlash2 mean tap buffer", "alloc_failed"));
     }
     dev.bufDflashMeanTmp.value = meanId->value;
     if (isOutDev) {
-        const std::expected<Compute::BufferId, Compute::ErrorCode> concatId = dev.backend->allocate(batch * nTarget * hidden * sizeof(float));
+        const std::expected<compute::BufferId, compute::ErrorCode> concatId = dev.backend->allocate(batch * nTarget * hidden * sizeof(float));
         if (!concatId) {
             detail::releaseComputeBuffer(*dev.backend, dev.bufDflashMeanTmp);
             dev.dflashBufBatchCap = 0;
@@ -852,23 +877,25 @@ std::expected<void, herald::types::APIError> Qwen4ExpModelRunner::ensureDflashTa
 std::expected<void, herald::types::APIError> Qwen4ExpModelRunner::tapDflashLayer(
     DeviceSlot& dev,
     std::size_t il,
-    Compute::BufferId resHcBuf,
+    compute::BufferId resHcBuf,
     std::size_t batch)
 {
-    if (!m_dflash || il >= m_dflashLayerSlot.size() || m_dflashLayerSlot[il] < 0) {
+    if (!m_dflash || (il >= m_dflashLayerSlot.size()) || (m_dflashLayerSlot[il] < 0)) {
         return { };
     }
-    if (const std::expected<void, herald::types::APIError> ok = ensureDflashTapBuffers(dev, batch); !ok) {
-        return ok;
+    const std::expected<void, herald::types::APIError> ok3 = ensureDflashTapBuffers(dev, batch);
+    if (!ok3) {
+        return ok3;
     }
-    const std::size_t hidden = m_config.hiddenDim;
-    const std::size_t nTarget = m_dflash->config().targetLayers.size();
-    if (const std::expected<void, herald::types::APIError> ok = detail::wrapCompute(dev.backend->hcStreamMean(dev.bufDflashMeanTmp, resHcBuf, m_config.hcCount, hidden, batch)); !ok) {
-        return ok;
+    const std::size_t hidden                               = m_config.hiddenDim;
+    const std::size_t nTarget                              = m_dflash->config().targetLayers.size();
+    const std::expected<void, herald::types::APIError> ok2 = detail::wrapCompute(dev.backend->hcStreamMean(dev.bufDflashMeanTmp, resHcBuf, m_config.hcCount, hidden, batch));
+    if (!ok2) {
+        return ok2;
     }
-    const std::size_t meanElems = batch * hidden;
+    const std::size_t meanElems   = batch * hidden;
     const std::size_t concatElems = batch * nTarget * hidden;
-    m_dflashMeanHost.resize(std::max(m_dflashMeanHost.size(), meanElems));
+    this->m_dflashMeanHost.resize(std::max(m_dflashMeanHost.size(), meanElems));
     m_dflashTapHost.resize(std::max(m_dflashTapHost.size(), concatElems));
     if (!dev.backend->download(dev.bufDflashMeanTmp, std::as_writable_bytes(std::span<float>(m_dflashMeanHost.data(), meanElems)))) {
         return std::unexpected(detail::runnerError("Failed to download DFlash2 mean tap", "download_failed"));
@@ -884,15 +911,16 @@ std::expected<void, herald::types::APIError> Qwen4ExpModelRunner::flushDflashTap
     std::size_t count,
     std::size_t startPos) noexcept
 {
-    if (!m_dflash || count == 0) {
+    if (!m_dflash || (count == 0)) {
         return { };
     }
     const std::size_t elems = count * m_dflash->config().targetLayers.size() * m_config.hiddenDim;
     if (elems > m_dflashTapHost.size()) {
         return std::unexpected(detail::runnerError("DFlash2 tap buffer underflow", "dflash_tap_underflow"));
     }
-    DeviceSlot& outDev = m_devices[m_outputDeviceIdx];
-    if (const std::expected<void, herald::types::APIError> ok = ensureDflashTapBuffers(outDev, count); !ok) {
+    DeviceSlot& outDev                                    = m_devices[m_outputDeviceIdx];
+    const std::expected<void, herald::types::APIError> ok = this->ensureDflashTapBuffers(outDev, count);
+    if (!ok) {
         return ok;
     }
     if (!outDev.backend->upload(outDev.bufDflashConcat, std::as_bytes(std::span<const float>(m_dflashTapHost.data(), elems)))) {
@@ -903,7 +931,7 @@ std::expected<void, herald::types::APIError> Qwen4ExpModelRunner::flushDflashTap
 
 std::expected<void, herald::types::APIError> Qwen4ExpModelRunner::capturePrefixSnapshot(std::span<const std::uint32_t> prefixTokens)
 {
-    if (m_options.prefixCacheSlots == 0 || prefixTokens.empty()) {
+    if ((m_options.prefixCacheSlots == 0) || prefixTokens.empty()) {
         return { };
     }
     const std::pair<bool, std::size_t> hit = StateOps::findSnapshotOrParentIdx(*this, prefixTokens);
@@ -911,17 +939,19 @@ std::expected<void, herald::types::APIError> Qwen4ExpModelRunner::capturePrefixS
         m_prefixCache[hit.second].lastUsedTick = ++m_prefixCacheTick;
         return { };
     }
-    PrefixSnapshot* parent = (hit.second < m_prefixCache.size()) ? &m_prefixCache[hit.second] : nullptr;
-    const std::size_t parentLen = parent ? parent->tokens.size() : 0;
+    PrefixSnapshot* parent            = (hit.second < m_prefixCache.size()) ? &m_prefixCache[hit.second] : nullptr;
+    const std::size_t parentLen       = (parent != nullptr) ? parent->tokens.size() : 0;
     const StateOps::SnapshotDims dims = StateOps::computeDims(*this, prefixTokens.size(), parentLen, parent != nullptr);
     StateOps::CaptureStaging staging;
-    for (LayerWeights& l : m_layers) {
-        if (const std::expected<void, herald::types::APIError> ok = StateOps::captureTrunkLayer(*this, l, dims, staging); !ok) {
+    for (LayerWeights& layer : m_layers) {
+        const std::expected<void, herald::types::APIError> ok = StateOps::captureTrunkLayer(*this, layer, dims, staging);
+        if (!ok) {
             return ok;
         }
     }
-    if (const std::expected<void, herald::types::APIError> ok = StateOps::captureMtpState(*this, dims, staging); !ok) {
-        return ok;
+    const std::expected<void, herald::types::APIError> ok2 = StateOps::captureMtpState(*this, dims, staging);
+    if (!ok2) {
+        return ok2;
     }
     const bool extendInPlace = StateOps::shouldExtendInPlace(parent != nullptr, parentLen, m_prefixCache.size(), m_options.prefixCacheSlots);
     StateOps::commitSnapshot(*this, prefixTokens, parent, extendInPlace, staging);
@@ -938,36 +968,41 @@ std::expected<void, herald::types::APIError> Qwen4ExpModelRunner::restorePrefixS
     const PrefixSnapshot& snap,
     bool skipAppendOnlyCaches)
 {
-    if (const std::expected<void, herald::types::APIError> ok = ensureKvCapacity(snap.tokens.size()); !ok) {
-        return ok;
+    const std::expected<void, herald::types::APIError> ok2 = ensureKvCapacity(snap.tokens.size());
+    if (!ok2) {
+        return ok2;
     }
     std::vector<float> ssmTmp;
     std::size_t pleIdx = 0;
     StateOps::RestoreSlotCtx ctx { .snap = &snap, .ssmTmp = &ssmTmp, .cursors = { 0, 0 }, .skipAppendOnly = skipAppendOnlyCaches };
-    for (LayerWeights& l : m_layers) {
+    for (LayerWeights& layer : m_layers) {
         if (!m_tensorParallel) {
-            const std::array<Compute::BufferId, 4> bufs { l.convState, l.ssmState, l.kCache, l.vCache };
-            if (const std::expected<void, herald::types::APIError> ok = StateOps::restoreOneSlot(*this, *m_devices[l.deviceIdx].backend, l.isRecurrent, bufs, ctx); !ok) {
-                return ok;
+            const std::array<compute::BufferId, 4> bufs { layer.convState, layer.ssmState, layer.kCache, layer.vCache };
+            const std::expected<void, herald::types::APIError> ok2 = StateOps::restoreOneSlot(*this, *m_devices[layer.deviceIdx].backend, layer.isRecurrent, bufs, ctx);
+            if (!ok2) {
+                return ok2;
             }
         } else {
-            for (LayerShard& sh : l.shards) {
-                const std::array<Compute::BufferId, 4> bufs { sh.convState, sh.ssmState, sh.kCache, sh.vCache };
-                if (const std::expected<void, herald::types::APIError> ok = StateOps::restoreOneSlot(*this, *m_devices[sh.deviceIdx].backend, l.isRecurrent, bufs, ctx); !ok) {
+            for (LayerShard& sh : layer.shards) {
+                const std::array<compute::BufferId, 4> bufs { sh.convState, sh.ssmState, sh.kCache, sh.vCache };
+                const std::expected<void, herald::types::APIError> ok = StateOps::restoreOneSlot(*this, *m_devices[sh.deviceIdx].backend, layer.isRecurrent, bufs, ctx);
+                if (!ok) {
                     return ok;
                 }
             }
         }
-        if (l.hasPle) {
-            l.pleConvHistory = snap.pleConvHistories[pleIdx++];
-            l.pleRingOnDevice = false;
-            l.pleRingHead = 0;
+        if (layer.hasPle) {
+            layer.pleConvHistory  = snap.pleConvHistories[pleIdx++];
+            layer.pleRingOnDevice = false;
+            layer.pleRingHead     = 0;
         }
     }
-    if (const std::expected<void, herald::types::APIError> q = StateOps::restoreQsaCaches(*this, snap, skipAppendOnlyCaches); !q) {
-        return q;
+    const std::expected<void, herald::types::APIError> q2 = StateOps::restoreQsaCaches(*this, snap, skipAppendOnlyCaches);
+    if (!q2) {
+        return q2;
     }
-    if (const std::expected<void, herald::types::APIError> m = StateOps::restoreMtpState(*this, snap, skipAppendOnlyCaches); !m) {
+    const std::expected<void, herald::types::APIError> m = StateOps::restoreMtpState(*this, snap, skipAppendOnlyCaches);
+    if (!m) {
         return m;
     }
     m_tokHistory = snap.tokHistory;
@@ -977,23 +1012,24 @@ std::expected<void, herald::types::APIError> Qwen4ExpModelRunner::restorePrefixS
 
 std::expected<void, herald::types::APIError> Qwen4ExpModelRunner::ensureKvCapacity(std::size_t requiredTokens) noexcept
 {
-    if (m_tensorParallel || requiredTokens == 0) {
+    if (m_tensorParallel || (requiredTokens == 0)) {
         return { };
     }
-    const std::size_t kvRowBytes = Compute::kvCacheRowBytes(m_options.kvCacheType, static_cast<std::size_t>(m_config.numKVHeads) * m_config.headDim);
+    const std::size_t kvRowBytes = compute::kvCacheRowBytes(m_options.kvCacheType, static_cast<std::size_t>(m_config.numKVHeads) * m_config.headDim);
     if (kvRowBytes == 0) {
         return { };
     }
     const std::size_t growStep = std::max<std::size_t>(1, m_options.kvGrowStep);
     for (std::size_t i = 0; i < m_layers.size(); ++i) {
-        if (m_layers[i].isRecurrent || m_layers[i].kCache == Compute::invalidBufferId || m_layers[i].kvCapacity >= requiredTokens) {
+        if (m_layers[i].isRecurrent || (m_layers[i].kCache == compute::invalidBufferId) || (m_layers[i].kvCapacity >= requiredTokens)) {
             continue;
         }
         const std::size_t newCap = computeNextKvCap(m_layers[i].kvCapacity, requiredTokens, growStep, m_options.maxContextTokens);
         if (newCap <= m_layers[i].kvCapacity) {
             continue;
         }
-        if (const std::expected<void, herald::types::APIError> ok = StateOps::growLayerKv(*this, m_layers[i], newCap, kvRowBytes); !ok) {
+        const std::expected<void, herald::types::APIError> ok = StateOps::growLayerKv(*this, m_layers[i], newCap, kvRowBytes);
+        if (!ok) {
             return ok;
         }
         m_layers[i].kvCapacity = newCap;

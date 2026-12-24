@@ -42,7 +42,7 @@ struct DFlash2Config {
 /// @brief Read-only view of the target model's host-mapped token embedding table (`REQ-021-01`).
 struct DFlash2TokEmbdView {
     const std::byte* data { nullptr }; ///< Raw embedding tensor bytes.
-    Gguf::TensorType type { Gguf::TensorType::F32 }; ///< Element quantization format.
+    gguf::TensorType type { gguf::TensorType::F32 }; ///< Element quantization format.
     std::size_t rowBytes { 0 }; ///< Bytes per vocabulary row.
     std::size_t cols { 0 }; ///< Embedding width (`hiddenDim`).
     std::size_t vocabSize { 0 }; ///< Number of rows.
@@ -53,8 +53,8 @@ struct DFlash2DraftRequest {
     std::uint32_t anchorToken { 0 }; ///< Last committed target token ID.
     std::size_t absPos { 0 }; ///< Absolute sequence position of `anchorToken`.
     const DFlash2TokEmbdView* tokEmbd { nullptr }; ///< Read-only view of the target model's embedding table.
-    Compute::BufferId lmHeadId { Compute::invalidBufferId }; ///< Device buffer ID of the target model's output LM head.
-    Gguf::TensorType lmHeadType { Gguf::TensorType::F32 }; ///< Quantization type of the target LM head.
+    compute::BufferId lmHeadId { compute::invalidBufferId }; ///< Device buffer ID of the target model's output LM head.
+    gguf::TensorType lmHeadType { gguf::TensorType::F32 }; ///< Quantization type of the target LM head.
     std::size_t vocabSize { 0 }; ///< Vocabulary size of the target model.
     double pMin { 0.0 }; ///< Minimum selector transition probability to continue drafting (`0` disables pruning).
     std::size_t maxDrafts { 0 }; ///< Maximum number of draft tokens to emit (`<= blockSize - 1`).
@@ -85,9 +85,9 @@ public:
     /// @throws std::bad_alloc if internal staging tables fail to allocate.
     [[nodiscard]] static std::expected<std::unique_ptr<DFlash2Drafter>, herald::types::APIError> loadFromFile(
         std::string_view path,
-        std::shared_ptr<Compute::Backend> backend)
+        std::shared_ptr<compute::Backend> backend)
     {
-        std::unique_ptr<DFlash2Drafter> drafter = std::make_unique<DFlash2Drafter>(PassKey { });
+        std::unique_ptr<DFlash2Drafter> drafter         = std::make_unique<DFlash2Drafter>(PassKey { });
         std::expected<void, herald::types::APIError> ok = drafter->initializeFromFile(path, std::move(backend));
         if (!ok) {
             return std::unexpected(ok.error());
@@ -102,9 +102,9 @@ public:
     /// @throws std::bad_alloc if internal staging tables fail to allocate.
     [[nodiscard]] static std::expected<std::unique_ptr<DFlash2Drafter>, herald::types::APIError> loadFromBuffer(
         std::span<const std::byte> buffer,
-        std::shared_ptr<Compute::Backend> backend)
+        std::shared_ptr<compute::Backend> backend)
     {
-        std::unique_ptr<DFlash2Drafter> drafter = std::make_unique<DFlash2Drafter>(PassKey { });
+        std::unique_ptr<DFlash2Drafter> drafter         = std::make_unique<DFlash2Drafter>(PassKey { });
         std::expected<void, herald::types::APIError> ok = drafter->initializeFromBuffer(buffer, std::move(backend));
         if (!ok) {
             return std::unexpected(ok.error());
@@ -134,7 +134,7 @@ public:
     /// @throws None (noexcept).
     void reset() noexcept
     {
-        m_kvLen = 0;
+        m_kvLen      = 0;
         m_kvStartPos = 0;
     }
 
@@ -150,7 +150,7 @@ public:
     /// @return Empty expected on success, or `500` `APIError`.
     /// @throws None (noexcept).
     [[nodiscard]] std::expected<void, herald::types::APIError> injectTargetFeatures(
-        Compute::BufferId concatFeaturesDev,
+        compute::BufferId concatFeaturesDev,
         std::size_t count,
         std::size_t startPos) noexcept;
 
@@ -164,8 +164,8 @@ public:
 private:
     /// @brief Weight descriptor on `m_backend`.
     struct DeviceWeight {
-        Compute::BufferId id { Compute::invalidBufferId }; ///< Device buffer handle.
-        Gguf::TensorType type { Gguf::TensorType::F32 }; ///< Storage format (`Q8_0`, `F32`, `Q4_K`, etc.).
+        compute::BufferId id { compute::invalidBufferId }; ///< Device buffer handle.
+        gguf::TensorType type { gguf::TensorType::F32 }; ///< Storage format (`Q8_0`, `F32`, `Q4_K`, etc.).
         std::size_t rows { 0 }; ///< Output rows.
         std::size_t cols { 0 }; ///< Input columns.
     };
@@ -173,7 +173,7 @@ private:
     /// @brief Host mmap'd embedding table view for selector predecessor/successor rows.
     struct HostTableView {
         const std::byte* data { nullptr }; ///< Raw mmap pointer.
-        Gguf::TensorType type { Gguf::TensorType::F32 }; ///< Storage format.
+        gguf::TensorType type { gguf::TensorType::F32 }; ///< Storage format.
         std::size_t rowBytes { 0 }; ///< Bytes per vocabulary row.
         std::size_t cols { 0 }; ///< Rank (`selectorRank`).
         std::size_t rows { 0 }; ///< Vocabulary size.
@@ -181,23 +181,23 @@ private:
 
     /// @brief Per-layer DFlash2 weights and sliding-window KV cache buffers.
     struct LayerWeights {
-        Compute::BufferId attnNorm { Compute::invalidBufferId }; ///< `[hiddenDim]` F32.
-        Compute::BufferId attnConvBase { Compute::invalidBufferId }; ///< `[2 * kernel * hiddenDim]` F32.
+        compute::BufferId attnNorm { compute::invalidBufferId }; ///< `[hiddenDim]` F32.
+        compute::BufferId attnConvBase { compute::invalidBufferId }; ///< `[2 * kernel * hiddenDim]` F32.
         DeviceWeight attnConvProj; ///< `[2 * kernel * nGroups, hiddenDim]`.
         DeviceWeight attnQ; ///< `[qDim, hiddenDim]`.
         DeviceWeight attnK; ///< `[kvDim, hiddenDim]`.
         DeviceWeight attnV; ///< `[kvDim, hiddenDim]`.
         DeviceWeight attnOutput; ///< `[hiddenDim, qDim]`.
-        Compute::BufferId attnQNorm { Compute::invalidBufferId }; ///< `[headDim]` F32.
-        Compute::BufferId attnKNorm { Compute::invalidBufferId }; ///< `[headDim]` F32.
-        Compute::BufferId ffnNorm { Compute::invalidBufferId }; ///< `[hiddenDim]` F32.
-        Compute::BufferId ffnConvBase { Compute::invalidBufferId }; ///< `[2 * kernel * hiddenDim]` F32.
+        compute::BufferId attnQNorm { compute::invalidBufferId }; ///< `[headDim]` F32.
+        compute::BufferId attnKNorm { compute::invalidBufferId }; ///< `[headDim]` F32.
+        compute::BufferId ffnNorm { compute::invalidBufferId }; ///< `[hiddenDim]` F32.
+        compute::BufferId ffnConvBase { compute::invalidBufferId }; ///< `[2 * kernel * hiddenDim]` F32.
         DeviceWeight ffnConvProj; ///< `[2 * kernel * nGroups, hiddenDim]`.
         DeviceWeight ffnGate; ///< `[ffnDim, hiddenDim]`.
         DeviceWeight ffnUp; ///< `[ffnDim, hiddenDim]`.
         DeviceWeight ffnDown; ///< `[hiddenDim, ffnDim]`.
-        Compute::BufferId kCache { Compute::invalidBufferId }; ///< Sliding-window `F16` K cache.
-        Compute::BufferId vCache { Compute::invalidBufferId }; ///< Sliding-window `F16` V cache.
+        compute::BufferId kCache { compute::invalidBufferId }; ///< Sliding-window `F16` K cache.
+        compute::BufferId vCache { compute::invalidBufferId }; ///< Sliding-window `F16` V cache.
     };
 
     /// @brief Initialises this drafter from a GGUF file on disk (`REQ-021-01`).
@@ -207,7 +207,7 @@ private:
     /// @throws std::bad_alloc if internal staging tables fail to allocate.
     [[nodiscard]] std::expected<void, herald::types::APIError> initializeFromFile(
         std::string_view path,
-        std::shared_ptr<Compute::Backend> backend);
+        std::shared_ptr<compute::Backend> backend);
 
     /// @brief Initialises this drafter from an in-memory GGUF buffer (`REQ-021-01`).
     /// @param[in] buffer Read-only GGUF v3 byte span.
@@ -216,7 +216,7 @@ private:
     /// @throws std::bad_alloc if internal staging tables fail to allocate.
     [[nodiscard]] std::expected<void, herald::types::APIError> initializeFromBuffer(
         std::span<const std::byte> buffer,
-        std::shared_ptr<Compute::Backend> backend);
+        std::shared_ptr<compute::Backend> backend);
 
     /// @brief Initialises weights and scratch buffers from a parsed GGUF view (`REQ-021-01`).
     /// @param[in] view Parsed GGUF v3 file view.
@@ -224,8 +224,8 @@ private:
     /// @return Empty expected on success, or `APIError`.
     /// @throws std::bad_alloc if internal staging tables fail to allocate.
     [[nodiscard]] std::expected<void, herald::types::APIError> initializeFromView(
-        const Gguf::FileView& view,
-        std::shared_ptr<Compute::Backend> backend);
+        const gguf::FileView& view,
+        std::shared_ptr<compute::Backend> backend);
 
     /// @brief Uploads a 1D F32 tensor into a device buffer (`REQ-021-01`).
     /// @param[in] view Parsed GGUF file view.
@@ -234,9 +234,9 @@ private:
     /// @return Empty expected on success, or `APIError`.
     /// @throws std::bad_alloc if staging fails.
     [[nodiscard]] std::expected<void, herald::types::APIError> uploadF32Tensor(
-        const Gguf::FileView& view,
+        const gguf::FileView& view,
         std::string_view name,
-        Compute::BufferId& out) const;
+        compute::BufferId& out) const;
 
     /// @brief Uploads a 2D weight matrix into a device buffer (`REQ-021-01`).
     /// @param[in] view Parsed GGUF file view.
@@ -245,7 +245,7 @@ private:
     /// @return Empty expected on success, or `APIError`.
     /// @throws std::bad_alloc if staging fails.
     [[nodiscard]] std::expected<void, herald::types::APIError> uploadMatrixTensor(
-        const Gguf::FileView& view,
+        const gguf::FileView& view,
         std::string_view name,
         DeviceWeight& out) const;
 
@@ -255,7 +255,7 @@ private:
     /// @return Empty expected on success, or `APIError`.
     /// @throws std::bad_alloc if layer vector fails to allocate.
     [[nodiscard]] std::expected<void, herald::types::APIError> loadLayerWeights(
-        const Gguf::FileView& view,
+        const gguf::FileView& view,
         std::size_t kvRowBytes);
 
     /// @brief Allocates reusable parallel block-diffusion scratch buffers (`REQ-021-01`).
@@ -351,9 +351,9 @@ private:
     /// @return Empty expected on success, or `APIError`.
     /// @throws None (noexcept).
     [[nodiscard]] std::expected<void, herald::types::APIError> matMat(
-        Compute::BufferId dst,
+        compute::BufferId dst,
         const DeviceWeight& w,
-        Compute::BufferId mat,
+        compute::BufferId mat,
         std::size_t batch) const noexcept;
 
     /// @brief Dispatches matrix-matrix multiply against an arbitrary `DeviceWeight` descriptor (`REQ-021-01`).
@@ -364,9 +364,9 @@ private:
     /// @return Empty expected on success, or `APIError`.
     /// @throws None (noexcept).
     [[nodiscard]] std::expected<void, herald::types::APIError> matMatRaw(
-        Compute::BufferId dst,
+        compute::BufferId dst,
         const DeviceWeight& w,
-        Compute::BufferId mat,
+        compute::BufferId mat,
         std::size_t batch) const noexcept;
 
     /// @brief Compacts the sliding-window KV cache when near capacity.
@@ -388,7 +388,7 @@ private:
     /// @return Empty expected on success, or `APIError`.
     /// @throws std::bad_alloc if staging fails.
     [[nodiscard]] std::expected<void, herald::types::APIError> loadSingleLayerTensors(
-        const Gguf::FileView& view,
+        const gguf::FileView& view,
         const std::string& prefix,
         LayerWeights& layer) const;
 
@@ -400,45 +400,45 @@ private:
     /// @throws None (noexcept).
     void releaseScratchBuffers() noexcept;
 
-    std::unique_ptr<Gguf::MappedFile> m_mappedFile; ///< Owning mmap handle when loaded from disk.
-    std::shared_ptr<Compute::Backend> m_backend; ///< Shared compute backend.
+    std::unique_ptr<gguf::MappedFile> m_mappedFile; ///< Owning mmap handle when loaded from disk.
+    std::shared_ptr<compute::Backend> m_backend; ///< Shared compute backend.
     DFlash2Config m_config; ///< Parsed hyperparameters.
     std::size_t m_kvCap { 0 }; ///< Allocated KV cache slot capacity.
     std::size_t m_kvLen { 0 }; ///< Active committed KV rows in cache.
     std::size_t m_kvStartPos { 0 }; ///< Absolute sequence position of KV slot `0`.
 
     DeviceWeight m_fc; ///< Encoder projection `[hiddenDim, nTarget * hiddenDim]`.
-    Compute::BufferId m_encOutputNorm { Compute::invalidBufferId }; ///< Encoder output RMSNorm.
-    Compute::BufferId m_outputNorm { Compute::invalidBufferId }; ///< Decoder output RMSNorm.
+    compute::BufferId m_encOutputNorm { compute::invalidBufferId }; ///< Encoder output RMSNorm.
+    compute::BufferId m_outputNorm { compute::invalidBufferId }; ///< Decoder output RMSNorm.
     DeviceWeight m_selectorHidden; ///< Selector gate projection `[selectorRank, hiddenDim]`.
     HostTableView m_selectorPred; ///< Host mmap'd predecessor embeddings `[vocab, rank]`.
     HostTableView m_selectorSucc; ///< Host mmap'd successor embeddings `[vocab, rank]`.
     std::vector<LayerWeights> m_layers; ///< Transformer layer weights and KV caches.
 
     // Scratch buffers for parallel draft block (`B = blockSize`).
-    Compute::BufferId m_bufX { Compute::invalidBufferId }; ///< `[B, hiddenDim]`
-    Compute::BufferId m_bufNorm { Compute::invalidBufferId }; ///< `[B, hiddenDim]`
-    Compute::BufferId m_bufConvDyn { Compute::invalidBufferId }; ///< `[B, 2 * kernel * nGroups]`
-    Compute::BufferId m_bufConvOut { Compute::invalidBufferId }; ///< `[B, hiddenDim]`
-    Compute::BufferId m_bufQ { Compute::invalidBufferId }; ///< `[B, qDim]`
-    Compute::BufferId m_bufK { Compute::invalidBufferId }; ///< `[B, kvDim]`
-    Compute::BufferId m_bufV { Compute::invalidBufferId }; ///< `[B, kvDim]`
-    Compute::BufferId m_bufAttnOut { Compute::invalidBufferId }; ///< `[B, qDim]`
-    Compute::BufferId m_bufProjOut { Compute::invalidBufferId }; ///< `[B, hiddenDim]`
-    Compute::BufferId m_bufFfnGate { Compute::invalidBufferId }; ///< `[B, ffnDim]`
-    Compute::BufferId m_bufFfnUp { Compute::invalidBufferId }; ///< `[B, ffnDim]`
-    Compute::BufferId m_bufSelGate { Compute::invalidBufferId }; ///< `[B-1, selectorRank]`
-    Compute::BufferId m_bufLogits { Compute::invalidBufferId }; ///< `[B-1, vocabSize]` batched draft logits.
-    Compute::BufferId m_bufSlotLogits { Compute::invalidBufferId }; ///< `[vocabSize]` single-slot slice for `topKSelect`.
-    Compute::BufferId m_bufTopKVals { Compute::invalidBufferId }; ///< `[256]`
-    Compute::BufferId m_bufTopKIds { Compute::invalidBufferId }; ///< `[256]`
-    Compute::BufferId m_bufDraftHidden { Compute::invalidBufferId }; ///< `[B-1, hiddenDim]` batched draft rows.
+    compute::BufferId m_bufX { compute::invalidBufferId }; ///< `[B, hiddenDim]`
+    compute::BufferId m_bufNorm { compute::invalidBufferId }; ///< `[B, hiddenDim]`
+    compute::BufferId m_bufConvDyn { compute::invalidBufferId }; ///< `[B, 2 * kernel * nGroups]`
+    compute::BufferId m_bufConvOut { compute::invalidBufferId }; ///< `[B, hiddenDim]`
+    compute::BufferId m_bufQ { compute::invalidBufferId }; ///< `[B, qDim]`
+    compute::BufferId m_bufK { compute::invalidBufferId }; ///< `[B, kvDim]`
+    compute::BufferId m_bufV { compute::invalidBufferId }; ///< `[B, kvDim]`
+    compute::BufferId m_bufAttnOut { compute::invalidBufferId }; ///< `[B, qDim]`
+    compute::BufferId m_bufProjOut { compute::invalidBufferId }; ///< `[B, hiddenDim]`
+    compute::BufferId m_bufFfnGate { compute::invalidBufferId }; ///< `[B, ffnDim]`
+    compute::BufferId m_bufFfnUp { compute::invalidBufferId }; ///< `[B, ffnDim]`
+    compute::BufferId m_bufSelGate { compute::invalidBufferId }; ///< `[B-1, selectorRank]`
+    compute::BufferId m_bufLogits { compute::invalidBufferId }; ///< `[B-1, vocabSize]` batched draft logits.
+    compute::BufferId m_bufSlotLogits { compute::invalidBufferId }; ///< `[vocabSize]` single-slot slice for `topKSelect`.
+    compute::BufferId m_bufTopKVals { compute::invalidBufferId }; ///< `[256]`
+    compute::BufferId m_bufTopKIds { compute::invalidBufferId }; ///< `[256]`
+    compute::BufferId m_bufDraftHidden { compute::invalidBufferId }; ///< `[B-1, hiddenDim]` batched draft rows.
 
     // Lazily sized encoder scratch (`injectTargetFeatures`).
     std::size_t m_injectCap { 0 }; ///< Current capacity in tokens.
-    Compute::BufferId m_bufInjG { Compute::invalidBufferId }; ///< `[m_injectCap, hiddenDim]`
-    Compute::BufferId m_bufInjK { Compute::invalidBufferId }; ///< `[m_injectCap, kvDim]`
-    Compute::BufferId m_bufInjV { Compute::invalidBufferId }; ///< `[m_injectCap, kvDim]`
+    compute::BufferId m_bufInjG { compute::invalidBufferId }; ///< `[m_injectCap, hiddenDim]`
+    compute::BufferId m_bufInjK { compute::invalidBufferId }; ///< `[m_injectCap, kvDim]`
+    compute::BufferId m_bufInjV { compute::invalidBufferId }; ///< `[m_injectCap, kvDim]`
 };
 
 } // namespace herald::runner

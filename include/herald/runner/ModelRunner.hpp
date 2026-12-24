@@ -19,28 +19,28 @@
 
 namespace herald::runner {
 
-/// @brief Releases a `Compute::Backend` device buffer and resets its handle (`REQ-008`).
-/// @details Centralises `Compute::Backend::free` so runner translation units avoid repeating
+/// @brief Releases a `compute::Backend` device buffer and resets its handle (`REQ-008`).
+/// @details Centralises `compute::Backend::free` so runner translation units avoid repeating
 ///          the HAL deallocation call across every error path and destructor.
 /// @param[in,out] backend Active compute backend owning the buffer.
-/// @param[in,out] id Buffer identifier to release; reset to `Compute::invalidBufferId`.
+/// @param[in,out] id Buffer identifier to release; reset to `compute::invalidBufferId`.
 /// @throws None (noexcept).
-inline void releaseComputeBuffer(Compute::Backend& backend, Compute::BufferId& id) noexcept
+inline void releaseComputeBuffer(compute::Backend& backend, compute::BufferId& id) noexcept
 {
-    if (id != Compute::invalidBufferId) {
-        // misra-cpp23-exempt: MISRA-M23-004 (compute-hal-buffer-free) - Compute::Backend HAL virtual method
+    if (id != compute::invalidBufferId) {
+        // misra-cpp23-exempt: MISRA-M23-004 (compute-hal-buffer-free) - compute::Backend HAL virtual method
         (void)backend.free(id);
-        id = Compute::invalidBufferId;
+        id = compute::invalidBufferId;
     }
 }
 
-/// @brief Releases a `Compute::Backend` device buffer passed by value (`REQ-008`).
+/// @brief Releases a `compute::Backend` device buffer passed by value (`REQ-008`).
 /// @param[in,out] backend Active compute backend owning the buffer.
 /// @param[in] id Buffer identifier to release if valid.
 /// @throws None (noexcept).
-inline void releaseComputeBufferId(Compute::Backend& backend, Compute::BufferId id) noexcept
+inline void releaseComputeBufferId(compute::Backend& backend, compute::BufferId id) noexcept
 {
-    Compute::BufferId localId = id;
+    compute::BufferId localId = id;
     releaseComputeBuffer(backend, localId);
 }
 
@@ -223,9 +223,9 @@ public:
     /// @param[in] queueTimeoutMs Maximum FIFO wait time in milliseconds (`0` disables waiting).
     /// @throws std::bad_alloc if copying `replyText` or reserving queue storage fails.
     explicit DeterministicModelRunner(
-        std::size_t maxConcurrent = 4,
-        std::string replyText = "Hello from Herald.",
-        std::size_t maxQueued = 0,
+        std::size_t maxConcurrent    = 4,
+        std::string replyText        = "Hello from Herald.",
+        std::size_t maxQueued        = 0,
         std::uint64_t queueTimeoutMs = 0);
 
     /// @brief Wakes any queued waiters before releasing resources (`REQ-014-01`).
@@ -294,8 +294,8 @@ private:
     AdmissionQueue m_admission; ///< Bounded FIFO request admission queue (`REQ-014-01`).
     std::string m_replyText; ///< Deterministic assistant reply string.
     bool m_simulateFailure { false }; ///< When `true`, forces pre-commit `500`.
-    std::optional<Gguf::MappedFile> m_mappedFile { }; ///< Optional mapped GGUF v3 file (`REQ-009`).
-    std::optional<Gguf::FileView> m_ggufView { }; ///< Parsed GGUF v3 view over `m_mappedFile`.
+    std::optional<gguf::MappedFile> m_mappedFile { }; ///< Optional mapped GGUF v3 file (`REQ-009`).
+    std::optional<gguf::FileView> m_ggufView { }; ///< Parsed GGUF v3 view over `m_mappedFile`.
 };
 
 } // namespace herald::runner

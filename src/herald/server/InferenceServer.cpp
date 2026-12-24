@@ -26,7 +26,7 @@ namespace {
     [[nodiscard]] std::uint64_t nowEpochSeconds() noexcept
     {
         const std::chrono::system_clock::time_point now = std::chrono::system_clock::now();
-        const std::chrono::seconds::rep secs = std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch()).count();
+        const std::chrono::seconds::rep secs            = std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch()).count();
         return secs > 0 ? static_cast<std::uint64_t>(secs) : 0;
     }
 
@@ -49,7 +49,7 @@ namespace {
         out.reserve(n);
         for (std::size_t i = 0; i < n; ++i) {
             const unsigned char c = static_cast<unsigned char>(text[i]);
-            out.push_back((c >= 0x20U && c <= 0x7EU) ? static_cast<char>(c) : '.');
+            out.push_back(((c >= 0x20U) && (c <= 0x7EU)) ? static_cast<char>(c) : '.');
         }
         return out;
     }
@@ -73,10 +73,10 @@ namespace {
             m_counter.fetch_sub(1, std::memory_order_relaxed);
         }
 
-        ActiveRequestGuard(const ActiveRequestGuard&) = delete;
+        ActiveRequestGuard(const ActiveRequestGuard&)            = delete;
         ActiveRequestGuard& operator=(const ActiveRequestGuard&) = delete;
-        ActiveRequestGuard(ActiveRequestGuard&&) = delete;
-        ActiveRequestGuard& operator=(ActiveRequestGuard&&) = delete;
+        ActiveRequestGuard(ActiveRequestGuard&&)                 = delete;
+        ActiveRequestGuard& operator=(ActiveRequestGuard&&)      = delete;
 
     private:
         std::atomic<std::uint64_t>& m_counter; ///< Tracked active request counter.
@@ -107,20 +107,20 @@ namespace {
     /// @brief Mutable per-request state passed across `InferenceServer` step helpers (`REQ-001-02`).
     struct RequestContext {
         herald::types::RequestState state { herald::types::RequestState::Init }; ///< Current state-machine state.
-        Http::ResponseWriter writer; ///< HTTP/1.1 response/SSE writer enforcing commit boundary.
-        SSE::StreamEncoder sseEncoder; ///< SSE chunk and `[DONE]` encoder.
+        http::ResponseWriter writer; ///< HTTP/1.1 response/SSE writer enforcing commit boundary.
+        sse::StreamEncoder sseEncoder; ///< SSE chunk and `[DONE]` encoder.
         std::chrono::steady_clock::time_point reqStart; ///< Monotonic request start timestamp.
         std::string_view rawHttp; ///< Raw inbound HTTP request bytes.
         const InferenceServer::FallibleWireSink* sink { nullptr }; ///< Optional incremental wire sink.
         bool allowKeepAlive { false }; ///< Permits persistent keep-alive when `true`.
         bool corsEnabled { false }; ///< Enables CORS headers and `OPTIONS` preflight when `true`.
-        std::vector<Http::Header> corsHeaders; ///< CORS headers for standard responses.
-        std::vector<Http::Header> preflightHeaders; ///< CORS headers for `204` preflight responses.
+        std::vector<http::Header> corsHeaders; ///< CORS headers for standard responses.
+        std::vector<http::Header> preflightHeaders; ///< CORS headers for `204` preflight responses.
         std::string completionId; ///< Request-unique OpenAI completion identifier.
         std::uint64_t created { 0 }; ///< Epoch seconds stamped onto responses and chunks.
-        Http::Request httpReq; ///< Parsed HTTP/1.1 request.
+        http::Request httpReq; ///< Parsed HTTP/1.1 request.
         herald::types::EndpointRoute route { herald::types::EndpointRoute::ChatCompletions }; ///< Matched route.
-        Json::Value jsonRoot; ///< Parsed request JSON body.
+        json::Value jsonRoot; ///< Parsed request JSON body.
         herald::types::ChatCompletionRequest chatReq; ///< Validated chat completion request.
         herald::runner::ModelRunner::GenerationOutput genOut; ///< Non-streaming or fallback generation output.
         herald::types::APIError currentError; ///< Active pre-commit error envelope.
@@ -142,7 +142,7 @@ namespace {
         std::uint64_t logPromptTokens { 0 }; ///< Logged prompt tokens.
         std::uint64_t logCachedTokens { 0 }; ///< Logged cached prefix tokens.
         std::uint64_t logCompletionTokens { 0 }; ///< Logged completion tokens.
-        Http::StatusCode finalStatus { Http::StatusCode::Ok }; ///< Final HTTP status code.
+        http::StatusCode finalStatus { http::StatusCode::Ok }; ///< Final HTTP status code.
         std::string_view errorStage { }; ///< State name where an error occurred.
 
         /// @brief Emits wire bytes to the active sink or appends to `wireBytes`.
@@ -150,7 +150,7 @@ namespace {
         /// @throws std::bad_alloc if appending to `wireBytes` fails.
         void emitWire(std::string_view bytes)
         {
-            if (sink != nullptr && *sink) {
+            if ((sink != nullptr) && (*sink != nullptr)) {
                 if (!sinkBroken && !(*sink)(bytes)) {
                     sinkBroken = true;
                 }
@@ -166,8 +166,8 @@ namespace {
         void fail(herald::types::APIError err, std::string_view stage) noexcept
         {
             currentError = std::move(err);
-            errorStage = stage;
-            state = herald::types::RequestState::SendError;
+            errorStage   = stage;
+            state        = herald::types::RequestState::SendError;
         }
     };
 
@@ -187,15 +187,15 @@ namespace {
     {
         ctx.corsEnabled = config.corsOrigin.has_value()
             && !config.corsOrigin->empty()
-            && config.corsOrigin->find_first_of("\r\n") == std::string::npos;
+            && (config.corsOrigin->find_first_of("\r\n") == std::string::npos);
         if (!ctx.corsEnabled) {
             return;
         }
-        ctx.corsHeaders.push_back(Http::Header { .name = "Access-Control-Allow-Origin", .value = *config.corsOrigin });
-        ctx.preflightHeaders.push_back(Http::Header { .name = "Access-Control-Allow-Origin", .value = *config.corsOrigin });
-        ctx.preflightHeaders.push_back(Http::Header { .name = "Access-Control-Allow-Methods", .value = "GET, POST, OPTIONS" });
-        ctx.preflightHeaders.push_back(Http::Header { .name = "Access-Control-Allow-Headers", .value = "Authorization, Content-Type" });
-        ctx.preflightHeaders.push_back(Http::Header { .name = "Access-Control-Max-Age", .value = "86400" });
+        ctx.corsHeaders.push_back(http::Header { .name = "Access-Control-Allow-Origin", .value = *config.corsOrigin });
+        ctx.preflightHeaders.push_back(http::Header { .name = "Access-Control-Allow-Origin", .value = *config.corsOrigin });
+        ctx.preflightHeaders.push_back(http::Header { .name = "Access-Control-Allow-Methods", .value = "GET, POST, OPTIONS" });
+        ctx.preflightHeaders.push_back(http::Header { .name = "Access-Control-Allow-Headers", .value = "Authorization, Content-Type" });
+        ctx.preflightHeaders.push_back(http::Header { .name = "Access-Control-Max-Age", .value = "86400" });
     }
 
     /// @brief Builds a `ChoiceDelta` from one non-final `TokenEvent` (`REQ-003-02`, `REQ-016-03`).
@@ -207,16 +207,16 @@ namespace {
     {
         herald::types::ChoiceDelta choiceDelta;
         choiceDelta.index = 0;
-        choiceDelta.role = delta.firstDelta ? std::optional<herald::types::MessageRole>(herald::types::MessageRole::Assistant) : std::nullopt;
+        choiceDelta.role  = delta.firstDelta ? std::optional<herald::types::MessageRole>(herald::types::MessageRole::Assistant) : std::nullopt;
         if (ev.isReasoning) {
             choiceDelta.reasoningContent = ev.text;
         } else if (ev.toolCall) {
             delta.emittedToolCall = true;
             choiceDelta.toolCalls.push_back(herald::types::ToolCallDelta {
-                .index = delta.nextToolIdx++,
-                .id = ev.toolCall->id,
-                .type = ev.toolCall->type,
-                .functionName = ev.toolCall->function.name,
+                .index             = delta.nextToolIdx++,
+                .id                = ev.toolCall->id,
+                .type              = ev.toolCall->type,
+                .functionName      = ev.toolCall->function.name,
                 .functionArguments = ev.toolCall->function.arguments });
         } else {
             choiceDelta.content = ev.text;
@@ -250,11 +250,12 @@ namespace {
         if (!json) {
             return;
         }
-        const std::expected<std::string, SSE::EncodeError> frame = ctx.sseEncoder.encodeChunk(*json);
+        const std::expected<std::string, sse::EncodeError> frame = ctx.sseEncoder.encodeChunk(*json);
         if (!frame) {
             return;
         }
-        if (const std::expected<std::string_view, Http::WriteErrorCode> out = ctx.writer.writeStreamChunk(*frame)) {
+        const std::expected<std::string_view, http::WriteErrorCode> out = ctx.writer.writeStreamChunk(*frame);
+        if (out.has_value()) {
             ctx.emitWire(*out);
         }
     }
@@ -265,11 +266,12 @@ namespace {
     /// @throws std::bad_alloc if SSE encoding fails.
     void emitFinalSseFrame(std::string_view payload, RequestContext& ctx)
     {
-        const std::expected<std::string, SSE::EncodeError> finished = ctx.sseEncoder.finishWithFinalChunk(payload);
+        const std::expected<std::string, sse::EncodeError> finished = ctx.sseEncoder.finishWithFinalChunk(payload);
         if (!finished) {
             return;
         }
-        if (const std::expected<std::string_view, Http::WriteErrorCode> out = ctx.writer.writeStreamChunk(*finished)) {
+        const std::expected<std::string_view, http::WriteErrorCode> out = ctx.writer.writeStreamChunk(*finished);
+        if (out.has_value()) {
             ctx.emitWire(*out);
         }
         ctx.doneEmitted = ctx.sseEncoder.doneEmitted();
@@ -287,7 +289,7 @@ namespace {
         const std::optional<herald::types::TokenUsage>& usage,
         RequestContext& ctx)
     {
-        if (delta.emittedToolCall && delta.finalReason == herald::types::FinishReason::Stop) {
+        if (delta.emittedToolCall && (delta.finalReason == herald::types::FinishReason::Stop)) {
             delta.finalReason = herald::types::FinishReason::ToolCalls;
         }
         const herald::types::ChatCompletionChunk finalChunk {
@@ -297,20 +299,23 @@ namespace {
             + std::to_string(ctx.created) + R"(,"model":")" + ctx.chatReq.model
             + R"(","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]})";
         const std::expected<std::string, herald::types::APIError> finalJson = serializer.serializeChunk(finalChunk);
-        const std::string_view finalPayload = finalJson ? std::string_view(*finalJson) : std::string_view(fallback);
+        const std::string_view finalPayload                                 = finalJson ? std::string_view(*finalJson) : std::string_view(fallback);
         if (!ctx.chatReq.streamIncludeUsage || !usage.has_value()) {
             emitFinalSseFrame(finalPayload, ctx);
             return;
         }
-        if (const std::expected<std::string, SSE::EncodeError> frame = ctx.sseEncoder.encodeChunk(finalPayload)) {
-            if (const std::expected<std::string_view, Http::WriteErrorCode> out = ctx.writer.writeStreamChunk(*frame)) {
+        const std::expected<std::string, sse::EncodeError> frame = ctx.sseEncoder.encodeChunk(finalPayload);
+        if (frame.has_value()) {
+            const std::expected<std::string_view, http::WriteErrorCode> out = ctx.writer.writeStreamChunk(*frame);
+            if (out.has_value()) {
                 ctx.emitWire(*out);
             }
         }
         const herald::types::ChatCompletionChunk usageChunk {
             .id = ctx.completionId, .object = "chat.completion.chunk", .created = ctx.created, .model = ctx.chatReq.model, .choices = { }, .usage = *usage
         };
-        if (const std::expected<std::string, herald::types::APIError> usageJson = serializer.serializeChunk(usageChunk)) {
+        const std::expected<std::string, herald::types::APIError> usageJson = serializer.serializeChunk(usageChunk);
+        if (usageJson.has_value()) {
             emitFinalSseFrame(*usageJson, ctx);
         }
     }
@@ -324,16 +329,16 @@ namespace {
         if (ctx.headersSent) {
             return true;
         }
-        const std::expected<std::string, Http::WriteErrorCode> sseHeaders = ctx.writer.commitEventStreamHeaders(ctx.corsHeaders);
+        const std::expected<std::string, http::WriteErrorCode> sseHeaders = ctx.writer.commitEventStreamHeaders(ctx.corsHeaders);
         if (!sseHeaders) {
             ctx.currentError = herald::types::makeApiError(
-                Http::StatusCode::InternalServerError, std::string(Http::describeWriteError(sseHeaders.error())),
+                http::StatusCode::InternalServerError, std::string(http::describeWriteError(sseHeaders.error())),
                 "server_error", "sse_commit_failed");
             return false;
         }
         ctx.emitWire(*sseHeaders);
-        ctx.headersSent = true;
-        ctx.finalStatus = Http::StatusCode::Ok;
+        ctx.headersSent           = true;
+        ctx.finalStatus           = http::StatusCode::Ok;
         ctx.streamedIncrementally = true;
         if (!ctx.ttftUs) {
             const std::chrono::microseconds::rep elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -356,6 +361,48 @@ namespace {
         return raw > 0 ? static_cast<std::uint64_t>(raw) : 0ULL;
     }
 
+    /// @brief Computes prefill tokens-per-second rate for structured logs (`REQ-018-03`).
+    /// @param[in] ctx Completed request context.
+    /// @return Finite prefill rate in tokens per second, or `0.0` when unavailable.
+    /// @throws None (noexcept).
+    [[nodiscard]] double computePrefillRate(const RequestContext& ctx) noexcept
+    {
+        const std::uint64_t uncached = (ctx.logPromptTokens > ctx.logCachedTokens) ? (ctx.logPromptTokens - ctx.logCachedTokens) : 0ULL;
+        if (uncached == 0) {
+            return 0.0;
+        }
+        const std::optional<std::uint64_t> us = ctx.logPrefillUs.has_value() ? ctx.logPrefillUs : ctx.ttftUs;
+        if (!us.has_value() || (*us == 0)) {
+            return 0.0;
+        }
+        const double rate = static_cast<double>(uncached) / (static_cast<double>(*us) / 1e6);
+        return std::isfinite(rate) ? rate : 0.0;
+    }
+
+    /// @brief Computes decode tokens-per-second rate for structured logs (`REQ-018-03`).
+    /// @param[in] ctx Completed request context.
+    /// @param[in] durationUs Total wall-clock duration in microseconds.
+    /// @return Finite decode rate in tokens per second, or `0.0` when unavailable.
+    /// @throws None (noexcept).
+    [[nodiscard]] double computeDecodeRate(const RequestContext& ctx, std::uint64_t durationUs) noexcept
+    {
+        if (ctx.logCompletionTokens == 0) {
+            return 0.0;
+        }
+        const std::uint64_t decToks = (ctx.logCompletionTokens > 1) ? (ctx.logCompletionTokens - 1) : ctx.logCompletionTokens;
+        double rate                 = 0.0;
+        if (ctx.logDecodeUs.has_value()) {
+            rate = (*ctx.logDecodeUs > 0) ? (static_cast<double>(decToks) / (static_cast<double>(*ctx.logDecodeUs) / 1e6)) : 0.0;
+        } else if (ctx.ttftUs.has_value() && (durationUs > *ctx.ttftUs)) {
+            rate = static_cast<double>(decToks) / (static_cast<double>(durationUs - *ctx.ttftUs) / 1e6);
+        } else if (durationUs > 0) {
+            rate = static_cast<double>(ctx.logCompletionTokens) / (static_cast<double>(durationUs) / 1e6);
+        } else {
+            // Leave decode rate at 0.0 when no elapsed time was recorded.
+        }
+        return std::isfinite(rate) ? rate : 0.0;
+    }
+
     /// @brief Computes prefill and decode tokens-per-second rates for structured logs (`REQ-018-03`).
     /// @param[in] ctx Completed request context.
     /// @param[in] durationUs Total wall-clock duration in microseconds.
@@ -363,64 +410,44 @@ namespace {
     /// @throws None (noexcept).
     [[nodiscard]] std::pair<double, double> computeLogRates(const RequestContext& ctx, std::uint64_t durationUs) noexcept
     {
-        const std::uint64_t uncached = (ctx.logPromptTokens > ctx.logCachedTokens) ? (ctx.logPromptTokens - ctx.logCachedTokens) : 0ULL;
-        double prefillTps = 0.0;
-        if (ctx.logPrefillUs.has_value()) {
-            if (*ctx.logPrefillUs > 0 && uncached > 0) {
-                prefillTps = static_cast<double>(uncached) / (static_cast<double>(*ctx.logPrefillUs) / 1e6);
-            }
-        } else if (ctx.ttftUs && *ctx.ttftUs > 0 && uncached > 0) {
-            prefillTps = static_cast<double>(uncached) / (static_cast<double>(*ctx.ttftUs) / 1e6);
-        }
-        const std::uint64_t decToks = (ctx.logCompletionTokens > 1) ? (ctx.logCompletionTokens - 1) : ctx.logCompletionTokens;
-        double decodeTps = 0.0;
-        if (ctx.logDecodeUs.has_value()) {
-            if (*ctx.logDecodeUs > 0 && ctx.logCompletionTokens > 0) {
-                decodeTps = static_cast<double>(decToks) / (static_cast<double>(*ctx.logDecodeUs) / 1e6);
-            }
-        } else if (ctx.ttftUs && durationUs > *ctx.ttftUs && ctx.logCompletionTokens > 0) {
-            decodeTps = static_cast<double>(decToks) / (static_cast<double>(durationUs - *ctx.ttftUs) / 1e6);
-        } else if (ctx.logCompletionTokens > 0 && durationUs > 0) {
-            decodeTps = static_cast<double>(ctx.logCompletionTokens) / (static_cast<double>(durationUs) / 1e6);
-        }
-        return { std::isfinite(prefillTps) ? prefillTps : 0.0, std::isfinite(decodeTps) ? decodeTps : 0.0 };
+        return { computePrefillRate(ctx), computeDecodeRate(ctx, durationUs) };
     }
 
     /// @brief Appends error diagnostic metadata to a structured access log object (`REQ-004-01`, `REQ-018-03`).
     /// @param[in] ctx Completed failing request context.
     /// @param[in,out] logObj JSON object receiving error attributes.
     /// @throws std::bad_alloc if growing JSON containers fails.
-    void appendErrorLogFields(const RequestContext& ctx, Json::Value::Object& logObj)
+    void appendErrorLogFields(const RequestContext& ctx, json::Value::Object& logObj)
     {
-        logObj.emplace_back("error_stage", Json::Value(ctx.errorStage));
-        logObj.emplace_back("error_type", Json::Value(ctx.currentError.type));
+        logObj.emplace_back("error_stage", json::Value(ctx.errorStage));
+        logObj.emplace_back("error_type", json::Value(ctx.currentError.type));
         if (ctx.currentError.code) {
-            logObj.emplace_back("error_code", Json::Value(*ctx.currentError.code));
+            logObj.emplace_back("error_code", json::Value(*ctx.currentError.code));
         }
         if (ctx.currentError.param) {
-            logObj.emplace_back("error_param", Json::Value(*ctx.currentError.param));
+            logObj.emplace_back("error_param", json::Value(*ctx.currentError.param));
         }
-        logObj.emplace_back("error_message", Json::Value(ctx.currentError.message));
+        logObj.emplace_back("error_message", json::Value(ctx.currentError.message));
         if (!ctx.parsedHttpOk) {
-            logObj.emplace_back("raw_bytes", Json::Value(static_cast<std::int64_t>(ctx.rawHttp.size())));
-            logObj.emplace_back("request_line_preview", Json::Value(makeLogPreview(ctx.rawHttp, 160, true)));
+            logObj.emplace_back("raw_bytes", json::Value(static_cast<std::int64_t>(ctx.rawHttp.size())));
+            logObj.emplace_back("request_line_preview", json::Value(makeLogPreview(ctx.rawHttp, 160, true)));
             return;
         }
-        if (ctx.errorStage != "ParseJSON" && ctx.errorStage != "ValidateSchema" && ctx.errorStage != "ValidateParams") {
+        if ((ctx.errorStage != "ParseJSON") && (ctx.errorStage != "ValidateSchema") && (ctx.errorStage != "ValidateParams")) {
             return;
         }
-        logObj.emplace_back("body_bytes", Json::Value(static_cast<std::int64_t>(ctx.httpReq.body.size())));
+        logObj.emplace_back("body_bytes", json::Value(static_cast<std::int64_t>(ctx.httpReq.body.size())));
         if (ctx.errorStage == "ParseJSON") {
-            logObj.emplace_back("body_preview", Json::Value(makeLogPreview(ctx.httpReq.body, 200, false)));
+            logObj.emplace_back("body_preview", json::Value(makeLogPreview(ctx.httpReq.body, 200, false)));
             return;
         }
         if (ctx.jsonRoot.isObject()) {
-            Json::Value::Array keys;
+            json::Value::Array keys;
             keys.reserve(ctx.jsonRoot.asObject().size());
-            for (const std::pair<std::string, Json::Value>& entry : ctx.jsonRoot.asObject()) {
+            for (const std::pair<std::string, json::Value>& entry : ctx.jsonRoot.asObject()) {
                 keys.emplace_back(entry.first);
             }
-            logObj.emplace_back("request_keys", Json::Value(std::move(keys)));
+            logObj.emplace_back("request_keys", json::Value(std::move(keys)));
         }
     }
 
@@ -429,37 +456,37 @@ namespace {
     /// @param[in] durationUs Total request duration in microseconds.
     /// @return Serialised JSON line if encoding succeeded.
     /// @throws std::bad_alloc if building JSON fails.
-    [[nodiscard]] std::expected<std::string, Json::SerializeErrorCode> buildAccessLogJson(
+    [[nodiscard]] std::expected<std::string, json::SerializeErrorCode> buildAccessLogJson(
         const RequestContext& ctx,
         std::uint64_t durationUs)
     {
         const std::pair<double, double> rates = computeLogRates(ctx, durationUs);
-        std::string_view logPath = ctx.parsedHttpOk ? std::string_view(ctx.httpReq.target) : std::string_view("/");
-        const std::size_t qpos = logPath.find('?');
+        std::string_view logPath              = ctx.parsedHttpOk ? std::string_view(ctx.httpReq.target) : std::string_view("/");
+        const std::size_t qpos                = logPath.find('?');
         if (qpos != std::string_view::npos) {
             logPath = logPath.substr(0, qpos);
         }
         const double durationMs = static_cast<double>(durationUs) / 1000.0;
-        Json::Value::Object logObj;
-        logObj.emplace_back("ts", Json::Value(static_cast<std::int64_t>(nowEpochSeconds())));
-        logObj.emplace_back("method", Json::Value(ctx.parsedHttpOk ? Http::methodName(ctx.httpReq.method) : std::string_view("INVALID")));
-        logObj.emplace_back("path", Json::Value(logPath));
-        logObj.emplace_back("status", Json::Value(static_cast<std::int64_t>(static_cast<std::uint16_t>(ctx.finalStatus))));
-        logObj.emplace_back("stream", Json::Value(ctx.chatReq.stream));
-        logObj.emplace_back("duration_ms", Json::Value(std::isfinite(durationMs) ? durationMs : 0.0));
-        logObj.emplace_back("ttft_ms", ctx.ttftUs ? Json::Value(static_cast<double>(*ctx.ttftUs) / 1000.0) : Json::Value(nullptr));
-        logObj.emplace_back("prefill_ms", ctx.logPrefillUs ? Json::Value(static_cast<double>(*ctx.logPrefillUs) / 1000.0) : Json::Value(nullptr));
-        logObj.emplace_back("decode_ms", ctx.logDecodeUs ? Json::Value(static_cast<double>(*ctx.logDecodeUs) / 1000.0) : Json::Value(nullptr));
-        logObj.emplace_back("prompt_tokens", Json::Value(static_cast<std::int64_t>(ctx.logPromptTokens)));
-        logObj.emplace_back("cached_tokens", Json::Value(static_cast<std::int64_t>(ctx.logCachedTokens)));
-        logObj.emplace_back("completion_tokens", Json::Value(static_cast<std::int64_t>(ctx.logCompletionTokens)));
-        logObj.emplace_back("prefill_tokens_per_sec", Json::Value(rates.first));
-        logObj.emplace_back("decode_tokens_per_sec", Json::Value(rates.second));
-        logObj.emplace_back("tokens_per_sec", Json::Value(rates.second));
-        if (static_cast<std::uint16_t>(ctx.finalStatus) >= 400) {
+        json::Value::Object logObj;
+        logObj.emplace_back("ts", json::Value(static_cast<std::int64_t>(nowEpochSeconds())));
+        logObj.emplace_back("method", json::Value(ctx.parsedHttpOk ? http::methodName(ctx.httpReq.method) : std::string_view("INVALID")));
+        logObj.emplace_back("path", json::Value(logPath));
+        logObj.emplace_back("status", json::Value(static_cast<std::int64_t>(static_cast<std::uint16_t>(ctx.finalStatus))));
+        logObj.emplace_back("stream", json::Value(ctx.chatReq.stream));
+        logObj.emplace_back("duration_ms", json::Value(std::isfinite(durationMs) ? durationMs : 0.0));
+        logObj.emplace_back("ttft_ms", ctx.ttftUs ? json::Value(static_cast<double>(*ctx.ttftUs) / 1000.0) : json::Value(nullptr));
+        logObj.emplace_back("prefill_ms", ctx.logPrefillUs ? json::Value(static_cast<double>(*ctx.logPrefillUs) / 1000.0) : json::Value(nullptr));
+        logObj.emplace_back("decode_ms", ctx.logDecodeUs ? json::Value(static_cast<double>(*ctx.logDecodeUs) / 1000.0) : json::Value(nullptr));
+        logObj.emplace_back("prompt_tokens", json::Value(static_cast<std::int64_t>(ctx.logPromptTokens)));
+        logObj.emplace_back("cached_tokens", json::Value(static_cast<std::int64_t>(ctx.logCachedTokens)));
+        logObj.emplace_back("completion_tokens", json::Value(static_cast<std::int64_t>(ctx.logCompletionTokens)));
+        logObj.emplace_back("prefill_tokens_per_sec", json::Value(rates.first));
+        logObj.emplace_back("decode_tokens_per_sec", json::Value(rates.second));
+        logObj.emplace_back("tokens_per_sec", json::Value(rates.second));
+        if (static_cast<int>(static_cast<std::uint16_t>(ctx.finalStatus)) >= 400) {
             appendErrorLogFields(ctx, logObj);
         }
-        return Json::serialize(Json::Value(std::move(logObj)));
+        return json::serialize(json::Value(std::move(logObj)));
     }
 
     /// @brief Handles `RequestState::ParseHTTP` and immediate non-chat routes (`REQ-001-02`, `REQ-012-02`, `REQ-017-02`, `REQ-018-03`).
@@ -479,19 +506,19 @@ namespace {
             ctx.fail(std::move(res.error()), "ParseHTTP");
             return;
         }
-        ctx.parsedHttpOk = true;
-        ctx.route = res->route;
+        ctx.parsedHttpOk      = true;
+        ctx.route             = res->route;
         ctx.matchedRouteLabel = routeLabel(ctx.route);
-        ctx.httpReq = std::move(res->request);
+        ctx.httpReq           = std::move(res->request);
         if (ctx.route == herald::types::EndpointRoute::OptionsPreflight) {
             ctx.isPreflight = true;
-            ctx.finalStatus = Http::StatusCode::NoContent;
-            ctx.state = herald::types::RequestState::SendResponse;
+            ctx.finalStatus = http::StatusCode::NoContent;
+            ctx.state       = herald::types::RequestState::SendResponse;
         } else if (ctx.route == herald::types::EndpointRoute::Metrics) {
             ctx.responseContentType = "text/plain; version=0.0.4; charset=utf-8";
-            ctx.responseBody = metricsRenderer();
-            ctx.finalStatus = Http::StatusCode::Ok;
-            ctx.state = herald::types::RequestState::SendResponse;
+            ctx.responseBody        = metricsRenderer();
+            ctx.finalStatus         = http::StatusCode::Ok;
+            ctx.state               = herald::types::RequestState::SendResponse;
         } else if (ctx.route == herald::types::EndpointRoute::Health) {
             std::expected<std::string, herald::types::APIError> healthJson = serializer.serializeHealth(herald::types::HealthResponse { .status = "ok" });
             if (!healthJson) {
@@ -499,8 +526,8 @@ namespace {
                 return;
             }
             ctx.responseBody = std::move(*healthJson);
-            ctx.finalStatus = Http::StatusCode::Ok;
-            ctx.state = herald::types::RequestState::SendResponse;
+            ctx.finalStatus  = http::StatusCode::Ok;
+            ctx.state        = herald::types::RequestState::SendResponse;
         } else {
             ctx.state = herald::types::RequestState::ValidateAuth;
         }
@@ -520,7 +547,7 @@ namespace {
         std::uint64_t startedAt,
         RequestContext& ctx)
     {
-        const std::optional<std::string_view> expected = config.bearerToken ? std::optional<std::string_view>(*config.bearerToken) : std::nullopt;
+        const std::optional<std::string_view> expected       = config.bearerToken ? std::optional<std::string_view>(*config.bearerToken) : std::nullopt;
         std::expected<void, herald::types::APIError> authRes = handler.validateAuth(ctx.httpReq, expected);
         if (!authRes) {
             ctx.fail(std::move(authRes.error()), "ValidateAuth");
@@ -538,8 +565,8 @@ namespace {
             return;
         }
         ctx.responseBody = std::move(*modelsJson);
-        ctx.finalStatus = Http::StatusCode::Ok;
-        ctx.state = herald::types::RequestState::SendResponse;
+        ctx.finalStatus  = http::StatusCode::Ok;
+        ctx.state        = herald::types::RequestState::SendResponse;
     }
 
     /// @brief Copies usage telemetry fields into `RequestContext` (`REQ-018-03`).
@@ -548,11 +575,11 @@ namespace {
     /// @throws None (noexcept).
     void recordLogUsage(const herald::types::TokenUsage& usage, RequestContext& ctx) noexcept
     {
-        ctx.logPromptTokens = usage.promptTokens;
-        ctx.logCachedTokens = usage.cachedTokens;
+        ctx.logPromptTokens     = usage.promptTokens;
+        ctx.logCachedTokens     = usage.cachedTokens;
         ctx.logCompletionTokens = usage.completionTokens;
-        ctx.logPrefillUs = usage.prefillUs;
-        ctx.logDecodeUs = usage.decodeUs;
+        ctx.logPrefillUs        = usage.prefillUs;
+        ctx.logDecodeUs         = usage.decodeUs;
     }
 
     /// @brief Handles `RequestState::Generate` for both streaming and non-streaming requests (`REQ-003-02`, `REQ-005-02`).
@@ -589,7 +616,7 @@ namespace {
                 ctx.currentError = std::move(res.error());
             }
             ctx.errorStage = "Generate";
-            ctx.state = herald::types::RequestState::SendError;
+            ctx.state      = herald::types::RequestState::SendError;
             return;
         }
         if (res.has_value()) {
@@ -597,7 +624,7 @@ namespace {
         }
         if (!ensureSseHeadersCommitted(ctx)) {
             ctx.errorStage = "Generate";
-            ctx.state = herald::types::RequestState::SendError;
+            ctx.state      = herald::types::RequestState::SendError;
             return;
         }
         const std::optional<herald::types::TokenUsage> usage = res.has_value() ? std::optional<herald::types::TokenUsage>(*res) : std::nullopt;
@@ -626,7 +653,7 @@ namespace {
             } else {
                 fullContent.append(ev.text);
             }
-            if (ev.isFinal && ev.finishReason) {
+            if (ev.isFinal && ev.finishReason.has_value()) {
                 finishReason = *ev.finishReason;
             }
         }
@@ -654,7 +681,7 @@ namespace {
     void stepSerialize(const herald::protocol::ResponseSerializer& serializer, RequestContext& ctx)
     {
         herald::types::FinishReason finishReason = herald::types::FinishReason::Stop;
-        herald::types::ChatMessage assistantMsg = assembleAssistantMessage(ctx.genOut.events, finishReason);
+        herald::types::ChatMessage assistantMsg  = assembleAssistantMessage(ctx.genOut.events, finishReason);
         const herald::types::ChatCompletionResponse resp {
             .id = ctx.completionId, .object = "chat.completion", .created = ctx.created, .model = ctx.chatReq.model, .choices = { herald::types::Choice { .index = 0, .message = std::move(assistantMsg), .finishReason = finishReason } }, .usage = ctx.genOut.usage
         };
@@ -664,8 +691,8 @@ namespace {
             return;
         }
         ctx.responseBody = std::move(*serialised);
-        ctx.finalStatus = Http::StatusCode::Ok;
-        ctx.state = herald::types::RequestState::SendResponse;
+        ctx.finalStatus  = http::StatusCode::Ok;
+        ctx.state        = herald::types::RequestState::SendResponse;
     }
 
     /// @brief Handles `RequestState::SendResponse` and releases any held slot (`REQ-003-02`, `REQ-017-02`).
@@ -677,15 +704,15 @@ namespace {
         if (ctx.headersSent) {
             (void)ctx.writer.closeStream();
         } else {
-            const bool useKeepAlive = ctx.allowKeepAlive && ctx.parsedHttpOk && Http::wantsKeepAlive(ctx.httpReq);
-            const Http::StatusCode code = ctx.isPreflight ? Http::StatusCode::NoContent : Http::StatusCode::Ok;
-            const std::string_view ctype = ctx.isPreflight ? std::string_view("") : std::string_view(ctx.responseContentType);
-            const std::string_view body = ctx.isPreflight ? std::string_view("") : std::string_view(ctx.responseBody);
-            const std::vector<Http::Header>& hdrs = ctx.isPreflight ? ctx.preflightHeaders : ctx.corsHeaders;
-            const std::expected<std::string, Http::WriteErrorCode> written = ctx.writer.writeResponse(code, ctype, body, hdrs, useKeepAlive);
+            const bool useKeepAlive                                        = ctx.allowKeepAlive && ctx.parsedHttpOk && http::wantsKeepAlive(ctx.httpReq);
+            const http::StatusCode code                                    = ctx.isPreflight ? http::StatusCode::NoContent : http::StatusCode::Ok;
+            const std::string_view ctype                                   = ctx.isPreflight ? std::string_view("") : std::string_view(ctx.responseContentType);
+            const std::string_view body                                    = ctx.isPreflight ? std::string_view("") : std::string_view(ctx.responseBody);
+            const std::vector<http::Header>& hdrs                          = ctx.isPreflight ? ctx.preflightHeaders : ctx.corsHeaders;
+            const std::expected<std::string, http::WriteErrorCode> written = ctx.writer.writeResponse(code, ctype, body, hdrs, useKeepAlive);
             if (written) {
                 ctx.emitWire(*written);
-                ctx.headersSent = ctx.writer.headersCommitted();
+                ctx.headersSent   = ctx.writer.headersCommitted();
                 ctx.keepAliveResp = useKeepAlive;
             }
         }
@@ -706,13 +733,13 @@ namespace {
         herald::runner::ModelRunner& runner,
         RequestContext& ctx)
     {
-        ctx.finalStatus = ctx.currentError.httpStatus;
-        const std::string errBody = serializer.serializeError(ctx.currentError);
-        const bool useKeepAlive = ctx.allowKeepAlive && ctx.parsedHttpOk && Http::wantsKeepAlive(ctx.httpReq);
-        const std::expected<std::string, Http::WriteErrorCode> written = ctx.writer.writeResponse(ctx.finalStatus, "application/json", errBody, ctx.corsHeaders, useKeepAlive);
+        ctx.finalStatus                                                = ctx.currentError.httpStatus;
+        const std::string errBody                                      = serializer.serializeError(ctx.currentError);
+        const bool useKeepAlive                                        = ctx.allowKeepAlive && ctx.parsedHttpOk && http::wantsKeepAlive(ctx.httpReq);
+        const std::expected<std::string, http::WriteErrorCode> written = ctx.writer.writeResponse(ctx.finalStatus, "application/json", errBody, ctx.corsHeaders, useKeepAlive);
         if (written) {
             ctx.emitWire(*written);
-            ctx.headersSent = ctx.writer.headersCommitted();
+            ctx.headersSent   = ctx.writer.headersCommitted();
             ctx.keepAliveResp = useKeepAlive;
         }
         if (ctx.slotHeld) {
@@ -818,17 +845,17 @@ namespace {
     /// @param[in] status Completed HTTP status code.
     /// @param[in,out] c Array of eight status counters `[200, 204, 400, 401, 404, 405, 429, 500]`.
     /// @throws None (noexcept).
-    void incrementStatusCounter(Http::StatusCode status, const std::array<std::atomic<std::uint64_t>*, 8>& c) noexcept
+    void incrementStatusCounter(http::StatusCode status, const std::array<std::atomic<std::uint64_t>*, 8>& c) noexcept
     {
-        static constexpr std::array<Http::StatusCode, 8> codes {
-            Http::StatusCode::Ok,
-            Http::StatusCode::NoContent,
-            Http::StatusCode::BadRequest,
-            Http::StatusCode::Unauthorized,
-            Http::StatusCode::NotFound,
-            Http::StatusCode::MethodNotAllowed,
-            Http::StatusCode::TooManyRequests,
-            Http::StatusCode::InternalServerError,
+        static constexpr std::array<http::StatusCode, 8> codes {
+            http::StatusCode::Ok,
+            http::StatusCode::NoContent,
+            http::StatusCode::BadRequest,
+            http::StatusCode::Unauthorized,
+            http::StatusCode::NotFound,
+            http::StatusCode::MethodNotAllowed,
+            http::StatusCode::TooManyRequests,
+            http::StatusCode::InternalServerError,
         };
         for (std::size_t i = 0; i < codes.size(); ++i) {
             if (codes[i] == status) {
@@ -867,17 +894,18 @@ namespace {
         RequestContext& ctx)
     {
         if (ctx.state == herald::types::RequestState::ParseJSON) {
-            std::expected<Json::Value, herald::types::APIError> res = handler.parseJson(ctx.httpReq.body);
+            std::expected<json::Value, herald::types::APIError> res = handler.parseJson(ctx.httpReq.body);
             if (!res) {
                 ctx.fail(std::move(res.error()), "ParseJSON");
                 return;
             }
             ctx.jsonRoot = std::move(*res);
-            ctx.state = herald::types::RequestState::ValidateSchema;
+            ctx.state    = herald::types::RequestState::ValidateSchema;
             return;
         }
         if (ctx.state == herald::types::RequestState::ValidateSchema) {
-            if (std::expected<void, herald::types::APIError> res = handler.validateSchema(ctx.jsonRoot); !res) {
+            std::expected<void, herald::types::APIError> res = handler.validateSchema(ctx.jsonRoot);
+            if (!res) {
                 ctx.fail(std::move(res.error()), "ValidateSchema");
             } else {
                 ctx.state = herald::types::RequestState::ValidateParams;
@@ -891,15 +919,15 @@ namespace {
                 return;
             }
             ctx.chatReq = std::move(*res);
-            ctx.state = herald::types::RequestState::Dispatch;
+            ctx.state   = herald::types::RequestState::Dispatch;
             return;
         }
         if (!runner.tryAcquireSlot()) {
-            ctx.fail(herald::types::makeApiError(Http::StatusCode::TooManyRequests, "Server capacity exhausted; retry later", "rate_limit_error", "rate_limit_exceeded"), "Dispatch");
+            ctx.fail(herald::types::makeApiError(http::StatusCode::TooManyRequests, "Server capacity exhausted; retry later", "rate_limit_error", "rate_limit_exceeded"), "Dispatch");
             return;
         }
         ctx.slotHeld = true;
-        ctx.state = herald::types::RequestState::Generate;
+        ctx.state    = herald::types::RequestState::Generate;
     }
 
     /// @brief Emits the structured JSON access log when configured (`REQ-018-03`).
@@ -910,11 +938,11 @@ namespace {
     /// @throws std::bad_alloc if formatting JSON fails.
     void maybeEmitAccessLog(const ServerConfig& config, const RequestContext& ctx, std::uint64_t durationUs, std::mutex& logMutex)
     {
-        const bool isError = static_cast<std::uint16_t>(ctx.finalStatus) >= 400;
+        const bool isError = static_cast<int>(static_cast<std::uint16_t>(ctx.finalStatus)) >= 400;
         if (!config.logRequests && !config.accessLogSink && !(config.logErrors && isError)) {
             return;
         }
-        const std::expected<std::string, Json::SerializeErrorCode> serialisedLog = buildAccessLogJson(ctx, durationUs);
+        const std::expected<std::string, json::SerializeErrorCode> serialisedLog = buildAccessLogJson(ctx, durationUs);
         if (!serialisedLog) {
             return;
         }
@@ -953,12 +981,14 @@ namespace {
             stepGenerate(*d.runner, *d.serializer, ctx);
         } else if (ctx.state == herald::types::RequestState::Serialize) {
             stepSerialize(*d.serializer, ctx);
-        } else if (ctx.state == herald::types::RequestState::EncodeSSE || ctx.state == herald::types::RequestState::SendResponse) {
+        } else if ((ctx.state == herald::types::RequestState::EncodeSSE) || (ctx.state == herald::types::RequestState::SendResponse)) {
             stepSendResponse(*d.runner, ctx);
         } else if (ctx.state == herald::types::RequestState::SendError) {
             stepSendError(*d.serializer, *d.runner, ctx);
         } else if (ctx.state != herald::types::RequestState::Done) {
             stepValidationState(*d.handler, *d.runner, ctx);
+        } else {
+            // Terminal Done state requires no further state-machine transitions.
         }
     }
 
@@ -968,7 +998,7 @@ void InferenceServer::recordTelemetry(const TelemetryEvent& event) noexcept
 {
     incrementStatusCounter(event.status, { &m_status200, &m_status204, &m_status400, &m_status401, &m_status404, &m_status405, &m_status429, &m_status500 });
     incrementRouteCounter(event.route, { &m_routeChat, &m_routeModels, &m_routeHealth, &m_routeMetrics, &m_routeOptions, &m_routeUnknown });
-    m_requestDurationUsTotal.fetch_add(event.durationUs, std::memory_order_relaxed);
+    this->m_requestDurationUsTotal.fetch_add(event.durationUs, std::memory_order_relaxed);
     m_requestDurationCount.fetch_add(1, std::memory_order_relaxed);
     if (event.ttftUs) {
         m_ttftUsTotal.fetch_add(*event.ttftUs, std::memory_order_relaxed);
@@ -984,11 +1014,11 @@ void InferenceServer::recordTelemetry(const TelemetryEvent& event) noexcept
 
 std::string InferenceServer::renderPrometheusMetrics() const
 {
-    const std::uint64_t nowSecs = nowEpochSeconds();
-    const std::uint64_t uptime = (nowSecs >= m_startedAt) ? (nowSecs - m_startedAt) : 0ULL;
+    const std::uint64_t nowSecs              = nowEpochSeconds();
+    const std::uint64_t uptime               = (nowSecs >= m_startedAt) ? (nowSecs - m_startedAt) : 0ULL;
     const herald::runner::RunnerTelemetry rt = m_modelRunner.telemetrySnapshot();
-    const double reqDurSum = static_cast<double>(m_requestDurationUsTotal.load(std::memory_order_relaxed)) / 1e6;
-    const double ttftSum = static_cast<double>(m_ttftUsTotal.load(std::memory_order_relaxed)) / 1e6;
+    const double reqDurSum                   = static_cast<double>(m_requestDurationUsTotal.load(std::memory_order_relaxed)) / 1e6;
+    const double ttftSum                     = static_cast<double>(m_ttftUsTotal.load(std::memory_order_relaxed)) / 1e6;
     const std::array<std::uint64_t, 8> statuses {
         m_status200.load(std::memory_order_relaxed),
         m_status204.load(std::memory_order_relaxed),
@@ -1037,15 +1067,15 @@ InferenceServer::InferenceServer(herald::runner::ModelRunner& modelRunner, Serve
 
 HandledResponse InferenceServer::handleRawRequest(std::string_view rawHttp)
 {
-    return handleRawRequestWithSink(rawHttp, { });
+    return this->handleRawRequestWithSink(rawHttp, { });
 }
 
 HandledResponse InferenceServer::handleRawRequest(std::string_view rawHttp, const WireSink& sink)
 {
     if (!sink) {
-        return handleRawRequestWithSink(rawHttp, { });
+        return this->handleRawRequestWithSink(rawHttp, { });
     }
-    return handleRawRequestWithSink(rawHttp, [&sink](std::string_view bytes) {
+    return this->handleRawRequestWithSink(rawHttp, [&sink](std::string_view bytes) {
         sink(bytes);
         return true;
     });
@@ -1058,21 +1088,21 @@ HandledResponse InferenceServer::handleRawRequestWithSink(
 {
     ActiveRequestGuard activeGuard(m_activeRequests);
     RequestContext ctx;
-    ctx.reqStart = std::chrono::steady_clock::now();
-    ctx.rawHttp = rawHttp;
-    ctx.sink = &sink;
+    ctx.reqStart       = std::chrono::steady_clock::now();
+    ctx.rawHttp        = rawHttp;
+    ctx.sink           = &sink;
     ctx.allowKeepAlive = allowKeepAlive;
-    ctx.completionId = "chatcmpl-" + std::to_string(m_requestCounter.fetch_add(1, std::memory_order_relaxed) + 1);
-    ctx.created = nowEpochSeconds();
+    ctx.completionId   = "chatcmpl-" + std::to_string(m_requestCounter.fetch_add(1, std::memory_order_relaxed) + 1);
+    ctx.created        = nowEpochSeconds();
     configureCors(m_config, ctx);
     const std::function<std::string()> metricsFn = [this]() { return renderPrometheusMetrics(); };
     const StateMachineDeps deps {
-        .handler = &m_requestHandler,
+        .handler    = &m_requestHandler,
         .serializer = &m_serializer,
-        .runner = &m_modelRunner,
-        .config = &m_config,
-        .metricsFn = &metricsFn,
-        .startedAt = m_startedAt
+        .runner     = &m_modelRunner,
+        .config     = &m_config,
+        .metricsFn  = &metricsFn,
+        .startedAt  = m_startedAt
     };
 
     // Exhaustive 13-state loop mirroring HandleChatCompletion (HeraldBehavior.sysml / HeraldServer.tla).

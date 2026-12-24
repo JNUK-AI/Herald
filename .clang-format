@@ -13,4 +13,5 @@ PointerAlignment: Left
 ColumnLimit: 0
 SortIncludes: CaseSensitive
 IncludeBlocks: Preserve
+AlignConsecutiveAssignments: Consecutive
 ...

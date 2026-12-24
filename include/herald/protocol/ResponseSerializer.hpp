@@ -21,7 +21,7 @@ public:
     [[nodiscard]] std::expected<std::string, herald::types::APIError> serializeResponse(const herald::types::ChatCompletionResponse& response) const;
 
     /// @brief Serializes an SSE streaming `ChatCompletionChunk` (`REQ-003-01`, `REQ-006-01`).
-    /// @details Output is guaranteed single-line (no raw CR/LF) for `SSE::StreamEncoder`.
+    /// @details Output is guaranteed single-line (no raw CR/LF) for `sse::StreamEncoder`.
     /// @param[in] chunk Chunk object to serialize.
     /// @return Compact single-line JSON string conforming to `chatCompletionChunkSchema()`, or `500` `APIError`.
     /// @throws std::bad_alloc if JSON construction or serialization fails.

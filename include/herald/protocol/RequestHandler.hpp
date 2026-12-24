@@ -13,7 +13,7 @@ namespace herald::protocol {
 /// @brief Parsed HTTP/1.1 request paired with its matched `EndpointRoute` (`REQ-001-01`, `REQ-012-01`).
 struct RoutedHttpRequest {
     herald::types::EndpointRoute route { herald::types::EndpointRoute::ChatCompletions }; ///< Matched endpoint route.
-    Http::Request request; ///< Parsed HTTP/1.1 request message.
+    http::Request request; ///< Parsed HTTP/1.1 request message.
 };
 
 /// @brief Implements the `RequestHandler` block from `model/sysml/HeraldBlocks.sysml` (`REQ-001-01`, `REQ-004-02`, `REQ-012-01`).
@@ -37,9 +37,9 @@ public:
     /// @brief Parses and routes an inbound HTTP/1.1 request (`ParseHTTP`, `REQ-001-01`, `REQ-004-02`).
     /// @details Returns `400` on malformed HTTP, `404` on unknown path, and `405` on non-`POST`.
     /// @param[in] rawHttp Raw HTTP/1.1 request bytes.
-    /// @return Parsed `Http::Request`, or `APIError` (`400`/`404`/`405`).
+    /// @return Parsed `http::Request`, or `APIError` (`400`/`404`/`405`).
     /// @throws std::bad_alloc if constructing strings or errors fails.
-    [[nodiscard]] std::expected<Http::Request, herald::types::APIError> parseHttp(std::string_view rawHttp) const;
+    [[nodiscard]] std::expected<http::Request, herald::types::APIError> parseHttp(std::string_view rawHttp) const;
 
     /// @brief Validates optional Bearer authentication (`ValidateAuth`, `RFC 6750`, `REQ-004-02`).
     /// @details If `expectedToken` is `std::nullopt`, authentication is disabled and succeeds.
@@ -49,27 +49,27 @@ public:
     /// @return Empty expected on success, or `401` `APIError`.
     /// @throws std::bad_alloc if constructing error strings fails.
     [[nodiscard]] std::expected<void, herald::types::APIError> validateAuth(
-        const Http::Request& request,
+        const http::Request& request,
         std::optional<std::string_view> expectedToken) const;
 
     /// @brief Parses the HTTP request body as RFC 8259 JSON (`ParseJSON`, `REQ-001-01`, `REQ-004-02`).
     /// @param[in] body Raw request body string.
-    /// @return Parsed `Json::Value`, or `400` `APIError`.
+    /// @return Parsed `json::Value`, or `400` `APIError`.
     /// @throws std::bad_alloc if JSON allocation fails.
-    [[nodiscard]] std::expected<Json::Value, herald::types::APIError> parseJson(std::string_view body) const;
+    [[nodiscard]] std::expected<json::Value, herald::types::APIError> parseJson(std::string_view body) const;
 
     /// @brief Validates the parsed JSON value against `chatCompletionRequestSchema()` (`ValidateSchema`).
     /// @param[in] root Parsed request JSON value.
     /// @return Empty expected on conformance, or `400` `APIError`.
     /// @throws std::bad_alloc if formatting error messages fails.
-    [[nodiscard]] std::expected<void, herald::types::APIError> validateSchema(const Json::Value& root) const;
+    [[nodiscard]] std::expected<void, herald::types::APIError> validateSchema(const json::Value& root) const;
 
     /// @brief Extracts and bounds-checks a typed `ChatCompletionRequest` (`ValidateParams`, `REQ-004-02`).
     /// @details Enforces `temperature ∈ [0, 2]`, `top_p ∈ [0, 1]`, `max_tokens ≥ 1`, and `|stop| ≤ 4`.
     /// @param[in] root Schema-validated JSON request object.
     /// @return Typed `ChatCompletionRequest`, or `400` `APIError`.
     /// @throws std::bad_alloc if copying strings or vectors fails.
-    [[nodiscard]] std::expected<herald::types::ChatCompletionRequest, herald::types::APIError> validateParams(const Json::Value& root) const;
+    [[nodiscard]] std::expected<herald::types::ChatCompletionRequest, herald::types::APIError> validateParams(const json::Value& root) const;
 };
 
 } // namespace herald::protocol
