@@ -5,9 +5,9 @@
 ///          `RequestHandler`, `StreamingToolCallParser`, `StreamingThinkingParser`, and
 ///          `ResponseSerializer::serializeError` under ASan+UBSan from any working directory.
 
-#include "herald/RequestHandler.hpp"
-#include "herald/ResponseSerializer.hpp"
-#include "herald/ToolCalling.hpp"
+#include "herald/protocol/RequestHandler.hpp"
+#include "herald/protocol/ResponseSerializer.hpp"
+#include "herald/types/ToolCalling.hpp"
 
 // Include required implementation units relative to this file so Vanguard's single-source
 // libFuzzer invocation links cleanly regardless of the caller's working directory.
@@ -18,11 +18,11 @@
 #include "../../../victorios/userspace/libs/json/src/Schema.cpp"
 #include "../../../victorios/userspace/libs/json/src/Serializer.cpp"
 #include "../../../victorios/userspace/libs/json/src/Value.cpp"
-#include "../../src/RequestHandler.cpp"
-#include "../../src/ResponseSerializer.cpp"
-#include "../../src/Schemas.cpp"
-#include "../../src/ToolCalling.cpp"
-#include "../../src/Types.cpp"
+#include "../../src/herald/protocol/RequestHandler.cpp"
+#include "../../src/herald/protocol/ResponseSerializer.cpp"
+#include "../../src/herald/types/Schemas.cpp"
+#include "../../src/herald/types/ToolCalling.cpp"
+#include "../../src/herald/types/Types.cpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -42,8 +42,8 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     }
 
     const std::string_view input(reinterpret_cast<const char*>(data), size);
-    const Herald::RequestHandler handler;
-    const Herald::ResponseSerializer serializer;
+    const herald::protocol::RequestHandler handler;
+    const herald::protocol::ResponseSerializer serializer;
 
     if (const auto routed = handler.parseAndRouteHttp(input, (data[0] & 1U) != 0U)) {
         if (const auto bodyJson = handler.parseJson(routed->request.body)) {
@@ -63,11 +63,11 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
         }
     }
 
-    Herald::StreamingToolCallParser toolParser({ }, "fuzz");
+    herald::types::StreamingToolCallParser toolParser({ }, "fuzz");
     (void)toolParser.feed(input);
     (void)toolParser.flush();
 
-    Herald::StreamingThinkingParser thinkParser((data[0] & 2U) != 0U);
+    herald::types::StreamingThinkingParser thinkParser((data[0] & 2U) != 0U);
     (void)thinkParser.feed(input);
     (void)thinkParser.flush();
 

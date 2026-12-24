@@ -29,17 +29,23 @@ set(VICTORIOS_LIBS_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 add_subdirectory("${VICTORIOS_LIBS_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/victorios_libs")
 
 add_library(herald_core STATIC
-    src/Types.cpp
-    src/Schemas.cpp
-    src/RequestHandler.cpp
-    src/ResponseSerializer.cpp
-    src/ModelRunner.cpp
-    src/ToolCalling.cpp
-    src/Qwen35Runner.cpp
-    src/DFlash2Drafter.cpp
-    src/Qwen4ExpRunner.cpp
-    src/InferenceServer.cpp
-    src/TcpServer.cpp
+    src/herald/types/Types.cpp
+    src/herald/types/Schemas.cpp
+    src/herald/types/ToolCalling.cpp
+    src/herald/protocol/RequestHandler.cpp
+    src/herald/protocol/ResponseSerializer.cpp
+    src/herald/runner/ModelRunner.cpp
+    src/herald/runner/DFlash2Drafter.cpp
+    src/herald/runner/Qwen35Runner.cpp
+    src/herald/runner/Qwen4ExpRunner.cpp
+    src/herald/runner/Qwen4ExpState.cpp
+    src/herald/runner/Qwen4ExpForward.cpp
+    src/herald/runner/Qwen4ExpBatch.cpp
+    src/herald/runner/Qwen4ExpTp.cpp
+    src/herald/runner/Qwen4ExpSpec.cpp
+    src/herald/runner/Qwen4ExpDecode.cpp
+    src/herald/server/InferenceServer.cpp
+    src/herald/server/TcpServer.cpp
 )
 
 target_include_directories(herald_core
@@ -63,13 +69,13 @@ target_compile_features(herald_core PUBLIC cxx_std_23)
 target_compile_options(herald_core PRIVATE -Wall -Wextra -Wpedantic -Werror -Werror=switch)
 
 add_executable(herald
-    src/main.cpp
+    src/herald/app/main.cpp
 )
 target_link_libraries(herald PRIVATE herald_core)
 target_compile_options(herald PRIVATE -Wall -Wextra -Wpedantic -Werror -Werror=switch)
 
 add_executable(herald_bench
-    src/bench/HeraldBench.cpp
+    src/herald/bench/HeraldBench.cpp
 )
 target_link_libraries(herald_bench PRIVATE compute opencl gguf)
 target_compile_features(herald_bench PRIVATE cxx_std_23)

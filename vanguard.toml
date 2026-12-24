@@ -47,6 +47,12 @@ tla_dirs = ["model/tla"]
 [hooks]
 module = "tools/vanguard_hooks.py"
 
+[dag]
+sysml_file = "model/sysml/HeraldBlocks.sysml"
+spec_name = "ModuleDagSpec"
+include_regex = '^\s*#\s*include\s+"herald/([^/]+)/[^"]+"'
+module_path_regex = "(?:^|/)(?:include|src)/herald/([a-z0-9_]+)/"
+
 [dag.library_isolation]
 lib_dir = "../victorios/userspace/libs"
 forbidden_prefixes = ["herald/", "include/", "src/"]
@@ -90,7 +96,10 @@ flags = [
     "-I{source_root}/../victorios/userspace/libs/opencl/include",
 ]
 umbrella_header_dirs = [
-    "include",
+    "include/herald/types",
+    "include/herald/protocol",
+    "include/herald/runner",
+    "include/herald/server",
 ]
 
 [ste100]
@@ -134,6 +143,8 @@ british_english_allowlist = [
     "modeling",
     "sanitizers",
     "color",
+    "initialize",
+    "initialized",
 ]
 si_units_allowlist = ["maxwell"]
 sysml_doc_roots = ["model/sysml"]
@@ -143,6 +154,8 @@ python_roots = [
     "tools/provision_vanguard_tools.py",
     "tools/vanguard_hooks.py",
     "tools/check_tla.py",
+    "tools/check_sysml.py",
+    "tools/bench_herald.py",
 ]
 
 [coverage]
@@ -164,7 +177,12 @@ min_file_branch_pct = 50.0
 
 [sanitisers]
 compiler = "/usr/bin/clang++"
-require_all_globs = ["src/[A-Z]*.cpp"]
+require_all_globs = [
+    "src/herald/types/*.cpp",
+    "src/herald/protocol/*.cpp",
+    "src/herald/runner/*.cpp",
+    "src/herald/server/*.cpp",
+]
 include_dirs = [
     "include",
     "../victorios/userspace/libs/sse/include",
@@ -212,43 +230,40 @@ sources = [
     "../victorios/userspace/libs/compute/kernels/x86_64/generic/qwen/qwen35/X8664Qwen35Kernels.cpp",
     "../victorios/userspace/libs/compute/kernels/amd/zen3/Zen3Kernels.cpp",
     "../victorios/userspace/libs/compute/kernels/amd/zen3/qwen/qwen35/Zen3Qwen35Kernels.cpp",
-    "src/Types.cpp",
-    "src/Schemas.cpp",
-    "src/RequestHandler.cpp",
-    "src/ResponseSerializer.cpp",
-    "src/ModelRunner.cpp",
-    "src/ToolCalling.cpp",
-    "src/Qwen35Runner.cpp",
-    "src/DFlash2Drafter.cpp",
-    "src/Qwen4ExpRunner.cpp",
-    "src/InferenceServer.cpp",
-    "src/TcpServer.cpp",
+    "src/herald/types/Types.cpp",
+    "src/herald/types/Schemas.cpp",
+    "src/herald/types/ToolCalling.cpp",
+    "src/herald/protocol/RequestHandler.cpp",
+    "src/herald/protocol/ResponseSerializer.cpp",
+    "src/herald/runner/ModelRunner.cpp",
+    "src/herald/runner/DFlash2Drafter.cpp",
+    "src/herald/runner/Qwen35Runner.cpp",
+    "src/herald/runner/Qwen4ExpRunner.cpp",
+    "src/herald/runner/Qwen4ExpState.cpp",
+    "src/herald/runner/Qwen4ExpForward.cpp",
+    "src/herald/runner/Qwen4ExpBatch.cpp",
+    "src/herald/runner/Qwen4ExpTp.cpp",
+    "src/herald/runner/Qwen4ExpSpec.cpp",
+    "src/herald/runner/Qwen4ExpDecode.cpp",
+    "src/herald/server/InferenceServer.cpp",
+    "src/herald/server/TcpServer.cpp",
     "src/tests/HeraldServerTest.cpp",
 ]
 libs = ["-lpthread"]
 
 [code_standards]
-# Incremental rollout: legacy runners and flat include/herald namespaces migrate module-by-module.
 python_roots = [
     "tools/verify_all.py",
     "tools/install_hooks.py",
     "tools/provision_vanguard_tools.py",
     "tools/vanguard_hooks.py",
     "tools/check_tla.py",
+    "tools/check_sysml.py",
+    "tools/bench_herald.py",
 ]
 cpp_roots = [
-    "include/herald/Types.hpp",
-    "src/Types.cpp",
-    "include/herald/Schemas.hpp",
-    "src/Schemas.cpp",
-    "include/herald/ResponseSerializer.hpp",
-    "src/ResponseSerializer.cpp",
-    "include/herald/RequestHandler.hpp",
-    "src/RequestHandler.cpp",
-    "include/herald/TcpServer.hpp",
-    "src/TcpServer.cpp",
-    "include/herald/ModelRunner.hpp",
-    "src/ModelRunner.cpp",
+    "include",
+    "src",
 ]
 include_dirs = [
     "include",
@@ -271,7 +286,10 @@ cpp_max_nesting_depth = 4
 cpp_max_cyclomatic_complexity = 12
 cpp_standard = "c++23"
 use_clang_ast = true
-enforce_namespace_matches_directory = false
+extra_cpp23_features = ["compute-hal-buffer-free", "posix-signal-atomic"]
+enforce_namespace_matches_directory = true
+namespace_strip_prefix = "herald"
+architecture_sysml = "model/sysml/HeraldBlocks.sysml"
 enforce_in_sysml_verify = true
 
 [commit_report]

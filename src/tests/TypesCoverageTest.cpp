@@ -1,5 +1,5 @@
 // REQ-001-01, REQ-002-01, REQ-003-01, REQ-004-01, REQ-005-01, REQ-006-01, REQ-007-03.
-#include "../Types.cpp"
+#include "../herald/types/Types.cpp"
 
 #include <cstdlib>
 #include <iostream>
@@ -29,14 +29,14 @@ void expect(bool condition, std::string_view label)
 /// @throws None (exits with `EXIT_FAILURE` on assertion failure).
 int main()
 {
-    using Herald::FinishReason;
-    using Herald::makeApiError;
-    using Herald::makeTokenUsage;
-    using Herald::MessageRole;
-    using Herald::parseRole;
-    using Herald::RequestState;
-    using Herald::roleToString;
-    using Herald::stateToString;
+    using herald::types::FinishReason;
+    using herald::types::makeApiError;
+    using herald::types::makeTokenUsage;
+    using herald::types::MessageRole;
+    using herald::types::parseRole;
+    using herald::types::RequestState;
+    using herald::types::roleToString;
+    using herald::types::stateToString;
 
     const auto okUsage = makeTokenUsage(10, 5, 3);
     expect(okUsage.has_value() && okUsage->totalTokens == 15 && okUsage->cachedTokens == 3
@@ -59,11 +59,11 @@ int main()
     expect(parseRole("tool") == MessageRole::Tool, "parse tool");
     expect(!parseRole("unknown").has_value(), "parse unknown");
 
-    expect(Herald::finishReasonToString(FinishReason::Stop) == "stop", "reason Stop");
-    expect(Herald::finishReasonToString(FinishReason::Length) == "length", "reason Length");
-    expect(Herald::finishReasonToString(FinishReason::ContentFilter) == "content_filter", "reason ContentFilter");
-    expect(Herald::finishReasonToString(FinishReason::ToolCalls) == "tool_calls", "reason ToolCalls");
-    expect(Herald::finishReasonToString(FinishReason::FunctionCall) == "function_call", "reason FunctionCall");
+    expect(herald::types::finishReasonToString(FinishReason::Stop) == "stop", "reason Stop");
+    expect(herald::types::finishReasonToString(FinishReason::Length) == "length", "reason Length");
+    expect(herald::types::finishReasonToString(FinishReason::ContentFilter) == "content_filter", "reason ContentFilter");
+    expect(herald::types::finishReasonToString(FinishReason::ToolCalls) == "tool_calls", "reason ToolCalls");
+    expect(herald::types::finishReasonToString(FinishReason::FunctionCall) == "function_call", "reason FunctionCall");
 
     expect(stateToString(RequestState::Init) == "Init", "state Init");
     expect(stateToString(RequestState::ParseHTTP) == "ParseHTTP", "state ParseHTTP");

@@ -17,8 +17,8 @@ Herald trusts these external tools during verification runs:
 
 These files form the thin executable bootstrap boundary outside the library and protocol core:
 
-- TCB_FILE: `src/main.cpp` — `CLI` argument parser and signal bootstrap entry point that starts `TcpServer`.
-- TCB_FILE: `src/bench/HeraldBench.cpp` — Standalone `HAL` microbenchmark executable that measures `Compute::Backend` throughput.
+- TCB_FILE: `src/herald/app/main.cpp` — `CLI` argument parser and signal bootstrap entry point that starts `TcpServer`.
+- TCB_FILE: `src/herald/bench/HeraldBench.cpp` — Standalone `HAL` microbenchmark executable that measures `Compute::Backend` throughput.
 
 ## Known Soundness Limits
 

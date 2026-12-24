@@ -12,6 +12,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 SYSML_DIR = ROOT / "model" / "sysml"
@@ -23,17 +24,40 @@ FORBIDDEN_PATTERNS = [
     (re.compile(r"\bstate\s+machine\s+\w+"), "sketch keyword 'state machine' (use 'state def')"),
     (re.compile(r"\bstruct\s+\w+"), "sketch keyword 'struct' (use 'item def' or 'attribute def')"),
 ]
-
-
 TOKEN_PATTERN = re.compile(r'"(?:\\.|[^"\\])*"|/\*.*?\*/|//[^\n]*', flags=re.DOTALL)
+INCLUDE_PATTERN = re.compile(r'^\s*#\s*include\s*[<"]([^>"]+)[>"]', flags=re.MULTILINE)
+FORBIDDEN_LIB_INCLUDE_PREFIXES = ("herald/", "include/", "src/")
+SCALAR_VALUE_TYPES = ("Boolean", "String", "Integer", "Natural", "Positive", "Real", "Complex", "Rational")
+RESERVED_FEATURE_NAMES = ("state", "frame", "standard", "message", "done")
+DEF_HEADER_RE = re.compile(
+    r"\b(?:enum|item|attribute|port|part|state|requirement|verification|metadata)\s+def\s+(?:<'[^']+'>\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\{"
+)
 
 
 def strip_comments(text: str) -> str:
+    """Remove line and block comments while keeping quoted string literals intact."""
     def _replace(match: re.Match[str]) -> str:
         token = match.group(0)
         return token if token.startswith('"') else ""
 
     return TOKEN_PATTERN.sub(_replace, text)
+
+
+def _find_matching_brace(text: str, open_idx: int) -> int:
+    """Return the index of the closing brace matching text[open_idx], or -1 if unmatched."""
+    depth = 0
+    in_string = False
+    for idx in range(open_idx, len(text)):
+        ch = text[idx]
+        if ch == '"' and (idx == 0 or text[idx - 1] != "\\"):
+            in_string = not in_string
+            continue
+        if in_string:
+            continue
+        depth += 1 if ch == "{" else (-1 if ch == "}" else 0)
+        if depth == 0:
+            return idx
+    return -1
 
 
 def extract_brace_blocks(text: str, header_pattern: str) -> list[tuple[re.Match[str], str]]:
@@ -43,56 +67,50 @@ def extract_brace_blocks(text: str, header_pattern: str) -> list[tuple[re.Match[
         open_idx = text.find("{", match.end() - 1)
         if open_idx == -1:
             continue
-        depth = 0
-        in_string = False
-        i = open_idx
-        while i < len(text):
-            ch = text[i]
-            if ch == '"' and (i == 0 or text[i - 1] != "\\"):
-                in_string = not in_string
-            elif not in_string:
-                if ch == "{":
-                    depth += 1
-                elif ch == "}":
-                    depth -= 1
-                    if depth == 0:
-                        results.append((match, text[open_idx + 1 : i]))
-                        break
-            i += 1
+        close_idx = _find_matching_brace(text, open_idx)
+        if close_idx != -1:
+            results.append((match, text[open_idx + 1 : close_idx]))
     return results
 
 
-def check_delimiters(path: Path, text: str) -> list[str]:
-    errors: list[str] = []
-    stack: list[tuple[str, int]] = []
+def _process_delimiter_char(
+    path: Path, ch: str, line: int, stack: list[tuple[str, int]]
+) -> list[str]:
+    """Update delimiter nesting stack for one non-string character."""
     pairs = {"{": "}", "(": ")", "[": "]"}
     closing = {v: k for k, v in pairs.items()}
+    if ch in pairs:
+        stack.append((ch, line))
+        return []
+    if ch not in closing:
+        return []
+    if not stack or stack[-1][0] != closing[ch]:
+        return [f"{path.name}:{line}: unmatched '{ch}'"]
+    stack.pop()
+    return []
+
+
+def check_delimiters(path: Path, text: str) -> list[str]:
+    """Verify balanced braces, parentheses, brackets, and string literals."""
+    errors: list[str] = []
+    stack: list[tuple[str, int]] = []
     in_string = False
-    i = 0
     line = 1
-    while i < len(text):
-        ch = text[i]
+    for idx, ch in enumerate(text):
         if ch == "\n":
             line += 1
-        elif ch == '"' and (i == 0 or text[i - 1] != "\\"):
+        elif ch == '"' and (idx == 0 or text[idx - 1] != "\\"):
             in_string = not in_string
         elif not in_string:
-            if ch in pairs:
-                stack.append((ch, line))
-            elif ch in closing:
-                if not stack or stack[-1][0] != closing[ch]:
-                    errors.append(f"{path.name}:{line}: unmatched '{ch}'")
-                else:
-                    stack.pop()
-        i += 1
+            errors.extend(_process_delimiter_char(path, ch, line, stack))
     if in_string:
         errors.append(f"{path.name}: unterminated string literal")
-    for opener, oline in stack:
-        errors.append(f"{path.name}:{oline}: unclosed '{opener}'")
+    errors.extend(f"{path.name}:{oline}: unclosed '{opener}'" for opener, oline in stack)
     return errors
 
 
 def parse_packages(files: list[Path]) -> tuple[dict[str, str], list[str]]:
+    """Parse top-level SysML package bodies and report lexical delimiter errors."""
     packages: dict[str, str] = {}
     errors: list[str] = []
     for path in files:
@@ -110,8 +128,8 @@ def parse_packages(files: list[Path]) -> tuple[dict[str, str], list[str]]:
 
 
 def check_imports(packages: dict[str, str]) -> list[str]:
-    stdlib = {"ScalarValues", "ISQ", "SI", "Base"}
-    known = set(packages) | stdlib
+    """Ensure every private wildcard import references a declared or standard package."""
+    known = set(packages) | {"ScalarValues", "ISQ", "SI", "Base"}
     errors: list[str] = []
     for pkg, body in packages.items():
         for imp in re.findall(r"\bprivate\s+import\s+([A-Za-z_][A-Za-z0-9_]*)::\*\s*;", body):
@@ -121,218 +139,176 @@ def check_imports(packages: dict[str, str]) -> list[str]:
 
 
 def check_requirements_traceability(packages: dict[str, str]) -> tuple[list[str], set[str]]:
+    """Verify every declared top-level requirement has satisfy and verify bindings."""
     errors: list[str] = []
     req_body = packages.get("HeraldRequirements", "")
     blocks_body = packages.get("HeraldBlocks", "")
     verif_body = packages.get("HeraldVerification", "")
-
     declared = set(re.findall(r"requirement\s+def\s+<'([^']+)'>", req_body))
     missing_decl = sorted(EXPECTED_REQS - declared)
     if missing_decl:
         errors.append(f"HeraldRequirements: missing requirement defs for {missing_decl}")
-
-    expected_usages = {
-        f"req{req_id.split('-')[1]}"
-        for req_id in declared
-        if re.fullmatch(r"REQ-\d{3}", req_id)
-    }
-
-    satisfied = set(
-        re.findall(
-            r"satisfy\s+requirement\s+(req\d{3})\s*:\s*[A-Za-z_][A-Za-z0-9_]*\s+by\s+[^;]+;",
-            blocks_body,
-        )
-    )
-    missing_sat = sorted(expected_usages - satisfied)
-    if missing_sat:
-        errors.append(f"HeraldBlocks: missing satisfy bindings for {missing_sat}")
-
-    verified = set(
-        re.findall(r"verify\s+(req\d{3})\s*:\s*[A-Za-z_][A-Za-z0-9_]*\s*;", verif_body)
-    )
-    missing_ver = sorted(expected_usages - verified)
-    if missing_ver:
-        errors.append(f"HeraldVerification: missing verification objectives for {missing_ver}")
-
+    expected_usages = {f"req{rid.split('-')[1]}" for rid in declared if re.fullmatch(r"REQ-\d{3}", rid)}
+    satisfied = set(re.findall(r"satisfy\s+requirement\s+(req\d{3})\s*:\s*[A-Za-z_][A-Za-z0-9_]*\s+by\s+[^;]+;", blocks_body))
+    if expected_usages - satisfied:
+        errors.append(f"HeraldBlocks: missing satisfy bindings for {sorted(expected_usages - satisfied)}")
+    verified = set(re.findall(r"verify\s+(req\d{3})\s*:\s*[A-Za-z_][A-Za-z0-9_]*\s*;", verif_body))
+    if expected_usages - verified:
+        errors.append(f"HeraldVerification: missing verification objectives for {sorted(expected_usages - verified)}")
     return errors, declared
 
 
 def check_state_machine(packages: dict[str, str]) -> tuple[list[str], list[str], list[tuple[str, str, str]]]:
+    """Validate HeraldBehavior state declarations, transition endpoints, and entry state."""
     errors: list[str] = []
     beh_body = packages.get("HeraldBehavior", "")
     states = re.findall(r"^\s*state\s+([A-Za-z_][A-Za-z0-9_]*)\s*;", beh_body, flags=re.MULTILINE)
     state_set = set(states)
     if len(states) != len(state_set):
         errors.append("HeraldBehavior: duplicate state declaration found")
-
-    transitions = re.findall(
+    pattern = (
         r"transition\s+([A-Za-z_][A-Za-z0-9_]*)\s+first\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s+if\s+.*?)\s+then\s+([A-Za-z_][A-Za-z0-9_]*)\s*;"
-        r"|transition\s+([A-Za-z_][A-Za-z0-9_]*)\s+first\s+([A-Za-z_][A-Za-z0-9_]*)\s+then\s+([A-Za-z_][A-Za-z0-9_]*)\s*;",
-        beh_body,
-        flags=re.DOTALL,
+        r"|transition\s+([A-Za-z_][A-Za-z0-9_]*)\s+first\s+([A-Za-z_][A-Za-z0-9_]*)\s+then\s+([A-Za-z_][A-Za-z0-9_]*)\s*;"
     )
-    parsed_transitions: list[tuple[str, str, str]] = []
-    for t in transitions:
+    parsed: list[tuple[str, str, str]] = []
+    for t in re.findall(pattern, beh_body, flags=re.DOTALL):
         name, src, dst = (t[0], t[1], t[2]) if t[0] else (t[3], t[4], t[5])
-        parsed_transitions.append((name, src, dst))
-        if src not in state_set:
-            errors.append(f"HeraldBehavior: transition '{name}' references undeclared source state '{src}'")
-        if dst not in state_set:
-            errors.append(f"HeraldBehavior: transition '{name}' references undeclared target state '{dst}'")
-
-    if not parsed_transitions:
+        parsed.append((name, src, dst))
+        if src not in state_set or dst not in state_set:
+            errors.append(f"HeraldBehavior: transition '{name}' references undeclared state ('{src}' -> '{dst}')")
+    if not parsed:
         errors.append("HeraldBehavior: no transitions parsed")
-
     entry_match = re.search(r"\bentry\s*;\s*then\s+([A-Za-z_][A-Za-z0-9_]*)\s*;", beh_body)
-    if not entry_match:
-        errors.append("HeraldBehavior: missing initial 'entry; then <State>;'")
-    elif entry_match.group(1) not in state_set:
-        errors.append(f"HeraldBehavior: initial state '{entry_match.group(1)}' not declared")
-
-    return errors, states, parsed_transitions
+    if not entry_match or entry_match.group(1) not in state_set:
+        errors.append("HeraldBehavior: missing or undeclared initial 'entry; then <State>;'")
+    return errors, states, parsed
 
 
-def check_standards_linkage(packages: dict[str, str]) -> tuple[list[str], int, int]:
+def _validate_normative_catalogue(std_body: str) -> tuple[set[str], list[str]]:
+    """Collect NormativeSpecification items and validate their required fields."""
     errors: list[str] = []
-    std_body = packages.get("HeraldStandards", "")
-    req_body = packages.get("HeraldRequirements", "")
-
-    if not std_body:
-        return ["HeraldStandards: package missing"], 0, 0
-
-    catalog: set[str] = set()
-    for match, body in extract_brace_blocks(
-        std_body, r"\bitem\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*NormativeSpecification\s*\{"
-    ):
+    catalogue: set[str] = set()
+    for match, body in extract_brace_blocks(std_body, r"\bitem\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*NormativeSpecification\s*\{"):
         name = match.group(1)
-        catalog.add(name)
+        catalogue.add(name)
         for field in ("identifier", "title", "version", "uri"):
             fmatch = re.search(rf':>>\s*{field}\s*=\s*"([^"]+)"\s*;', body)
             if not fmatch or not fmatch.group(1).strip():
                 errors.append(f"HeraldStandards: '{name}' missing non-empty '{field}'")
             elif field == "uri" and not fmatch.group(1).startswith("https://"):
                 errors.append(f"HeraldStandards: '{name}' uri must start with 'https://'")
-
-    if not catalog:
+    if not catalogue:
         errors.append("HeraldStandards: no NormativeSpecification items declared")
+    return catalogue, errors
 
+
+def _collect_dependency_map(text: str, catalogue: set[str], label: str) -> tuple[dict[str, list[str]], list[str]]:
+    """Extract dependency edges from requirement definitions to normative specifications."""
+    errors: list[str] = []
     dep_map: dict[str, list[str]] = {}
-    for dep_name, src, targets_raw in re.findall(
-        r"\bdependency\s+([A-Za-z_][A-Za-z0-9_]*)\s+from\s+([A-Za-z_][A-Za-z0-9_]*)\s+to\s+([^;]+);",
-        req_body,
-    ):
+    for dep_name, src, targets_raw in re.findall(r"\bdependency\s+([A-Za-z_][A-Za-z0-9_]*)\s+from\s+([A-Za-z_][A-Za-z0-9_]*)\s+to\s+([^;]+);", text):
         targets = [t.strip() for t in targets_raw.split(",") if t.strip()]
         if not targets:
-            errors.append(f"HeraldRequirements: dependency '{dep_name}' has no targets")
+            errors.append(f"{label}: dependency '{dep_name}' has no targets")
         for target in targets:
-            if target not in catalog:
-                errors.append(
-                    f"HeraldRequirements: dependency '{dep_name}' targets unknown standard '{target}'"
-                )
+            if target not in catalogue:
+                errors.append(f"{label}: dependency from '{src}' references unknown NormativeSpecification '{target}'")
         dep_map.setdefault(src, []).extend(targets)
+    return dep_map, errors
 
-    req_blocks = extract_brace_blocks(
-        req_body,
-        r"\brequirement\s+def\s+<'([^']+)'>\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s*:>\s*[A-Za-z_][A-Za-z0-9_]*)?\s*\{",
-    )
-    referenced_standards: set[str] = set()
+
+def _validate_requirement_citations(
+    label: str, req_blocks: list[tuple[re.Match[str], str]], dep_map: dict[str, list[str]], require_semi: bool
+) -> tuple[set[str], list[str]]:
+    """Validate @NormativeRef annotations and dependency links on requirement blocks."""
+    errors: list[str] = []
+    referenced: set[str] = set()
+    semi = r"\s*;" if require_semi else ""
     for match, body in req_blocks:
         req_id, req_name = match.group(1), match.group(2)
         citations = extract_brace_blocks(body, r"@NormativeRef\s*\{")
         if not citations:
-            errors.append(
-                f"HeraldRequirements: {req_id} ({req_name}) missing @NormativeRef annotation"
-            )
-        for _, cbody in citations:
-            for field in ("spec_name", "clause", "uri"):
-                fmatch = re.search(rf'\b{field}\s*=\s*"([^"]+)"\s*;', cbody)
-                if not fmatch or not fmatch.group(1).strip():
-                    errors.append(
-                        f"HeraldRequirements: {req_id} ({req_name}) @NormativeRef missing '{field}'"
-                    )
-                elif field == "uri" and not fmatch.group(1).startswith("https://"):
-                    errors.append(
-                        f"HeraldRequirements: {req_id} ({req_name}) @NormativeRef uri must start with 'https://'"
-                    )
-
+            errors.append(f"{label}: {req_id} ({req_name}) missing @NormativeRef citation annotation")
+        errors.extend(_check_citation_fields(label, req_id, req_name, citations, semi))
         targets = dep_map.get(req_name, [])
         if not targets:
-            errors.append(
-                f"HeraldRequirements: {req_id} ({req_name}) missing dependency link to HeraldStandards"
-            )
-        referenced_standards.update(targets)
-
-    unused = sorted(catalog - referenced_standards)
-    if unused:
-        errors.append(f"HeraldStandards: unreferenced catalog item(s): {unused}")
-
-    return errors, len(catalog), len(req_blocks)
+            errors.append(f"{label}: {req_id} ({req_name}) missing dependency link to NormativeSpecification")
+        referenced.update(targets)
+    return referenced, errors
 
 
-def check_with_syster() -> tuple[list[str], int | None]:
+def _check_citation_fields(
+    label: str, req_id: str, req_name: str, citations: list[tuple[re.Match[str], str]], semi: str
+) -> list[str]:
+    """Check spec_name, clause, and https URI fields inside @NormativeRef blocks."""
+    errors: list[str] = []
+    for _, cbody in citations:
+        for field in ("spec_name", "clause", "uri"):
+            fmatch = re.search(rf'\b{field}\s*=\s*"([^"]+)"{semi}', cbody)
+            if not fmatch or not fmatch.group(1).strip():
+                errors.append(f"{label}: {req_id} ({req_name}) @NormativeRef missing non-empty '{field}'")
+            elif field == "uri" and not fmatch.group(1).startswith("https://"):
+                errors.append(f"{label}: {req_id} ({req_name}) @NormativeRef uri must start with 'https://'")
+    return errors
+
+
+def check_standards_linkage(packages: dict[str, str]) -> tuple[list[str], int, int]:
+    """Verify full bidirectional linkage between HeraldRequirements and HeraldStandards."""
+    std_body = packages.get("HeraldStandards", "")
+    req_body = packages.get("HeraldRequirements", "")
+    if not std_body:
+        return ["HeraldStandards: package missing"], 0, 0
+    catalogue, errors = _validate_normative_catalogue(std_body)
+    dep_map, dep_errors = _collect_dependency_map(req_body, catalogue, "HeraldRequirements")
+    errors.extend(dep_errors)
+    req_blocks = extract_brace_blocks(req_body, r"\brequirement\s+def\s+<'([^']+)'>\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s*:>\s*[A-Za-z_][A-Za-z0-9_]*)?\s*\{")
+    referenced, cite_errors = _validate_requirement_citations("HeraldRequirements", req_blocks, dep_map, True)
+    errors.extend(cite_errors)
+    if catalogue - referenced:
+        errors.append(f"HeraldStandards: unreferenced catalogue item(s): {sorted(catalogue - referenced)}")
+    return errors, len(catalogue), len(req_blocks)
+
+
+def _run_syster_json(target_dir: Path, label: str) -> tuple[dict[str, Any] | None, int, list[str]]:
+    """Invoke syster with JSON output and return parsed payload, return code, and errors."""
     syster = shutil.which("syster")
     if not syster:
-        return [], None
-
+        return None, 0, []
     stdlib_env = os.environ.get("SYSTER_STDLIB_PATH")
     stdlib_dir = Path(stdlib_env) if stdlib_env else DEFAULT_STDLIB_DIR
     if not stdlib_dir.is_dir():
-        return [
-            f"syster: sysml.library not found at {stdlib_dir}; refusing to skip semantic checks"
-        ], None
-
-    proc = subprocess.run(
-        [syster, "--stdlib-path", str(stdlib_dir), "--json", str(SYSML_DIR)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    errors: list[str] = []
-    combined = proc.stdout + "\n" + proc.stderr
-    for line in combined.splitlines():
-        stripped = line.strip()
-        if stripped.startswith("parse error:") or stripped.startswith("error:"):
-            errors.append(f"syster: {stripped}")
-
+        return None, 1, [f"{label}: sysml.library not found at {stdlib_dir}; refusing to skip semantic checks"]
+    proc = subprocess.run([syster, "--stdlib-path", str(stdlib_dir), "--json", str(target_dir)], capture_output=True, text=True, check=False)
+    errors = [f"{label}: {line.strip()}" for line in (proc.stdout + "\n" + proc.stderr).splitlines() if line.strip().startswith(("parse error:", "error:"))]
     json_start = proc.stdout.find("{")
-    symbol_count: int | None = None
     if json_start == -1:
-        errors.append("syster: missing JSON summary output")
-    else:
-        try:
-            payload = json.loads(proc.stdout[json_start:])
-        except json.JSONDecodeError as exc:
-            errors.append(f"syster: invalid JSON output: {exc}")
-        else:
-            symbol_count = payload.get("symbol_count")
-            diagnostics = payload.get("diagnostics", [])
-            herald_diags: list[dict] = []
-            for diag in diagnostics:
-                dfile = str(diag.get("file", "")).replace("\\", "/")
-                if dfile.startswith("model/") or "/model/" in dfile:
-                    herald_diags.append(diag)
-            for diag in herald_diags:
-                errors.append(
-                    f"syster: {diag.get('file')}:{diag.get('line')}:{diag.get('col')} "
-                    f"[{diag.get('severity')}] {diag.get('code', '')} {diag.get('message')}"
-                )
-            # Fail only on Herald diagnostics (upstream sysml.library ShapeItems.sysml
-            # has known E0001 refs inside syster 0.5.1-alpha's own resolver).
-            if not herald_diags and proc.returncode != 0 and not diagnostics:
-                errors.append(f"syster: exited with status {proc.returncode}")
-
-    return errors, symbol_count
+        errors.append(f"{label}: missing JSON summary output")
+        return None, proc.returncode, errors
+    try:
+        return json.loads(proc.stdout[json_start:]), proc.returncode, errors
+    except json.JSONDecodeError as exc:
+        errors.append(f"{label}: invalid JSON output: {exc}")
+        return None, proc.returncode, errors
 
 
-def check_cpp_feature_traceability(
-    declared_reqs: set[str], search_dirs: list[Path] | None = None
-) -> tuple[list[str], int]:
+def check_with_syster() -> tuple[list[str], int | None]:
+    """Run syster over Herald's top-level SysML directory and return project diagnostics."""
+    if not shutil.which("syster"):
+        return [], None
+    payload, rc, errors = _run_syster_json(SYSML_DIR, "syster")
+    if payload is None:
+        return errors, None
+    diagnostics = payload.get("diagnostics", [])
+    scoped = [d for d in diagnostics if (df := str(d.get("file", "")).replace("\\", "/")).startswith("model/") or "/model/" in df]
+    errors.extend(f"syster: {d.get('file')}:{d.get('line')}:{d.get('col')} [{d.get('severity')}] {d.get('code', '')} {d.get('message')}" for d in scoped)
+    if not scoped and rc != 0 and not diagnostics:
+        errors.append(f"syster: exited with status {rc}")
+    return errors, payload.get("symbol_count")
+
+
+def check_cpp_feature_traceability(declared_reqs: set[str], search_dirs: list[Path] | None = None) -> tuple[list[str], int]:
     """Ensure every C++ implementation file cites at least one declared REQ-XXX ID."""
-    dirs = (
-        search_dirs
-        if search_dirs is not None
-        else [ROOT / "lib", ROOT / "include", ROOT / "src"]
-    )
+    dirs = search_dirs if search_dirs is not None else [ROOT / "lib", ROOT / "include", ROOT / "src"]
     errors: list[str] = []
     checked = 0
     for base in dirs:
@@ -342,306 +318,155 @@ def check_cpp_feature_traceability(
             if not path.is_file() or path.suffix not in CPP_EXTENSIONS:
                 continue
             checked += 1
-            text = path.read_text(encoding="utf-8")
-            cited = set(re.findall(r"\bREQ-\d{3}(?:-\d{2})?\b", text))
+            cited = set(re.findall(r"\bREQ-\d{3}(?:-\d{2})?\b", path.read_text(encoding="utf-8")))
             if not cited:
-                errors.append(
-                    f"{path}: unallocated feature — missing REQ-XXX requirement citation"
-                )
-                continue
-            unknown = sorted(cited - declared_reqs)
-            if unknown:
-                errors.append(
-                    f"{path}: cites undeclared requirement(s): {unknown}"
-                )
+                errors.append(f"{path}: unallocated feature — missing REQ-XXX requirement citation")
+            elif cited - declared_reqs:
+                errors.append(f"{path}: cites undeclared requirement(s): {sorted(cited - declared_reqs)}")
     return errors, checked
 
 
-INCLUDE_PATTERN = re.compile(r'^\s*#\s*include\s*[<"]([^>"]+)[>"]', flags=re.MULTILINE)
-FORBIDDEN_LIB_INCLUDE_PREFIXES = ("herald/", "include/", "src/")
-
-
 def check_library_isolation(lib_dir: Path | None = None) -> tuple[list[str], int]:
-    """Enforce REQ-010: reusable sub-libraries under lib/ must not include Herald app headers."""
+    """Enforce REQ-010: reusable sub-libraries must not include Herald app headers."""
     base = lib_dir if lib_dir is not None else ROOT / "lib"
     if not base.exists():
         return [], 0
-
     errors: list[str] = []
     checked = 0
     for path in sorted(base.rglob("*")):
         if not path.is_file() or path.suffix not in CPP_EXTENSIONS:
             continue
         checked += 1
-        text = path.read_text(encoding="utf-8")
-        for inc in INCLUDE_PATTERN.findall(text):
-            normalized = inc.replace("\\", "/")
-            if (
-                normalized.startswith(FORBIDDEN_LIB_INCLUDE_PREFIXES)
-                or "/include/herald/" in normalized
-                or "/herald/" in normalized.lower()
-                or Path(normalized).name.startswith("Herald")
-            ):
-                errors.append(
-                    f"{path}: REQ-010 violation — reusable library includes Herald-specific header '{inc}'"
-                )
+        for inc in INCLUDE_PATTERN.findall(path.read_text(encoding="utf-8")):
+            norm = inc.replace("\\", "/")
+            if norm.startswith(FORBIDDEN_LIB_INCLUDE_PREFIXES) or "/include/herald/" in norm or "/herald/" in norm.lower() or Path(norm).name.startswith("Herald"):
+                errors.append(f"{path}: REQ-010 violation — reusable library includes Herald-specific header '{inc}'")
     return errors, checked
 
 
-def _check_library_sysml_normative_grounding(
-    model_dir: Path, sysml_files: list[Path]
-) -> list[str]:
+def _check_library_sysml_normative_grounding(model_dir: Path, sysml_files: list[Path]) -> list[str]:
     """Ensure every requirement in a library's SysML v2 model has @NormativeRef and dependency links."""
-    errors: list[str] = []
-    combined = "\n".join(
-        strip_comments(path.read_text(encoding="utf-8")) for path in sysml_files
-    )
-    catalog = set(
-        re.findall(
-            r"\bitem\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*NormativeSpecification\s*\{",
-            combined,
-        )
-    )
-    req_blocks = extract_brace_blocks(
-        combined,
-        r"\brequirement\s+def\s+<'([^']+)'>\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{",
-    )
+    combined = "\n".join(strip_comments(path.read_text(encoding="utf-8")) for path in sysml_files)
+    catalogue = set(re.findall(r"\bitem\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*NormativeSpecification\s*\{", combined))
+    req_blocks = extract_brace_blocks(combined, r"\brequirement\s+def\s+<'([^']+)'>\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{")
     if not req_blocks:
-        return errors
-
-    dep_map: dict[str, list[str]] = {}
-    for src, targets_raw in re.findall(
-        r"\bdependency\s+[A-Za-z_][A-Za-z0-9_]*\s+from\s+([A-Za-z_][A-Za-z0-9_]*)\s+to\s+([^;]+);",
-        combined,
-    ):
-        targets = [t.strip() for t in targets_raw.split(",") if t.strip()]
-        for target in targets:
-            if target not in catalog:
-                errors.append(
-                    f"{model_dir}: dependency from '{src}' references unknown NormativeSpecification '{target}'"
-                )
-        dep_map.setdefault(src, []).extend(targets)
-
-    referenced_standards: set[str] = set()
-    for match, body in req_blocks:
-        req_id, req_name = match.group(1), match.group(2)
-        citations = extract_brace_blocks(body, r"@NormativeRef\s*\{")
-        if not citations:
-            errors.append(
-                f"{model_dir}: {req_id} ({req_name}) missing @NormativeRef citation annotation"
-            )
-        for _, cbody in citations:
-            for field in ("spec_name", "clause", "uri"):
-                fmatch = re.search(rf'\b{field}\s*=\s*"([^"]+)"', cbody)
-                if not fmatch or not fmatch.group(1).strip():
-                    errors.append(
-                        f"{model_dir}: {req_id} ({req_name}) @NormativeRef missing non-empty '{field}'"
-                    )
-                elif field == "uri" and not fmatch.group(1).startswith("https://"):
-                    errors.append(
-                        f"{model_dir}: {req_id} ({req_name}) @NormativeRef uri must start with 'https://'"
-                    )
-
-        targets = dep_map.get(req_name, [])
-        if not targets:
-            errors.append(
-                f"{model_dir}: {req_id} ({req_name}) missing dependency link to NormativeSpecification"
-            )
-        referenced_standards.update(targets)
-
-    unused = sorted(catalog - referenced_standards)
-    if unused:
-        errors.append(
-            f"{model_dir}: unreferenced NormativeSpecification catalog item(s): {unused}"
-        )
+        return []
+    dep_map, errors = _collect_dependency_map(combined, catalogue, str(model_dir))
+    referenced, cite_errors = _validate_requirement_citations(str(model_dir), req_blocks, dep_map, False)
+    errors.extend(cite_errors)
+    if catalogue - referenced:
+        errors.append(f"{model_dir}: unreferenced NormativeSpecification catalogue item(s): {sorted(catalogue - referenced)}")
     return errors
 
 
 def _check_library_dir_with_syster(model_dir: Path) -> list[str]:
     """Run syster on a library's model/ directory when syster is available."""
-    syster = shutil.which("syster")
-    if not syster:
+    if not shutil.which("syster"):
         return []
-
-    stdlib_env = os.environ.get("SYSTER_STDLIB_PATH")
-    stdlib_dir = Path(stdlib_env) if stdlib_env else DEFAULT_STDLIB_DIR
-    if not stdlib_dir.is_dir():
-        return [
-            f"syster: sysml.library not found at {stdlib_dir}; refusing to skip semantic checks for {model_dir}"
-        ]
-
-    proc = subprocess.run(
-        [syster, "--stdlib-path", str(stdlib_dir), "--json", str(model_dir)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    errors: list[str] = []
-    combined = proc.stdout + "\n" + proc.stderr
-    for line in combined.splitlines():
-        stripped = line.strip()
-        if stripped.startswith("parse error:") or stripped.startswith("error:"):
-            errors.append(f"syster ({model_dir}): {stripped}")
-
-    json_start = proc.stdout.find("{")
-    if json_start == -1:
-        errors.append(f"syster ({model_dir}): missing JSON summary output")
+    payload, rc, errors = _run_syster_json(model_dir, f"syster ({model_dir})")
+    if payload is None:
         return errors
-
-    try:
-        payload = json.loads(proc.stdout[json_start:])
-    except json.JSONDecodeError as exc:
-        errors.append(f"syster ({model_dir}): invalid JSON output: {exc}")
-        return errors
-
     model_dir_str = str(model_dir.resolve()).replace("\\", "/")
     try:
         rel_model_dir = str(model_dir.resolve().relative_to(ROOT)).replace("\\", "/")
     except ValueError:
         rel_model_dir = ""
-
-    lib_diags: list[dict] = []
-    for diag in payload.get("diagnostics", []):
-        dfile = str(diag.get("file", "")).replace("\\", "/")
-        if (
-            dfile.startswith(model_dir_str)
-            or (rel_model_dir and dfile.startswith(rel_model_dir))
-            or "/model/" in dfile
-        ):
-            lib_diags.append(diag)
-
-    for diag in lib_diags:
-        errors.append(
-            f"syster ({model_dir}): {diag.get('file')}:{diag.get('line')}:{diag.get('col')} "
-            f"[{diag.get('severity')}] {diag.get('code', '')} {diag.get('message')}"
-        )
-    if not lib_diags and proc.returncode != 0 and not payload.get("diagnostics"):
-        errors.append(f"syster ({model_dir}): exited with status {proc.returncode}")
+    scoped = [
+        d for d in payload.get("diagnostics", [])
+        if (df := str(d.get("file", "")).replace("\\", "/")).startswith(model_dir_str)
+        or (rel_model_dir and df.startswith(rel_model_dir))
+        or "/model/" in df
+    ]
+    errors.extend(f"syster ({model_dir}): {d.get('file')}:{d.get('line')}:{d.get('col')} [{d.get('severity')}] {d.get('code', '')} {d.get('message')}" for d in scoped)
+    if not scoped and rc != 0 and not payload.get("diagnostics"):
+        errors.append(f"syster ({model_dir}): exited with status {rc}")
     return errors
 
 
-SCALAR_VALUE_TYPES = (
-    "Boolean",
-    "String",
-    "Integer",
-    "Natural",
-    "Positive",
-    "Real",
-    "Complex",
-    "Rational",
-)
-RESERVED_FEATURE_NAMES = ("state", "frame", "standard", "message", "done")
-
-
-def check_sysml_hygiene(files: list[Path]) -> list[str]:
-    """Enforce project-wide Zero SysML v2 Problems hygiene rules on a set of .sysml files."""
+def _collect_hygiene_defs(files: list[Path]) -> tuple[list[tuple[Path, str]], set[str], set[str], list[str]]:
+    """Scan SysML files for missing docs, delimiter errors, forbidden keywords, and def names."""
     errors: list[str] = []
     cleaned_files: list[tuple[Path, str]] = []
     item_defs: set[str] = set()
     attr_defs: set[str] = set()
-    def_header_pattern = re.compile(
-        r"\b(?:enum|item|attribute|port|part|state|requirement|verification|metadata)\s+def\s+(?:<'[^']+'>\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\{"
-    )
-
     for path in files:
         raw_text = path.read_text(encoding="utf-8")
-        # Check missing-doc on raw text because strip_comments removes `/* ... */` inside `doc /* ... */`.
-        for def_match, def_body in extract_brace_blocks(raw_text, def_header_pattern.pattern):
-            def_name = def_match.group(1)
+        for def_match, def_body in extract_brace_blocks(raw_text, DEF_HEADER_RE.pattern):
             if not re.search(r"\bdoc\s*/\*", def_body):
-                errors.append(
-                    f"{path.name}: missing-doc — definition '{def_name}' has no 'doc /* ... */' documentation"
-                )
-
+                errors.append(f"{path.name}: missing-doc — definition '{def_match.group(1)}' has no 'doc /* ... */' documentation")
         cleaned = strip_comments(raw_text)
         cleaned_files.append((path, cleaned))
         errors.extend(check_delimiters(path, cleaned))
         for regex, desc in FORBIDDEN_PATTERNS:
             if regex.search(cleaned):
                 errors.append(f"{path.name}: forbidden {desc}")
-        item_defs.update(
-            re.findall(r"\bitem\s+def\s+([A-Za-z_][A-Za-z0-9_]*)\b", cleaned)
-        )
-        attr_defs.update(
-            re.findall(r"\battribute\s+def\s+([A-Za-z_][A-Za-z0-9_]*)\b", cleaned)
-        )
+        item_defs.update(re.findall(r"\bitem\s+def\s+([A-Za-z_][A-Za-z0-9_]*)\b", cleaned))
+        attr_defs.update(re.findall(r"\battribute\s+def\s+([A-Za-z_][A-Za-z0-9_]*)\b", cleaned))
+    return cleaned_files, item_defs, attr_defs, errors
 
-    reserved_pattern = re.compile(
-        r"\b(?:in\s+|out\s+)?(?:attribute|item|subject)\s+("
-        + "|".join(RESERVED_FEATURE_NAMES)
-        + r")\s*:"
-    )
-    attr_usage_pattern = re.compile(
-        r"\b(?:in\s+|out\s+)?attribute\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*~?([A-Za-z_][A-Za-z0-9_]*)"
-    )
-    item_usage_pattern = re.compile(
-        r"\b(?:in\s+|out\s+)?item\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*~?([A-Za-z_][A-Za-z0-9_]*)"
-    )
-    scalar_type_pattern = re.compile(r"\b(?:" + "|".join(SCALAR_VALUE_TYPES) + r")\b")
-    satisfy_pattern = re.compile(r"\bsatisfy\s+requirement\s+([A-Za-z_][A-Za-z0-9_]*)")
 
+def _check_package_hygiene(
+    path: Path, cleaned: str, seen_packages: dict[str, str]
+) -> list[str]:
+    """Check duplicate packages, definitions, short names, and unused ScalarValues imports."""
+    errors: list[str] = []
+    scalar_re = re.compile(r"\b(?:" + "|".join(SCALAR_VALUE_TYPES) + r")\b")
+    for pkg_match, pkg_body in extract_brace_blocks(cleaned, r"\bpackage\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{"):
+        pkg_name = pkg_match.group(1)
+        if pkg_name in seen_packages:
+            errors.append(f"{path.name}: duplicate-definition — package '{pkg_name}' is already declared in {seen_packages[pkg_name]}")
+        else:
+            seen_packages[pkg_name] = path.name
+        errors.extend(_check_duplicate_defs(path.name, pkg_name, pkg_body))
+        if re.search(r"\bprivate\s+import\s+ScalarValues::\*\s*;", pkg_body) and not scalar_re.search(pkg_body):
+            errors.append(f"{path.name}: package '{pkg_name}' has unused 'private import ScalarValues::*'")
+    return errors
+
+
+def _check_duplicate_defs(filename: str, pkg_name: str, pkg_body: str) -> list[str]:
+    """Report duplicate definition names or short names within one package."""
+    errors: list[str] = []
+    seen_defs: set[str] = set()
+    seen_shorts: set[str] = set()
+    for def_match in DEF_HEADER_RE.finditer(pkg_body):
+        def_name = def_match.group(1)
+        if def_name in seen_defs:
+            errors.append(f"{filename}: duplicate-definition — '{def_name}' is defined multiple times in package '{pkg_name}'")
+        seen_defs.add(def_name)
+        short_match = re.search(r"<'([^']+)'>", def_match.group(0))
+        if short_match:
+            short_name = short_match.group(1)
+            if short_name in seen_shorts:
+                errors.append(f"{filename}: duplicate-definition — short name '{short_name}' is defined multiple times in package '{pkg_name}'")
+            seen_shorts.add(short_name)
+    return errors
+
+
+def _check_file_hygiene(
+    path: Path, cleaned: str, item_defs: set[str], attr_defs: set[str], seen_packages: dict[str, str]
+) -> list[str]:
+    """Apply reserved keyword, assert-satisfy, metaclass, and constraint checks to one file."""
+    reserved_re = re.compile(r"\b(?:in\s+|out\s+)?(?:attribute|item|subject)\s+(" + "|".join(RESERVED_FEATURE_NAMES) + r")\s*:")
+    attr_re = re.compile(r"\b(?:in\s+|out\s+)?attribute\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*~?([A-Za-z_][A-Za-z0-9_]*)")
+    item_re = re.compile(r"\b(?:in\s+|out\s+)?item\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*~?([A-Za-z_][A-Za-z0-9_]*)")
+    errors = [f"{path.name}: reserved SysML v2 keyword '{m.group(1)}' used as feature/subject identifier" for m in reserved_re.finditer(cleaned)]
+    for m in re.finditer(r"\bsatisfy\s+requirement\s+([A-Za-z_][A-Za-z0-9_]*)", cleaned):
+        if not re.search(r"\bassert$", cleaned[: m.start()].rstrip()):
+            errors.append(f"{path.name}: satisfy-without-assert — 'satisfy requirement {m.group(1)}' must be preceded by 'assert' (SysML 8.2.2.21.2)")
+    errors.extend(f"{path.name}: metaclass mismatch — attribute '{m.group(1)}' cannot be typed by item def '{m.group(2)}' (use 'item')" for m in attr_re.finditer(cleaned) if m.group(2) in item_defs)
+    errors.extend(f"{path.name}: metaclass mismatch — item '{m.group(1)}' cannot be typed by attribute def '{m.group(2)}' (use 'attribute')" for m in item_re.finditer(cleaned) if m.group(2) in attr_defs)
+    for _, cbody in extract_brace_blocks(cleaned, r"\brequire\s+constraint\s*\{"):
+        errors.extend(f"{path.name}: unresolved-constraint-reference — qualified reference '{qm.group(1)}' in require constraint (use a boolean/attribute predicate)" for qm in re.finditer(r"\b([A-Za-z_][A-Za-z0-9_]*::[A-Za-z_][A-Za-z0-9_]*)\b", cbody))
+    errors.extend(_check_package_hygiene(path, cleaned, seen_packages))
+    return errors
+
+
+def check_sysml_hygiene(files: list[Path]) -> list[str]:
+    """Enforce project-wide Zero SysML v2 Problems hygiene rules on a set of .sysml files."""
+    cleaned_files, item_defs, attr_defs, errors = _collect_hygiene_defs(files)
     seen_packages: dict[str, str] = {}
     for path, cleaned in cleaned_files:
-        for match in reserved_pattern.finditer(cleaned):
-            errors.append(
-                f"{path.name}: reserved SysML v2 keyword '{match.group(1)}' used as feature/subject identifier"
-            )
-        for match in satisfy_pattern.finditer(cleaned):
-            prefix = cleaned[: match.start()].rstrip()
-            if not re.search(r"\bassert$", prefix):
-                errors.append(
-                    f"{path.name}: satisfy-without-assert — 'satisfy requirement {match.group(1)}' must be preceded by 'assert' (SysML 8.2.2.21.2)"
-                )
-        for match in attr_usage_pattern.finditer(cleaned):
-            usage_name, type_name = match.group(1), match.group(2)
-            if type_name in item_defs:
-                errors.append(
-                    f"{path.name}: metaclass mismatch — attribute '{usage_name}' cannot be typed by item def '{type_name}' (use 'item')"
-                )
-        for match in item_usage_pattern.finditer(cleaned):
-            usage_name, type_name = match.group(1), match.group(2)
-            if type_name in attr_defs:
-                errors.append(
-                    f"{path.name}: metaclass mismatch — item '{usage_name}' cannot be typed by attribute def '{type_name}' (use 'attribute')"
-                )
-        for _, constraint_body in extract_brace_blocks(cleaned, r"\brequire\s+constraint\s*\{"):
-            for qual_match in re.finditer(r"\b([A-Za-z_][A-Za-z0-9_]*::[A-Za-z_][A-Za-z0-9_]*)\b", constraint_body):
-                errors.append(
-                    f"{path.name}: unresolved-constraint-reference — qualified reference '{qual_match.group(1)}' in require constraint (use a boolean/attribute predicate)"
-                )
-        for pkg_match, pkg_body in extract_brace_blocks(
-            cleaned, r"\bpackage\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{"
-        ):
-            pkg_name = pkg_match.group(1)
-            if pkg_name in seen_packages:
-                errors.append(
-                    f"{path.name}: duplicate-definition — package '{pkg_name}' is already declared in {seen_packages[pkg_name]}"
-                )
-            else:
-                seen_packages[pkg_name] = path.name
-            seen_defs: set[str] = set()
-            seen_short_names: set[str] = set()
-            for def_match in def_header_pattern.finditer(pkg_body):
-                def_name = def_match.group(1)
-                if def_name in seen_defs:
-                    errors.append(
-                        f"{path.name}: duplicate-definition — '{def_name}' is defined multiple times in package '{pkg_name}'"
-                    )
-                seen_defs.add(def_name)
-                short_match = re.search(r"<'([^']+)'>", def_match.group(0))
-                if short_match:
-                    short_name = short_match.group(1)
-                    if short_name in seen_short_names:
-                        errors.append(
-                            f"{path.name}: duplicate-definition — short name '{short_name}' is defined multiple times in package '{pkg_name}'"
-                        )
-                    seen_short_names.add(short_name)
-            if re.search(r"\bprivate\s+import\s+ScalarValues::\*\s*;", pkg_body):
-                if not scalar_type_pattern.search(pkg_body):
-                    errors.append(
-                        f"{path.name}: package '{pkg_name}' has unused 'private import ScalarValues::*'"
-                    )
-
+        errors.extend(_check_file_hygiene(path, cleaned, item_defs, attr_defs, seen_packages))
     return errors
 
 
@@ -650,141 +475,108 @@ def _find_sysml_lsp_server() -> Path | None:
     env_path = os.environ.get("SYSML_LSP_SERVER")
     if env_path:
         candidate = Path(env_path)
-        if candidate.is_file():
-            return candidate
-        return None
-
+        return candidate if candidate.is_file() else None
     home = Path.home()
     candidates: list[Path] = []
-    for ext_root in (
-        home / ".vscode" / "extensions",
-        home / ".vscode-insiders" / "extensions",
-        home / ".antigravity" / "extensions",
-    ):
+    for ext_root in (home / ".vscode" / "extensions", home / ".vscode-insiders" / "extensions", home / ".antigravity" / "extensions"):
         try:
-            if not ext_root.is_dir():
-                continue
-            candidates.extend(
-                ext_root.glob(
-                    "jamied.sysml-v2-support-*/node_modules/sysml-v2-lsp/dist/server/server.js"
-                )
-            )
+            if ext_root.is_dir():
+                candidates.extend(ext_root.glob("jamied.sysml-v2-support-*/node_modules/sysml-v2-lsp/dist/server/server.js"))
         except OSError:
             continue
-
     readable = [p for p in candidates if p.is_file() and os.access(p, os.R_OK)]
-    if not readable:
-        return None
-    return sorted(readable)[-1]
+    return sorted(readable)[-1] if readable else None
+
+
+def _lsp_send(proc: subprocess.Popen[bytes], payload: dict[str, Any]) -> None:
+    """Send one JSON-RPC message framed with Content-Length."""
+    raw = json.dumps(payload).encode("utf-8")
+    assert proc.stdin is not None
+    proc.stdin.write(f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii") + raw)
+    proc.stdin.flush()
+
+
+def _parse_lsp_buffer(buf: bytes, diags: dict[str, list[dict[str, Any]]]) -> tuple[bytes, bool]:
+    """Drain complete Content-Length JSON-RPC frames from buf into diags."""
+    updated = False
+    while b"\r\n\r\n" in buf:
+        hdr, rest = buf.split(b"\r\n\r\n", 1)
+        clen = _parse_content_length(hdr)
+        if clen is None or len(rest) < clen:
+            break
+        body, buf = rest[:clen], rest[clen:]
+        updated = _record_lsp_diagnostics(body, diags) or updated
+    return buf, updated
+
+
+def _parse_content_length(hdr: bytes) -> int | None:
+    """Extract numeric Content-Length from an LSP header block."""
+    for line in hdr.decode("ascii", errors="replace").split("\r\n"):
+        if line.lower().startswith("content-length:"):
+            try:
+                return int(line.split(":", 1)[1].strip())
+            except ValueError:
+                return None
+    return None
+
+
+def _record_lsp_diagnostics(body: bytes, diags: dict[str, list[dict[str, Any]]]) -> bool:
+    """Store publishDiagnostics payloads from one decoded LSP JSON message."""
+    try:
+        msg = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    if msg.get("method") != "textDocument/publishDiagnostics":
+        return False
+    uri = msg.get("params", {}).get("uri")
+    if not uri:
+        return False
+    diags[uri] = msg["params"].get("diagnostics", [])
+    return True
+
+
+def _lsp_drain(
+    proc: subprocess.Popen[bytes], expected_uris: set[str] | None, max_wait: float, settle: float
+) -> dict[str, list[dict[str, Any]]]:
+    """Read LSP diagnostics until expected URIs settle or max_wait expires."""
+    assert proc.stdout is not None
+    diags: dict[str, list[dict[str, Any]]] = {}
+    buf = b""
+    deadline = time.monotonic() + max_wait
+    settled_at: float | None = None
+    while time.monotonic() < deadline:
+        if settled_at is not None and time.monotonic() >= settled_at:
+            break
+        ready, _, _ = select.select([proc.stdout], [], [], 0.15)
+        if not ready:
+            continue
+        chunk = proc.stdout.read1(65536)  # type: ignore[attr-defined]
+        if not chunk:
+            break
+        buf, _ = _parse_lsp_buffer(buf + chunk, diags)
+        if expected_uris and expected_uris.issubset(diags.keys()):
+            settled_at = time.monotonic() + settle
+    return diags
 
 
 def check_with_sysml_lsp(files: list[Path]) -> tuple[list[str], int | None]:
-    """Run sysml-v2-lsp over project .sysml files and fail on Error/Warning/Info diagnostics.
-
-    LSP severity 4 (Hint, e.g. naming-convention on PascalCase/ALL_CAPS identifiers aligned with
-    TLA+ state names) is ignored because it does not appear as a VS Code problem.
-    """
+    """Run sysml-v2-lsp over project .sysml files and fail on Error/Warning/Info diagnostics."""
     node = shutil.which("node")
     server = _find_sysml_lsp_server()
     if not node or not server or not files:
         return [], None
-
-    proc = subprocess.Popen(
-        [node, str(server), "--stdio"],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-    assert proc.stdin is not None and proc.stdout is not None
-
-    def send(payload: dict) -> None:
-        raw = json.dumps(payload).encode("utf-8")
-        header = f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii")
-        proc.stdin.write(header + raw)
-        proc.stdin.flush()
-
-    def drain(
-        expected_uris: set[str] | None, max_wait: float, settle: float = 0.6
-    ) -> dict[str, list[dict]]:
-        diags: dict[str, list[dict]] = {}
-        buf = b""
-        deadline = time.monotonic() + max_wait
-        settled_at: float | None = None
-        while time.monotonic() < deadline:
-            if settled_at is not None and time.monotonic() >= settled_at:
-                break
-            timeout = 0.15
-            ready, _, _ = select.select([proc.stdout], [], [], timeout)
-            if not ready:
-                continue
-            chunk = proc.stdout.read1(65536)
-            if not chunk:
-                break
-            buf += chunk
-            while b"\r\n\r\n" in buf:
-                hdr, rest = buf.split(b"\r\n\r\n", 1)
-                clen: int | None = None
-                for line in hdr.decode("ascii", errors="replace").split("\r\n"):
-                    if line.lower().startswith("content-length:"):
-                        try:
-                            clen = int(line.split(":", 1)[1].strip())
-                        except ValueError:
-                            clen = None
-                if clen is None or len(rest) < clen:
-                    break
-                body = rest[:clen]
-                buf = rest[clen:]
-                try:
-                    msg = json.loads(body.decode("utf-8"))
-                except (UnicodeDecodeError, json.JSONDecodeError):
-                    continue
-                if msg.get("method") == "textDocument/publishDiagnostics":
-                    params = msg.get("params", {})
-                    uri = params.get("uri")
-                    if uri:
-                        diags[uri] = params.get("diagnostics", [])
-                        if expected_uris and expected_uris.issubset(diags.keys()):
-                            settled_at = time.monotonic() + settle
-        return diags
-
+    proc = subprocess.Popen([node, str(server), "--stdio"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    opened_uris: set[str] = set()
     try:
-        send(
-            {
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "initialize",
-                "params": {
-                    "processId": None,
-                    "rootUri": ROOT.as_uri(),
-                    "workspaceFolders": [{"uri": ROOT.as_uri(), "name": ROOT.name}],
-                    "capabilities": {},
-                },
-            }
-        )
-        drain(None, 2.0, settle=0.2)
-        send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
-        drain(None, 1.5, settle=0.2)
-
-        opened_uris: set[str] = set()
+        _lsp_send(proc, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"processId": None, "rootUri": ROOT.as_uri(), "workspaceFolders": [{"uri": ROOT.as_uri(), "name": ROOT.name}], "capabilities": {}}})
+        _lsp_drain(proc, None, 2.0, 0.2)
+        _lsp_send(proc, {"jsonrpc": "2.0", "method": "initialized", "params": {}})
+        _lsp_drain(proc, None, 1.5, 0.2)
         for path in files:
             uri = path.resolve().as_uri()
             opened_uris.add(uri)
-            send(
-                {
-                    "jsonrpc": "2.0",
-                    "method": "textDocument/didOpen",
-                    "params": {
-                        "textDocument": {
-                            "uri": uri,
-                            "languageId": "sysml",
-                            "version": 1,
-                            "text": path.read_text(encoding="utf-8"),
-                        }
-                    },
-                }
-            )
-
-        diags_by_uri = drain(opened_uris, 8.0, settle=0.8)
+            _lsp_send(proc, {"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": uri, "languageId": "sysml", "version": 1, "text": path.read_text(encoding="utf-8")}}})
+        diags_by_uri = _lsp_drain(proc, opened_uris, 8.0, 0.8)
     finally:
         proc.terminate()
         try:
@@ -792,131 +584,97 @@ def check_with_sysml_lsp(files: list[Path]) -> tuple[list[str], int | None]:
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=3)
+    return _format_lsp_errors(diags_by_uri), len(opened_uris)
 
+
+def _format_lsp_errors(diags_by_uri: dict[str, list[dict[str, Any]]]) -> list[str]:
+    """Convert LSP diagnostics with severity <= 3 into readable error strings."""
     errors: list[str] = []
     for uri, ds in sorted(diags_by_uri.items()):
         for d in ds:
             sev = int(d.get("severity", 4))
             if sev <= 3:
                 ln = int(d.get("range", {}).get("start", {}).get("line", 0)) + 1
-                code = d.get("code", "")
-                msg = d.get("message", "")
-                errors.append(
-                    f"sysml-v2-lsp: {uri}:{ln} [sev={sev}] {code} {msg}"
-                )
-    return errors, len(opened_uris)
+                errors.append(f"sysml-v2-lsp: {uri}:{ln} [sev={sev}] {d.get('code', '')} {d.get('message', '')}")
+    return errors
 
 
-def check_library_formal_verification(
-    declared_reqs: set[str], lib_dir: Path | None = None
-) -> tuple[list[str], int]:
+def _validate_single_library_models(sublib: Path, declared_reqs: set[str]) -> list[str]:
+    """Check formal models inside one reusable library directory."""
+    model_dir = sublib / "model"
+    if not model_dir.is_dir():
+        return [f"{sublib}: REQ-011 violation — missing standalone formal model directory 'model/'"]
+    tla_files = sorted(model_dir.rglob("*.tla"))
+    sysml_files = sorted(model_dir.rglob("*.sysml"))
+    model_files = tla_files + sysml_files
+    if not model_files:
+        return [f"{model_dir}: REQ-011 violation — no .tla or .sysml formal model found"]
+    errors = [f"{tla}: REQ-011 violation — missing sibling TLC config '{tla.with_suffix('.cfg').name}'" for tla in tla_files if not tla.with_suffix(".cfg").exists()]
+    for mfile in model_files:
+        cited = set(re.findall(r"\bREQ-\d{3}(?:-\d{2})?\b", mfile.read_text(encoding="utf-8")))
+        if not cited:
+            errors.append(f"{mfile}: REQ-011 violation — formal model must cite governing Herald REQ-XXX scope")
+        elif cited - declared_reqs:
+            errors.append(f"{mfile}: REQ-011 violation — cites undeclared requirement(s): {sorted(cited - declared_reqs)}")
+    if sysml_files:
+        errors.extend(check_sysml_hygiene(sysml_files))
+        errors.extend(_check_library_sysml_normative_grounding(model_dir, sysml_files))
+        errors.extend(_check_library_dir_with_syster(model_dir))
+    return errors
+
+
+def check_library_formal_verification(declared_reqs: set[str], lib_dir: Path | None = None) -> tuple[list[str], int]:
     """Enforce REQ-011: each lib/<name>/ has its own formal model scoped to Herald REQs."""
     base = lib_dir if lib_dir is not None else ROOT / "lib"
     if not base.exists():
         return [], 0
-
     errors: list[str] = []
     checked = 0
     for sublib in sorted(p for p in base.iterdir() if p.is_dir()):
-        has_cpp = any(
-            f.is_file() and f.suffix in CPP_EXTENSIONS for f in sublib.rglob("*")
-        )
-        if not has_cpp:
+        if not any(f.is_file() and f.suffix in CPP_EXTENSIONS for f in sublib.rglob("*")):
             continue
         checked += 1
-        model_dir = sublib / "model"
-        if not model_dir.is_dir():
-            errors.append(
-                f"{sublib}: REQ-011 violation — missing standalone formal model directory 'model/'"
-            )
-            continue
-        tla_files = sorted(model_dir.rglob("*.tla"))
-        sysml_files = sorted(model_dir.rglob("*.sysml"))
-        model_files = tla_files + sysml_files
-        if not model_files:
-            errors.append(
-                f"{model_dir}: REQ-011 violation — no .tla or .sysml formal model found"
-            )
-            continue
-        for tla in tla_files:
-            if not tla.with_suffix(".cfg").exists():
-                errors.append(
-                    f"{tla}: REQ-011 violation — missing sibling TLC config '{tla.with_suffix('.cfg').name}'"
-                )
-        for mfile in model_files:
-            text = mfile.read_text(encoding="utf-8")
-            cited = set(re.findall(r"\bREQ-\d{3}(?:-\d{2})?\b", text))
-            if not cited:
-                errors.append(
-                    f"{mfile}: REQ-011 violation — formal model must cite governing Herald REQ-XXX scope"
-                )
-                continue
-            unknown = sorted(cited - declared_reqs)
-            if unknown:
-                errors.append(
-                    f"{mfile}: REQ-011 violation — cites undeclared requirement(s): {unknown}"
-                )
-        if sysml_files:
-            errors.extend(check_sysml_hygiene(sysml_files))
-            errors.extend(_check_library_sysml_normative_grounding(model_dir, sysml_files))
-            errors.extend(_check_library_dir_with_syster(model_dir))
+        errors.extend(_validate_single_library_models(sublib, declared_reqs))
     return errors, checked
 
 
+def _print_validation_summary(counts: dict[str, int | None]) -> None:
+    """Print a concise summary line for a passing SysML v2 validation run."""
+    syster_note = f", syster: {counts['symbols']} symbols, 0 errors, 0 warnings" if counts["symbols"] is not None else ""
+    lsp_note = f", sysml-v2-lsp: {counts['lsp']} files, 0 errors/warnings/info" if counts["lsp"] is not None else ""
+    print(
+        f"SysML v2 validation PASSED: {counts['files']} files, {counts['packages']} packages, "
+        f"{counts['reqs']} requirements traced, {counts['linked']} linked to {counts['standards']} standards, "
+        f"{counts['states']} states, {counts['transitions']} transitions"
+        f"{syster_note}{lsp_note}."
+    )
+
+
 def main() -> int:
+    """Run all static, semantic, traceability, and LSP checks on Herald's SysML v2 model."""
     files = sorted(SYSML_DIR.glob("*.sysml"))
     if not files:
         print(f"ERROR: no .sysml files found in {SYSML_DIR}", file=sys.stderr)
         return 1
-
     packages, errors = parse_packages(files)
     errors.extend(check_sysml_hygiene(files))
     errors.extend(check_imports(packages))
     req_errors, declared_reqs = check_requirements_traceability(packages)
-    errors.extend(req_errors)
     std_errors, num_standards, num_linked_reqs = check_standards_linkage(packages)
-    errors.extend(std_errors)
     sm_errors, states, transitions = check_state_machine(packages)
-    errors.extend(sm_errors)
-    cpp_errors, cpp_checked = check_cpp_feature_traceability(declared_reqs)
-    errors.extend(cpp_errors)
-    lib_errors, lib_checked = check_library_isolation()
-    errors.extend(lib_errors)
-    libv_errors, libv_checked = check_library_formal_verification(declared_reqs)
-    errors.extend(libv_errors)
+    errors.extend(req_errors + std_errors + sm_errors)
+    errors.extend(check_cpp_feature_traceability(declared_reqs)[0])
+    errors.extend(check_library_isolation()[0])
+    errors.extend(check_library_formal_verification(declared_reqs)[0])
     syster_errors, symbol_count = check_with_syster()
-    errors.extend(syster_errors)
-    all_project_sysml = sorted(
-        list(files) + list((ROOT / "lib").glob("*/model/*.sysml"))
-    )
-    lsp_errors, lsp_count = check_with_sysml_lsp(all_project_sysml)
-    errors.extend(lsp_errors)
-
+    lsp_errors, lsp_count = check_with_sysml_lsp(sorted([*files, *(ROOT / "lib").glob("*/model/*.sysml")]))
+    errors.extend(syster_errors + lsp_errors)
     if errors:
         print("SysML v2 validation FAILED:")
         for err in errors:
             print(f"  - {err}")
         return 1
-
-    syster_note = (
-        f", syster: {symbol_count} symbols, 0 errors, 0 warnings"
-        if symbol_count is not None
-        else ""
-    )
-    lsp_note = (
-        f", sysml-v2-lsp: {lsp_count} files, 0 errors/warnings/info"
-        if lsp_count is not None
-        else ""
-    )
-    cpp_note = f", {cpp_checked} C++ files traced" if cpp_checked else ""
-    lib_note = f", {lib_checked} lib files isolated" if lib_checked else ""
-    libv_note = f", {libv_checked} lib models verified" if libv_checked else ""
-    print(
-        f"SysML v2 validation PASSED: {len(files)} files, {len(packages)} packages, "
-        f"{len(declared_reqs)} requirements traced, {num_linked_reqs} linked to "
-        f"{num_standards} standards, {len(states)} states, {len(transitions)} transitions"
-        f"{cpp_note}{lib_note}{libv_note}{syster_note}{lsp_note}."
-    )
+    _print_validation_summary({"files": len(files), "packages": len(packages), "reqs": len(declared_reqs), "linked": num_linked_reqs, "standards": num_standards, "states": len(states), "transitions": len(transitions), "symbols": symbol_count, "lsp": lsp_count})
     return 0
 
 

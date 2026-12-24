@@ -1012,6 +1012,56 @@ package HeraldRequirements {
         subject multi_arch : MultiArchModelProfile;
     }
 
+    requirement def <'REQ-019-03'> Qwen4ExpStateAndPrefixCache :> MultiArchitectureGGUFRequirement {
+        doc /* The Qwen4Exp state module shall manage KV capacity, prefix snapshots, and DFlash layer taps. */
+        @NormativeRef {
+            spec_name = "Qwen4-35B-A3B";
+            clause = "VRAM-aware geometric KV growth, delta prefix cache, and DFlash tap buffers";
+            uri = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF";
+        }
+        subject multi_arch : MultiArchModelProfile;
+    }
+
+    requirement def <'REQ-019-04'> Qwen4ExpSingleTokenForward :> MultiArchitectureGGUFRequirement {
+        doc /* The Qwen4Exp forward module shall execute single-token Hyper-Connections, PLE, and sparse MoE layers. */
+        @NormativeRef {
+            spec_name = "Qwen4-35B-A3B";
+            clause = "Single-token Hyper-Connections, PLE n-gram lookup, DeltaNet, QSA, and sparse MoE";
+            uri = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF";
+        }
+        subject multi_arch : MultiArchModelProfile;
+    }
+
+    requirement def <'REQ-019-05'> Qwen4ExpBatchedPrefill :> MultiArchitectureGGUFRequirement {
+        doc /* The Qwen4Exp batch module shall execute batched prefill across Hyper-Connections, PLE, and MoE layers. */
+        @NormativeRef {
+            spec_name = "Qwen4-35B-A3B";
+            clause = "Batched prefill matMat, hoisted PLE ring sync, and adaptive micro-batching";
+            uri = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF";
+        }
+        subject multi_arch : MultiArchModelProfile;
+    }
+
+    requirement def <'REQ-019-06'> Qwen4ExpTensorParallel :> MultiArchitectureGGUFRequirement {
+        doc /* The Qwen4Exp tensor-parallel module shall shard MoE forward passes and reduce outputs across devices. */
+        @NormativeRef {
+            spec_name = "Qwen4-35B-A3B";
+            clause = "Multi-device tensor-parallel MoE sharding and layer output all-reduce";
+            uri = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF";
+        }
+        subject multi_arch : MultiArchModelProfile;
+    }
+
+    requirement def <'REQ-019-07'> Qwen4ExpSamplingAndDecode :> MultiArchitectureGGUFRequirement {
+        doc /* The Qwen4Exp decode module shall build sampling distributions and generate streaming token outputs. */
+        @NormativeRef {
+            spec_name = "Qwen4-35B-A3B";
+            clause = "Sampling distribution construction, token selection, and streaming decode loop";
+            uri = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF";
+        }
+        subject multi_arch : MultiArchModelProfile;
+    }
+
     requirement def <'REQ-020'> DraftlessSpeculativeDecodingRequirement {
         doc /* The server shall provide draftless n-gram speculative decoding with exact greedy equivalence. */
         @NormativeRef {
@@ -1219,6 +1269,11 @@ package HeraldRequirements {
     dependency req019_standards from MultiArchitectureGGUFRequirement to GGUF_v3_Spec, Qwen35_ModelSpec, Qwen4_35B_A3B_Model;
     dependency req019_01_standards from Qwen4ExpExecutionAndPrefixCache to Qwen4_35B_A3B_Model;
     dependency req019_02_standards from Qwen4ExpCliOptions to GGUF_v3_Spec;
+    dependency req019_03_standards from Qwen4ExpStateAndPrefixCache to Qwen4_35B_A3B_Model;
+    dependency req019_04_standards from Qwen4ExpSingleTokenForward to Qwen4_35B_A3B_Model;
+    dependency req019_05_standards from Qwen4ExpBatchedPrefill to Qwen4_35B_A3B_Model;
+    dependency req019_06_standards from Qwen4ExpTensorParallel to Qwen4_35B_A3B_Model;
+    dependency req019_07_standards from Qwen4ExpSamplingAndDecode to Qwen4_35B_A3B_Model;
 
     dependency req020_standards from DraftlessSpeculativeDecodingRequirement to SAM_Decoding_Spec, ISO_IEC_14882_2024_Cpp23, Qwen35_ModelSpec, Qwen4_35B_A3B_Model;
     dependency req020_01_standards from DraftlessSpecQwen35Runner to Qwen35_ModelSpec;

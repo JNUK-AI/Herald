@@ -1,5 +1,6 @@
 package HeraldBlocks {
     doc /* Structural composition, ports, flows, and requirement satisfaction bindings for Herald. */
+    private import ScalarValues::*;
     private import HeraldTypes::*;
     private import HeraldRequirements::*;
 
@@ -84,6 +85,40 @@ package HeraldBlocks {
         doc /* Streaming path: encode token deltas as SSE frames and emit the terminal [DONE] marker. */
         port tokens_in : ~TokenStreamPort;
         port events_out : EventStreamPort;
+    }
+
+    part def ModuleDagSpec {
+        doc /* Declares allowed module folders and dependency edges for DAG and namespace checks. */
+        attribute typesDeps : String = "";
+        attribute protocolDeps : String = "types";
+        attribute runnerDeps : String = "types";
+        attribute serverDeps : String = "types, protocol, runner";
+        attribute appDeps : String = "types, protocol, runner, server";
+        attribute benchDeps : String = "";
+    }
+
+    part def TypesModule {
+        doc /* Shared domain types, schema definitions, and tool calling helpers. */
+    }
+
+    part def ProtocolModule {
+        doc /* HTTP request handling and non-streaming or streaming response serialisation. */
+    }
+
+    part def RunnerModule {
+        doc /* Inference runners, speculative drafters, and compute backend orchestration. */
+    }
+
+    part def ServerModule {
+        doc /* Asynchronous HTTP/1.1 inference server and POSIX TCP socket transport. */
+    }
+
+    part def AppModule {
+        doc /* Thin executable CLI bootstrap and signal handling entry point. */
+    }
+
+    part def BenchModule {
+        doc /* Standalone compute HAL microbenchmark executable module. */
     }
 
     part def InferenceServer {
@@ -175,6 +210,13 @@ package HeraldBlocks {
             :>> supports_low_rank_path_selector = true;
             :>> preserves_exact_greedy_output = true;
         }
+        part dagSpec : ModuleDagSpec;
+        part types : TypesModule;
+        part protocol : ProtocolModule;
+        part runner : RunnerModule;
+        part server : ServerModule;
+        part app : AppModule;
+        part bench : BenchModule;
         port http : HttpPort;
 
         part req_handler : RequestHandler;

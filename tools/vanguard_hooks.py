@@ -43,7 +43,7 @@ def _check_http_status_abi(libs_root: pathlib.Path, source_root: pathlib.Path, e
 
 def _check_finish_reason_abi(source_root: pathlib.Path, errors: list[str]) -> None:
     """Verify Herald::FinishReason matches HeraldTypes.sysml."""
-    herald_types = (source_root / "include" / "herald" / "Types.hpp").read_text(encoding="utf-8")
+    herald_types = (source_root / "include" / "herald" / "types" / "Types.hpp").read_text(encoding="utf-8")
     sysml_types = (source_root / "model" / "sysml" / "HeraldTypes.sysml").read_text(encoding="utf-8")
     sysml_fr_match = re.search(r"enum\s+def\s+FinishReason\s*\{([^}]+)\}", sysml_types, flags=re.DOTALL)
     if not sysml_fr_match:
@@ -61,7 +61,7 @@ def _check_finish_reason_abi(source_root: pathlib.Path, errors: list[str]) -> No
 
 def _check_request_state_abi(source_root: pathlib.Path, errors: list[str]) -> None:
     """Verify Herald::RequestState matches HeraldBehavior.sysml."""
-    herald_types = (source_root / "include" / "herald" / "Types.hpp").read_text(encoding="utf-8")
+    herald_types = (source_root / "include" / "herald" / "types" / "Types.hpp").read_text(encoding="utf-8")
     sysml_beh = (source_root / "model" / "sysml" / "HeraldBehavior.sysml").read_text(encoding="utf-8")
     sysml_states = set(re.findall(r"^\s*state\s+([A-Za-z_][A-Za-z0-9_]*)\s*;", sysml_beh, flags=re.MULTILINE))
     rs_body = _extract_enum_body(herald_types, "RequestState")

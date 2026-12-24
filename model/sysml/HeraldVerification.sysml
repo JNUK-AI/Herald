@@ -12,7 +12,7 @@ package HeraldVerification {
             subsystem = "http";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/RequestHandler.hpp, src/RequestHandler.cpp, include/herald/InferenceServer.hpp, src/InferenceServer.cpp, include/herald/TcpServer.hpp, src/TcpServer.cpp";
+            component = "include/herald/protocol/RequestHandler.hpp, src/herald/protocol/RequestHandler.cpp, include/herald/server/InferenceServer.hpp, src/herald/server/InferenceServer.cpp, include/herald/server/TcpServer.hpp, src/herald/server/TcpServer.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -38,7 +38,7 @@ package HeraldVerification {
             subsystem = "http";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/RequestHandler.hpp, src/RequestHandler.cpp";
+            component = "include/herald/protocol/RequestHandler.hpp, src/herald/protocol/RequestHandler.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -57,7 +57,7 @@ package HeraldVerification {
             subsystem = "http";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/InferenceServer.hpp, src/InferenceServer.cpp";
+            component = "include/herald/server/InferenceServer.hpp, src/herald/server/InferenceServer.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -76,7 +76,7 @@ package HeraldVerification {
             subsystem = "http";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/TcpServer.hpp, src/TcpServer.cpp";
+            component = "include/herald/server/TcpServer.hpp, src/herald/server/TcpServer.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -94,7 +94,7 @@ package HeraldVerification {
             subsystem = "serializer";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/Schemas.hpp, src/Schemas.cpp, include/herald/ResponseSerializer.hpp, src/ResponseSerializer.cpp";
+            component = "include/herald/types/Schemas.hpp, src/herald/types/Schemas.cpp, include/herald/protocol/ResponseSerializer.hpp, src/herald/protocol/ResponseSerializer.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -120,7 +120,7 @@ package HeraldVerification {
             subsystem = "serializer";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/Schemas.hpp, src/Schemas.cpp";
+            component = "include/herald/types/Schemas.hpp, src/herald/types/Schemas.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -139,7 +139,7 @@ package HeraldVerification {
             subsystem = "serializer";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/ResponseSerializer.hpp, src/ResponseSerializer.cpp";
+            component = "include/herald/protocol/ResponseSerializer.hpp, src/herald/protocol/ResponseSerializer.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -157,7 +157,7 @@ package HeraldVerification {
             subsystem = "sse";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/ResponseSerializer.hpp, src/ResponseSerializer.cpp, include/herald/InferenceServer.hpp, src/InferenceServer.cpp, include/herald/TcpServer.hpp, src/TcpServer.cpp";
+            component = "include/herald/protocol/ResponseSerializer.hpp, src/herald/protocol/ResponseSerializer.cpp, include/herald/server/InferenceServer.hpp, src/herald/server/InferenceServer.cpp, include/herald/server/TcpServer.hpp, src/herald/server/TcpServer.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -183,7 +183,7 @@ package HeraldVerification {
             subsystem = "sse";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/ResponseSerializer.hpp, src/ResponseSerializer.cpp";
+            component = "include/herald/protocol/ResponseSerializer.hpp, src/herald/protocol/ResponseSerializer.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -202,7 +202,7 @@ package HeraldVerification {
             subsystem = "sse";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/InferenceServer.hpp, src/InferenceServer.cpp";
+            component = "include/herald/server/InferenceServer.hpp, src/herald/server/InferenceServer.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -221,7 +221,7 @@ package HeraldVerification {
             subsystem = "sse";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/TcpServer.hpp, src/TcpServer.cpp";
+            component = "include/herald/server/TcpServer.hpp, src/herald/server/TcpServer.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -239,7 +239,7 @@ package HeraldVerification {
             subsystem = "http";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/Types.hpp, src/Types.cpp, include/herald/RequestHandler.hpp, src/RequestHandler.cpp, include/herald/Schemas.hpp, src/Schemas.cpp";
+            component = "include/herald/types/Types.hpp, src/herald/types/Types.cpp, include/herald/protocol/RequestHandler.hpp, src/herald/protocol/RequestHandler.cpp, include/herald/types/Schemas.hpp, src/herald/types/Schemas.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -265,7 +265,7 @@ package HeraldVerification {
             subsystem = "http";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/Types.hpp, src/Types.cpp";
+            component = "include/herald/types/Types.hpp, src/herald/types/Types.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -284,7 +284,7 @@ package HeraldVerification {
             subsystem = "http";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/RequestHandler.hpp, src/RequestHandler.cpp";
+            component = "include/herald/protocol/RequestHandler.hpp, src/herald/protocol/RequestHandler.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -303,7 +303,7 @@ package HeraldVerification {
             subsystem = "http";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/Schemas.hpp, src/Schemas.cpp";
+            component = "include/herald/types/Schemas.hpp, src/herald/types/Schemas.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -321,7 +321,7 @@ package HeraldVerification {
             subsystem = "serializer";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/Types.hpp, src/Types.cpp, include/herald/ResponseSerializer.hpp, src/ResponseSerializer.cpp, src/Qwen35Runner.cpp, src/Qwen4ExpRunner.cpp";
+            component = "include/herald/types/Types.hpp, src/herald/types/Types.cpp, include/herald/protocol/ResponseSerializer.hpp, src/herald/protocol/ResponseSerializer.cpp, src/herald/runner/Qwen35Runner.cpp, src/herald/runner/Qwen4ExpRunner.cpp, src/herald/runner/Qwen4ExpDecode.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -347,7 +347,7 @@ package HeraldVerification {
             subsystem = "serializer";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/Types.hpp, src/Types.cpp";
+            component = "include/herald/types/Types.hpp, src/herald/types/Types.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -366,7 +366,7 @@ package HeraldVerification {
             subsystem = "serializer";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/ResponseSerializer.hpp, src/ResponseSerializer.cpp";
+            component = "include/herald/protocol/ResponseSerializer.hpp, src/herald/protocol/ResponseSerializer.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -385,7 +385,7 @@ package HeraldVerification {
             subsystem = "runner";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "src/Qwen35Runner.cpp";
+            component = "src/herald/runner/Qwen35Runner.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -404,7 +404,7 @@ package HeraldVerification {
             subsystem = "runner";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "src/Qwen4ExpRunner.cpp";
+            component = "src/herald/runner/Qwen4ExpDecode.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -422,7 +422,7 @@ package HeraldVerification {
             subsystem = "serializer";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/Types.hpp, src/Types.cpp, include/herald/ModelRunner.hpp, src/ModelRunner.cpp";
+            component = "include/herald/types/Types.hpp, src/herald/types/Types.cpp, include/herald/runner/ModelRunner.hpp, src/herald/runner/ModelRunner.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -448,7 +448,7 @@ package HeraldVerification {
             subsystem = "serializer";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/Types.hpp, src/Types.cpp";
+            component = "include/herald/types/Types.hpp, src/herald/types/Types.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -467,7 +467,7 @@ package HeraldVerification {
             subsystem = "runner";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/ModelRunner.hpp, src/ModelRunner.cpp";
+            component = "include/herald/runner/ModelRunner.hpp, src/herald/runner/ModelRunner.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -592,7 +592,7 @@ package HeraldVerification {
             subsystem = "runner";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/Qwen35Runner.hpp, src/Qwen35Runner.cpp";
+            component = "include/herald/runner/Qwen35Runner.hpp, src/herald/runner/Qwen35Runner.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -667,7 +667,7 @@ package HeraldVerification {
             subsystem = "http";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/RequestHandler.hpp, src/RequestHandler.cpp, include/herald/InferenceServer.hpp, src/InferenceServer.cpp, include/herald/ResponseSerializer.hpp, src/ResponseSerializer.cpp";
+            component = "include/herald/protocol/RequestHandler.hpp, src/herald/protocol/RequestHandler.cpp, include/herald/server/InferenceServer.hpp, src/herald/server/InferenceServer.cpp, include/herald/protocol/ResponseSerializer.hpp, src/herald/protocol/ResponseSerializer.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -693,7 +693,7 @@ package HeraldVerification {
             subsystem = "http";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/RequestHandler.hpp, src/RequestHandler.cpp";
+            component = "include/herald/protocol/RequestHandler.hpp, src/herald/protocol/RequestHandler.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -712,7 +712,7 @@ package HeraldVerification {
             subsystem = "http";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/InferenceServer.hpp, src/InferenceServer.cpp";
+            component = "include/herald/server/InferenceServer.hpp, src/herald/server/InferenceServer.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -731,7 +731,7 @@ package HeraldVerification {
             subsystem = "serializer";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/ResponseSerializer.hpp, src/ResponseSerializer.cpp";
+            component = "include/herald/protocol/ResponseSerializer.hpp, src/herald/protocol/ResponseSerializer.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -749,7 +749,7 @@ package HeraldVerification {
             subsystem = "runner";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/ToolCalling.hpp, src/ToolCalling.cpp, include/herald/RequestHandler.hpp, src/RequestHandler.cpp, include/herald/ResponseSerializer.hpp, src/ResponseSerializer.cpp, src/Qwen35Runner.cpp, src/Qwen4ExpRunner.cpp";
+            component = "include/herald/types/ToolCalling.hpp, src/herald/types/ToolCalling.cpp, include/herald/protocol/RequestHandler.hpp, src/herald/protocol/RequestHandler.cpp, include/herald/protocol/ResponseSerializer.hpp, src/herald/protocol/ResponseSerializer.cpp, src/herald/runner/Qwen35Runner.cpp, src/herald/runner/Qwen4ExpRunner.cpp, src/herald/runner/Qwen4ExpDecode.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/ToolCallParser.tla";
@@ -775,7 +775,7 @@ package HeraldVerification {
             subsystem = "runner";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/ToolCalling.hpp, src/ToolCalling.cpp";
+            component = "include/herald/types/ToolCalling.hpp, src/herald/types/ToolCalling.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/ToolCallParser.tla";
@@ -794,7 +794,7 @@ package HeraldVerification {
             subsystem = "http";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/RequestHandler.hpp, src/RequestHandler.cpp";
+            component = "include/herald/protocol/RequestHandler.hpp, src/herald/protocol/RequestHandler.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/ToolCallParser.tla";
@@ -813,7 +813,7 @@ package HeraldVerification {
             subsystem = "serializer";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/ResponseSerializer.hpp, src/ResponseSerializer.cpp";
+            component = "include/herald/protocol/ResponseSerializer.hpp, src/herald/protocol/ResponseSerializer.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/ToolCallParser.tla";
@@ -832,7 +832,7 @@ package HeraldVerification {
             subsystem = "runner";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "src/Qwen35Runner.cpp";
+            component = "src/herald/runner/Qwen35Runner.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/ToolCallParser.tla";
@@ -851,7 +851,7 @@ package HeraldVerification {
             subsystem = "runner";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "src/Qwen4ExpRunner.cpp";
+            component = "src/herald/runner/Qwen4ExpDecode.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/ToolCallParser.tla";
@@ -869,7 +869,7 @@ package HeraldVerification {
             subsystem = "http";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/ModelRunner.hpp, src/ModelRunner.cpp, include/herald/Qwen35Runner.hpp, src/Qwen35Runner.cpp, src/TcpServer.cpp";
+            component = "include/herald/runner/ModelRunner.hpp, src/herald/runner/ModelRunner.cpp, include/herald/runner/Qwen35Runner.hpp, src/herald/runner/Qwen35Runner.cpp, src/herald/server/TcpServer.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -895,7 +895,7 @@ package HeraldVerification {
             subsystem = "http";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/ModelRunner.hpp, src/ModelRunner.cpp";
+            component = "include/herald/runner/ModelRunner.hpp, src/herald/runner/ModelRunner.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -914,7 +914,7 @@ package HeraldVerification {
             subsystem = "runner";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/Qwen35Runner.hpp, src/Qwen35Runner.cpp";
+            component = "include/herald/runner/Qwen35Runner.hpp, src/herald/runner/Qwen35Runner.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -933,7 +933,7 @@ package HeraldVerification {
             subsystem = "http";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "src/TcpServer.cpp";
+            component = "src/herald/server/TcpServer.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -951,7 +951,7 @@ package HeraldVerification {
             subsystem = "runner";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/RequestHandler.hpp, src/RequestHandler.cpp, src/Qwen35Runner.cpp";
+            component = "include/herald/protocol/RequestHandler.hpp, src/herald/protocol/RequestHandler.cpp, src/herald/runner/Qwen35Runner.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -977,7 +977,7 @@ package HeraldVerification {
             subsystem = "http";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/RequestHandler.hpp, src/RequestHandler.cpp";
+            component = "include/herald/protocol/RequestHandler.hpp, src/herald/protocol/RequestHandler.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -996,7 +996,7 @@ package HeraldVerification {
             subsystem = "runner";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "src/Qwen35Runner.cpp";
+            component = "src/herald/runner/Qwen35Runner.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -1014,7 +1014,7 @@ package HeraldVerification {
             subsystem = "runner";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/ToolCalling.hpp, src/ToolCalling.cpp, include/herald/ResponseSerializer.hpp, src/ResponseSerializer.cpp, src/InferenceServer.cpp, src/Qwen35Runner.cpp, src/Qwen4ExpRunner.cpp";
+            component = "include/herald/types/ToolCalling.hpp, src/herald/types/ToolCalling.cpp, include/herald/protocol/ResponseSerializer.hpp, src/herald/protocol/ResponseSerializer.cpp, src/herald/server/InferenceServer.cpp, src/herald/runner/Qwen35Runner.cpp, src/herald/runner/Qwen4ExpRunner.cpp, src/herald/runner/Qwen4ExpDecode.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -1040,7 +1040,7 @@ package HeraldVerification {
             subsystem = "runner";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/ToolCalling.hpp, src/ToolCalling.cpp";
+            component = "include/herald/types/ToolCalling.hpp, src/herald/types/ToolCalling.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -1059,7 +1059,7 @@ package HeraldVerification {
             subsystem = "serializer";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/ResponseSerializer.hpp, src/ResponseSerializer.cpp";
+            component = "include/herald/protocol/ResponseSerializer.hpp, src/herald/protocol/ResponseSerializer.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -1078,7 +1078,7 @@ package HeraldVerification {
             subsystem = "http";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "src/InferenceServer.cpp";
+            component = "src/herald/server/InferenceServer.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -1097,7 +1097,7 @@ package HeraldVerification {
             subsystem = "runner";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "src/Qwen35Runner.cpp";
+            component = "src/herald/runner/Qwen35Runner.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -1116,7 +1116,7 @@ package HeraldVerification {
             subsystem = "runner";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "src/Qwen4ExpRunner.cpp";
+            component = "src/herald/runner/Qwen4ExpDecode.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -1134,7 +1134,7 @@ package HeraldVerification {
             subsystem = "http";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/TcpServer.hpp, src/TcpServer.cpp, src/InferenceServer.cpp";
+            component = "include/herald/server/TcpServer.hpp, src/herald/server/TcpServer.cpp, src/herald/server/InferenceServer.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -1160,7 +1160,7 @@ package HeraldVerification {
             subsystem = "http";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/TcpServer.hpp, src/TcpServer.cpp";
+            component = "include/herald/server/TcpServer.hpp, src/herald/server/TcpServer.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -1179,7 +1179,7 @@ package HeraldVerification {
             subsystem = "http";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "src/InferenceServer.cpp";
+            component = "src/herald/server/InferenceServer.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -1197,7 +1197,7 @@ package HeraldVerification {
             subsystem = "http";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/Types.hpp, src/Types.cpp, include/herald/ModelRunner.hpp, include/herald/InferenceServer.hpp, src/InferenceServer.cpp, src/Qwen35Runner.cpp, src/Qwen4ExpRunner.cpp, src/RequestHandler.cpp, src/main.cpp";
+            component = "include/herald/types/Types.hpp, src/herald/types/Types.cpp, include/herald/runner/ModelRunner.hpp, include/herald/server/InferenceServer.hpp, src/herald/server/InferenceServer.cpp, src/herald/runner/Qwen35Runner.cpp, src/herald/runner/Qwen4ExpRunner.cpp, src/herald/runner/Qwen4ExpDecode.cpp, src/herald/protocol/RequestHandler.cpp, src/herald/app/main.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -1223,7 +1223,7 @@ package HeraldVerification {
             subsystem = "http";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/Types.hpp, src/Types.cpp";
+            component = "include/herald/types/Types.hpp, src/herald/types/Types.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -1242,7 +1242,7 @@ package HeraldVerification {
             subsystem = "runner";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/ModelRunner.hpp";
+            component = "include/herald/runner/ModelRunner.hpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -1261,7 +1261,7 @@ package HeraldVerification {
             subsystem = "http";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/InferenceServer.hpp, src/InferenceServer.cpp";
+            component = "include/herald/server/InferenceServer.hpp, src/herald/server/InferenceServer.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -1280,7 +1280,7 @@ package HeraldVerification {
             subsystem = "runner";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "src/Qwen35Runner.cpp";
+            component = "src/herald/runner/Qwen35Runner.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -1299,7 +1299,7 @@ package HeraldVerification {
             subsystem = "runner";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "src/Qwen4ExpRunner.cpp";
+            component = "src/herald/runner/Qwen4ExpDecode.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -1318,7 +1318,7 @@ package HeraldVerification {
             subsystem = "http";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "src/RequestHandler.cpp";
+            component = "src/herald/protocol/RequestHandler.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -1337,7 +1337,7 @@ package HeraldVerification {
             subsystem = "http";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "src/main.cpp";
+            component = "src/herald/app/main.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -1355,7 +1355,7 @@ package HeraldVerification {
             subsystem = "runner";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/Qwen4ExpRunner.hpp, src/Qwen4ExpRunner.cpp, src/main.cpp";
+            component = "include/herald/runner/Qwen4ExpRunner.hpp, src/herald/runner/Qwen4ExpRunner.cpp, src/herald/runner/Qwen4ExpState.cpp, src/herald/runner/Qwen4ExpForward.cpp, src/herald/runner/Qwen4ExpBatch.cpp, src/herald/runner/Qwen4ExpTp.cpp, src/herald/runner/Qwen4ExpSpec.cpp, src/herald/runner/Qwen4ExpDecode.cpp, src/herald/app/main.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/PrefixCacheSync.tla";
@@ -1381,7 +1381,7 @@ package HeraldVerification {
             subsystem = "runner";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/Qwen4ExpRunner.hpp, src/Qwen4ExpRunner.cpp";
+            component = "include/herald/runner/Qwen4ExpRunner.hpp, src/herald/runner/Qwen4ExpRunner.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/PrefixCacheSync.tla";
@@ -1400,13 +1400,108 @@ package HeraldVerification {
             subsystem = "runner";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "src/main.cpp";
+            component = "src/herald/app/main.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/PrefixCacheSync.tla";
             runtimeTest = "src/tests/HeraldServerTest.cpp";
             testCategories = "smoke";
             testTargets = "smoke_cli";
+        }
+        subject server : InferenceServer;
+    }
+
+    verification def VerifyREQ019_03_Qwen4ExpState {
+        doc /* Leaf trace for Qwen4Exp KV capacity, prefix snapshots, and DFlash tap buffers. */
+        @VerificationTrace {
+            requirementId = "REQ-019-03";
+            parentRequirementId = "REQ-019";
+            subsystem = "runner";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "src/herald/runner/Qwen4ExpState.cpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "model/tla/PrefixCacheSync.tla";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+            testCategories = "unit, resilience";
+            testTargets = "unit_ctest, resilience_tla_bfs";
+        }
+        subject server : InferenceServer;
+    }
+
+    verification def VerifyREQ019_04_Qwen4ExpForward {
+        doc /* Leaf trace for Qwen4Exp single-token forward execution. */
+        @VerificationTrace {
+            requirementId = "REQ-019-04";
+            parentRequirementId = "REQ-019";
+            subsystem = "runner";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "src/herald/runner/Qwen4ExpForward.cpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "model/tla/PrefixCacheSync.tla";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+            testCategories = "unit, performance";
+            testTargets = "unit_ctest, perf_budget";
+        }
+        subject server : InferenceServer;
+    }
+
+    verification def VerifyREQ019_05_Qwen4ExpBatch {
+        doc /* Leaf trace for Qwen4Exp batched prefill execution. */
+        @VerificationTrace {
+            requirementId = "REQ-019-05";
+            parentRequirementId = "REQ-019";
+            subsystem = "runner";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "src/herald/runner/Qwen4ExpBatch.cpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "model/tla/PrefixCacheSync.tla";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+            testCategories = "unit, performance";
+            testTargets = "unit_ctest, perf_budget";
+        }
+        subject server : InferenceServer;
+    }
+
+    verification def VerifyREQ019_06_Qwen4ExpTp {
+        doc /* Leaf trace for Qwen4Exp tensor-parallel execution and all-reduce. */
+        @VerificationTrace {
+            requirementId = "REQ-019-06";
+            parentRequirementId = "REQ-019";
+            subsystem = "runner";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "src/herald/runner/Qwen4ExpTp.cpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "model/tla/PrefixCacheSync.tla";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+            testCategories = "unit, performance";
+            testTargets = "unit_ctest, perf_budget";
+        }
+        subject server : InferenceServer;
+    }
+
+    verification def VerifyREQ019_07_Qwen4ExpDecode {
+        doc /* Leaf trace for Qwen4Exp sampling distribution and streaming decode. */
+        @VerificationTrace {
+            requirementId = "REQ-019-07";
+            parentRequirementId = "REQ-019";
+            subsystem = "runner";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "src/herald/runner/Qwen4ExpDecode.cpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "model/tla/PrefixCacheSync.tla";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+            testCategories = "unit, performance";
+            testTargets = "unit_ctest, perf_budget";
         }
         subject server : InferenceServer;
     }
@@ -1418,7 +1513,7 @@ package HeraldVerification {
             subsystem = "speculative";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/Qwen35Runner.hpp, src/Qwen35Runner.cpp, include/herald/Qwen4ExpRunner.hpp, src/Qwen4ExpRunner.cpp, src/main.cpp";
+            component = "include/herald/runner/Qwen35Runner.hpp, src/herald/runner/Qwen35Runner.cpp, include/herald/runner/Qwen4ExpRunner.hpp, src/herald/runner/Qwen4ExpRunner.cpp, src/herald/runner/Qwen4ExpSpec.cpp, src/herald/app/main.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -1444,7 +1539,7 @@ package HeraldVerification {
             subsystem = "speculative";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/Qwen35Runner.hpp, src/Qwen35Runner.cpp";
+            component = "include/herald/runner/Qwen35Runner.hpp, src/herald/runner/Qwen35Runner.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -1463,7 +1558,7 @@ package HeraldVerification {
             subsystem = "speculative";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/Qwen4ExpRunner.hpp, src/Qwen4ExpRunner.cpp";
+            component = "include/herald/runner/Qwen4ExpRunner.hpp, src/herald/runner/Qwen4ExpSpec.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -1482,7 +1577,7 @@ package HeraldVerification {
             subsystem = "speculative";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "src/main.cpp";
+            component = "src/herald/app/main.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -1500,7 +1595,7 @@ package HeraldVerification {
             subsystem = "speculative";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/DFlash2Drafter.hpp, src/DFlash2Drafter.cpp, include/herald/Qwen4ExpRunner.hpp, src/Qwen4ExpRunner.cpp, src/main.cpp";
+            component = "include/herald/runner/DFlash2Drafter.hpp, src/herald/runner/DFlash2Drafter.cpp, include/herald/runner/Qwen4ExpRunner.hpp, src/herald/runner/Qwen4ExpRunner.cpp, src/herald/runner/Qwen4ExpSpec.cpp, src/herald/app/main.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -1526,7 +1621,7 @@ package HeraldVerification {
             subsystem = "speculative";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/DFlash2Drafter.hpp, src/DFlash2Drafter.cpp";
+            component = "include/herald/runner/DFlash2Drafter.hpp, src/herald/runner/DFlash2Drafter.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -1545,7 +1640,7 @@ package HeraldVerification {
             subsystem = "speculative";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/Qwen4ExpRunner.hpp, src/Qwen4ExpRunner.cpp";
+            component = "include/herald/runner/Qwen4ExpRunner.hpp, src/herald/runner/Qwen4ExpSpec.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -1564,7 +1659,7 @@ package HeraldVerification {
             subsystem = "speculative";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "src/main.cpp";
+            component = "src/herald/app/main.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";

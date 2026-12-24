@@ -92,12 +92,13 @@ cmake -S . -B build -G Ninja && cmake --build build && ctest --test-dir build --
 doxygen Doxyfile
 ```
 
-### Vanguard `1705c03` Strict Adherence Rules
+### Vanguard `6e66e35` Strict Adherence Rules
 
 - **Requirement Granularity (`[granularity]`):** Decompose `REQ-001`..`REQ-021` into atomic leaves (`REQ-XXX-NN`). Keep each leaf to one active `shall` sentence (`<= 25` words). Use leaf-only inline citations.
-- **Clean Code & MISRA C++:2023 (`[code_standards]`):** Follow `tools/vanguard/rules/CODING_STANDARDS.md`. Limit functions to `<= 50` lines, `<= 5` parameters, `<= 4` nesting levels, and `<= 12` cyclomatic complexity. Migrate legacy runners incrementally.
+- **Clean Code & MISRA C++:2023 (`[code_standards]`):** Follow `tools/vanguard/rules/CODING_STANDARDS.md` across all Herald C++23 files (`include/herald/<mod>/`, `src/herald/<mod>/`) and Python tools. Limit functions to `<= 50` lines, `<= 5` parameters, `<= 4` nesting levels, and `<= 12` cyclomatic complexity with zero `clean-allow` waivers.
+- **Module DAG & Namespace Conformance (`[dag]`, `MISRA-M23-022`):** Organise Herald into six acyclic modules (`types`, `protocol`, `runner`, `server`, `app`, `bench`) under `include/herald/<mod>/` and `src/herald/<mod>/`. Match directory names to `namespace herald::<mod>` (`enforce_namespace_matches_directory = true`, `namespace_strip_prefix = "herald"`).
 - **Full-Spectrum Test Matrix (`[testing]`, `profile = "service"`):** Satisfy all nine service disciplines. Bind `testCategories` and `testTargets` inside `model/sysml/HeraldVerification.sysml`.
-- **Sanitiser Completeness & Per-File Coverage (`[sanitisers]`, `[coverage]`):** List every `src/[A-Z]*.cpp` file in `herald_asan_tests`. Keep `verification/fuzz/fuzz_request_handler.cpp` green and hold per-file `gcov` floors.
+- **Sanitiser Completeness & Per-File Coverage (`[sanitisers]`, `[coverage]`):** List every Herald source translation unit (`src/herald/*/*.cpp`) in `herald_asan_tests`. Keep `verification/fuzz/fuzz_request_handler.cpp` green and hold per-file `gcov` floors.
 - **British English & SI Units (`[ste100]`):** Write normative prose, SysML docs, and commit reports in British English with SI units. Register domain acronyms in `verification/acronym-allowlist.json`.
 - **Commit Engineering Reports (`[commit_report]`):** Add `docs/reports/commits/YYYY-MM-DD-<slug>.md` for every substantive commit. Include an Executive Summary, diagrams or charts, and LaTeX math. Use `Report-Exempt` only with a rationale.
 
