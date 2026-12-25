@@ -433,19 +433,21 @@ namespace {
     /// @param[in] scores Candidate scores matching `slotIds`.
     /// @param[in] best Maximum `(score, index)` pair.
     /// @param[in] request Bundled draft request controlling sampling and `pMin`.
-    /// @return Selected token ID, or `std::nullopt` when pruned by `pMin`.
+    /// @param[in] effPMin Effective probability floor applied to this slot.
+    /// @return Selected token ID, or `std::nullopt` when pruned by `effPMin`.
     /// @throws std::bad_alloc if probability or distribution vectors fail to allocate.
     [[nodiscard]] std::optional<std::uint32_t> finalizeDflashSlotChoice(
         std::span<const std::uint32_t> slotIds,
         std::span<const float> scores,
         std::pair<float, std::size_t> best,
-        const DFlash2DraftRequest& request)
+        const DFlash2DraftRequest& request,
+        double effPMin)
     {
         const bool doSample = request.sample && (request.rng != nullptr) && (request.temperature > 0.0F);
         const float effTemp = doSample ? std::max(request.temperature, 1e-5F) : 1.0F;
         std::vector<double> probs(slotIds.size());
         const double sumExp = computeDflashSlotWeights(scores, best.first, effTemp, probs);
-        if ((request.pMin > 0.0) && (sumExp > 0.0) && ((1.0 / sumExp) < request.pMin)) {
+        if ((effPMin > 0.0) && (sumExp > 0.0) && ((1.0 / sumExp) < effPMin)) {
             return std::nullopt;
         }
         if (!doSample) {
@@ -875,12 +877,14 @@ std::expected<void, herald::types::APIError> DFlash2Drafter::ensureKvSpace(std::
     if (m_kvLen + incoming + m_config.blockSize <= m_kvCap) {
         return { };
     }
-    const std::size_t maxKeep  = (m_kvCap > incoming + m_config.blockSize) ? (m_kvCap - incoming - m_config.blockSize) : 0;
-    const std::size_t keep     = std::min({ m_kvLen, m_kvCap / 2, maxKeep });
-    const std::size_t drop     = m_kvLen - keep;
-    const std::size_t rowBytes = compute::kvCacheRowBytes(compute::KvCacheType::F16, static_cast<std::size_t>(m_config.numKVHeads) * m_config.headDim);
-    const std::size_t keepB    = keep * rowBytes;
-    const std::size_t dropB    = drop * rowBytes;
+    constexpr std::size_t kKvCompactSlack = 128U;
+    const std::size_t maxKeep             = (m_kvCap > incoming + m_config.blockSize) ? (m_kvCap - incoming - m_config.blockSize) : 0U;
+    const std::size_t amortisedMax        = (incoming >= kKvCompactSlack) ? maxKeep : ((maxKeep > kKvCompactSlack) ? (maxKeep - kKvCompactSlack) : maxKeep);
+    const std::size_t keep                = std::min(m_kvLen, amortisedMax);
+    const std::size_t drop                = m_kvLen - keep;
+    const std::size_t rowBytes            = compute::kvCacheRowBytes(compute::KvCacheType::F16, static_cast<std::size_t>(m_config.numKVHeads) * m_config.headDim);
+    const std::size_t keepB               = keep * rowBytes;
+    const std::size_t dropB               = drop * rowBytes;
     for (LayerWeights& layer : m_layers) {
         if (keep == 0) {
             continue;
@@ -1193,7 +1197,8 @@ std::expected<std::optional<std::uint32_t>, herald::types::APIError> DFlash2Draf
             bestIdx   = k;
         }
     }
-    return finalizeDflashSlotChoice(slotIds, scores, { bestScore, bestIdx }, request);
+    const double effPMin = (slot == 0U) ? request.pMin : std::max(request.pMin, request.tailPMin);
+    return finalizeDflashSlotChoice(slotIds, scores, { bestScore, bestIdx }, request, effPMin);
 }
 
 std::expected<std::vector<std::uint32_t>, herald::types::APIError> DFlash2Drafter::collectSelectedDrafts(
@@ -1238,9 +1243,6 @@ std::expected<std::vector<std::uint32_t>, herald::types::APIError> DFlash2Drafte
         const std::expected<void, herald::types::APIError> ok = this->runDraftLayer(m_layers[li], request.absPos, attnScale, activeBlock);
         if (!ok) {
             return std::unexpected(ok.error());
-        }
-        if ((li == 0U) && (m_layers.size() > 1U)) {
-            (void)m_backend->flush();
         }
     }
     DraftBatchReadout readout;

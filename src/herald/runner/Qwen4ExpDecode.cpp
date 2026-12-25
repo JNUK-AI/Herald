@@ -1288,35 +1288,69 @@ struct DecodeOps {
         DeterministicSpecState spec;
         std::vector<DFlash2SlotDist> draftDists;
         std::size_t adaptiveMaxDrafts { 0 };
-        std::size_t zeroAcceptStreak { 0 };
         std::size_t blkCap { 0 };
+        std::size_t lowGainStreak { 0 };
+        std::size_t cooldownLeft { 0 };
+        std::size_t cooldownSpan { 16U };
+        std::size_t lastAccepted { 0 };
+        std::size_t lastProposed { 0 };
+        double emaSingleUs { 26000.0 };
+        double emaDflashTokUs { 22000.0 };
+        bool hasSingleSample { false };
     };
 
-    /// @brief Adjusts the Sparse-MoE DFlash2 draft cap based on observed block acceptance (`REQ-021-02`).
-    static void updateAdaptiveDflashCap(
-        DflashLoopState& st,
-        std::size_t accepted,
-        std::size_t proposed,
-        bool isSparseMoe) noexcept
+    /// @brief Updates the measured single-token step latency EMA for the DFlash2 circuit-breaker (`REQ-021-02`).
+    static void recordSingleDflashTiming(DflashLoopState& st, double stepUs) noexcept
     {
-        if (!isSparseMoe || (proposed == 0U)) {
-            return;
-        }
-        if (accepted == proposed) {
-            st.zeroAcceptStreak  = 0U;
+        st.emaSingleUs     = st.hasSingleSample ? (0.75 * st.emaSingleUs + 0.25 * stepUs) : stepUs;
+        st.hasSingleSample = true;
+    }
+
+    /// @brief Adjusts the Sparse-MoE DFlash2 draft cap without clamping below a profitable block (`REQ-021-02`).
+    static void updateDflashDraftCap(DflashLoopState& st, std::pair<std::size_t, std::size_t> accProp) noexcept
+    {
+        if ((accProp.first == accProp.second) && (accProp.second > 0U)) {
             st.adaptiveMaxDrafts = std::min<std::size_t>(st.blkCap, st.adaptiveMaxDrafts + 2U);
             return;
         }
-        if (accepted == 0U) {
-            ++st.zeroAcceptStreak;
-            st.adaptiveMaxDrafts = (st.zeroAcceptStreak >= 2U) ? 1U : std::min<std::size_t>(st.adaptiveMaxDrafts, 2U);
+        if (accProp.first >= 2U) {
+            st.adaptiveMaxDrafts = std::max<std::size_t>(st.adaptiveMaxDrafts, std::min<std::size_t>(4U, st.blkCap));
             return;
         }
-        st.zeroAcceptStreak = 0U;
-        if ((accepted * 2U) < proposed) {
-            st.adaptiveMaxDrafts = std::min<std::size_t>(st.adaptiveMaxDrafts, 2U);
-        } else {
-            st.adaptiveMaxDrafts = std::max<std::size_t>(st.adaptiveMaxDrafts, std::min<std::size_t>(3U, st.blkCap));
+        st.adaptiveMaxDrafts = std::min<std::size_t>(st.blkCap, 3U);
+    }
+
+    /// @brief Updates DFlash2 throughput EMA and trips the Sparse-MoE bypass cooldown when slower than `B = 1` (`REQ-021-02`).
+    static void recordDflashBlockOutcome(
+        DflashLoopState& st,
+        std::pair<std::size_t, std::size_t> accProp,
+        double blockUs,
+        bool isSparseMoe) noexcept
+    {
+        if (!isSparseMoe || (accProp.second == 0U)) {
+            return;
+        }
+        const double tokUs = blockUs / static_cast<double>(accProp.first + 1U);
+        st.emaDflashTokUs  = 0.70 * st.emaDflashTokUs + 0.30 * tokUs;
+        updateDflashDraftCap(st, accProp);
+        if (!st.hasSingleSample) {
+            if (accProp.first <= 1U) {
+                st.cooldownLeft = 1U;
+            }
+            return;
+        }
+        // Compare block cost per token against measured B=1 baseline with a 2% hysteresis margin.
+        const bool lowGain = (accProp.first == 0U) || ((tokUs * 100.0) > (st.emaSingleUs * 102.0));
+        if (!lowGain) {
+            st.lowGainStreak = 0U;
+            st.cooldownSpan  = 16U;
+            return;
+        }
+        ++st.lowGainStreak;
+        if (st.lowGainStreak >= 2U) {
+            st.cooldownLeft  = st.cooldownSpan;
+            st.cooldownSpan  = std::min<std::size_t>(48U, st.cooldownSpan * 2U);
+            st.lowGainStreak = 0U;
         }
     }
 
@@ -1507,8 +1541,6 @@ struct DecodeOps {
         std::pair<std::uint32_t, std::size_t> anchorAndMaxD) noexcept
     {
         const bool isSparseMoe = (runner.m_config.expertCount >= 64U);
-        const double minFloor  = st.spec.isGreedy ? 0.15 : 0.20;
-        const double effPMin   = isSparseMoe ? std::max(runner.m_options.mtpPMin, minFloor) : runner.m_options.mtpPMin;
         const float reqTemp    = static_cast<float>(ctx.request->temperature.value_or(0.7));
 
         return DFlash2DraftRequest {
@@ -1518,13 +1550,30 @@ struct DecodeOps {
             .lmHeadId         = runner.m_lmHead.id,
             .lmHeadType       = runner.m_lmHead.type,
             .vocabSize        = runner.m_config.vocabSize,
-            .pMin             = effPMin,
+            .pMin             = runner.m_options.mtpPMin,
+            .tailPMin         = isSparseMoe ? 0.12 : 0.0,
             .maxDrafts        = anchorAndMaxD.second,
             .sample           = !st.spec.isGreedy,
             .temperature      = reqTemp,
             .rng              = nullptr,
             .outDistributions = nullptr,
         };
+    }
+
+    /// @brief Runs one single-token DFlash2 bypass step while keeping the feature tap warm (`REQ-021-02`).
+    [[nodiscard]] static std::expected<std::uint32_t, herald::types::APIError> stepDflashCooldown(
+        Qwen4ExpModelRunner& runner,
+        SessionCtx& ctx,
+        DflashLoopState& st,
+        std::uint32_t anchor)
+    {
+        --st.cooldownLeft;
+        const std::chrono::steady_clock::time_point t0                 = std::chrono::steady_clock::now();
+        const std::expected<std::uint32_t, herald::types::APIError> nx = stepAndEmitSingleDflash(runner, ctx, st, anchor);
+        if (nx.has_value()) {
+            recordSingleDflashTiming(st, static_cast<double>(elapsedUs(t0)));
+        }
+        return nx;
     }
 
     /// @brief Drafts and verifies one DFlash2 block iteration returning the new anchor (`REQ-021-02`).
@@ -1540,6 +1589,10 @@ struct DecodeOps {
         if ((remGen <= 1) || (remCtx <= 1)) {
             return stepAndEmitSingleDflash(runner, ctx, st, anchor);
         }
+        if (st.cooldownLeft > 0U) {
+            return stepDflashCooldown(runner, ctx, st, anchor);
+        }
+        const std::chrono::steady_clock::time_point blockStart                          = std::chrono::steady_clock::now();
         const bool isSparseMoe                                                          = (runner.m_config.expertCount >= 64U);
         const std::size_t cap                                                           = isSparseMoe ? std::min(st.adaptiveMaxDrafts, st.blkCap) : st.blkCap;
         const std::size_t maxD                                                          = std::min<std::size_t>({ cap, static_cast<std::size_t>(remGen - 1), remCtx - 1 });
@@ -1554,7 +1607,11 @@ struct DecodeOps {
         if (drafts->empty()) {
             return stepAndEmitSingleDflash(runner, ctx, st, anchor);
         }
-        return verifyDflashBlock(runner, ctx, st, anchor, *drafts);
+        const std::expected<std::uint32_t, herald::types::APIError> ver = verifyDflashBlock(runner, ctx, st, anchor, *drafts);
+        if (ver.has_value()) {
+            recordDflashBlockOutcome(st, { st.lastAccepted, st.lastProposed }, static_cast<double>(elapsedUs(blockStart)), isSparseMoe);
+        }
+        return ver;
     }
 
     /// @brief Runs DFlash2 parallel block-diffusion speculative decode loop (`REQ-021-02`).
@@ -1567,7 +1624,7 @@ struct DecodeOps {
         st.spec.isGreedy = isGreedy;
         st.spec.rng.seed(ctx.request->seed.has_value() ? static_cast<std::uint64_t>(*ctx.request->seed) : runner.m_rng());
         st.blkCap            = (runner.m_dflash->config().blockSize > 1U) ? static_cast<std::size_t>(runner.m_dflash->config().blockSize - 1U) : 0U;
-        st.adaptiveMaxDrafts = (runner.m_config.expertCount >= 64U) ? std::min<std::size_t>(3U, st.blkCap) : st.blkCap;
+        st.adaptiveMaxDrafts = (runner.m_config.expertCount >= 64U) ? std::min<std::size_t>(4U, st.blkCap) : st.blkCap;
 
         const DFlash2TokEmbdView tokView { .data = runner.m_tokEmbd.data, .type = runner.m_tokEmbd.type, .rowBytes = runner.m_tokEmbd.rowBytes, .cols = runner.m_tokEmbd.ne0, .vocabSize = runner.m_config.vocabSize };
 
@@ -1624,7 +1681,8 @@ struct DecodeOps {
             }
             break;
         }
-        updateAdaptiveDflashCap(st, totalAccepted, totalProposed, runner.m_config.expertCount >= 64U);
+        st.lastAccepted = totalAccepted;
+        st.lastProposed = totalProposed;
         return nextAnchor;
     }
 

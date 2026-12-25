@@ -3717,6 +3717,26 @@ void testDFlash2CompactionRopeParity()
     expect((*compact)->kvLen() == 8U, "over-window DFlash2 inject preserves slidingWindow tail rows");
     expect(cpu->free(*overBuf).has_value(), "free over-window DFlash2 buffer");
 
+    // Tail-only pruning: pMin = 0.0, tailPMin = 0.99 must retain slot 0 while pruning tail slots >= 1.
+    auto tailReq     = draftReq;
+    tailReq.pMin     = 0.0;
+    tailReq.tailPMin = 0.99;
+    const auto tailD = (*ref)->draftBlock(tailReq);
+    expect(tailD.has_value() && (tailD->size() == 1U), "tailPMin preserves slot 0 and prunes uncertain tail slots");
+
+    // Window retention: slidingWindow = 512 keeps >= 512 - 128 - 8 = 376 rows instead of halving to m_kvCap / 2.
+    const auto winGguf = buildSyntheticDFlash2Gguf(512U, 8U);
+    auto winDrafter    = herald::runner::DFlash2Drafter::loadFromBuffer(winGguf, cpu);
+    expect(winDrafter.has_value(), "load slidingWindow=512 DFlash2 drafter");
+    std::vector<float> winFeats(522U * featDim, 0.1F);
+    auto winBuf = cpu->allocate(winFeats.size() * sizeof(float));
+    expect(winBuf.has_value() && cpu->upload(*winBuf, std::as_bytes(std::span<const float>(winFeats))), "upload window retention features");
+    expect((*winDrafter)->injectTargetFeatures(*winBuf, 520U, 0U).has_value(), "inject initial window rows");
+    expect((*winDrafter)->injectTargetFeatures(*winBuf, 2U, 520U).has_value(), "inject triggering amortised compaction");
+    expect((*winDrafter)->kvLen() >= (512U - 128U - 8U), "amortised compaction preserves sliding window instead of halving");
+    winDrafter->reset();
+    expect(cpu->free(*winBuf).has_value(), "free window retention feature buffer");
+
     compact->reset();
     ref->reset();
     expect(cpu->free(*featBuf0).has_value()

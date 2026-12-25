@@ -1380,6 +1380,16 @@ std::expected<void, herald::types::APIError> Qwen4ExpModelRunner::runHcMixPostNo
     if (!ok2) {
         return ok2;
     }
+    if ((up.type == gguf::TensorType::Q8_0) && ((m_config.hcLowRank % 32U) == 0U)) {
+        const std::expected<void, compute::ErrorCode> fr = dev.backend->hcUpCombineQ80(
+            { dev.bufBatchMixed, dev.bufBatchHcIn, up.id, dev.bufBatchHcLo, m_config.hcCount, m_config.hiddenDim, m_config.hcLowRank, batch });
+        if (fr.has_value()) {
+            return { };
+        }
+        if (fr.error() != compute::ErrorCode::NotSupported) {
+            return detail::wrapCompute(fr);
+        }
+    }
     const std::expected<void, herald::types::APIError> act2 = detail::wrapCompute(dev.backend->hcActivateLo(dev.bufBatchHcLo, m_config.hcLowRank, m_config.hcCount, batch, dev.bufBatchHcLoOnly));
     if (!act2) {
         return act2;

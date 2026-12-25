@@ -62,6 +62,7 @@ struct DFlash2DraftRequest {
     gguf::TensorType lmHeadType { gguf::TensorType::F32 }; ///< Quantization type of the target LM head.
     std::size_t vocabSize { 0 }; ///< Vocabulary size of the target model.
     double pMin { 0.0 }; ///< Minimum selector transition probability to continue drafting (`0` disables pruning).
+    double tailPMin { 0.0 }; ///< Minimum selector transition probability for tail slots (`slot >= 1`).
     std::size_t maxDrafts { 0 }; ///< Maximum number of draft tokens to emit (`<= blockSize - 1`).
     bool sample { false }; ///< Sample stochastically from selector candidate probabilities when `true`.
     float temperature { 1.0F }; ///< Temperature scaling selector scores when `sample == true`.
