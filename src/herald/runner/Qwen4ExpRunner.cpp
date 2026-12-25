@@ -169,6 +169,33 @@ namespace {
     /// @param[out] out Destination float buffer.
     /// @return `true` if handled.
     /// @throws None (noexcept).
+    /// @brief Dequantizes sub-4-bit `IQ*` row bytes into `out` (`REQ-019-01`, `GGUF-003`).
+    [[nodiscard]] bool dequantizeSub4IqRow(const std::byte* src, gguf::TensorType type, std::size_t count, float* out) noexcept
+    {
+        switch (type) {
+        case gguf::TensorType::IQ2_XXS:
+            dequantizeBlocks<gguf::BlockIQ2XXS, gguf::superBlockElements>(src, count, gguf::iq2XxsBlockBytes, out, gguf::dequantizeIQ2XXS);
+            return true;
+        case gguf::TensorType::IQ2_XS:
+            dequantizeBlocks<gguf::BlockIQ2XS, gguf::superBlockElements>(src, count, gguf::iq2XsBlockBytes, out, gguf::dequantizeIQ2XS);
+            return true;
+        case gguf::TensorType::IQ2_S:
+            dequantizeBlocks<gguf::BlockIQ2S, gguf::superBlockElements>(src, count, gguf::iq2SBlockBytes, out, gguf::dequantizeIQ2S);
+            return true;
+        case gguf::TensorType::IQ3_XXS:
+            dequantizeBlocks<gguf::BlockIQ3XXS, gguf::superBlockElements>(src, count, gguf::iq3XxsBlockBytes, out, gguf::dequantizeIQ3XXS);
+            return true;
+        case gguf::TensorType::IQ3_S:
+            dequantizeBlocks<gguf::BlockIQ3S, gguf::superBlockElements>(src, count, gguf::iq3SBlockBytes, out, gguf::dequantizeIQ3S);
+            return true;
+        case gguf::TensorType::IQ1_M:
+            dequantizeBlocks<gguf::BlockIQ1M, gguf::superBlockElements>(src, count, gguf::iq1MBlockBytes, out, gguf::dequantizeIQ1M);
+            return true;
+        default:
+            return false;
+        }
+    }
+
     [[nodiscard]] bool dequantizeQuantRow(const std::byte* src, gguf::TensorType type, std::size_t count, float* out) noexcept
     {
         switch (type) {
@@ -191,7 +218,7 @@ namespace {
             dequantizeBlocks<gguf::BlockQ6K, gguf::superBlockElements>(src, count, gguf::q6KBlockBytes, out, gguf::dequantizeQ6K);
             return true;
         default:
-            return false;
+            return dequantizeSub4IqRow(src, type, count, out);
         }
     }
 
@@ -655,7 +682,8 @@ bool shouldUseAutoTensorParallel(
     std::span<const compute::DeviceTopologyInfo> topologies,
     bool hasDflash) noexcept
 {
-    if ((topologies.size() < 2U) || hasDflash) {
+    (void)hasDflash;
+    if (topologies.size() < 2U) {
         return false;
     }
     std::size_t minFree = std::numeric_limits<std::size_t>::max();
@@ -1219,20 +1247,22 @@ struct RunnerInitOps {
     [[nodiscard]] static bool isNativeQuant(gguf::TensorType t) noexcept
     {
         return (t == gguf::TensorType::F32) || (t == gguf::TensorType::Q8_0) || (t == gguf::TensorType::Q4_K)
-            || (t == gguf::TensorType::Q5_K) || (t == gguf::TensorType::Q6_K);
+            || (t == gguf::TensorType::Q5_K) || (t == gguf::TensorType::Q6_K) || (t == gguf::TensorType::IQ4_XS);
     }
 
     /// @brief Returns `true` when `t` is supported by GPU MoE kernels (`REQ-019-01`).
     [[nodiscard]] static bool isGpuMoeSupportedType(gguf::TensorType t) noexcept
     {
         return (t == gguf::TensorType::F32) || (t == gguf::TensorType::Q4_K) || (t == gguf::TensorType::Q5_K)
-            || (t == gguf::TensorType::Q6_K) || (t == gguf::TensorType::Q8_0) || (t == gguf::TensorType::IQ4_XS);
+            || (t == gguf::TensorType::Q6_K) || (t == gguf::TensorType::Q8_0) || (t == gguf::TensorType::IQ4_XS)
+            || (t == gguf::TensorType::IQ2_XXS) || (t == gguf::TensorType::IQ2_XS) || (t == gguf::TensorType::IQ2_S)
+            || (t == gguf::TensorType::IQ3_XXS) || (t == gguf::TensorType::IQ3_S) || (t == gguf::TensorType::IQ1_M);
     }
 
     /// @brief Returns the element block size of `t` for TP column alignment checks (`REQ-008`, `REQ-019-01`).
     [[nodiscard]] static std::size_t quantBlockSize(gguf::TensorType t) noexcept
     {
-        static constexpr std::array<std::pair<gguf::TensorType, std::size_t>, 17> table { {
+        static constexpr std::array<std::pair<gguf::TensorType, std::size_t>, 23> table { {
             { gguf::TensorType::Q2_K, 256 },
             { gguf::TensorType::Q3_K, 256 },
             { gguf::TensorType::Q4_K, 256 },
@@ -1240,6 +1270,12 @@ struct RunnerInitOps {
             { gguf::TensorType::Q6_K, 256 },
             { gguf::TensorType::Q8_K, 256 },
             { gguf::TensorType::IQ4_XS, 256 },
+            { gguf::TensorType::IQ2_XXS, 256 },
+            { gguf::TensorType::IQ2_XS, 256 },
+            { gguf::TensorType::IQ2_S, 256 },
+            { gguf::TensorType::IQ3_XXS, 256 },
+            { gguf::TensorType::IQ3_S, 256 },
+            { gguf::TensorType::IQ1_M, 256 },
             { gguf::TensorType::Q4_0, 32 },
             { gguf::TensorType::Q4_1, 32 },
             { gguf::TensorType::Q5_0, 32 },
@@ -1411,7 +1447,8 @@ struct RunnerInitOps {
         if (!ref) {
             return 0;
         }
-        if (!forceF32 && isNativeQuant(ref->info->type)) {
+        const gguf::TensorType t = ref->info->type;
+        if (!forceF32 && (isNativeQuant(t) || (t == gguf::TensorType::F16) || (t == gguf::TensorType::BF16))) {
             return ref->data.size();
         }
         return static_cast<std::size_t>(ref->info->elementCount()) * sizeof(float);
@@ -1577,7 +1614,7 @@ struct RunnerInitOps {
             + tensorDeviceBytes(model, pfx + "ffn_up_shexp.weight")
             + tensorDeviceBytes(model, pfx + "ffn_down_shexp.weight");
         if (c.pleLayers[i]) {
-            d += tensorDeviceBytes(model, pfx + "ple_key.weight", true) + tensorDeviceBytes(model, pfx + "ple_value.weight", true);
+            d += tensorDeviceBytes(model, pfx + "ple_key.weight") + tensorDeviceBytes(model, pfx + "ple_value.weight");
         }
         if (c.recurrentLayers[i]) {
             return d + tensorDeviceBytes(model, pfx + "attn_qkv_gate.weight")
@@ -1691,65 +1728,38 @@ struct RunnerInitOps {
         return s;
     }
 
-    /// @brief Slices a contiguous row range, keeping native quants or dequantizing to F32 (`REQ-008`, `REQ-019-01`).
-    [[nodiscard]] static ApiSpan sliceRowSpan(
-        const gguf::TensorRef& ref,
-        const SliceRange& range,
-        std::vector<std::byte>& tmp,
-        gguf::TensorType& outType)
-    {
-        const std::size_t cols                                          = static_cast<std::size_t>(ref.info->dimensions[0]);
-        const std::expected<std::uint64_t, gguf::ErrorCode> rowBytesOpt = gguf::computeTensorByteSize(ref.info->type, std::array<std::uint64_t, 1> { cols });
-        if (!rowBytesOpt) {
-            return std::unexpected(detail::runnerError("Invalid row byte size during TP shard", "invalid_tensor"));
-        }
-        const std::size_t rowBytes = static_cast<std::size_t>(*rowBytesOpt);
-        if (isNativeQuant(ref.info->type)) {
-            outType = ref.info->type;
-            return ref.data.subspan(range.offset * rowBytes, range.count * rowBytes);
-        }
-        std::vector<float> f32(range.count * cols);
-        if (!detail::dequantizeRow(ref.data.data() + range.offset * rowBytes, ref.info->type, range.count * cols, f32.data())) {
-            return std::unexpected(detail::runnerError("Unsupported tensor type during TP row shard", "unsupported_type"));
-        }
-        tmp.resize(f32.size() * sizeof(float));
-        std::memcpy(tmp.data(), f32.data(), tmp.size());
-        outType = gguf::TensorType::F32;
-        return std::span<const std::byte>(tmp);
-    }
-
-    /// @brief Uploads a row slice of tensor `name` onto `backend` (`REQ-008`, `REQ-019-01`).
-    [[nodiscard]] static ApiVoid uploadRowSliceOn(
+    /// @brief Uploads a packed `F16` or `BF16` TP shard as native device `F16` (`REQ-008`, `REQ-019-01`, `REQ-019-06`).
+    [[nodiscard]] static ApiVoid uploadPackedShardF16(
         compute::Backend& backend,
-        const gguf::ShardedModel& model,
-        std::string_view name,
-        const SliceRange& range,
+        gguf::TensorType type,
+        std::span<const std::byte> packed,
+        std::pair<std::size_t, std::size_t> rowsCols,
         DeviceWeight& out)
     {
-        const std::optional<gguf::TensorRef> ref = model.findTensor(name);
-        if (!ref) {
-            return std::unexpected(detail::runnerError("Missing tensor: " + std::string(name), "missing_tensor"));
+        const std::size_t elems = rowsCols.first * rowsCols.second;
+        std::vector<std::uint16_t> f16(elems);
+        if (type == gguf::TensorType::F16) {
+            std::memcpy(f16.data(), packed.data(), elems * sizeof(std::uint16_t));
+        } else {
+            for (std::size_t i = 0; i < elems; ++i) {
+                std::uint16_t bits = 0;
+                std::memcpy(&bits, packed.data() + i * sizeof(std::uint16_t), sizeof(bits));
+                f16[i] = gguf::float32ToFp16(gguf::bf16ToFloat32(bits));
+            }
         }
-        const std::size_t cols = static_cast<std::size_t>(ref->info->dimensions[0]);
-        std::vector<std::byte> tmp;
-        gguf::TensorType outType = ref->info->type;
-        const ApiSpan span       = sliceRowSpan(*ref, range, tmp, outType);
-        if (!span) {
-            return std::unexpected(span.error());
-        }
-        const ApiBuf id = uploadBytesOn(backend, *span);
-        if (!id) {
+        const ApiBuf id = uploadBytesOn(backend, std::as_bytes(std::span(f16)));
+        if (!id.has_value()) {
             return std::unexpected(id.error());
         }
-        out = DeviceWeight { .id = *id, .type = outType, .rows = range.count, .cols = cols };
+        out = DeviceWeight { .id = *id, .type = gguf::TensorType::F16, .rows = rowsCols.first, .cols = rowsCols.second };
         return { };
     }
 
-    /// @brief Uploads a packed column slice buffer as native quant or dequantized F32 (`REQ-008`, `REQ-019-01`).
-    [[nodiscard]] static ApiVoid uploadPackedColSlice(
+    /// @brief Uploads a packed 2D TP shard as native quant, device `F16` (`BF16`/`F16` on GPU), or dequantised `F32` (`REQ-008`, `REQ-019-01`, `REQ-019-06`).
+    [[nodiscard]] static ApiVoid uploadPackedShardMatrix(
         compute::Backend& backend,
         gguf::TensorType type,
-        const std::vector<std::byte>& packed,
+        std::span<const std::byte> packed,
         std::pair<std::size_t, std::size_t> rowsCols,
         DeviceWeight& out)
     {
@@ -1761,9 +1771,13 @@ struct RunnerInitOps {
             out = DeviceWeight { .id = *id, .type = type, .rows = rowsCols.first, .cols = rowsCols.second };
             return { };
         }
+        if ((backend.info().kind != compute::BackendKind::CpuReference)
+            && ((type == gguf::TensorType::F16) || (type == gguf::TensorType::BF16))) {
+            return uploadPackedShardF16(backend, type, packed, rowsCols, out);
+        }
         std::vector<float> tmp(rowsCols.first * rowsCols.second);
         if (!detail::dequantizeRow(packed.data(), type, tmp.size(), tmp.data())) {
-            return std::unexpected(detail::runnerError("Unsupported tensor type during TP col shard", "unsupported_type"));
+            return std::unexpected(detail::runnerError("Unsupported tensor type during TP shard upload", "unsupported_type"));
         }
         const ApiBuf id = uploadBytesOn(backend, std::as_bytes(std::span(tmp)));
         if (!id.has_value()) {
@@ -1773,7 +1787,31 @@ struct RunnerInitOps {
         return { };
     }
 
-    /// @brief Uploads a block-aligned column slice of tensor `name` onto `backend` (`REQ-008`, `REQ-019-01`).
+    /// @brief Uploads a row slice of tensor `name` onto `backend` (`REQ-008`, `REQ-019-01`, `REQ-019-06`).
+    [[nodiscard]] static ApiVoid uploadRowSliceOn(
+        compute::Backend& backend,
+        const gguf::ShardedModel& model,
+        std::string_view name,
+        const SliceRange& range,
+        DeviceWeight& out)
+    {
+        const std::optional<gguf::TensorRef> ref = model.findTensor(name);
+        if (!ref) {
+            return std::unexpected(detail::runnerError("Missing tensor: " + std::string(name), "missing_tensor"));
+        }
+        const std::size_t cols                                          = static_cast<std::size_t>(ref->info->dimensions[0]);
+        const std::expected<std::uint64_t, gguf::ErrorCode> rowBytesOpt = gguf::computeTensorByteSize(ref->info->type, std::array<std::uint64_t, 1> { cols });
+        if (!rowBytesOpt) {
+            return std::unexpected(detail::runnerError("Invalid row byte size during TP shard", "invalid_tensor"));
+        }
+        const std::size_t rowBytes = static_cast<std::size_t>(*rowBytesOpt);
+        if ((range.offset + range.count) * rowBytes > ref->data.size()) {
+            return std::unexpected(detail::runnerError("Row slice out of bounds during TP shard", "invalid_tensor"));
+        }
+        return uploadPackedShardMatrix(backend, ref->info->type, ref->data.subspan(range.offset * rowBytes, range.count * rowBytes), { range.count, cols }, out);
+    }
+
+    /// @brief Uploads a block-aligned column slice of tensor `name` onto `backend` (`REQ-008`, `REQ-019-01`, `REQ-019-06`).
     [[nodiscard]] static ApiVoid uploadColSliceOn(
         compute::Backend& backend,
         const gguf::ShardedModel& model,
@@ -1801,10 +1839,10 @@ struct RunnerInitOps {
         for (std::size_t r = 0; r < rows; ++r) {
             std::memcpy(packed.data() + r * static_cast<std::size_t>(*dstRowOpt), ref->data.data() + r * static_cast<std::size_t>(*srcRowOpt) + static_cast<std::size_t>(*offOpt), static_cast<std::size_t>(*dstRowOpt));
         }
-        return uploadPackedColSlice(backend, ref->info->type, packed, { rows, range.count }, out);
+        return uploadPackedShardMatrix(backend, ref->info->type, packed, { rows, range.count }, out);
     }
 
-    /// @brief Uploads a cyclically sharded DeltaNet `attn_qkv_gate` tensor (`REQ-008`, `REQ-019-01`).
+    /// @brief Uploads a cyclically sharded DeltaNet `attn_qkv_gate` tensor (`REQ-008`, `REQ-019-01`, `REQ-019-06`).
     [[nodiscard]] static ApiVoid uploadDeltaNetQkvGateShardOn(
         const Qwen4ExpModelRunner& runner,
         const TpShapes& sh,
@@ -1819,7 +1857,7 @@ struct RunnerInitOps {
         const Qwen4ExpConfig& c                                    = runner.m_config;
         const std::size_t cols                                     = static_cast<std::size_t>(ref->info->dimensions[0]);
         const std::expected<std::uint64_t, gguf::ErrorCode> rowOpt = gguf::computeTensorByteSize(ref->info->type, std::array<std::uint64_t, 1> { cols });
-        if (!rowOpt || !isNativeQuant(ref->info->type)) {
+        if (!rowOpt) {
             return std::unexpected(detail::runnerError("Unsupported DeltaNet qkv_gate type for TP", "unsupported_type"));
         }
         const std::size_t rowB       = static_cast<std::size_t>(*rowOpt);
@@ -1842,15 +1880,10 @@ struct RunnerInitOps {
             std::memcpy(packed.data() + dstR * rowB, ref->data.data() + src * rowB, sh.localKeyDim * rowB);
             dstR += sh.localKeyDim;
         }
-        const ApiBuf id = uploadBytesOn(*runner.m_devices[rank].backend, packed);
-        if (!id) {
-            return std::unexpected(id.error());
-        }
-        out = DeviceWeight { .id = *id, .type = ref->info->type, .rows = outRows, .cols = cols };
-        return { };
+        return uploadPackedShardMatrix(*runner.m_devices[rank].backend, ref->info->type, packed, { outRows, cols }, out);
     }
 
-    /// @brief Uploads a cyclically sharded DeltaNet `ssm_beta_alpha` tensor (`REQ-008`, `REQ-019-01`).
+    /// @brief Uploads a cyclically sharded DeltaNet `ssm_beta_alpha` tensor (`REQ-008`, `REQ-019-01`, `REQ-019-06`).
     [[nodiscard]] static ApiVoid uploadDeltaNetBetaAlphaShardOn(
         const Qwen4ExpModelRunner& runner,
         const TpShapes& sh,
@@ -1865,7 +1898,7 @@ struct RunnerInitOps {
         const Qwen4ExpConfig& c                                    = runner.m_config;
         const std::size_t cols                                     = static_cast<std::size_t>(ref->info->dimensions[0]);
         const std::expected<std::uint64_t, gguf::ErrorCode> rowOpt = gguf::computeTensorByteSize(ref->info->type, std::array<std::uint64_t, 1> { cols });
-        if (!rowOpt || !isNativeQuant(ref->info->type)) {
+        if (!rowOpt) {
             return std::unexpected(detail::runnerError("Unsupported DeltaNet beta_alpha type for TP", "unsupported_type"));
         }
         const std::size_t rowB = static_cast<std::size_t>(*rowOpt);
@@ -1879,12 +1912,7 @@ struct RunnerInitOps {
             std::memcpy(packed.data() + dstR * rowB, ref->data.data() + (c.ssmTimeStepRank + rep * c.ssmGroupCount + rank * sh.localSsmG) * rowB, sh.localSsmG * rowB);
             dstR += sh.localSsmG;
         }
-        const ApiBuf id = uploadBytesOn(*runner.m_devices[rank].backend, packed);
-        if (!id) {
-            return std::unexpected(id.error());
-        }
-        out = DeviceWeight { .id = *id, .type = ref->info->type, .rows = sh.localSsmV * 2, .cols = cols };
-        return { };
+        return uploadPackedShardMatrix(*runner.m_devices[rank].backend, ref->info->type, packed, { sh.localSsmV * 2, cols }, out);
     }
 
     /// @brief Uploads a cyclically sharded DeltaNet `ssm_conv1d` tensor (`REQ-008`, `REQ-019-01`).
@@ -1965,7 +1993,7 @@ struct RunnerInitOps {
         const std::size_t cols  = static_cast<std::size_t>(ref->info->dimensions[0]);
         const std::size_t rows  = static_cast<std::size_t>(ref->info->dimensions[1]);
         const std::size_t qBlk  = quantBlockSize(ref->info->type);
-        if ((qBlk == 0) || ((sh.localKeyDim % qBlk) != 0) || ((cols % qBlk) != 0) || !isNativeQuant(ref->info->type)) {
+        if ((qBlk == 0) || ((sh.localKeyDim % qBlk) != 0) || ((cols % qBlk) != 0)) {
             return std::unexpected(detail::runnerError("Unaligned DeltaNet ssm_out for TP", "unaligned_tp_slice"));
         }
         const std::expected<std::uint64_t, gguf::ErrorCode> srcRowOpt = gguf::computeTensorByteSize(ref->info->type, std::array<std::uint64_t, 1> { cols });
@@ -1984,12 +2012,7 @@ struct RunnerInitOps {
                 std::memcpy(packed.data() + r * dstRowB + rep * segB, ref->data.data() + r * srcRowB + offB, segB);
             }
         }
-        const ApiBuf id = uploadBytesOn(*runner.m_devices[rank].backend, packed);
-        if (!id) {
-            return std::unexpected(id.error());
-        }
-        out = DeviceWeight { .id = *id, .type = ref->info->type, .rows = rows, .cols = sh.localValDim };
-        return { };
+        return uploadPackedShardMatrix(*runner.m_devices[rank].backend, ref->info->type, packed, { rows, sh.localValDim }, out);
     }
 
     /// @brief Uploads a row-sharded 3D MoE tensor (`gate_exps`/`up_exps`) (`REQ-008`, `REQ-019-01`).
@@ -2096,11 +2119,11 @@ struct RunnerInitOps {
         if (!hasQsaTensors(*runner.m_model, runner.m_config, runner.m_options, pfx, layerCr)) {
             return { };
         }
-        const ApiVoid ok4 = uploadDeviceOn(devB, *runner.m_model, pfx + "indexer.k_proj.weight", target.indexKProj, true);
+        const ApiVoid ok4 = uploadDeviceOn(devB, *runner.m_model, pfx + "indexer.k_proj.weight", target.indexKProj);
         if (!ok4) {
             return ok4;
         }
-        const ApiVoid ok3 = uploadDeviceOn(devB, *runner.m_model, pfx + "indexer.q_proj.weight", target.indexQProj, true);
+        const ApiVoid ok3 = uploadDeviceOn(devB, *runner.m_model, pfx + "indexer.q_proj.weight", target.indexQProj);
         if (!ok3) {
             return ok3;
         }
@@ -2133,11 +2156,11 @@ struct RunnerInitOps {
         const std::string& pfx,
         LayerWeights& layer)
     {
-        const ApiVoid ok6 = uploadDeviceOn(devB, model, pfx + "ple_key.weight", layer.pleKey, true);
+        const ApiVoid ok6 = uploadDeviceOn(devB, model, pfx + "ple_key.weight", layer.pleKey);
         if (!ok6) {
             return ok6;
         }
-        const ApiVoid ok5 = uploadDeviceOn(devB, model, pfx + "ple_value.weight", layer.pleValue, true);
+        const ApiVoid ok5 = uploadDeviceOn(devB, model, pfx + "ple_value.weight", layer.pleValue);
         if (!ok5) {
             return ok5;
         }
@@ -2207,12 +2230,81 @@ struct RunnerInitOps {
             if ((b.info().kind == compute::BackendKind::CpuReference) || (b.deviceGlobalMemBytes() == 0)) {
                 continue;
             }
-            anyGpu                        = true;
-            constexpr std::size_t reserve = 2048ULL * 1024ULL * 1024ULL;
-            const std::size_t baseMem     = (topo.freeMemBytes > 0) ? topo.freeMemBytes : b.deviceGlobalMemBytes();
-            minGpuBudget                  = std::min(minGpuBudget, (baseMem > reserve) ? (baseMem - reserve) : 0);
+            anyGpu                    = true;
+            const bool hasDfOnRank    = (r == runner.m_dflashDeviceIdx) && !runner.m_options.dflashModelPath.empty();
+            const std::size_t reserve = (2048ULL * 1024ULL * 1024ULL) + (hasDfOnRank ? (1600ULL * 1024ULL * 1024ULL) : 0ULL);
+            const std::size_t baseMem = (topo.freeMemBytes > 0) ? topo.freeMemBytes : b.deviceGlobalMemBytes();
+            minGpuBudget              = std::min(minGpuBudget, (baseMem > reserve) ? (baseMem - reserve) : 0);
         }
         return { minGpuBudget, anyGpu };
+    }
+
+    /// @brief Selects the TP rank with the largest free VRAM headroom for host-bound PLE tensors (`REQ-019-01`).
+    [[nodiscard]] static std::size_t selectPleDeviceRank(const Qwen4ExpModelRunner& runner) noexcept
+    {
+        std::size_t bestRank = 0U;
+        std::size_t bestMem  = 0U;
+        for (std::size_t r = 0U; r < runner.m_devices.size(); ++r) {
+            const compute::Backend& b              = *runner.m_devices[r].backend;
+            const compute::DeviceTopologyInfo topo = b.deviceTopology();
+            const std::size_t avail                = (topo.freeMemBytes > 0U) ? topo.freeMemBytes : b.deviceGlobalMemBytes();
+            if (avail > bestMem) {
+                bestMem  = avail;
+                bestRank = r;
+            }
+        }
+        return bestRank;
+    }
+
+    /// @brief Computes per-rank free VRAM headrooms for TP LM head partitioning (`REQ-008`, `REQ-019-01`).
+    [[nodiscard]] static std::pair<std::vector<std::size_t>, std::size_t> computeTpRankHeadrooms(
+        const Qwen4ExpModelRunner& runner,
+        const TpShapes& sh)
+    {
+        std::vector<std::size_t> headroom(sh.tp, 0U);
+        std::size_t totalHeadroom = 0U;
+        for (std::size_t r = 0U; r < sh.tp; ++r) {
+            const compute::Backend& b = *runner.m_devices[r].backend;
+            if ((b.info().kind == compute::BackendKind::CpuReference) || (b.deviceGlobalMemBytes() == 0U)) {
+                return { headroom, 0U };
+            }
+            const compute::DeviceTopologyInfo topo = b.deviceTopology();
+            const std::size_t baseMem              = (topo.freeMemBytes > 0U) ? topo.freeMemBytes : b.deviceGlobalMemBytes();
+            const bool hasDf                       = (r == runner.m_dflashDeviceIdx) && !runner.m_options.dflashModelPath.empty();
+            const bool hasPle                      = (r == runner.m_pleDeviceIdx) && sh.hasAnyPle;
+            const std::size_t reserve              = (hasDf ? (640ULL * 1024ULL * 1024ULL) : 0ULL) + (hasPle ? (160ULL * 1024ULL * 1024ULL) : 0ULL);
+            headroom[r]                            = (baseMem > reserve) ? (baseMem - reserve) : 1U;
+            totalHeadroom += headroom[r];
+        }
+        return { std::move(headroom), totalHeadroom };
+    }
+
+    /// @brief Computes VRAM-proportional, 256-row-aligned TP LM head row counts (`REQ-008`, `REQ-019-01`).
+    [[nodiscard]] static std::vector<std::size_t> computeTpVocabCounts(
+        const Qwen4ExpModelRunner& runner,
+        const TpShapes& sh)
+    {
+        const std::size_t vocab = runner.m_config.vocabSize;
+        std::vector<std::size_t> counts(sh.tp, vocab / sh.tp);
+        const std::pair<std::vector<std::size_t>, std::size_t> hr = computeTpRankHeadrooms(runner, sh);
+        if ((sh.tp <= 1U) || (hr.second == 0U)) {
+            const std::size_t rem = vocab % sh.tp;
+            for (std::size_t r = 0U; r < rem; ++r) {
+                ++counts[r];
+            }
+            return counts;
+        }
+        const std::size_t minRows = vocab / (4U * sh.tp);
+        std::size_t remaining     = vocab;
+        for (std::size_t r = 0U; r + 1U < sh.tp; ++r) {
+            const std::size_t maxRows = remaining - minRows * (sh.tp - 1U - r);
+            const std::size_t raw     = std::clamp((vocab * hr.first[r]) / hr.second, minRows, maxRows);
+            const std::size_t aligned = (raw / 256U) * 256U;
+            counts[r]                 = (aligned >= minRows) ? aligned : raw;
+            remaining -= counts[r];
+        }
+        counts[sh.tp - 1U] = remaining;
+        return counts;
     }
 
     /// @brief Loads replicated output HC and row-sharded LM head across TP ranks (`REQ-008`, `REQ-019-01`).
@@ -2228,13 +2320,12 @@ struct RunnerInitOps {
         runner.m_outputHcUpShards.resize(sh.tp);
         runner.m_lmHeadShards.resize(sh.tp);
         runner.m_lmHeadRowOffsets.resize(sh.tp);
-        const std::string_view lmHeadName = hasOutputWeight ? "output.weight" : "token_embd.weight";
-        const std::size_t baseVocab       = runner.m_config.vocabSize / sh.tp;
-        const std::size_t remVocab        = runner.m_config.vocabSize % sh.tp;
-        std::size_t vOff                  = 0;
+        const std::string_view lmHeadName   = hasOutputWeight ? "output.weight" : "token_embd.weight";
+        const std::vector<std::size_t> rows = computeTpVocabCounts(runner, sh);
+        std::size_t vOff                    = 0;
         for (std::size_t r = 0; r < sh.tp; ++r) {
             compute::Backend& devB       = *runner.m_devices[r].backend;
-            const std::size_t vCount     = baseVocab + static_cast<unsigned long>(((r < remVocab) ? 1 : 0));
+            const std::size_t vCount     = rows[r];
             runner.m_lmHeadRowOffsets[r] = vOff;
             if (!uploadF32VecOn(devB, runner.m_outputHcNorm, runner.m_outputHcNormShards[r])) {
                 return std::unexpected(detail::runnerError("Failed to upload TP output_hc_norm", "upload_failed"));
@@ -2334,13 +2425,16 @@ struct RunnerInitOps {
         if (!ok) {
             return ok;
         }
-        const std::expected<BufId, compute::ErrorCode> kc = devB.allocate(runner.m_options.maxContextTokens * sh.localKvRowBytes);
-        const std::expected<BufId, compute::ErrorCode> vc = devB.allocate(runner.m_options.maxContextTokens * sh.localKvRowBytes);
+        const std::size_t growStep                        = std::max<std::size_t>(1, runner.m_options.kvGrowStep);
+        const std::size_t initKvCap                       = runner.m_options.kvGrow ? std::min<std::size_t>(runner.m_options.maxContextTokens, growStep) : runner.m_options.maxContextTokens;
+        const std::expected<BufId, compute::ErrorCode> kc = devB.allocate(initKvCap * sh.localKvRowBytes);
+        const std::expected<BufId, compute::ErrorCode> vc = devB.allocate(initKvCap * sh.localKvRowBytes);
         if (!kc || !vc) {
             return std::unexpected(detail::runnerError("Failed to allocate TP KV cache", "alloc_failed"));
         }
         target.kCache.value = kc->value;
         target.vCache.value = vc->value;
+        target.kvCapacity   = initKvCap;
         return { };
     }
 
@@ -2486,7 +2580,7 @@ struct RunnerInitOps {
         const Qwen4ExpConfig& c = runner.m_config;
         const std::string pfx   = "blk." + std::to_string(i) + ".";
         LayerWeights& layer     = runner.m_layers[i];
-        layer.deviceIdx         = 0;
+        layer.deviceIdx         = runner.m_pleDeviceIdx;
         layer.isRecurrent       = c.recurrentLayers[i];
         layer.hasPle            = c.pleLayers[i];
         layer.shards.resize(sh.tp);
@@ -2495,7 +2589,7 @@ struct RunnerInitOps {
             return ok2;
         }
         if (layer.hasPle) {
-            const ApiVoid ok = loadPpLayerPle(*runner.m_devices[0].backend, *runner.m_model, c, pfx, layer);
+            const ApiVoid ok = loadPpLayerPle(*runner.m_devices[runner.m_pleDeviceIdx].backend, *runner.m_model, c, pfx, layer);
             if (!ok.has_value()) {
                 return ok;
             }
@@ -2842,7 +2936,7 @@ struct RunnerInitOps {
             return std::unexpected(detail::runnerError("Failed to allocate TP expert index buffer", "alloc_failed"));
         }
         slot.bufExpIds.value = expIdsBuf->value;
-        if ((rank == 0) && sh.hasAnyPle && (sh.pleTotalDim > 0)) {
+        if ((rank == runner.m_pleDeviceIdx) && sh.hasAnyPle && (sh.pleTotalDim > 0)) {
             const std::array<std::pair<std::size_t, BufId*>, 5> pleSpecs { {
                 { sh.pleTotalDim, &slot.bufPleEmb },
                 { sh.hcDim, &slot.bufPleKey },
@@ -2871,8 +2965,11 @@ struct RunnerInitOps {
             return qsa;
         }
         resizeHostBuffers(runner, sh.hcDim, sh.pleTotalDim, sh.hasAnyPle);
-        runner.m_hTpPartials.assign(sh.tp, std::vector<float>(runner.m_config.hiddenDim));
-        runner.m_hTpPartialsF16.assign(sh.tp, std::vector<std::uint16_t>(runner.m_config.hiddenDim));
+        const std::size_t batchCap = std::clamp<std::size_t>(runner.m_options.maxPrefillBatch, 1U, Qwen4ExpModelRunner::kMaxPrefillBatch);
+        runner.m_hTpPartials.assign(sh.tp, std::vector<float>(batchCap * runner.m_config.hiddenDim));
+        runner.m_hTpPartialsF16.assign(sh.tp, std::vector<std::uint16_t>(batchCap * runner.m_config.hiddenDim));
+        runner.m_hTpReduced.assign(batchCap * runner.m_config.hiddenDim, 0.0F);
+        runner.m_hTpReducedF16.assign(batchCap * runner.m_config.hiddenDim, 0U);
         runner.m_tpResults.assign(sh.tp, ApiVoid { });
         return { };
     }
@@ -2885,8 +2982,8 @@ struct RunnerInitOps {
         const std::string& pfx) noexcept
     {
         const std::size_t histLen = (c.pleConvKernel > 1U) ? static_cast<std::size_t>(c.pleConvKernel - 1U) * c.pleNgramSize : 0U;
-        return tensorDeviceBytes(model, pfx + "ple_key.weight", true)
-            + tensorDeviceBytes(model, pfx + "ple_value.weight", true)
+        return tensorDeviceBytes(model, pfx + "ple_key.weight")
+            + tensorDeviceBytes(model, pfx + "ple_value.weight")
             + tensorDeviceBytes(model, pfx + "ple_norm_key.weight", true)
             + tensorDeviceBytes(model, pfx + "ple_norm_query.weight", true)
             + tensorDeviceBytes(model, pfx + "ple_norm_conv.weight", true)
@@ -2954,8 +3051,8 @@ struct RunnerInitOps {
             return 0U;
         }
         const std::size_t maxPools = opts.maxContextTokens / layerCr + 1U;
-        return tensorDeviceBytes(model, pfx + "indexer.k_proj.weight", true)
-            + tensorDeviceBytes(model, pfx + "indexer.q_proj.weight", true)
+        return tensorDeviceBytes(model, pfx + "indexer.k_proj.weight")
+            + tensorDeviceBytes(model, pfx + "indexer.q_proj.weight")
             + tensorDeviceBytes(model, pfx + "indexer.k_norm.weight", true)
             + tensorDeviceBytes(model, pfx + "indexer.q_norm.weight", true)
             + (16ULL * c.indexerKeyLength * sizeof(float))
@@ -2977,8 +3074,9 @@ struct RunnerInitOps {
             + tensorDeviceBytes(model, "output_hc_up.weight")
             + (lmBytes / sh.tp)
             + kScratchBytes;
+        const std::size_t initKvCap = opts.kvGrow ? std::min<std::size_t>(opts.maxContextTokens, std::max<std::size_t>(1, opts.kvGrowStep)) : opts.maxContextTokens;
         for (std::uint32_t i = 0; i < c.numLayers; ++i) {
-            total += measureTpDenseLayerBytes(model, c, sh, i, opts.maxContextTokens);
+            total += measureTpDenseLayerBytes(model, c, sh, i, initKvCap);
             total += measureTpQsaBytes(model, c, opts, i);
         }
         return total;
@@ -3029,20 +3127,70 @@ struct RunnerInitOps {
         runner.m_outputDeviceIdx = 0;
     }
 
-    /// @brief Completes tensor-parallel initialization (`REQ-008`, `REQ-019-01`).
+    /// @brief Auto-clamps TP prefill chunk size after weight load when remaining GPU budget is tight (`< 2 GiB`, `REQ-019-06`).
+    static void clampTpPrefillBatchAfterLoad(
+        Qwen4ExpModelRunner& runner,
+        std::size_t usedPerRank,
+        std::pair<std::size_t, bool> gpuBudget) noexcept
+    {
+        if (!gpuBudget.second) {
+            return;
+        }
+        const std::size_t remaining = gpuBudget.first - std::min(gpuBudget.first, usedPerRank);
+        if (remaining < (2ULL * 1024ULL * 1024ULL * 1024ULL)) {
+            runner.m_options.maxPrefillBatch = std::min<std::size_t>(runner.m_options.maxPrefillBatch, 512U);
+        }
+    }
+
+    /// @brief Loads either DFlash2 (with full LM head on GPU 1) or native MTP for TP mode (`REQ-019-06`, `REQ-021-02`).
+    [[nodiscard]] static ApiVoid loadTpSpecHead(
+        Qwen4ExpModelRunner& runner,
+        const TpShapes& sh,
+        std::size_t used,
+        std::pair<std::size_t, bool> gpuBudget,
+        bool hasOutputWeight)
+    {
+        if (runner.m_options.dflashModelPath.empty()) {
+            return loadTpMtp(runner, sh, used, gpuBudget);
+        }
+        // REQ-021-02: pin DFlash2 and full unsharded LM head onto GPU 1 in TP mode.
+        const std::string_view lmName = hasOutputWeight ? "output.weight" : "token_embd.weight";
+        const ApiVoid lmOk            = uploadDeviceOn(*runner.m_devices[runner.m_dflashDeviceIdx].backend, *runner.m_model, lmName, runner.m_dflashLmHead);
+        return lmOk.has_value() ? loadDflashDrafter(runner) : lmOk;
+    }
+
+    /// @brief Auto-clamps TP prefill chunk size before scratch allocation when any GPU has `< 14 GiB` free VRAM (`REQ-019-06`).
+    static void clampTpPrefillBatchForFreeVram(Qwen4ExpModelRunner& runner) noexcept
+    {
+        constexpr std::size_t kTightFreeVram = 14ULL * 1024ULL * 1024ULL * 1024ULL;
+        for (const DeviceSlot& slot : runner.m_devices) {
+            const compute::Backend& b = *slot.backend;
+            if ((b.info().kind == compute::BackendKind::CpuReference) || (b.deviceGlobalMemBytes() == 0U)) {
+                continue;
+            }
+            const compute::DeviceTopologyInfo topo = b.deviceTopology();
+            const std::size_t freeBytes            = (topo.freeMemBytes > 0U) ? topo.freeMemBytes : b.deviceGlobalMemBytes();
+            if (freeBytes < kTightFreeVram) {
+                runner.m_options.maxPrefillBatch = std::min<std::size_t>(runner.m_options.maxPrefillBatch, 512U);
+                return;
+            }
+        }
+    }
+
+    /// @brief Completes tensor-parallel initialization (`REQ-008`, `REQ-019-01`, `REQ-021-02`).
     [[nodiscard]] static ApiVoid initializeTensorParallel(
         Qwen4ExpModelRunner& runner,
         const LayerFootprints& fp,
         bool hasOutputWeight)
     {
-        if (!runner.m_options.dflashModelPath.empty()) {
-            return std::unexpected(detail::runnerError("DFlash2 is not supported in tensor-parallel mode", "unsupported_mode"));
-        }
         const std::expected<TpShapes, herald::types::APIError> sh = validateTpShapes(runner.m_config, runner.m_options, runner.m_devices.size());
         if (!sh.has_value()) {
             return std::unexpected(sh.error());
         }
+        runner.m_dflashDeviceIdx = runner.m_devices.size() - 1U;
+        runner.m_pleDeviceIdx    = selectPleDeviceRank(runner);
         applyTpShapes(runner, *sh);
+        clampTpPrefillBatchForFreeVram(runner);
         const ApiVoid ok2 = bindHost(*runner.m_model, "token_embd.weight", runner.m_tokEmbd);
         if (!ok2.has_value()) {
             return ok2;
@@ -3060,13 +3208,14 @@ struct RunnerInitOps {
         if (!used.has_value()) {
             return std::unexpected(used.error());
         }
+        clampTpPrefillBatchAfterLoad(runner, *used, gpuBudget);
         const ApiVoid sc = allocAllTpScratch(runner, *sh);
         if (!sc.has_value()) {
             return sc;
         }
-        const ApiVoid mtp = loadTpMtp(runner, *sh, *used, gpuBudget);
-        if (!mtp.has_value()) {
-            return mtp;
+        const ApiVoid specOk = loadTpSpecHead(runner, *sh, *used, gpuBudget, hasOutputWeight);
+        if (!specOk.has_value()) {
+            return specOk;
         }
         if (sh->hasAnyPle) {
             finalizePleTable(runner);
@@ -3091,11 +3240,11 @@ struct RunnerInitOps {
         const std::size_t dispOff              = primaryMulti ? (2600ULL * 1024ULL * 1024ULL) : 0ULL;
         const std::size_t fallbackFree         = totalGlobalMem - std::min(totalGlobalMem, dispOff);
         const std::size_t baseFree             = (topo.freeMemBytes > 0U) ? topo.freeMemBytes : fallbackFree;
-        std::size_t dispHeadroom               = 0U;
-        if (primaryMulti && (topo.freeMemBytes > 0U) && ((topo.freeMemBytes * 10ULL) < (totalGlobalMem * 9ULL))) {
-            dispHeadroom = 1024ULL * 1024ULL * 1024ULL;
-        }
-        const std::size_t reserve = baseReserve + dispHeadroom;
+        // Reserve extra VRAM headroom on any device already carrying display/external allocations
+        // regardless of enumeration index (REQ-008, REQ-019-01).
+        const bool hasExternalVramUse  = (topo.freeMemBytes > 0U) && ((topo.freeMemBytes * 10ULL) < (totalGlobalMem * 9ULL));
+        const std::size_t dispHeadroom = hasExternalVramUse ? (1536ULL * 1024ULL * 1024ULL) : 0ULL;
+        const std::size_t reserve      = baseReserve + dispHeadroom;
         return baseFree - std::min(baseFree, reserve);
     }
 
@@ -3681,16 +3830,17 @@ struct RunnerInitOps {
     {
         releaseTpOutputShards(runner);
         for (LayerWeights& layer : runner.m_layers) {
-            if (!runner.m_devices.empty() && (runner.m_devices[0].backend != nullptr)) {
-                compute::Backend& b0 = *runner.m_devices[0].backend;
-                freeBuf(b0, layer.pleKey.id);
-                freeBuf(b0, layer.pleValue.id);
-                freeBuf(b0, layer.pleNormKeyDev);
-                freeBuf(b0, layer.pleNormQueryDev);
-                freeBuf(b0, layer.pleNormConvDev);
-                freeBuf(b0, layer.pleConv1dDev);
-                freeBuf(b0, layer.pleConvRingDev);
-                freeBuf(b0, layer.pleConvRingPrevDev);
+            const std::size_t pleDev = (runner.m_pleDeviceIdx < runner.m_devices.size()) ? runner.m_pleDeviceIdx : 0U;
+            if (!runner.m_devices.empty() && (runner.m_devices[pleDev].backend != nullptr)) {
+                compute::Backend& bPle = *runner.m_devices[pleDev].backend;
+                freeBuf(bPle, layer.pleKey.id);
+                freeBuf(bPle, layer.pleValue.id);
+                freeBuf(bPle, layer.pleNormKeyDev);
+                freeBuf(bPle, layer.pleNormQueryDev);
+                freeBuf(bPle, layer.pleNormConvDev);
+                freeBuf(bPle, layer.pleConv1dDev);
+                freeBuf(bPle, layer.pleConvRingDev);
+                freeBuf(bPle, layer.pleConvRingPrevDev);
             }
             for (LayerShard& sh : layer.shards) {
                 if ((sh.deviceIdx < runner.m_devices.size()) && (runner.m_devices[sh.deviceIdx].backend != nullptr)) {
@@ -3709,7 +3859,8 @@ struct RunnerInitOps {
         }
         std::expected<std::unique_ptr<DFlash2Drafter>, herald::types::APIError> dflash = DFlash2Drafter::loadFromFile(
             runner.m_options.dflashModelPath,
-            runner.m_devices[runner.m_outputDeviceIdx].backend);
+            runner.m_devices[runner.m_dflashDeviceIdx].backend,
+            runner.m_options.maxContextTokens);
         if (!dflash) {
             return std::unexpected(dflash.error());
         }
@@ -3727,6 +3878,15 @@ struct RunnerInitOps {
         }
         runner.m_dflash = std::move(*dflash);
         return { };
+    }
+
+    /// @brief Releases optional DFlash2 drafter and pinned LM head copy (`REQ-021-02`).
+    static void releaseDflashResources(Qwen4ExpModelRunner& runner) noexcept
+    {
+        runner.m_dflash.reset();
+        if ((runner.m_dflashDeviceIdx < runner.m_devices.size()) && (runner.m_devices[runner.m_dflashDeviceIdx].backend != nullptr)) {
+            freeBuf(*runner.m_devices[runner.m_dflashDeviceIdx].backend, runner.m_dflashLmHead.id);
+        }
     }
 
     /// @brief Validates backend list, context limit, and parses model config + tokenizer (`REQ-019-01`).
@@ -3826,7 +3986,8 @@ struct RunnerInitOps {
         if (!mtp) {
             return mtp;
         }
-        const ApiVoid df = loadDflashDrafter(runner);
+        runner.m_dflashDeviceIdx = runner.m_outputDeviceIdx;
+        const ApiVoid df         = loadDflashDrafter(runner);
         if (!df) {
             return df;
         }
@@ -3921,7 +4082,7 @@ void Qwen4ExpModelRunner::releaseBuffers() noexcept
         }
     }
     RunnerInitOps::releaseMtpBlock(*this);
-    m_dflash.reset();
+    RunnerInitOps::releaseDflashResources(*this);
     for (DeviceSlot& d : m_devices) {
         if (d.backend) {
             RunnerInitOps::releaseDeviceCoreScratch(*d.backend, d);
@@ -3988,6 +4149,8 @@ void Qwen4ExpModelRunner::releaseSlot() noexcept
 
 void Qwen4ExpModelRunner::cancelQueuedSlots() noexcept
 {
+    // Signal active prefill/decode loops to exit promptly before waking queued waiters (REQ-014-03).
+    m_shutdownRequested.store(true, std::memory_order_release);
     m_admission.shutdown();
 }
 

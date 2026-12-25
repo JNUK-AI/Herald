@@ -35,7 +35,13 @@ namespace {
         }
         return (gateType == gguf::TensorType::Q4_K)
             || (gateType == gguf::TensorType::Q5_K)
-            || (gateType == gguf::TensorType::IQ4_XS);
+            || (gateType == gguf::TensorType::IQ4_XS)
+            || (gateType == gguf::TensorType::IQ2_XXS)
+            || (gateType == gguf::TensorType::IQ2_XS)
+            || (gateType == gguf::TensorType::IQ2_S)
+            || (gateType == gguf::TensorType::IQ3_XXS)
+            || (gateType == gguf::TensorType::IQ3_S)
+            || (gateType == gguf::TensorType::IQ1_M);
     }
 
     /// @brief Descriptor for batched `matMat` kernel dispatch (`REQ-019-05`).
@@ -86,6 +92,8 @@ namespace {
             return backend.matMatQ5K({ call.dst, call.id, call.mat, call.rows, call.cols, call.batch });
         case gguf::TensorType::Q6_K:
             return backend.matMatQ6K({ call.dst, call.id, call.mat, call.rows, call.cols, call.batch });
+        case gguf::TensorType::IQ4_XS:
+            return backend.matMatIQ4XS({ call.dst, call.id, call.mat, call.rows, call.cols, call.batch });
         default:
             return std::unexpected(compute::ErrorCode::NotSupported);
         }
@@ -310,12 +318,43 @@ struct BatchOps {
         });
     }
 
+    /// @brief Returns `true` when any device MoE layer on `dev` requires unfused `bufBatchMoeUp` (`REQ-019-05`).
+    [[nodiscard]] static bool deviceNeedsBatchMoeUp(const Qwen4ExpModelRunner& runner, const DeviceSlot& dev) noexcept
+    {
+        const auto needsUnfused = [](const LayerWeights& layer) noexcept {
+            return !supportsFusedMoeSwiGluBatch(layer.gateExps.type, layer.upExps.type);
+        };
+        if (runner.m_tensorParallel) {
+            return std::any_of(runner.m_layers.begin(), runner.m_layers.end(), [&](const LayerWeights& layer) noexcept {
+                if (!needsUnfused(layer)) {
+                    return false;
+                }
+                return std::any_of(layer.shards.begin(), layer.shards.end(), [&](const Qwen4ExpModelRunner::LayerShard& sh) noexcept {
+                    return sh.moeOnDevice ? (&runner.m_devices[sh.deviceIdx] == &dev) : false;
+                });
+            });
+        }
+        const bool trunkNeeds = std::any_of(runner.m_layers.begin(), runner.m_layers.end(), [&](const LayerWeights& layer) noexcept {
+            if (!layer.moeOnDevice) {
+                return false;
+            }
+            return (&runner.m_devices[layer.deviceIdx] == &dev) ? needsUnfused(layer) : false;
+        });
+        if (trunkNeeds) {
+            return true;
+        }
+        if (!runner.m_mtpActive || !runner.m_mtp.has_value()) {
+            return false;
+        }
+        return runner.m_mtp->layer.moeOnDevice ? needsUnfused(runner.m_mtp->layer) : false;
+    }
+
     /// @brief Allocates core Hyper-Connection and MoE batch scratch buffers (`REQ-019-05`).
-    [[nodiscard]] static bool allocCoreBatchBufs(const Qwen4ExpConfig& c, DeviceSlot& dev, const BatchBufDims& d) noexcept
+    [[nodiscard]] static bool allocCoreBatchBufs(const Qwen4ExpConfig& c, DeviceSlot& dev, const BatchBufDims& d, bool needsMoeUp) noexcept
     {
         const std::size_t b    = d.batchCap;
         const std::size_t topK = c.expertUsedCount;
-        const std::array<std::pair<std::size_t, compute::BufferId*>, 15> specs { {
+        const std::array<std::pair<std::size_t, compute::BufferId*>, 14> specs { {
             { b * d.hcDim, &dev.bufBatchResHc },
             { b * d.hcDim, &dev.bufBatchHcIn },
             { b * (c.hcLowRank + c.hcCount), &dev.bufBatchHcLo },
@@ -327,25 +366,20 @@ struct BatchOps {
             { b * topK, &dev.bufBatchExpWeights },
             { b, &dev.bufBatchShGateScalar },
             { b * topK * d.effExpFfn, &dev.bufBatchMoeGate },
-            { b * topK * d.effExpFfn, &dev.bufBatchMoeUp },
             { b * topK * c.hiddenDim, &dev.bufBatchMoeOut },
             { b * d.effShFfn, &dev.bufBatchShGate },
             { b * d.effShFfn, &dev.bufBatchShUp },
         } };
-        return allocF32Table(*dev.backend, specs);
+        return allocF32Table(*dev.backend, specs) && (!needsMoeUp || allocF32IfInvalid(*dev.backend, b * topK * d.effExpFfn, dev.bufBatchMoeUp));
     }
 
     /// @brief Allocates recurrent and full-attention batch scratch buffers (`REQ-019-05`).
     [[nodiscard]] static bool allocLayerBatchBufs(DeviceSlot& dev, const BatchBufDims& d) noexcept
     {
         const std::size_t b = d.batchCap;
-        const std::array<std::pair<std::size_t, compute::BufferId*>, 19> specs { {
+        const std::array<std::pair<std::size_t, compute::BufferId*>, 15> specs { {
             { b * (d.convDim + d.valDim), &dev.bufBatchQkvGate },
-            { b * d.convDim, &dev.bufBatchQkv },
-            { b * d.valDim, &dev.bufBatchZGate },
             { b * d.effSsmV * 2, &dev.bufBatchBetaAlpha },
-            { b * d.effSsmV, &dev.bufBatchBetaRaw },
-            { b * d.effSsmV, &dev.bufBatchAlphaRaw },
             { b * d.convDim, &dev.bufBatchConvOut },
             { b * d.valDim, &dev.bufBatchGdnQ },
             { b * d.valDim, &dev.bufBatchGdnK },
@@ -583,7 +617,8 @@ struct BatchOps {
             return tk2;
         }
         const bool useTiered                                  = (layer.expertRemapDev != compute::invalidBufferId);
-        const std::expected<void, herald::types::APIError> ex = ((batch >= 2) && !useTiered)
+        const bool useGrouped                                 = (batch >= 2U) && !useTiered;
+        const std::expected<void, herald::types::APIError> ex = useGrouped
             ? runMoeGroupedDevice(c, dev, layer, active)
             : runMoeDirectDevice(c, dev, layer, active, useTiered);
         if (!ex) {
@@ -684,27 +719,16 @@ struct BatchOps {
         combineHostMoeOutputs(runner, layer, HostMoeTokenBufs { mixed, shOut, blkOut }, topWeights);
     }
 
-    /// @brief Runs batched QKV/beta/alpha projections and slices for recurrent layers (`REQ-019-05`).
+    /// @brief Runs batched QKV/beta/alpha projections for recurrent layers (`REQ-019-05`).
     [[nodiscard]] static std::expected<void, herald::types::APIError> projectBatchRecurrent(
         const Qwen4ExpModelRunner& runner,
         DeviceSlot& dev,
         const LayerWeights& layer,
         std::size_t batch) noexcept
     {
-        const Qwen4ExpConfig& c                                = runner.m_config;
-        const std::size_t valDim                               = static_cast<std::size_t>(c.ssmTimeStepRank) * c.ssmStateSize;
-        const std::size_t convDim                              = static_cast<std::size_t>(c.ssmGroupCount) * c.ssmStateSize * 2 + valDim;
         const std::expected<void, herald::types::APIError> ok1 = runner.matMat(dev, dev.bufBatchQkvGate, layer.attnQkvGate, dev.bufBatchMixed, batch);
         if (!ok1) {
             return ok1;
-        }
-        const std::expected<void, herald::types::APIError> ok2 = detail::wrapCompute(dev.backend->copyFloatSliceBatch({ dev.bufBatchQkv, dev.bufBatchQkvGate, convDim + valDim, 0, convDim, batch }));
-        if (!ok2) {
-            return ok2;
-        }
-        const std::expected<void, herald::types::APIError> ok3 = detail::wrapCompute(dev.backend->copyFloatSliceBatch({ dev.bufBatchZGate, dev.bufBatchQkvGate, convDim + valDim, convDim, valDim, batch }));
-        if (!ok3) {
-            return ok3;
         }
         return runner.matMat(dev, dev.bufBatchBetaAlpha, layer.ssmBetaAlpha, dev.bufBatchMixed, batch);
     }
@@ -719,23 +743,17 @@ struct BatchOps {
         const Qwen4ExpConfig& c                                 = runner.m_config;
         const std::size_t valDim                                = static_cast<std::size_t>(c.ssmTimeStepRank) * c.ssmStateSize;
         const std::size_t convDim                               = static_cast<std::size_t>(c.ssmGroupCount) * c.ssmStateSize * 2 + valDim;
+        const std::size_t qkvGateStride                         = convDim + valDim;
         const std::expected<void, herald::types::APIError> proj = projectBatchRecurrent(runner, dev, layer, batch);
         if (!proj) {
             return proj;
         }
-        const std::expected<void, herald::types::APIError> ok7 = detail::wrapCompute(dev.backend->copyFloatSliceBatch({ dev.bufBatchBetaRaw, dev.bufBatchBetaAlpha, c.ssmTimeStepRank * 2, 0, c.ssmTimeStepRank, batch }));
-        if (!ok7) {
-            return ok7;
-        }
-        const std::expected<void, herald::types::APIError> ok6 = detail::wrapCompute(dev.backend->copyFloatSliceBatch({ dev.bufBatchAlphaRaw, dev.bufBatchBetaAlpha, c.ssmTimeStepRank * 2, c.ssmTimeStepRank, c.ssmTimeStepRank, batch }));
-        if (!ok6) {
-            return ok6;
-        }
-        const std::expected<void, herald::types::APIError> ok5 = detail::wrapCompute(dev.backend->causalConv1dSiluBatch({ dev.bufBatchConvOut, layer.convState, dev.bufBatchQkv, layer.ssmConv1d.id, convDim, c.ssmConvKernel, batch }));
+        // REQ-019-05: strided views eliminate four copyFloatSliceBatch launches per DeltaNet layer.
+        const std::expected<void, herald::types::APIError> ok5 = detail::wrapCompute(dev.backend->causalConv1dSiluBatch({ dev.bufBatchConvOut, layer.convState, dev.bufBatchQkvGate, layer.ssmConv1d.id, convDim, c.ssmConvKernel, batch, qkvGateStride, 0 }));
         if (!ok5) {
             return ok5;
         }
-        const std::expected<void, herald::types::APIError> ok4 = detail::wrapCompute(dev.backend->deltaNetPrepareBatch({ dev.bufBatchGdnQ, dev.bufBatchGdnK, dev.bufBatchGdnV, dev.bufBatchDecay, dev.bufBatchBeta, dev.bufBatchConvOut, dev.bufBatchAlphaRaw, dev.bufBatchBetaRaw, layer.ssmDtBias.id, layer.ssmA.id, c.ssmGroupCount, c.ssmTimeStepRank, c.ssmStateSize, c.rmsEps, batch }));
+        const std::expected<void, herald::types::APIError> ok4 = detail::wrapCompute(dev.backend->deltaNetPrepareBatch({ dev.bufBatchGdnQ, dev.bufBatchGdnK, dev.bufBatchGdnV, dev.bufBatchDecay, dev.bufBatchBeta, dev.bufBatchConvOut, dev.bufBatchBetaAlpha, dev.bufBatchBetaAlpha, layer.ssmDtBias.id, layer.ssmA.id, c.ssmGroupCount, c.ssmTimeStepRank, c.ssmStateSize, c.rmsEps, batch, c.ssmTimeStepRank * 2, c.ssmTimeStepRank, 0 }));
         if (!ok4) {
             return ok4;
         }
@@ -743,7 +761,7 @@ struct BatchOps {
         if (!ok3) {
             return ok3;
         }
-        const std::expected<void, herald::types::APIError> ok2 = detail::wrapCompute(dev.backend->headRmsNormSigmoidMul({ dev.bufBatchGdnOut, dev.bufBatchGdnOut, dev.bufBatchZGate, layer.ssmNorm.id, batch * c.ssmTimeStepRank, c.ssmStateSize, c.rmsEps }));
+        const std::expected<void, herald::types::APIError> ok2 = detail::wrapCompute(dev.backend->headRmsNormSigmoidMul({ dev.bufBatchGdnOut, dev.bufBatchGdnOut, dev.bufBatchQkvGate, layer.ssmNorm.id, batch * c.ssmTimeStepRank, c.ssmStateSize, c.rmsEps, convDim, qkvGateStride, c.ssmTimeStepRank }));
         if (!ok2) {
             return ok2;
         }
@@ -810,11 +828,7 @@ struct BatchOps {
         if (!ok7) {
             return ok7;
         }
-        const std::expected<void, herald::types::APIError> ok6 = detail::wrapCompute(dev.backend->splitInterleaved(dev.bufBatchQ, dev.bufBatchQGate, dev.bufBatchQFull, posBatch.second * c.numQHeads, c.headDim));
-        if (!ok6) {
-            return ok6;
-        }
-        const std::expected<void, herald::types::APIError> ok5 = detail::wrapCompute(dev.backend->headRmsNormRope({ dev.bufBatchQ, dev.bufBatchQ, layer.attnQNorm.id, c.numQHeads, c.headDim, posBatch.first, c.ropeFreqBase, c.ropeDim, posBatch.second, c.rmsEps }));
+        const std::expected<void, herald::types::APIError> ok5 = detail::wrapCompute(dev.backend->qSplitNormRope({ dev.bufBatchQ, dev.bufBatchQGate, dev.bufBatchQFull, layer.attnQNorm.id, c.numQHeads, c.headDim, posBatch.first, c.ropeFreqBase, c.ropeDim, posBatch.second, c.rmsEps }));
         if (!ok5) {
             return ok5;
         }
@@ -1361,7 +1375,8 @@ std::expected<void, herald::types::APIError> Qwen4ExpModelRunner::ensureBatchBuf
         return { };
     }
     const BatchOps::BatchBufDims dims = BatchOps::computeBatchDims(*this);
-    if (!BatchOps::allocCoreBatchBufs(m_config, dev, dims)
+    const bool needsMoeUp             = BatchOps::deviceNeedsBatchMoeUp(*this, dev);
+    if (!BatchOps::allocCoreBatchBufs(m_config, dev, dims, needsMoeUp)
         || !BatchOps::allocLayerBatchBufs(dev, dims)
         || !BatchOps::allocAuxBatchBufs(*this, dev, dims, needsPle)) {
         return std::unexpected(detail::runnerError("Failed to allocate batched prefill scratch buffers", "alloc_failed"));

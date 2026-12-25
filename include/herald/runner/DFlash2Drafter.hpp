@@ -36,7 +36,12 @@ struct DFlash2Config {
     std::uint32_t selectorRank { 0 }; ///< Low-rank path selector width (`dflash.selector_rank`).
     std::uint32_t selectorTopK { 0 }; ///< Candidate count per slot (`dflash.selector_top_k`).
     float logitScale { 1.0F }; ///< Output logit scaling applied before selector (`dflash.logit_scale`).
-    std::uint32_t slidingWindow { 2048 }; ///< KV sliding-window capacity (`dflash.attention.sliding_window`).
+    float embeddingScale { 0.0F }; ///< Optional input embedding scale (`dflash.embedding_scale`).
+    float attentionScale { 0.0F }; ///< Optional KQ attention scale override (`dflash.attention.scale`).
+    float finalLogitSoftcapping { 0.0F }; ///< Optional tanh logit softcap (`dflash.final_logit_softcapping`).
+    std::uint32_t slidingWindow { 0U }; ///< KV sliding-window capacity (`0` = full-context growth).
+    std::uint32_t contextLength { 131074U }; ///< Declared context length (`dflash.context_length`).
+    bool causalAttn { false }; ///< Block-internal causal mask flag (`dflash.attention.causal`).
     std::uint32_t maskTokenId { 0 }; ///< Mask token ID filling draft slots `1..blockSize-1`.
     std::vector<std::uint32_t> targetLayers; ///< Target trunk layer indices tapped into `fc.weight`.
 };
@@ -91,14 +96,16 @@ public:
     /// @brief Loads a DFlash2 GGUF v3 draft model from disk (`REQ-021-01`).
     /// @param[in] path Path to the `dflash` GGUF v3 file.
     /// @param[in] backend Shared compute backend co-located with the target LM head.
+    /// @param[in] maxContextTokens Maximum KV context capacity when sliding-window metadata is absent.
     /// @return Owned `DFlash2Drafter`, or `500` `APIError` on load/validation failure.
     /// @throws std::bad_alloc if internal staging tables fail to allocate.
     [[nodiscard]] static std::expected<std::unique_ptr<DFlash2Drafter>, herald::types::APIError> loadFromFile(
         std::string_view path,
-        std::shared_ptr<compute::Backend> backend)
+        std::shared_ptr<compute::Backend> backend,
+        std::size_t maxContextTokens = 131074U)
     {
         std::unique_ptr<DFlash2Drafter> drafter         = std::make_unique<DFlash2Drafter>(PassKey { });
-        std::expected<void, herald::types::APIError> ok = drafter->initializeFromFile(path, std::move(backend));
+        std::expected<void, herald::types::APIError> ok = drafter->initializeFromFile(path, std::move(backend), maxContextTokens);
         if (!ok) {
             return std::unexpected(ok.error());
         }
@@ -108,14 +115,16 @@ public:
     /// @brief Loads a DFlash2 GGUF v3 draft model from an in-memory buffer (for synthetic tests).
     /// @param[in] buffer Read-only GGUF v3 byte span kept alive by the caller.
     /// @param[in] backend Shared compute backend co-located with the target LM head.
+    /// @param[in] maxContextTokens Maximum KV context capacity when sliding-window metadata is absent.
     /// @return Owned `DFlash2Drafter`, or `500` `APIError` on parse/validation failure.
     /// @throws std::bad_alloc if internal staging tables fail to allocate.
     [[nodiscard]] static std::expected<std::unique_ptr<DFlash2Drafter>, herald::types::APIError> loadFromBuffer(
         std::span<const std::byte> buffer,
-        std::shared_ptr<compute::Backend> backend)
+        std::shared_ptr<compute::Backend> backend,
+        std::size_t maxContextTokens = 131074U)
     {
         std::unique_ptr<DFlash2Drafter> drafter         = std::make_unique<DFlash2Drafter>(PassKey { });
-        std::expected<void, herald::types::APIError> ok = drafter->initializeFromBuffer(buffer, std::move(backend));
+        std::expected<void, herald::types::APIError> ok = drafter->initializeFromBuffer(buffer, std::move(backend), maxContextTokens);
         if (!ok) {
             return std::unexpected(ok.error());
         }
@@ -232,29 +241,35 @@ private:
     /// @brief Initialises this drafter from a GGUF file on disk (`REQ-021-01`).
     /// @param[in] path Path to the `dflash` GGUF v3 file.
     /// @param[in] backend Shared compute backend.
+    /// @param[in] maxContextTokens Maximum KV context capacity when sliding-window metadata is absent.
     /// @return Empty expected on success, or `APIError`.
     /// @throws std::bad_alloc if internal staging tables fail to allocate.
     [[nodiscard]] std::expected<void, herald::types::APIError> initializeFromFile(
         std::string_view path,
-        std::shared_ptr<compute::Backend> backend);
+        std::shared_ptr<compute::Backend> backend,
+        std::size_t maxContextTokens);
 
     /// @brief Initialises this drafter from an in-memory GGUF buffer (`REQ-021-01`).
     /// @param[in] buffer Read-only GGUF v3 byte span.
     /// @param[in] backend Shared compute backend.
+    /// @param[in] maxContextTokens Maximum KV context capacity when sliding-window metadata is absent.
     /// @return Empty expected on success, or `APIError`.
     /// @throws std::bad_alloc if internal staging tables fail to allocate.
     [[nodiscard]] std::expected<void, herald::types::APIError> initializeFromBuffer(
         std::span<const std::byte> buffer,
-        std::shared_ptr<compute::Backend> backend);
+        std::shared_ptr<compute::Backend> backend,
+        std::size_t maxContextTokens);
 
     /// @brief Initialises weights and scratch buffers from a parsed GGUF view (`REQ-021-01`).
     /// @param[in] view Parsed GGUF v3 file view.
     /// @param[in] backend Shared compute backend.
+    /// @param[in] maxContextTokens Maximum KV context capacity when sliding-window metadata is absent.
     /// @return Empty expected on success, or `APIError`.
     /// @throws std::bad_alloc if internal staging tables fail to allocate.
     [[nodiscard]] std::expected<void, herald::types::APIError> initializeFromView(
         const gguf::FileView& view,
-        std::shared_ptr<compute::Backend> backend);
+        std::shared_ptr<compute::Backend> backend,
+        std::size_t maxContextTokens);
 
     /// @brief Uploads a 1D F32 tensor into a device buffer (`REQ-021-01`).
     /// @param[in] view Parsed GGUF file view.
@@ -474,7 +489,25 @@ private:
         std::size_t count,
         std::size_t startPos) noexcept;
 
-    /// @brief Compacts the sliding-window KV cache when near capacity.
+    /// @brief Grows per-layer KV caches geometrically up to `m_maxKvCap` (`REQ-021-01`).
+    /// @param[in] neededCap Minimum required KV slot capacity.
+    /// @return Empty expected on success, or `APIError`.
+    /// @throws None (noexcept).
+    [[nodiscard]] std::expected<void, herald::types::APIError> growKvCaches(std::size_t neededCap) noexcept;
+
+    /// @brief Ensures the lazy compaction scratch buffer can hold `keepBytes` (`REQ-021-01`).
+    /// @param[in] keepBytes Required byte capacity.
+    /// @return Empty expected on success, or `APIError`.
+    /// @throws None (noexcept).
+    [[nodiscard]] std::expected<void, herald::types::APIError> ensureCompactBuffer(std::size_t keepBytes) noexcept;
+
+    /// @brief Compacts per-layer KV caches in-place to retain the trailing window (`REQ-021-01`).
+    /// @param[in] incoming New token count to append (excluding draft block headroom).
+    /// @return Empty expected on success, or `APIError`.
+    /// @throws None (noexcept).
+    [[nodiscard]] std::expected<void, herald::types::APIError> compactKvCaches(std::size_t incoming) noexcept;
+
+    /// @brief Grows or compacts the KV cache when near capacity (`REQ-021-01`).
     /// @param[in] incoming New token count to append (plus draft block headroom).
     /// @return Empty expected on success, or `APIError`.
     /// @throws None (noexcept).
@@ -509,6 +542,8 @@ private:
     std::shared_ptr<compute::Backend> m_backend; ///< Shared compute backend.
     DFlash2Config m_config; ///< Parsed hyperparameters.
     std::size_t m_kvCap { 0 }; ///< Allocated KV cache slot capacity.
+    std::size_t m_maxKvCap { 0 }; ///< Maximum KV cache slot capacity before compaction.
+    std::size_t m_compactCapBytes { 0 }; ///< Allocated byte capacity of `m_bufKvCompact`.
     std::size_t m_kvLen { 0 }; ///< Active committed KV rows in cache.
     std::size_t m_kvStartPos { 0 }; ///< Absolute sequence position of KV slot `0`.
 
@@ -548,6 +583,7 @@ private:
     compute::BufferId m_bufInjK { compute::invalidBufferId }; ///< `[m_injectCap, kvDim]`
     compute::BufferId m_bufInjV { compute::invalidBufferId }; ///< `[m_injectCap, kvDim]`
     compute::BufferId m_bufTailConcat { compute::invalidBufferId }; ///< Tail-slice buffer when `count > slidingWindow`.
+    std::vector<float> m_hDraftEmb; ///< Persistent host staging for async DFlash2 block embedding upload (`REQ-021-01`).
 };
 
 } // namespace herald::runner

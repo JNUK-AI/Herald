@@ -14,6 +14,8 @@
 #include "../../../victorios/userspace/libs/http/src/Parser.cpp"
 #include "../../../victorios/userspace/libs/http/src/Types.cpp"
 #include "../../../victorios/userspace/libs/json/src/Constraint.cpp"
+#include "../../../victorios/userspace/libs/json/src/ConstraintMask.cpp"
+#include "../../../victorios/userspace/libs/json/src/ConstraintSchema.cpp"
 #include "../../../victorios/userspace/libs/json/src/Parser.cpp"
 #include "../../../victorios/userspace/libs/json/src/Schema.cpp"
 #include "../../../victorios/userspace/libs/json/src/Serializer.cpp"

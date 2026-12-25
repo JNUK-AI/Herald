@@ -290,6 +290,43 @@ namespace {
         return false;
     }
 
+    /// @brief Checks without blocking whether the peer socket reported an error or hangup (`REQ-003-03`).
+    /// @details Intentionally ignores `POLLRDHUP`/half-close so clients that call `shutdown(SHUT_WR)`
+    ///          after sending an HTTP request can still read the complete SSE response.
+    /// @param[in] fd Connected client socket descriptor.
+    /// @return `true` if `POLLERR` or `POLLHUP` is asserted.
+    /// @throws None (noexcept).
+    [[nodiscard]] bool isSocketErrorOrHangup(int fd) noexcept
+    {
+        struct pollfd pfd {
+            .fd      = fd,
+            .events  = POLLERR | POLLHUP,
+            .revents = 0
+        };
+        const int rc          = ::poll(&pfd, 1, 0);
+        const auto revents    = static_cast<unsigned int>(pfd.revents);
+        const auto hangupMask = static_cast<unsigned int>(POLLERR | POLLHUP);
+        return (rc > 0) && ((revents & hangupMask) != 0U);
+    }
+
+    /// @brief Writes one HTTP/SSE wire chunk when the peer socket remains healthy (`REQ-003-03`).
+    /// @details Does not suppress writes during graceful server stop so shutdown-woken waiters
+    ///          still receive their HTTP `429 Too Many Requests` envelope (`REQ-014-03`).
+    /// @param[in] fd Connected client socket descriptor.
+    /// @param[in] chunk Serialised wire bytes to transmit.
+    /// @param[in,out] writeOk Cumulative transport health flag.
+    /// @return `true` if transmission succeeded.
+    /// @throws None (noexcept).
+    [[nodiscard]] bool writeClientChunk(int fd, std::string_view chunk, bool& writeOk) noexcept
+    {
+        if (isSocketErrorOrHangup(fd)) {
+            writeOk = false;
+            return false;
+        }
+        writeOk = sendAll(fd, chunk) && writeOk;
+        return writeOk;
+    }
+
 } // namespace
 
 TcpServer::TcpServer(
@@ -502,8 +539,7 @@ void TcpServer::handleClient(int clientFd) noexcept
             }
             bool writeOk    = true;
             const auto sink = [fd, &writeOk](std::string_view chunk) noexcept {
-                writeOk = sendAll(fd, chunk) && writeOk;
-                return writeOk;
+                return writeClientChunk(fd, chunk, writeOk);
             };
             if (framing->status != http::FramingStatus::Complete) {
                 (void)m_server.handleRawRequestWithSink(rxBuffer, sink, false);

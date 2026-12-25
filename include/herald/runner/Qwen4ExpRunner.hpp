@@ -197,10 +197,10 @@ inline constexpr std::size_t kPleMmapHeadroomBytes = 8ULL * 1024ULL * 1024ULL * 
     std::size_t hostMemAvailableBytes) noexcept;
 
 /// @brief Decides whether `--split-mode auto` should choose tensor parallelism over pipeline parallelism (`REQ-019-06`).
-/// @details Returns `false` for fewer than two GPUs, when DFlash2 is enabled, when any GPU sits behind
+/// @details Returns `false` for fewer than two GPUs, when any GPU sits behind
 ///          a narrow PCIe link (`< 12.0 GB/s`), or when free VRAM across GPUs is asymmetric (`min < 0.88 * max`).
 /// @param[in] topologies Per-device topology records reported by compute backends.
-/// @param[in] hasDflash `true` when a DFlash2 draft model is configured.
+/// @param[in] hasDflash `true` when a DFlash2 draft model is configured (supported on GPU 1 in TP mode).
 /// @return `true` when symmetric tensor parallelism is beneficial and safe.
 /// @throws None (noexcept).
 [[nodiscard]] bool shouldUseAutoTensorParallel(
@@ -213,6 +213,7 @@ struct Qwen4ExpRunnerOptions {
     std::size_t maxQueued { 8 }; ///< Maximum queued waiters before immediate `429` (`REQ-014-01`).
     std::uint64_t queueTimeoutMs { 30000 }; ///< Maximum FIFO queue wait time in milliseconds (`REQ-014-01`).
     std::size_t maxContextTokens { 2048 }; ///< Maximum KV cache sequence length allocated per full-attn layer.
+    std::size_t defaultMaxTokens { 16384 }; ///< Default completion token cap when `max_tokens` is omitted (`0` = remaining context, `REQ-019-02`).
     bool kvGrow { true }; ///< Grow-on-demand KV allocation starting at `min(maxContextTokens, kvGrowStep)` (`REQ-019-01`).
     std::size_t kvGrowStep { 8192 }; ///< Token increment used when growing KV caches (`--kv-grow`, `REQ-019-01`).
     bool kvStreaming { true }; ///< Stream overflow sparse Q4_0 KV from `PinnedHostZeroCopy` above VRAM cap (`REQ-019-01`).
@@ -528,9 +529,10 @@ private:
         DeviceWeight attnKNorm; ///< Replicated K norm `[headDim]`.
         compute::BufferId kCache { compute::invalidBufferId }; ///< Sharded key cache.
         compute::BufferId vCache { compute::invalidBufferId }; ///< Sharded value cache.
+        std::size_t kvCapacity { 0 }; ///< Currently allocated token capacity of `kCache`/`vCache` (`--kv-grow`).
         bool hasQsa { false }; ///< `true` when QSA sparse indexer weights & caches are active on this shard (`REQ-019-01`).
-        DeviceWeight indexKProj; ///< Replicated QSA `indexer.k_proj` `[idxDim, hiddenDim]` (`F32`).
-        DeviceWeight indexQProj; ///< Replicated QSA `indexer.q_proj` `[idxHeads * idxDim, hiddenDim]` (`F32`).
+        DeviceWeight indexKProj; ///< Replicated QSA `indexer.k_proj` `[idxDim, hiddenDim]` (device-native precision).
+        DeviceWeight indexQProj; ///< Replicated QSA `indexer.q_proj` `[idxHeads * idxDim, hiddenDim]` (device-native precision).
         DeviceWeight indexKNorm; ///< Replicated QSA `indexer.k_norm` `[idxDim]` (`F32`).
         DeviceWeight indexQNorm; ///< Replicated QSA `indexer.q_norm` `[idxDim]` (`F32`).
         compute::BufferId idxKRawRing { compute::invalidBufferId }; ///< Raw QSA key ring `[16, idxDim]` (`F32`).
@@ -566,8 +568,8 @@ private:
         DeviceWeight hcFfnUp; ///< `[hcDim, hcLowRank]` matrix.
 
         // Optional PLE layer weights (layer 1 on Qwen4-35B-A3B).
-        DeviceWeight pleKey; ///< `F32` (converted from `BF16`) `[hcDim, pleTotalDim]`.
-        DeviceWeight pleValue; ///< `F32` (converted from `BF16`) `[hiddenDim, pleTotalDim]`.
+        DeviceWeight pleKey; ///< Device-native precision (converted from `BF16`) `[hcDim, pleTotalDim]`.
+        DeviceWeight pleValue; ///< Device-native precision (converted from `BF16`) `[hiddenDim, pleTotalDim]`.
         std::vector<float> pleNormKey; ///< Grouped RMSNorm gamma `[hcDim]`.
         std::vector<float> pleNormQuery; ///< Grouped RMSNorm gamma `[hcDim]`.
         std::vector<float> pleNormConv; ///< Grouped RMSNorm gamma `[hcDim]`.
@@ -1092,9 +1094,10 @@ private:
     [[nodiscard]] std::expected<void, herald::types::APIError> runPrefillLayerRange(const PrefillRangeArgs& args);
 
     /// @brief Lazily allocates speculative rollback snapshots and verification logits (`REQ-020-02`).
+    /// @param[in] neededSnaps Minimum number of recurrent snapshot slots required (`[1, kMaxSpecBatch - 1]`).
     /// @return Empty expected on success, or `500` `APIError`.
     /// @throws None (noexcept).
-    [[nodiscard]] std::expected<void, herald::types::APIError> ensureSpecBuffers() noexcept;
+    [[nodiscard]] std::expected<void, herald::types::APIError> ensureSpecBuffers(std::size_t neededSnaps = kMaxSpecBatch - 1U) noexcept;
 
     /// @brief Runs batched speculative verification of `[t0, d_1..d_{k-1}]` capturing snapshots (`REQ-020-02`).
     /// @param[in] tokens Candidate sequence (`2 <= tokens.size() <= kMaxSpecBatch`).
@@ -1336,6 +1339,7 @@ private:
     std::vector<DeviceSlot> m_devices; ///< Ordered pipeline-parallel device slots (`REQ-008`, `REQ-019-01`).
     std::vector<std::size_t> m_perDeviceLayerCounts; ///< Layer counts assigned to each device slot.
     std::size_t m_outputDeviceIdx { 0 }; ///< Device slot owning `output_hc_*`, `lmHead`, and logit buffers.
+    std::size_t m_pleDeviceIdx { 0 }; ///< Device slot hosting PLE weights, rings, and scratch in TP mode (`REQ-019-01`).
     bool m_tensorParallel { false }; ///< `true` when layers are tensor-sharded across `m_devices` (`REQ-008`, `REQ-019-01`).
     std::size_t m_tpSize { 1 }; ///< Active tensor-parallel world size (`1` in PP mode).
     std::size_t m_tpLocalQHeads { 0 }; ///< Per-rank full-attn Q heads in TP mode.
@@ -1351,6 +1355,10 @@ private:
     std::vector<DeviceWeight> m_outputHcUpShards; ///< Replicated output HC up per rank in TP mode.
     std::vector<std::vector<float>> m_hTpPartials; ///< Host FP32 staging buffers per TP rank.
     std::vector<std::vector<std::uint16_t>> m_hTpPartialsF16; ///< Host FP16 staging buffers per TP rank.
+    std::vector<float> m_hTpReduced; ///< Persistent host FP32 reduced staging buffer for async TP broadcasts (`REQ-019-06`).
+    std::vector<std::uint16_t> m_hTpReducedF16; ///< Persistent host FP16 reduced staging buffer for async TP broadcasts (`REQ-019-06`).
+    std::size_t m_dflashDeviceIdx { 0 }; ///< Device slot hosting DFlash2 drafter and tap concat buffer (`REQ-021-02`).
+    DeviceWeight m_dflashLmHead; ///< Full unsharded LM head copy on `m_dflashDeviceIdx` when TP + DFlash2 is active (`REQ-021-02`).
     std::vector<std::thread> m_tpWorkers; ///< Dedicated low-latency workers for TP ranks `1..N-1`.
     std::mutex m_tpMutex; ///< Protects TP worker shutdown/wait fallback.
     std::atomic<std::uint64_t> m_tpGen { 0 }; ///< Monotonic TP dispatch generation counter.
@@ -1361,6 +1369,7 @@ private:
     Qwen4ExpConfig m_config; ///< Parsed hyperparameters.
     Qwen4ExpRunnerOptions m_options; ///< Runtime options.
     AdmissionQueue m_admission; ///< Bounded FIFO request admission queue (`REQ-014-01`).
+    std::atomic<bool> m_shutdownRequested { false }; ///< Cooperative cancellation flag raised on server shutdown (`REQ-014-03`).
     std::mutex m_execMutex; ///< Serializes access to mutable device/host model state.
     std::mt19937_64 m_rng; ///< Sampling PRNG.
     ExpertPool m_expertPool; ///< Persistent thread pool for parallel top-K MoE execution.
@@ -1468,7 +1477,7 @@ private:
     std::atomic<std::size_t> m_prefixCacheEntriesAtomic { 0 }; ///< Lock-free resident snapshot gauge (`REQ-018-05`).
     std::atomic<std::size_t> m_prefixCacheBytesAtomic { 0 }; ///< Lock-free resident snapshot byte gauge (`REQ-018-05`).
     std::atomic<std::uint64_t> m_nextToolCallBatchId { 0 }; ///< Monotonic counter ensuring unique multi-turn tool call IDs (`REQ-013-05`).
-    bool m_specAllocated { false }; ///< `true` once speculative rollback and verify-logit buffers are allocated (`REQ-020-02`).
+    std::size_t m_specSnapCount { 0 }; ///< Number of allocated speculative rollback snapshot slots (`[0, kMaxSpecBatch - 1]`, `REQ-020-02`).
     speculative::ProposerStats m_lastSpecStats { }; ///< Draftless speculative counters from the last request (`REQ-020-02`).
     std::atomic<std::uint64_t> m_specDraftsProposedTotal { 0 }; ///< Lock-free cumulative draftless proposed drafts (`REQ-018-05`, `REQ-020-02`).
     std::atomic<std::uint64_t> m_specDraftsAcceptedTotal { 0 }; ///< Lock-free cumulative draftless accepted drafts (`REQ-018-05`, `REQ-020-02`).

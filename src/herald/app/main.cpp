@@ -81,6 +81,7 @@ struct CliOptions {
     herald::types::PrefixCachePrecision prefixCachePrecision { herald::types::PrefixCachePrecision::F16 }; ///< Prefix cache precision.
     compute::KvCacheType kvCacheType { compute::KvCacheType::F16 }; ///< Active on-device KV cache format.
     std::size_t maxContextTokens { 2048 }; ///< Maximum KV cache context length (`[64, 262144]`).
+    std::size_t defaultMaxTokens { 16384 }; ///< Default completion token cap when `max_tokens` is omitted (`0` = remaining context, `REQ-019-02`).
     bool kvGrow { true }; ///< Grow-on-demand KV cache allocation (`REQ-019-02`).
     bool kvStreaming { true }; ///< Stream overflow KV to pinned host (`REQ-019-02`).
     bool enableThinking { false }; ///< Default thinking mode (`REQ-009`).
@@ -250,7 +251,7 @@ void printUsage()
 {
     std::cout << "Usage: herald [--host <ipv4>] [--port <port>] [--api-key <token>] [--model <gguf-path>] [--model-id <name>] "
                  "[--backend auto|opencl|cpu] [--kernel-profile auto|generic|x86_64/generic|amd/zen3|amd/gfx1200] "
-                 "[--max-context <64..262144>] [--kv-grow|--no-kv-grow] [--kv-streaming|--no-kv-streaming] [--ple-io auto|ram|mmap|pread] [--enable-thinking] [--kv-cache-type f16|q8_0|q4_0|f32] [--prefix-cache-type f16|q8_0|q4_0|f32] "
+                 "[--max-context <64..262144>] [--default-max-tokens <0..262144>] [--kv-grow|--no-kv-grow] [--kv-streaming|--no-kv-streaming] [--ple-io auto|ram|mmap|pread] [--enable-thinking] [--kv-cache-type f16|q8_0|q4_0|f32] [--prefix-cache-type f16|q8_0|q4_0|f32] "
                  "[--prefix-cache-slots <0..64>] [--no-prefix-cache] [--max-connections <n>] [--max-queued <0..64>] "
                  "[--queue-timeout-ms <0..600000>] [--read-timeout-ms <ms>] [--cors-origin <origin>] "
                  "[--keep-alive-timeout-ms <0..600000>] [--max-keep-alive-requests <1..1024>] [--gpus auto|N] [--split-mode auto|layer|tensor] [--tensor-parallel] [--gpu-moe-layers auto|N] [--ubatch <64..2048>] [--moe-profile <path>] [--moe-profile-out <path>] [--pcie-frac <0..1>] [--log-requests|--no-log-requests] [--no-mtp] [--mtp-drafts <1..3>] [--mtp-p-min <0..1>] [--pipeline-windows <1|2>] [--dflash-model <gguf-path>] [--no-qsa] "
@@ -530,6 +531,9 @@ template <typename Enum, typename Fn>
     if (arg == "--max-context") {
         return assignBounded<std::size_t>(val, 64, 262144, opts.maxContextTokens);
     }
+    if (arg == "--default-max-tokens") {
+        return assignBounded<std::size_t>(val, 0, 262144, opts.defaultMaxTokens);
+    }
     if (arg == "--prefix-cache-slots") {
         return assignBounded<std::size_t>(val, 0, 64, opts.prefixCacheSlots);
     }
@@ -756,6 +760,26 @@ void logBackends(std::string_view arch, const std::vector<std::shared_ptr<comput
     return backends;
 }
 
+/// @brief Resolves whether multi-GPU execution uses tensor parallelism (`REQ-019-06`).
+/// @param[in] opts Parsed CLI options.
+/// @param[in] backends Initialised compute backends.
+/// @return `true` when tensor parallelism should be enabled.
+/// @throws std::bad_alloc if collecting topology records fails.
+[[nodiscard]] bool resolveTensorParallelFlag(
+    const CliOptions& opts,
+    const std::vector<std::shared_ptr<compute::Backend>>& backends)
+{
+    if (opts.splitMode != SplitMode::Auto) {
+        return opts.tensorParallel;
+    }
+    std::vector<compute::DeviceTopologyInfo> topos;
+    topos.reserve(backends.size());
+    for (const std::shared_ptr<compute::Backend>& b : backends) {
+        topos.push_back(b->deviceTopology());
+    }
+    return herald::runner::shouldUseAutoTensorParallel(topos, !opts.dflashModelPath.empty());
+}
+
 /// @brief Loads a Qwen4Exp model runner and logs its active configuration (`REQ-019-02`).
 /// @param[in] opts Parsed CLI options.
 /// @param[in] specCfg Validated draftless speculation config.
@@ -768,31 +792,23 @@ void logBackends(std::string_view arch, const std::vector<std::shared_ptr<comput
     std::vector<std::shared_ptr<compute::Backend>> backends)
 {
     herald::runner::Qwen4ExpRunnerOptions q4Opts;
-    q4Opts.maxQueued            = opts.maxQueued;
-    q4Opts.queueTimeoutMs       = opts.queueTimeoutMs;
-    q4Opts.maxContextTokens     = opts.maxContextTokens;
-    q4Opts.kvGrow               = opts.kvGrow;
-    q4Opts.kvStreaming          = opts.kvStreaming;
-    q4Opts.pleIoMode            = opts.pleIoMode;
-    q4Opts.enableThinking       = opts.enableThinking;
-    q4Opts.kvCacheType          = opts.kvCacheType;
-    q4Opts.prefixCacheSlots     = opts.prefixCacheSlots;
-    q4Opts.prefixCachePrecision = opts.prefixCachePrecision;
-    q4Opts.gpuMoeLayers         = opts.gpuMoeLayers;
-    q4Opts.maxPrefillBatch      = opts.ubatch;
-    q4Opts.moeProfilePath       = opts.moeProfilePath;
-    q4Opts.moeProfileOutPath    = opts.moeProfileOutPath;
-    q4Opts.pcieFrac             = opts.pcieFrac;
-    bool useTp                  = opts.tensorParallel;
-    if (opts.splitMode == SplitMode::Auto) {
-        std::vector<compute::DeviceTopologyInfo> topos;
-        topos.reserve(backends.size());
-        for (const std::shared_ptr<compute::Backend>& b : backends) {
-            topos.push_back(b->deviceTopology());
-        }
-        useTp = herald::runner::shouldUseAutoTensorParallel(topos, !opts.dflashModelPath.empty());
-    }
-    q4Opts.tensorParallel                                                                               = useTp;
+    q4Opts.maxQueued                                                                                    = opts.maxQueued;
+    q4Opts.queueTimeoutMs                                                                               = opts.queueTimeoutMs;
+    q4Opts.maxContextTokens                                                                             = opts.maxContextTokens;
+    q4Opts.defaultMaxTokens                                                                             = opts.defaultMaxTokens;
+    q4Opts.kvGrow                                                                                       = opts.kvGrow;
+    q4Opts.kvStreaming                                                                                  = opts.kvStreaming;
+    q4Opts.pleIoMode                                                                                    = opts.pleIoMode;
+    q4Opts.enableThinking                                                                               = opts.enableThinking;
+    q4Opts.kvCacheType                                                                                  = opts.kvCacheType;
+    q4Opts.prefixCacheSlots                                                                             = opts.prefixCacheSlots;
+    q4Opts.prefixCachePrecision                                                                         = opts.prefixCachePrecision;
+    q4Opts.gpuMoeLayers                                                                                 = opts.gpuMoeLayers;
+    q4Opts.maxPrefillBatch                                                                              = opts.ubatch;
+    q4Opts.moeProfilePath                                                                               = opts.moeProfilePath;
+    q4Opts.moeProfileOutPath                                                                            = opts.moeProfileOutPath;
+    q4Opts.pcieFrac                                                                                     = opts.pcieFrac;
+    q4Opts.tensorParallel                                                                               = resolveTensorParallelFlag(opts, backends);
     q4Opts.enableMtp                                                                                    = specCfg.enabled() ? false : opts.enableMtp;
     q4Opts.mtpDraftTokens                                                                               = opts.mtpDraftTokens;
     q4Opts.mtpPMin                                                                                      = opts.mtpPMin;
@@ -828,6 +844,7 @@ void logBackends(std::string_view arch, const std::vector<std::shared_ptr<comput
     runnerOpts.maxQueued                                                                              = opts.maxQueued;
     runnerOpts.queueTimeoutMs                                                                         = opts.queueTimeoutMs;
     runnerOpts.maxContextTokens                                                                       = opts.maxContextTokens;
+    runnerOpts.defaultMaxTokens                                                                       = opts.defaultMaxTokens;
     runnerOpts.enableThinking                                                                         = opts.enableThinking;
     runnerOpts.enableMtp                                                                              = specCfg.enabled() ? false : opts.enableMtp;
     runnerOpts.mtpDraftTokens                                                                         = opts.mtpDraftTokens;

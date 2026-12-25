@@ -2385,8 +2385,29 @@ void testOperationalTelemetry()
 ///          `hcCount = 2`, `hcLowRank = 4`, and Sparse MoE (`2` experts, top-`1`, plus shared expert).
 /// @return Complete GGUF v3 binary image.
 /// @throws std::bad_alloc if buffer allocation fails.
-std::vector<std::byte> buildSyntheticQwen4ExpGguf(std::uint32_t qHeads = 2, std::uint32_t kvHeads = 1, std::uint32_t ssmRank = 2, bool withMtp = false, bool withQsa = false)
+/// @brief Options for constructing synthetic `qwen4exp` GGUF v3 unit test fixtures (`REQ-019-01`, `REQ-019-06`).
+struct SyntheticQwen4Opts {
+    std::uint32_t qHeads { 2 }; ///< Query head count for full-attention layers.
+    std::uint32_t kvHeads { 1 }; ///< Key/value head count for full-attention layers.
+    std::uint32_t ssmRank { 2 }; ///< DeltaNet recurrent time-step rank.
+    bool withMtp { false }; ///< Include synthetic multi-token prediction (`blk.2`) layer.
+    bool withQsa { false }; ///< Include synthetic QSA sparse attention indexer tensors.
+    bool bf16Projections { false }; ///< Encode 2D projection tensors as BF16 to match GSQ-RCO models.
+};
+
+/// @brief Builds a minimal valid synthetic `qwen4exp` GGUF v3 image for unit testing (`REQ-019-01`, `REQ-019-06`).
+/// @details Uses 2 trunk layers (layer 0 recurrent Gated DeltaNet, layer 1 full GQA attention),
+///          `hcCount = 2`, `hcLowRank = 4`, and Sparse MoE (`2` experts, top-`1`, plus shared expert).
+/// @param[in] opts Fixture geometry and optional BF16 projection encoding.
+/// @return Complete GGUF v3 binary image.
+/// @throws std::bad_alloc if buffer allocation fails.
+std::vector<std::byte> buildSyntheticQwen4ExpGguf(const SyntheticQwen4Opts& opts)
 {
+    const std::uint32_t qHeads          = opts.qHeads;
+    const std::uint32_t kvHeads         = opts.kvHeads;
+    const std::uint32_t ssmRank         = opts.ssmRank;
+    const bool withMtp                  = opts.withMtp;
+    const bool withQsa                  = opts.withQsa;
     constexpr std::uint32_t layers      = 2;
     constexpr std::uint32_t hidden      = 8;
     constexpr std::uint32_t hc          = 2;
@@ -2409,33 +2430,49 @@ std::vector<std::byte> buildSyntheticQwen4ExpGguf(std::uint32_t qHeads = 2, std:
     struct TensorSpec {
         std::string name;
         std::vector<std::uint64_t> dims;
+        gguf::TensorType type;
         std::uint64_t offset;
         std::vector<std::byte> bytes;
     };
 
     std::vector<TensorSpec> specs;
     std::uint64_t curOff = 0;
-    auto addTensor       = [&](std::string name, std::vector<std::uint64_t> dims, float fillVal) {
+    auto addTensor       = [&](std::string name, std::vector<std::uint64_t> dims, float fillVal, gguf::TensorType type = gguf::TensorType::F32) {
         std::uint64_t count = 1;
         for (const auto d : dims)
             count *= d;
         while ((curOff % 32) != 0)
             ++curOff;
-        std::vector<float> vals(count, fillVal);
-        std::vector<std::byte> raw(count * sizeof(float));
-        std::memcpy(raw.data(), vals.data(), raw.size());
+        std::vector<std::byte> raw;
+        if (type == gguf::TensorType::BF16) {
+            std::uint32_t fBits = 0U;
+            std::memcpy(&fBits, &fillVal, sizeof(fBits));
+            const std::uint16_t bf16 = static_cast<std::uint16_t>(fBits >> 16U);
+            raw.resize(count * sizeof(std::uint16_t));
+            for (std::uint64_t k = 0; k < count; ++k) {
+                std::memcpy(raw.data() + k * sizeof(std::uint16_t), &bf16, sizeof(bf16));
+            }
+        } else {
+            std::vector<float> vals(count, fillVal);
+            raw.resize(count * sizeof(float));
+            std::memcpy(raw.data(), vals.data(), raw.size());
+        }
+        const std::uint64_t byteLen = raw.size();
         specs.push_back(TensorSpec {
             .name   = std::move(name),
             .dims   = std::move(dims),
+            .type   = type,
             .offset = curOff,
             .bytes  = std::move(raw) });
-        curOff += count * sizeof(float);
+        curOff += byteLen;
     };
 
-    addTensor("token_embd.weight", { hidden, vocab }, 0.05F);
+    const gguf::TensorType projType = opts.bf16Projections ? gguf::TensorType::BF16 : gguf::TensorType::F32;
+
+    addTensor("token_embd.weight", { hidden, vocab }, 0.05F, projType);
     addTensor("output_hc_norm.weight", { hidden }, 1.0F);
-    addTensor("output_hc_down.weight", { hcDim, hcLo }, 0.02F);
-    addTensor("output_hc_up.weight", { hcLo, hcDim }, 0.02F);
+    addTensor("output_hc_down.weight", { hcDim, hcLo }, 0.02F, projType);
+    addTensor("output_hc_up.weight", { hcLo, hcDim }, 0.02F, projType);
     addTensor("output.weight", { hidden, vocab }, 0.03F);
 
     for (std::uint32_t i = 0; i < layers; ++i) {
@@ -2448,17 +2485,17 @@ std::vector<std::byte> buildSyntheticQwen4ExpGguf(std::uint32_t qHeads = 2, std:
         addTensor(pfx + "hc_ffn_up.weight", { hcLo, hcDim }, 0.02F);
 
         if (i == 0) {
-            addTensor(pfx + "attn_qkv_gate.weight", { hidden, convDim + valDim }, 0.01F);
-            addTensor(pfx + "ssm_beta_alpha.weight", { hidden, ssmRank * 2 }, 0.01F);
+            addTensor(pfx + "attn_qkv_gate.weight", { hidden, convDim + valDim }, 0.01F, projType);
+            addTensor(pfx + "ssm_beta_alpha.weight", { hidden, ssmRank * 2 }, 0.01F, projType);
             addTensor(pfx + "ssm_conv1d.weight", { ssmConv, convDim }, 0.05F);
             addTensor(pfx + "ssm_dt.bias", { ssmRank }, 0.0F);
             addTensor(pfx + "ssm_a", { ssmRank }, -0.5F);
             addTensor(pfx + "ssm_norm.weight", { ssmState }, 1.0F);
-            addTensor(pfx + "ssm_out.weight", { valDim, hidden }, 0.01F);
+            addTensor(pfx + "ssm_out.weight", { valDim, hidden }, 0.01F, projType);
         } else {
             addTensor(pfx + "attn_q.weight", { hidden, qHeads * headDim * 2 }, 0.01F);
-            addTensor(pfx + "attn_k.weight", { hidden, kvHeads * headDim }, 0.01F);
-            addTensor(pfx + "attn_v.weight", { hidden, kvHeads * headDim }, 0.01F);
+            addTensor(pfx + "attn_k.weight", { hidden, kvHeads * headDim }, 0.01F, projType);
+            addTensor(pfx + "attn_v.weight", { hidden, kvHeads * headDim }, 0.01F, projType);
             addTensor(pfx + "attn_output.weight", { qHeads * headDim, hidden }, 0.01F);
             addTensor(pfx + "attn_q_norm.weight", { headDim }, 1.0F);
             addTensor(pfx + "attn_k_norm.weight", { headDim }, 1.0F);
@@ -2640,7 +2677,7 @@ std::vector<std::byte> buildSyntheticQwen4ExpGguf(std::uint32_t qHeads = 2, std:
         pushU32(static_cast<std::uint32_t>(t.dims.size()));
         for (const auto d : t.dims)
             pushU64(d);
-        pushU32(static_cast<std::uint32_t>(gguf::TensorType::F32));
+        pushU32(static_cast<std::uint32_t>(t.type));
         pushU64(t.offset);
     }
 
@@ -2652,6 +2689,18 @@ std::vector<std::byte> buildSyntheticQwen4ExpGguf(std::uint32_t qHeads = 2, std:
         std::memcpy(out.data() + dataBase + t.offset, t.bytes.data(), t.bytes.size());
 
     return out;
+}
+
+/// @brief Convenience overload forwarding positional parameters to `SyntheticQwen4Opts` (`REQ-019-01`).
+std::vector<std::byte> buildSyntheticQwen4ExpGguf(std::uint32_t qHeads = 2, std::uint32_t kvHeads = 1, std::uint32_t ssmRank = 2, bool withMtp = false, bool withQsa = false)
+{
+    return buildSyntheticQwen4ExpGguf(SyntheticQwen4Opts {
+        .qHeads          = qHeads,
+        .kvHeads         = kvHeads,
+        .ssmRank         = ssmRank,
+        .withMtp         = withMtp,
+        .withQsa         = withQsa,
+        .bf16Projections = false });
 }
 
 /// @brief Verifies synthetic `qwen4exp` loading, forward pass, usage accounting, and cleanup (`REQ-019-01`).
@@ -2893,6 +2942,49 @@ void testQwen4ExpSyntheticForward()
         tpRunner->reset();
         expect(refCpu->liveBufferCount() == 0 && tp0->liveBufferCount() == 0 && tp1->liveBufferCount() == 0,
             "TP=2 qwen4exp frees all buffers");
+    }
+
+    // Verify BF16 2D projection tensors (matching GSQ-RCO-IQ3_XXS) shard and execute identically under PP and TP=2 (`REQ-019-01`, `REQ-019-06`).
+    {
+        const auto bf16Gguf = buildSyntheticQwen4ExpGguf(SyntheticQwen4Opts {
+            .qHeads          = 4U,
+            .kvHeads         = 2U,
+            .ssmRank         = 4U,
+            .bf16Projections = true });
+        auto ppCpu          = std::make_shared<compute::CpuBackend>();
+        herald::runner::Qwen4ExpRunnerOptions ppOpts;
+        ppOpts.maxConcurrent    = 1;
+        ppOpts.maxContextTokens = 128;
+        ppOpts.enableThinking   = false;
+        ppOpts.maxPrefillBatch  = 16;
+        ppOpts.gpuMoeLayers     = 2;
+        ppOpts.moeThreads       = 1;
+        auto ppRunner           = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(bf16Gguf, ppCpu, ppOpts);
+        expect(ppRunner.has_value(), "load BF16-projection single-device qwen4exp");
+        herald::server::InferenceServer ppServer(**ppRunner);
+        const auto ppResp = ppServer.handleRawRequest(makePostRequest(body));
+        expect(ppResp.status == http::StatusCode::Ok, "BF16-projection PP HTTP 200");
+
+        auto tp0                                     = std::make_shared<compute::CpuBackend>();
+        auto tp1                                     = std::make_shared<compute::CpuBackend>();
+        herald::runner::Qwen4ExpRunnerOptions tpOpts = ppOpts;
+        tpOpts.tensorParallel                        = true;
+        auto tpRunner                                = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(
+            bf16Gguf, std::vector<std::shared_ptr<compute::Backend>> { tp0, tp1 }, tpOpts);
+        expect(tpRunner.has_value(), "load BF16-projection TP=2 qwen4exp");
+        herald::server::InferenceServer tpServer(**tpRunner);
+        const auto tpResp = tpServer.handleRawRequest(makePostRequest(body));
+        expect(tpResp.status == http::StatusCode::Ok, "BF16-projection TP=2 HTTP 200");
+        const auto ppJson = json::parse(extractBody(ppResp.wireBytes));
+        const auto tpJson = json::parse(extractBody(tpResp.wireBytes));
+        expect(ppJson.has_value() && tpJson.has_value()
+                && ppJson->find("choices")->asArray()[0].find("message")->find("content")->asString()
+                    == tpJson->find("choices")->asArray()[0].find("message")->find("content")->asString(),
+            "BF16-projection TP=2 matches PP greedy output");
+        ppRunner->reset();
+        tpRunner->reset();
+        expect(ppCpu->liveBufferCount() == 0 && tp0->liveBufferCount() == 0 && tp1->liveBufferCount() == 0,
+            "BF16-projection TP=2 frees all buffers");
     }
 
     // Verify draftless SAM/PLD speculative decoding matches greedy baseline verbatim on qwen4exp (PP and TP=2, REQ-020-01).
@@ -3357,9 +3449,15 @@ void testQwen4ExpDualDevicePipelinedPrefill()
 ///          `selector_rank = 4`, `selector_top_k = 2`, and `target_layers = [0, 1]`.
 /// @param[in] slidingWindow KV sliding-window capacity (`dflash.attention.sliding_window`).
 /// @param[in] blockSize Parallel draft block size (`dflash.block_size`).
+/// @param[in] emitSlidingWindow When `false`, omits `dflash.attention.sliding_window` to exercise default full-context growth.
+/// @param[in] causalAttn Optional `dflash.attention.causal` boolean override; `std::nullopt` omits the key (defaults to `false`).
 /// @return Complete GGUF v3 binary image.
 /// @throws std::bad_alloc if buffer allocation fails.
-std::vector<std::byte> buildSyntheticDFlash2Gguf(std::uint32_t slidingWindow = 64U, std::uint32_t blockSize = 4U)
+std::vector<std::byte> buildSyntheticDFlash2Gguf(
+    std::uint32_t slidingWindow = 64U,
+    std::uint32_t blockSize     = 4U,
+    bool emitSlidingWindow      = true,
+    int causalAttn              = -1)
 {
     constexpr std::uint32_t layers    = 1;
     constexpr std::uint32_t hidden    = 8;
@@ -3462,6 +3560,11 @@ std::vector<std::byte> buildSyntheticDFlash2Gguf(std::uint32_t slidingWindow = 6
         pushU32(6U);
         pushF32(v);
     };
+    auto kvBool = [&](std::string_view k, bool v) {
+        pushStr(k);
+        pushU32(7U);
+        out.push_back(std::byte { static_cast<std::uint8_t>(v ? 1U : 0U) });
+    };
     auto kvI32Arr = [&](std::string_view k, const std::vector<std::int32_t>& vals) {
         pushStr(k);
         pushU32(9U);
@@ -3473,7 +3576,7 @@ std::vector<std::byte> buildSyntheticDFlash2Gguf(std::uint32_t slidingWindow = 6
         }
     };
 
-    constexpr std::uint64_t kvCount = 19U;
+    const std::uint64_t kvCount = 18U + (emitSlidingWindow ? 1U : 0U) + ((causalAttn >= 0) ? 1U : 0U);
     pushU32(0x46554747U); // "GGUF"
     pushU32(3U);
     pushU64(specs.size());
@@ -3495,7 +3598,12 @@ std::vector<std::byte> buildSyntheticDFlash2Gguf(std::uint32_t slidingWindow = 6
     kvU32("dflash.selector_rank", selRank);
     kvU32("dflash.selector_top_k", selTopK);
     kvF32("dflash.logit_scale", 1.0F);
-    kvU32("dflash.attention.sliding_window", slidingWindow);
+    if (emitSlidingWindow) {
+        kvU32("dflash.attention.sliding_window", slidingWindow);
+    }
+    if (causalAttn >= 0) {
+        kvBool("dflash.attention.causal", causalAttn != 0);
+    }
     kvU32("tokenizer.ggml.mask_token_id", 0U);
     // Match real dflash2-Qwen4-35B-A3B-Q8_0.gguf metadata encoding (arr<i32>).
     kvI32Arr("dflash.target_layers", { 0, 1 });
@@ -3695,13 +3803,39 @@ void testDFlash2CompactionRopeParity()
         expect(std::abs(sumP - 1.0) < 1e-6 && picked > 0.0, "DFlash2 slot distribution sums to 1 with positive draft mass");
     }
 
-    // Active-block sizing parity: maxDrafts=2 (activeBlock=3) matches leading tokens of maxDrafts=3 (activeBlock=4).
-    auto shortReq      = draftReq;
-    shortReq.maxDrafts = 2U;
-    const auto shortD  = (*ref)->draftBlock(shortReq);
-    expect(shortD.has_value() && shortD->size() == 2U, "active-block short draftBlock succeeds");
-    expect((*shortD)[0] == (*refDraft)[0] && (*shortD)[1] == (*refDraft)[1],
-        "active-block DFlash2 matches full-block greedy prefix verbatim");
+    // Active-block sizing parity: causal=true prefix matches leading tokens of maxDrafts=3.
+    const auto causalGguf = buildSyntheticDFlash2Gguf(64U, 4U, true, 1);
+    auto causalDrafter    = herald::runner::DFlash2Drafter::loadFromBuffer(causalGguf, cpu);
+    expect(causalDrafter.has_value() && (*causalDrafter)->config().causalAttn, "load causal DFlash2 drafter");
+    expect((*causalDrafter)->injectTargetFeatures(*refBuf, 8, 2).has_value(), "inject tail rows into causal DFlash2");
+    const auto causalFull = (*causalDrafter)->draftBlock(draftReq);
+    auto shortReq         = draftReq;
+    shortReq.maxDrafts    = 2U;
+    const auto shortD     = (*causalDrafter)->draftBlock(shortReq);
+    expect(causalFull.has_value() && shortD.has_value() && shortD->size() == 2U, "active-block short draftBlock succeeds");
+    expect((*shortD)[0] == (*causalFull)[0] && (*shortD)[1] == (*causalFull)[1],
+        "active-block causal DFlash2 matches full-block greedy prefix verbatim");
+    causalDrafter->reset();
+
+    // Default non-causal full-context DFlash2: omitting causal & sliding_window sets causalAttn=false, slidingWindow=0, and grows KV past 4096.
+    const auto fullCtxGguf = buildSyntheticDFlash2Gguf(0U, 4U, false, -1);
+    auto fullCtxDrafter    = herald::runner::DFlash2Drafter::loadFromBuffer(fullCtxGguf, cpu, 6000U);
+    expect(fullCtxDrafter.has_value(), "load full-context default non-causal DFlash2 drafter");
+    expect(!(*fullCtxDrafter)->config().causalAttn && (*fullCtxDrafter)->config().slidingWindow == 0U,
+        "DFlash2 defaults to causalAttn=false and slidingWindow=0 when keys are omitted");
+    std::vector<float> growFeats(4105U * featDim, 0.05F);
+    auto growBuf = cpu->allocate(growFeats.size() * sizeof(float));
+    expect(growBuf.has_value() && cpu->upload(*growBuf, std::as_bytes(std::span<const float>(growFeats))), "upload full-context growth features");
+    expect((*fullCtxDrafter)->injectTargetFeatures(*growBuf, 4105U, 0U).has_value(), "inject past initial 4100 KV capacity");
+    expect((*fullCtxDrafter)->kvLen() == 4105U, "full-context DFlash2 grows KV beyond 4096+blockSize without dropping rows");
+    const auto growSnap = (*fullCtxDrafter)->captureSnapshot();
+    expect(growSnap.has_value() && growSnap->kvLen == 4105U, "captureSnapshot succeeds after dynamic KV growth");
+    expect((*fullCtxDrafter)->injectTargetFeatures(*featBuf1, 4U, 4105U).has_value() && (*fullCtxDrafter)->kvLen() == 4109U,
+        "inject after snapshot succeeds on grown KV");
+    expect((*fullCtxDrafter)->restoreSnapshot(*growSnap).has_value() && (*fullCtxDrafter)->kvLen() == 4105U,
+        "restoreSnapshot restores grown KV state cleanly");
+    fullCtxDrafter->reset();
+    expect(cpu->free(*growBuf).has_value(), "free full-context growth feature buffer");
 
     // Tail-preserving injectTargetFeatures when count >= m_kvCap (compact slidingWindow=8, m_kvCap=12).
     const std::size_t overCount = 14U;
@@ -3969,7 +4103,7 @@ void testAutoSplitModeTopologyDecision()
     expect(shouldUseAutoTensorParallel(std::array { fast16A, fast16B }, false), "symmetric fast PCIe + VRAM selects TP");
     expect(!shouldUseAutoTensorParallel(std::array { fast16A, slowChipset }, false), "asymmetric chipset PCIe keeps PP");
     expect(!shouldUseAutoTensorParallel(std::array { dispTight, fast16B }, false), "asymmetric display VRAM keeps PP");
-    expect(!shouldUseAutoTensorParallel(std::array { fast16A, fast16B }, true), "DFlash2 active forces PP");
+    expect(shouldUseAutoTensorParallel(std::array { fast16A, fast16B }, true), "DFlash2 active allows TP on symmetric GPUs");
     expect(!shouldUseAutoTensorParallel(std::array { fast16A }, false), "single GPU never selects TP");
 }
 
@@ -4306,6 +4440,333 @@ void testStreamingBufferedToolCallImmediateHeaders()
         "non-streaming finish_reason remains tool_calls");
 }
 
+/// @brief Tests TP geometric `--kv-grow` parity against non-growing baseline (`REQ-019-01`, `REQ-019-03`).
+/// @throws None (aborts via `expect` on assertion failure).
+void testQwen4ExpTpKvGrowParity()
+{
+    auto extractMsg = [](const std::string& wireBytes) -> std::string {
+        const auto parsed = json::parse(extractBody(wireBytes));
+        expect(parsed.has_value(), "TP kvGrow response parses as JSON");
+        return parsed->find("choices")->asArray()[0].find("message")->find("content")->asString();
+    };
+    const std::vector<std::byte> gguf = buildSyntheticQwen4ExpGguf(4U, 2U, 4U);
+    herald::runner::Qwen4ExpRunnerOptions opts;
+    opts.maxContextTokens = 64;
+    opts.enableThinking   = false;
+    opts.maxPrefillBatch  = 8;
+    opts.gpuMoeLayers     = 2;
+    opts.moeThreads       = 1;
+    opts.prefixCacheSlots = 0;
+    opts.enableMtp        = false;
+    opts.tensorParallel   = true;
+    opts.kvGrow           = false;
+
+    auto base0      = std::make_shared<compute::CpuBackend>();
+    auto base1      = std::make_shared<compute::CpuBackend>();
+    auto baseRunner = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(
+        gguf, std::vector<std::shared_ptr<compute::Backend>> { base0, base1 }, opts);
+    expect(baseRunner.has_value(), "load TP=2 non-growing baseline runner");
+
+    auto grow0      = std::make_shared<compute::CpuBackend>();
+    auto grow1      = std::make_shared<compute::CpuBackend>();
+    opts.kvGrow     = true;
+    opts.kvGrowStep = 4;
+    auto growRunner = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(
+        gguf, std::vector<std::shared_ptr<compute::Backend>> { grow0, grow1 }, opts);
+    expect(growRunner.has_value(), "load TP=2 kvGrow runner");
+
+    herald::server::InferenceServer baseServer(**baseRunner);
+    herald::server::InferenceServer growServer(**growRunner);
+    const std::string req = R"({"model":"qwen4exp-tp-kvgrow","messages":[{"role":"user","content":"hi ho hk ih io ik oh oi ok"}],"temperature":0.0,"max_tokens":6})";
+    const auto baseResp   = baseServer.handleRawRequest(makePostRequest(req));
+    const auto growResp   = growServer.handleRawRequest(makePostRequest(req));
+    expect((baseResp.status == http::StatusCode::Ok) && (growResp.status == http::StatusCode::Ok), "TP kvGrow HTTP 200");
+    expect(extractMsg(growResp.wireBytes) == extractMsg(baseResp.wireBytes), "TP kvGrow greedy matches non-growing TP baseline");
+
+    baseRunner->reset();
+    growRunner->reset();
+    expect((base0->liveBufferCount() == 0U) && (base1->liveBufferCount() == 0U), "TP baseline frees all buffers");
+    expect((grow0->liveBufferCount() == 0U) && (grow1->liveBufferCount() == 0U), "TP kvGrow frees all buffers");
+}
+
+/// @brief Tests TP=2 batched prefill (`batch = 20`) and DFlash2 verify (`batch = 4`) parity vs single-device (`REQ-019-06`, `REQ-020-02`).
+/// @throws None (aborts via `expect` on assertion failure).
+void testQwen4ExpTpBatch20AndVerifyParity()
+{
+    auto extractMsg = [](const std::string& wireBytes) -> std::string {
+        const auto parsed = json::parse(extractBody(wireBytes));
+        expect(parsed.has_value(), "TP batch20 response parses as JSON");
+        return parsed->find("choices")->asArray()[0].find("message")->find("content")->asString();
+    };
+    const std::vector<std::byte> gguf       = buildSyntheticQwen4ExpGguf(4U, 2U, 4U);
+    const std::vector<std::byte> dflashGguf = buildSyntheticDFlash2Gguf(128U, 8U);
+    const std::filesystem::path dflashPath  = "/tmp/herald_test_dflash2_tp_b20.gguf";
+    {
+        std::ofstream ofs(dflashPath, std::ios::binary | std::ios::trunc);
+        expect(ofs.is_open(), "create dflash2 tp batch20 temp file");
+        ofs.write(reinterpret_cast<const char*>(dflashGguf.data()), static_cast<std::streamsize>(dflashGguf.size()));
+        expect(ofs.good(), "write dflash2 tp batch20 temp file");
+    }
+    herald::runner::Qwen4ExpRunnerOptions refOpts;
+    refOpts.maxContextTokens = 128;
+    refOpts.enableThinking   = false;
+    refOpts.maxPrefillBatch  = 24;
+    refOpts.gpuMoeLayers     = 2;
+    refOpts.moeThreads       = 1;
+    refOpts.prefixCacheSlots = 0;
+    refOpts.enableMtp        = false;
+    refOpts.mtpPMin          = 0.0;
+    refOpts.dflashModelPath  = dflashPath.string();
+
+    auto refCpu    = std::make_shared<compute::CpuBackend>();
+    auto refRunner = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(gguf, refCpu, refOpts);
+    expect(refRunner.has_value() && (*refRunner)->dflashActive(), "load 1-device DFlash2 reference for TP batch20 parity");
+
+    herald::runner::Qwen4ExpRunnerOptions tpOpts = refOpts;
+    tpOpts.tensorParallel                        = true;
+    auto tp0                                     = std::make_shared<compute::CpuBackend>();
+    auto tp1                                     = std::make_shared<compute::CpuBackend>();
+    auto tpRunner                                = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(
+        gguf, std::vector<std::shared_ptr<compute::Backend>> { tp0, tp1 }, tpOpts);
+    std::error_code rmEc;
+    std::filesystem::remove(dflashPath, rmEc);
+    expect(tpRunner.has_value() && (*tpRunner)->dflashActive(), "load TP=2 DFlash2 runner for batch20 and verify parity");
+
+    herald::server::InferenceServer refServer(**refRunner);
+    herald::server::InferenceServer tpServer(**tpRunner);
+    const std::string req = R"({"model":"qwen4exp-tp-b20","messages":[{"role":"user","content":"hi ho hk ih io ik oh oi ok kh ki ko hi ho hk ih io ik oh oi ok kh ki ko"}],"temperature":0.0,"max_tokens":10,"stream":false})";
+    const auto refResp    = refServer.handleRawRequest(makePostRequest(req));
+    const auto tpResp     = tpServer.handleRawRequest(makePostRequest(req));
+    expect((refResp.status == http::StatusCode::Ok) && (tpResp.status == http::StatusCode::Ok), "TP batch20 HTTP 200");
+    expect(extractMsg(tpResp.wireBytes) == extractMsg(refResp.wireBytes), "TP batch20+DFlash2 greedy matches 1-device reference");
+    expect((*tpRunner)->telemetrySnapshot().mtpDraftsProposedTotal > 0U, "TP DFlash2 proposed verify drafts > 0");
+
+    refRunner->reset();
+    tpRunner->reset();
+    expect((refCpu->liveBufferCount() == 0U) && (tp0->liveBufferCount() == 0U) && (tp1->liveBufferCount() == 0U),
+        "TP batch20/verify parity frees all buffers");
+}
+
+/// @brief Tests on-device strided `DFlash2` tap parity at `batch = 16` (`> kMaxSpecBatch`) (`REQ-021-02`).
+/// @throws None (aborts via `expect` on assertion failure).
+void testDFlash2StridedTapBatch16Parity()
+{
+    const std::vector<std::byte> targetGguf = buildSyntheticQwen4ExpGguf();
+    const std::vector<std::byte> dflashGguf = buildSyntheticDFlash2Gguf(128U, 8U);
+    const std::filesystem::path dflashPath  = "/tmp/herald_test_dflash2_tap16.gguf";
+    {
+        std::ofstream ofs(dflashPath, std::ios::binary | std::ios::trunc);
+        expect(ofs.is_open(), "create dflash2 tap16 temp file");
+        ofs.write(reinterpret_cast<const char*>(dflashGguf.data()), static_cast<std::streamsize>(dflashGguf.size()));
+        expect(ofs.good(), "write dflash2 tap16 temp file");
+    }
+    auto makeRunner = [&](std::size_t maxBatch) {
+        auto cpu = std::make_shared<compute::CpuBackend>();
+        herald::runner::Qwen4ExpRunnerOptions opts;
+        opts.maxContextTokens = 128;
+        opts.enableThinking   = false;
+        opts.maxPrefillBatch  = maxBatch;
+        opts.prefixCacheSlots = 0;
+        opts.gpuMoeLayers     = 2;
+        opts.enableMtp        = false;
+        opts.mtpPMin          = 0.0;
+        opts.dflashModelPath  = dflashPath.string();
+        auto r                = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(targetGguf, cpu, opts);
+        expect(r.has_value() && (*r)->dflashActive(), "load DFlash2 tap16 runner");
+        return std::pair { cpu, std::move(*r) };
+    };
+    auto [seqCpu, seqRunner]     = makeRunner(1U);
+    auto [batchCpu, batchRunner] = makeRunner(16U);
+    std::error_code rmEc;
+    std::filesystem::remove(dflashPath, rmEc);
+
+    herald::server::InferenceServer seqServer(*seqRunner);
+    herald::server::InferenceServer batchServer(*batchRunner);
+    const std::string req = R"({"model":"qwen4exp-dflash-tap16","messages":[{"role":"user","content":"hi ho hk ih io ik oh oi ok kh ki ko hi ho hk ih"}],"temperature":0.0,"max_tokens":8,"stream":false})";
+    const auto seqResp    = seqServer.handleRawRequest(makePostRequest(req));
+    const auto batchResp  = batchServer.handleRawRequest(makePostRequest(req));
+    expect((seqResp.status == http::StatusCode::Ok) && (batchResp.status == http::StatusCode::Ok), "tap16 HTTP 200");
+    const auto seqJson   = json::parse(extractBody(seqResp.wireBytes));
+    const auto batchJson = json::parse(extractBody(batchResp.wireBytes));
+    expect(seqJson.has_value() && batchJson.has_value(), "tap16 JSON parses");
+    expect(batchJson->find("choices")->asArray()[0].find("message")->find("content")->asString()
+            == seqJson->find("choices")->asArray()[0].find("message")->find("content")->asString(),
+        "DFlash2 batch=16 strided tap matches sequential batch=1 greedy output");
+
+    seqRunner.reset();
+    batchRunner.reset();
+    expect((seqCpu->liveBufferCount() == 0U) && (batchCpu->liveBufferCount() == 0U), "tap16 frees all buffers");
+}
+
+/// @brief Stub runner emitting repeated empty keep-alive probes simulating buffered `<tool_call>` decoding (`REQ-003-03`, `REQ-013-05`).
+struct SilentHeartbeatRunner final : public herald::runner::ModelRunner {
+    std::atomic<std::size_t> probesSent { 0U }; ///< Count of empty sentinel/keep-alive frames delivered.
+
+    /// @brief Always grants a capacity slot.
+    /// @return `true`.
+    /// @throws None (noexcept).
+    [[nodiscard]] bool tryAcquireSlot() noexcept override { return true; }
+
+    /// @brief Releases capacity slot (no-op).
+    /// @throws None (noexcept).
+    void releaseSlot() noexcept override { }
+
+    /// @brief Returns empty output for health-check follow-up requests.
+    /// @param[in] request Ignored request.
+    /// @return Minimal `GenerationOutput`.
+    /// @throws std::bad_alloc if event allocation fails.
+    [[nodiscard]] std::expected<GenerationOutput, herald::types::APIError> generate(
+        const herald::types::ChatCompletionRequest& request) override
+    {
+        (void)request;
+        GenerationOutput out;
+        out.events.push_back(herald::types::TokenEvent { .text = "ok", .isFinal = false });
+        out.events.push_back(herald::types::TokenEvent { .text = { }, .isFinal = true, .finishReason = herald::types::FinishReason::Stop });
+        out.usage = *herald::types::makeTokenUsage(4U, 1U);
+        return out;
+    }
+
+    /// @brief Streams empty sentinel and keep-alive events until `onToken` returns `false`.
+    /// @param[in] request Ignored request.
+    /// @param[in] onToken Streaming callback.
+    /// @return Validated `TokenUsage`.
+    /// @throws None (noexcept).
+    [[nodiscard]] std::expected<herald::types::TokenUsage, herald::types::APIError> generateStreaming(
+        const herald::types::ChatCompletionRequest& request,
+        const TokenCallback& onToken) override
+    {
+        (void)request;
+        probesSent.store(0U, std::memory_order_relaxed);
+        for (std::size_t i = 0U; i < 200U; ++i) {
+            probesSent.fetch_add(1U, std::memory_order_relaxed);
+            if (!onToken(herald::types::TokenEvent { .text = { } })) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        (void)onToken(herald::types::TokenEvent { .text = { }, .isFinal = true, .finishReason = herald::types::FinishReason::Stop });
+        return *herald::types::makeTokenUsage(4U, probesSent.load(std::memory_order_relaxed));
+    }
+};
+
+/// @brief Verifies `defaultMaxTokens` caps omitted `max_tokens` while honouring explicit overrides (`REQ-019-02`).
+/// @throws None (aborts via `expect` on assertion failure).
+void testQwen4ExpDefaultMaxTokensCap()
+{
+    const auto ggufBytes = buildSyntheticQwen4ExpGguf();
+    auto cpu             = std::make_shared<compute::CpuBackend>();
+    herald::runner::Qwen4ExpRunnerOptions opts;
+    opts.maxConcurrent    = 1;
+    opts.maxContextTokens = 64;
+    opts.defaultMaxTokens = 3;
+    opts.enableThinking   = false;
+    opts.enableMtp        = false;
+    opts.prefixCacheSlots = 0;
+    opts.moeThreads       = 1;
+    auto runner           = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(ggufBytes, cpu, opts);
+    expect(runner.has_value(), "load qwen4exp runner for defaultMaxTokens test");
+    herald::server::InferenceServer server(**runner);
+
+    const std::string omittedBody = R"({"model":"qwen4exp-tiny","messages":[{"role":"user","content":"hi"}],"temperature":0.0})";
+    const auto omittedResp        = server.handleRawRequest(makePostRequest(omittedBody));
+    expect(omittedResp.status == http::StatusCode::Ok, "omitted max_tokens HTTP 200");
+    const auto omittedJson = json::parse(extractBody(omittedResp.wireBytes));
+    expect(omittedJson.has_value(), "omitted max_tokens JSON valid");
+    const auto omittedToks = static_cast<std::uint64_t>(omittedJson->find("usage")->find("completion_tokens")->asNumber());
+    expect(omittedToks <= 3U, "defaultMaxTokens caps omitted max_tokens to 3");
+
+    const std::string explicitBody = R"({"model":"qwen4exp-tiny","messages":[{"role":"user","content":"hi"}],"temperature":0.0,"max_tokens":5})";
+    const auto explicitResp        = server.handleRawRequest(makePostRequest(explicitBody));
+    expect(explicitResp.status == http::StatusCode::Ok, "explicit max_tokens HTTP 200");
+    const auto explicitJson = json::parse(extractBody(explicitResp.wireBytes));
+    expect(explicitJson.has_value(), "explicit max_tokens JSON valid");
+    const auto explicitToks = static_cast<std::uint64_t>(explicitJson->find("usage")->find("completion_tokens")->asNumber());
+    expect(explicitToks > 3U && explicitToks <= 5U, "explicit max_tokens overrides defaultMaxTokens");
+
+    runner->reset();
+    expect(cpu->liveBufferCount() == 0U, "defaultMaxTokens test frees all buffers");
+}
+
+/// @brief Verifies `cancelQueuedSlots()` aborts an active streaming decode promptly (`REQ-014-03`).
+/// @throws None (aborts via `expect` on assertion failure).
+void testQwen4ExpShutdownCancelActiveDecode()
+{
+    const auto ggufBytes = buildSyntheticQwen4ExpGguf();
+    auto cpu             = std::make_shared<compute::CpuBackend>();
+    herald::runner::Qwen4ExpRunnerOptions opts;
+    opts.maxConcurrent    = 1;
+    opts.maxContextTokens = 96;
+    opts.enableThinking   = false;
+    opts.enableMtp        = false;
+    opts.prefixCacheSlots = 0;
+    opts.moeThreads       = 1;
+    auto runner           = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(ggufBytes, cpu, opts);
+    expect(runner.has_value(), "load qwen4exp runner for shutdown cancel test");
+
+    const herald::types::ChatCompletionRequest req {
+        .model       = "qwen4exp-tiny",
+        .messages    = { herald::types::ChatMessage { .role = herald::types::MessageRole::User, .content = "hi", .toolCalls = { } } },
+        .stream      = true,
+        .maxTokens   = 40,
+        .temperature = 0.0,
+        .topP        = 1.0,
+        .stop        = { }
+    };
+    std::size_t events = 0U;
+    const auto usage   = (*runner)->generateStreaming(req, [&](const herald::types::TokenEvent& ev) {
+        if (!ev.isFinal) {
+            ++events;
+            if (events == 2U) {
+                (*runner)->cancelQueuedSlots();
+            }
+        }
+        return true;
+    });
+    expect(usage.has_value() && (usage->completionTokens < 10U), "cancelQueuedSlots aborts active decode early");
+    runner->reset();
+    expect(cpu->liveBufferCount() == 0U, "shutdown cancel test frees all buffers");
+}
+
+/// @brief Verifies SSE keep-alive comments detect peer disconnects during buffered `<tool_call>` output (`REQ-003-03`, `REQ-013-05`).
+/// @throws None (aborts via `expect` on assertion failure).
+void testBufferedToolCallKeepAliveDisconnect()
+{
+    SilentHeartbeatRunner runner;
+    herald::server::InferenceServer server(runner);
+    herald::server::TcpServerConfig cfg;
+    cfg.host                 = "127.0.0.1";
+    cfg.port                 = 0;
+    cfg.maxConnections       = 2;
+    cfg.readTimeoutMs        = 300;
+    cfg.maxKeepAliveRequests = 1;
+    auto bound               = herald::server::TcpServer::bind(server, cfg);
+    expect(bound.has_value(), "bind TcpServer for buffered heartbeat disconnect test");
+    herald::server::TcpServer* tcp = bound->get();
+    std::thread serverThread([tcp]() { tcp->serve(); });
+
+    const std::string streamBody = R"({"model":"qwen3.5","messages":[{"role":"user","content":"tool"}],"stream":true})";
+    const int fd                 = connectLoopback(tcp->boundPort());
+    sendAllLoopback(fd, makePostRequest(streamBody));
+    char buf[1024];
+    const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+    expect(n > 0 && std::string_view(buf, static_cast<std::size_t>(n)).find("text/event-stream") != std::string_view::npos,
+        "heartbeat disconnect test received SSE headers");
+    ::close(fd);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    expect(runner.probesSent.load(std::memory_order_relaxed) < 200U,
+        "SSE keep-alive probes abort generation after peer disconnect");
+
+    const int fdAfter = connectLoopback(tcp->boundPort());
+    sendAllLoopback(fdAfter, makePostRequest(R"({"model":"qwen3.5","messages":[{"role":"user","content":"ok"}]})"));
+    const std::string respAfter = readAllLoopback(fdAfter);
+    ::close(fdAfter);
+    expect(respAfter.starts_with("HTTP/1.1 200 OK\r\n"), "server stays healthy after buffered heartbeat disconnect");
+
+    tcp->requestStop();
+    serverThread.join();
+}
+
 /// @brief Entry point for Herald core server end-to-end tests (`REQ-001-01`..`REQ-021-01`).
 /// @return `EXIT_SUCCESS` when all assertions pass.
 /// @throws None (aborts via `expect` on assertion failure).
@@ -4340,8 +4801,14 @@ int main()
     testAutoSplitModeTopologyDecision();
     testDFlash2PrefixCacheParity();
     testQwen4ExpTpPleParityAndPrefixCache();
+    testQwen4ExpTpKvGrowParity();
+    testQwen4ExpTpBatch20AndVerifyParity();
+    testDFlash2StridedTapBatch16Parity();
     testQwen4ExpStochasticSpecAndProposerCache();
     testStreamingBufferedToolCallImmediateHeaders();
+    testQwen4ExpDefaultMaxTokensCap();
+    testQwen4ExpShutdownCancelActiveDecode();
+    testBufferedToolCallKeepAliveDisconnect();
     testLiveQwen35PioneerIfAvailable();
     std::cout << "herald_tests PASSED\n";
     return EXIT_SUCCESS;

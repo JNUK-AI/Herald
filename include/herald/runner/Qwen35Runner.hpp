@@ -55,6 +55,7 @@ struct Qwen35RunnerOptions {
     std::size_t maxQueued { 8 }; ///< Maximum queued waiters before immediate `429` (`REQ-014-02`).
     std::uint64_t queueTimeoutMs { 30000 }; ///< Maximum FIFO queue wait time in milliseconds (`REQ-014-02`).
     std::size_t maxContextTokens { 2048 }; ///< Maximum KV cache sequence length allocated per full-attn layer.
+    std::size_t defaultMaxTokens { 16384 }; ///< Default completion token cap when `max_tokens` is omitted (`0` = remaining context, `REQ-019-02`).
     bool enableThinking { false }; ///< Leaves `<think>\n` open when `true`; closes empty block when `false`.
     bool enableMtp { true }; ///< Enables Multi-Token Prediction speculative decoding when weights exist (`REQ-009`).
     std::size_t mtpDraftTokens { 2 }; ///< Speculative tokens drafted per verification step (`[1, 3]`).
@@ -742,6 +743,7 @@ private:
         bool cancelled { false }; ///< Set when `onToken` returns `false`.
         bool stopLoop { false }; ///< Set on stop token, stop sequence, or cancellation.
         bool emittedStreamEvent { false }; ///< `true` once at least one SSE token event was emitted.
+        std::size_t silentBufferedTokens { 0 }; ///< Consecutive decoded tokens producing zero wire events (`REQ-003-03`).
         bool constraintActive { false }; ///< `true` once thinking ends or is disabled.
         std::optional<herald::types::StreamingToolCallParser> toolParser; ///< Optional tool-call XML parser.
         std::optional<json::JsonConstraint> jsonConstraint; ///< Optional JSON Schema constraint.
@@ -1094,6 +1096,7 @@ private:
     std::atomic<std::uint64_t> m_specDraftsAcceptedTotal { 0 }; ///< Lock-free cumulative draftless accepted drafts (`REQ-018-04`, `REQ-020-01`).
     std::atomic<std::uint64_t> m_specDraftsExaminedTotal { 0 }; ///< Lock-free cumulative draftless examined drafts (`REQ-018-04`, `REQ-020-01`).
     std::atomic<std::uint64_t> m_nextToolCallBatchId { 0 }; ///< Monotonic counter ensuring unique multi-turn tool call IDs (`REQ-013-04`).
+    std::atomic<bool> m_shutdownRequested { false }; ///< Cooperative cancellation flag raised on server shutdown (`REQ-014-03`).
 
     std::vector<std::string> m_vocabPieces; ///< Lazily decoded raw byte strings per token ID (`REQ-015-02`).
     std::vector<std::uint8_t> m_vocabFlags; ///< Per-token flags: bit 0 = stop token, bit 1 = special/control (`REQ-015-02`).

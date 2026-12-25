@@ -887,16 +887,16 @@ struct StateOps {
         return { };
     }
 
-    /// @brief Grows one full-attention layer's KV cache preserving existing contents (`REQ-019-03`).
-    [[nodiscard]] static std::expected<void, herald::types::APIError> growLayerKv(
-        Qwen4ExpModelRunner& runner,
-        LayerWeights& layer,
-        std::size_t newCap,
-        std::size_t kvRowBytes) noexcept
+    /// @brief Grows one `(kCache, vCache)` buffer pair on `devB` preserving existing contents (`REQ-019-03`).
+    [[nodiscard]] static std::expected<bool, herald::types::APIError> growKvBuffers(
+        const Qwen4ExpModelRunner& runner,
+        compute::Backend& devB,
+        std::pair<compute::BufferId*, compute::BufferId*> bufs,
+        std::size_t oldCap,
+        std::pair<std::size_t, std::size_t> newCapRowBytes) noexcept
     {
-        compute::Backend& devB                             = *runner.m_devices[layer.deviceIdx].backend;
         const bool isCpu                                   = (devB.info().kind == compute::BackendKind::CpuReference);
-        const std::size_t layerKvBytes                     = mulSaturate(newCap, kvRowBytes);
+        const std::size_t layerKvBytes                     = mulSaturate(newCapRowBytes.first, newCapRowBytes.second);
         const std::size_t tempPeakBytes                    = mulSaturate(layerKvBytes, 2ULL);
         compute::MemoryTier tier                           = selectKvCacheTier(runner.m_options.kvStreaming, isCpu, devB.deviceTopology().freeMemBytes, tempPeakBytes);
         std::pair<compute::BufferId, compute::BufferId> kv = allocateKvPair(devB, layerKvBytes, tier);
@@ -907,18 +907,71 @@ struct StateOps {
         if (kv.first == compute::invalidBufferId) {
             return std::unexpected(detail::runnerError("Failed to grow KV cache", "alloc_failed"));
         }
-        const std::size_t oldBytes = layer.kvCapacity * kvRowBytes;
-        if ((oldBytes > 0) && (!devB.copyBuffer(kv.first, layer.kCache, oldBytes, 0, 0) || !devB.copyBuffer(kv.second, layer.vCache, oldBytes, 0, 0))) {
+        const std::size_t oldBytes = oldCap * newCapRowBytes.second;
+        if ((oldBytes > 0) && (!devB.copyBuffer(kv.first, *bufs.first, oldBytes, 0, 0) || !devB.copyBuffer(kv.second, *bufs.second, oldBytes, 0, 0))) {
             detail::releaseComputeBufferId(devB, kv.first);
             detail::releaseComputeBufferId(devB, kv.second);
             return std::unexpected(detail::runnerError("Failed to copy KV cache during growth", "copy_failed"));
         }
-        detail::releaseComputeBufferId(devB, layer.kCache);
-        detail::releaseComputeBufferId(devB, layer.vCache);
-        layer.kCache.value = kv.first.value;
-        layer.vCache.value = kv.second.value;
-        layer.kvCapacity   = newCap;
-        layer.kvInHost     = (tier == compute::MemoryTier::PinnedHostZeroCopy);
+        detail::releaseComputeBufferId(devB, *bufs.first);
+        detail::releaseComputeBufferId(devB, *bufs.second);
+        bufs.first->value  = kv.first.value;
+        bufs.second->value = kv.second.value;
+        return tier == compute::MemoryTier::PinnedHostZeroCopy;
+    }
+
+    /// @brief Grows one full-attention layer's KV cache preserving existing contents (`REQ-019-03`).
+    [[nodiscard]] static std::expected<void, herald::types::APIError> growLayerKv(
+        Qwen4ExpModelRunner& runner,
+        LayerWeights& layer,
+        std::size_t newCap,
+        std::size_t kvRowBytes) noexcept
+    {
+        const std::expected<bool, herald::types::APIError> inHost = growKvBuffers(
+            runner,
+            *runner.m_devices[layer.deviceIdx].backend,
+            { &layer.kCache, &layer.vCache },
+            layer.kvCapacity,
+            { newCap, kvRowBytes });
+        if (!inHost) {
+            return std::unexpected(inHost.error());
+        }
+        layer.kvCapacity = newCap;
+        layer.kvInHost   = *inHost;
+        return { };
+    }
+
+    /// @brief Grows all TP shards of full-attention layers to cover `requiredTokens` (`REQ-019-03`).
+    [[nodiscard]] static std::expected<void, herald::types::APIError> growTpKvCaches(
+        Qwen4ExpModelRunner& runner,
+        std::size_t requiredTokens,
+        std::size_t kvRowBytes,
+        std::size_t growStep) noexcept
+    {
+        for (LayerWeights& layer : runner.m_layers) {
+            if (layer.isRecurrent) {
+                continue;
+            }
+            for (LayerShard& sh : layer.shards) {
+                if ((sh.kCache == compute::invalidBufferId) || (sh.kvCapacity >= requiredTokens)) {
+                    continue;
+                }
+                const std::size_t newCap = computeNextKvCap(sh.kvCapacity, requiredTokens, growStep, runner.m_options.maxContextTokens);
+                if (newCap <= sh.kvCapacity) {
+                    continue;
+                }
+                const std::expected<bool, herald::types::APIError> ok = growKvBuffers(
+                    runner,
+                    *runner.m_devices[sh.deviceIdx].backend,
+                    { &sh.kCache, &sh.vCache },
+                    sh.kvCapacity,
+                    { newCap, kvRowBytes });
+                if (!ok) {
+                    return std::unexpected(ok.error());
+                }
+                sh.kvCapacity = newCap;
+            }
+        }
         return { };
     }
 
@@ -947,7 +1000,7 @@ struct StateOps {
                 layer.pleRingOnDevice = (layer.pleConvRingDev != compute::invalidBufferId);
                 if (layer.pleRingOnDevice) {
                     const std::vector<std::byte> ringZeros(layer.pleConvHistory.size() * sizeof(float), std::byte { 0 });
-                    (void)runner.m_devices[0].backend->upload(layer.pleConvRingDev, ringZeros);
+                    (void)runner.m_devices[runner.m_pleDeviceIdx].backend->upload(layer.pleConvRingDev, ringZeros);
                 }
             }
         }
@@ -982,14 +1035,16 @@ struct StateOps {
         }
     }
 
-    /// @brief Returns `true` when every DFlash2 target layer sits on the output device (`REQ-021-02`).
+    /// @brief Returns `true` when every DFlash2 target layer sits on the DFlash2 device (`REQ-021-02`).
     [[nodiscard]] static bool allDflashTargetsOnOutputDev(const Qwen4ExpModelRunner& runner) noexcept
     {
         if (runner.m_dflash == nullptr) {
             return false;
         }
         return std::all_of(runner.m_dflash->config().targetLayers.begin(), runner.m_dflash->config().targetLayers.end(), [&](std::uint32_t tl) noexcept {
-            return (tl < runner.m_layers.size()) && (runner.m_layers[tl].deviceIdx == runner.m_outputDeviceIdx);
+            return runner.m_tensorParallel
+                ? (tl < runner.m_layers.size())
+                : ((tl < runner.m_layers.size()) && (runner.m_layers[tl].deviceIdx == runner.m_dflashDeviceIdx));
         });
     }
 
@@ -1042,14 +1097,44 @@ struct StateOps {
         return { };
     }
 
+    /// @brief Copies one tapped layer's mean rows directly into `dev.bufDflashConcat` on GPU (`REQ-021-02`).
+    [[nodiscard]] static std::expected<void, herald::types::APIError> tapDflashOnDevice(
+        Qwen4ExpModelRunner& runner,
+        DeviceSlot& dev,
+        compute::BufferId resHcBuf,
+        std::size_t batch,
+        std::size_t slotOff) noexcept
+    {
+        const std::size_t hidden                              = runner.m_config.hiddenDim;
+        const std::size_t nTarget                             = runner.m_dflash->config().targetLayers.size();
+        const std::expected<void, compute::ErrorCode> strided = dev.backend->hcStreamMeanStrided({ dev.bufDflashConcat, resHcBuf, runner.m_config.hcCount, hidden, nTarget * hidden, slotOff, batch });
+        if (strided.has_value()) {
+            runner.m_dflashOnDeviceCount = batch;
+            return { };
+        }
+        if (strided.error() != compute::ErrorCode::NotSupported) {
+            return detail::wrapCompute(strided);
+        }
+        const std::expected<void, herald::types::APIError> ok2 = detail::wrapCompute(dev.backend->hcStreamMean(dev.bufDflashMeanTmp, resHcBuf, runner.m_config.hcCount, hidden, batch));
+        if (!ok2) {
+            return ok2;
+        }
+        const std::expected<void, herald::types::APIError> cp = copyDflashTapOnDevice(dev, batch, nTarget, hidden, slotOff);
+        if (!cp) {
+            return cp;
+        }
+        runner.m_dflashOnDeviceCount = batch;
+        return { };
+    }
+
     /// @brief Checks whether `dev` can record DFlash2 taps directly into `bufDflashConcat` on-device (`REQ-021-02`).
     [[nodiscard]] static bool canTapDflashOnDevice(
         const Qwen4ExpModelRunner& runner,
         const DeviceSlot& dev,
         std::size_t batch) noexcept
     {
-        return (&dev == &runner.m_devices[runner.m_outputDeviceIdx])
-            && (batch <= Qwen4ExpModelRunner::kMaxSpecBatch)
+        return (&dev == &runner.m_devices[runner.m_dflashDeviceIdx])
+            && (batch > 0U)
             && (dev.bufDflashConcat != compute::invalidBufferId)
             && allDflashTargetsOnOutputDev(runner);
     }
@@ -1066,7 +1151,7 @@ void Qwen4ExpModelRunner::resetState() noexcept
     }
     m_tokHistory.clear();
     m_liveTokens.clear();
-    if (!m_tensorParallel && (m_dflash != nullptr)) {
+    if (m_dflash != nullptr) {
         m_dflash->reset();
         m_dflashOnDeviceCount = 0U;
     }
@@ -1081,7 +1166,7 @@ std::expected<void, herald::types::APIError> Qwen4ExpModelRunner::ensureDflashTa
     }
     const std::size_t hidden  = m_config.hiddenDim;
     const std::size_t nTarget = m_dflash->config().targetLayers.size();
-    const bool isOutDev       = (&dev == &m_devices[m_outputDeviceIdx]);
+    const bool isOutDev       = (&dev == &m_devices[m_dflashDeviceIdx]);
     detail::releaseComputeBuffer(*dev.backend, dev.bufDflashMeanTmp);
     if (isOutDev) {
         detail::releaseComputeBuffer(*dev.backend, dev.bufDflashConcat);
@@ -1118,20 +1203,15 @@ std::expected<void, herald::types::APIError> Qwen4ExpModelRunner::tapDflashLayer
     if (!ok3) {
         return ok3;
     }
-    const std::size_t hidden                               = m_config.hiddenDim;
-    const std::size_t nTarget                              = m_dflash->config().targetLayers.size();
+    const std::size_t hidden  = m_config.hiddenDim;
+    const std::size_t nTarget = m_dflash->config().targetLayers.size();
+    const std::size_t slotOff = static_cast<std::size_t>(m_dflashLayerSlot[il]) * hidden;
+    if (StateOps::canTapDflashOnDevice(*this, dev, batch)) {
+        return StateOps::tapDflashOnDevice(*this, dev, resHcBuf, batch, slotOff);
+    }
     const std::expected<void, herald::types::APIError> ok2 = detail::wrapCompute(dev.backend->hcStreamMean(dev.bufDflashMeanTmp, resHcBuf, m_config.hcCount, hidden, batch));
     if (!ok2) {
         return ok2;
-    }
-    const std::size_t slotOff = static_cast<std::size_t>(m_dflashLayerSlot[il]) * hidden;
-    if (StateOps::canTapDflashOnDevice(*this, dev, batch)) {
-        const std::expected<void, herald::types::APIError> cp = StateOps::copyDflashTapOnDevice(dev, batch, nTarget, hidden, slotOff);
-        if (!cp) {
-            return cp;
-        }
-        m_dflashOnDeviceCount = batch;
-        return { };
     }
     m_dflashOnDeviceCount         = 0U;
     const std::size_t meanElems   = batch * hidden;
@@ -1154,7 +1234,7 @@ std::expected<void, herald::types::APIError> Qwen4ExpModelRunner::flushDflashTap
     if (!m_dflash || (count == 0)) {
         return { };
     }
-    DeviceSlot& outDev = m_devices[m_outputDeviceIdx];
+    DeviceSlot& outDev = m_devices[m_dflashDeviceIdx];
     if (m_dflashOnDeviceCount >= count) {
         m_dflashOnDeviceCount = 0U;
         return m_dflash->injectTargetFeatures(outDev.bufDflashConcat, count, startPos);
@@ -1197,7 +1277,7 @@ std::expected<void, herald::types::APIError> Qwen4ExpModelRunner::capturePrefixS
         StateOps::recycleCaptureScratch(*this, staging);
         return ok2;
     }
-    if (!m_tensorParallel && (m_dflash != nullptr)) {
+    if (m_dflash != nullptr) {
         const std::expected<DFlash2Drafter::Snapshot, herald::types::APIError> dfSnap = m_dflash->captureSnapshot();
         if (!dfSnap) {
             StateOps::recycleCaptureScratch(*this, staging);
@@ -1241,7 +1321,7 @@ std::expected<void, herald::types::APIError> Qwen4ExpModelRunner::restorePrefixS
     if (!m) {
         return m;
     }
-    if (!m_tensorParallel && (m_dflash != nullptr) && snap.dflashSnap.has_value()) {
+    if ((m_dflash != nullptr) && snap.dflashSnap.has_value()) {
         const std::expected<void, herald::types::APIError> dfOk = m_dflash->restoreSnapshot(*snap.dflashSnap);
         if (!dfOk) {
             return dfOk;
@@ -1255,14 +1335,18 @@ std::expected<void, herald::types::APIError> Qwen4ExpModelRunner::restorePrefixS
 
 std::expected<void, herald::types::APIError> Qwen4ExpModelRunner::ensureKvCapacity(std::size_t requiredTokens) noexcept
 {
-    if (m_tensorParallel || (requiredTokens == 0)) {
+    if (requiredTokens == 0) {
         return { };
     }
-    const std::size_t kvRowBytes = compute::kvCacheRowBytes(m_options.kvCacheType, static_cast<std::size_t>(m_config.numKVHeads) * m_config.headDim);
+    const std::size_t effKvHeads = m_tensorParallel ? m_tpLocalKVHeads : static_cast<std::size_t>(m_config.numKVHeads);
+    const std::size_t kvRowBytes = compute::kvCacheRowBytes(m_options.kvCacheType, effKvHeads * m_config.headDim);
     if (kvRowBytes == 0) {
         return { };
     }
     const std::size_t growStep = std::max<std::size_t>(1, m_options.kvGrowStep);
+    if (m_tensorParallel) {
+        return StateOps::growTpKvCaches(*this, requiredTokens, kvRowBytes, growStep);
+    }
     for (std::size_t i = 0; i < m_layers.size(); ++i) {
         if (m_layers[i].isRecurrent || (m_layers[i].kCache == compute::invalidBufferId) || (m_layers[i].kvCapacity >= requiredTokens)) {
             continue;

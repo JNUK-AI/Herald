@@ -106,6 +106,9 @@ namespace {
         case gguf::TensorType::Q6_K:
             dequantizeBlocksDflash<gguf::BlockQ6K, gguf::superBlockElements>(src, count, gguf::q6KBlockBytes, out, gguf::dequantizeQ6K);
             return true;
+        case gguf::TensorType::IQ4_XS:
+            dequantizeBlocksDflash<gguf::BlockIQ4XS, gguf::iq4XsBlockElements>(src, count, gguf::iq4XsBlockBytes, out, gguf::dequantizeIQ4XS);
+            return true;
         default:
             return false;
         }
@@ -118,7 +121,8 @@ namespace {
     [[nodiscard]] bool isNativeMatType(gguf::TensorType t) noexcept
     {
         return (t == gguf::TensorType::F32) || (t == gguf::TensorType::F16) || (t == gguf::TensorType::Q8_0)
-            || (t == gguf::TensorType::Q4_K) || (t == gguf::TensorType::Q5_K) || (t == gguf::TensorType::Q6_K);
+            || (t == gguf::TensorType::Q4_K) || (t == gguf::TensorType::Q5_K) || (t == gguf::TensorType::Q6_K)
+            || (t == gguf::TensorType::IQ4_XS);
     }
 
     /// @brief Allocates and uploads a raw byte span to a compute backend (`REQ-021-01`).
@@ -211,7 +215,12 @@ namespace {
         c.selectorRank                                                            = view.getUInt32("dflash.selector_rank").value_or(0U);
         c.selectorTopK                                                            = view.getUInt32("dflash.selector_top_k").value_or(0U);
         c.logitScale                                                              = view.getFloat32("dflash.logit_scale").value_or(1.0F);
-        c.slidingWindow                                                           = view.getUInt32("dflash.attention.sliding_window").value_or(2048U);
+        c.embeddingScale                                                          = view.getFloat32("dflash.embedding_scale").value_or(0.0F);
+        c.attentionScale                                                          = view.getFloat32("dflash.attention.scale").value_or(0.0F);
+        c.finalLogitSoftcapping                                                   = view.getFloat32("dflash.final_logit_softcapping").value_or(0.0F);
+        c.slidingWindow                                                           = view.getUInt32("dflash.attention.sliding_window").value_or(0U);
+        c.contextLength                                                           = view.getUInt32("dflash.context_length").value_or(131074U);
+        c.causalAttn                                                              = view.getBool("dflash.attention.causal").value_or(false);
         c.maskTokenId                                                             = view.getUInt32("tokenizer.ggml.mask_token_id").value_or(0U);
         std::expected<std::vector<std::uint32_t>, herald::types::APIError> layers = parseTargetLayers(view);
         if (!layers.has_value()) {
@@ -281,6 +290,9 @@ namespace {
         case gguf::TensorType::Q6_K:
             res = backend.matVecQ6K(dst, weight.first, vec, dims[0], dims[1]);
             break;
+        case gguf::TensorType::IQ4_XS:
+            res = backend.matVecIQ4XS(dst, weight.first, vec, dims[0], dims[1]);
+            break;
         default:
             return std::unexpected(dflashError("Unsupported DFlash2 matVec type", "unsupported_type"));
         }
@@ -321,6 +333,9 @@ namespace {
             break;
         case gguf::TensorType::Q6_K:
             res = backend.matMatQ6K({ dst, weight.first, mat, dims[0], dims[1], dims[2] });
+            break;
+        case gguf::TensorType::IQ4_XS:
+            res = backend.matMatIQ4XS({ dst, weight.first, mat, dims[0], dims[1], dims[2] });
             break;
         default:
             return std::unexpected(dflashError("Unsupported DFlash2 matMat type", "unsupported_type"));
@@ -511,7 +526,8 @@ void DFlash2Drafter::releaseScratchBuffers() noexcept
     for (compute::BufferId* const id : bufs) {
         releaseComputeBuffer(b, *id);
     }
-    m_injectCap = 0;
+    m_injectCap       = 0;
+    m_compactCapBytes = 0;
 }
 
 void DFlash2Drafter::releaseBuffers() noexcept
@@ -540,7 +556,8 @@ void DFlash2Drafter::releaseBuffers() noexcept
 
 std::expected<void, herald::types::APIError> DFlash2Drafter::initializeFromFile(
     std::string_view path,
-    std::shared_ptr<compute::Backend> backend)
+    std::shared_ptr<compute::Backend> backend,
+    std::size_t maxContextTokens)
 {
     std::expected<gguf::MappedFile, gguf::ErrorCode> mapped = gguf::MappedFile::openReadOnly(path);
     if (!mapped) {
@@ -550,7 +567,7 @@ std::expected<void, herald::types::APIError> DFlash2Drafter::initializeFromFile(
     if (!view) {
         return std::unexpected(dflashError("Failed to parse DFlash2 GGUF v3 header", "parse_failed"));
     }
-    std::expected<void, herald::types::APIError> ok = this->initializeFromView(*view, std::move(backend));
+    std::expected<void, herald::types::APIError> ok = this->initializeFromView(*view, std::move(backend), maxContextTokens);
     if (!ok) {
         return std::unexpected(ok.error());
     }
@@ -560,13 +577,14 @@ std::expected<void, herald::types::APIError> DFlash2Drafter::initializeFromFile(
 
 std::expected<void, herald::types::APIError> DFlash2Drafter::initializeFromBuffer(
     std::span<const std::byte> buffer,
-    std::shared_ptr<compute::Backend> backend)
+    std::shared_ptr<compute::Backend> backend,
+    std::size_t maxContextTokens)
 {
     const std::expected<gguf::FileView, gguf::ErrorCode> view = gguf::FileView::parse(buffer);
     if (!view) {
         return std::unexpected(dflashError("Failed to parse DFlash2 GGUF v3 buffer", "parse_failed"));
     }
-    return this->initializeFromView(*view, std::move(backend));
+    return this->initializeFromView(*view, std::move(backend), maxContextTokens);
 }
 
 std::expected<void, herald::types::APIError> DFlash2Drafter::uploadF32Tensor(
@@ -725,25 +743,22 @@ std::expected<void, herald::types::APIError> DFlash2Drafter::allocateScratchBuff
             return std::unexpected(dflashError("Failed to allocate DFlash2 scratch buffers", "alloc_failed"));
         }
     }
-    const std::size_t kvRowBytes                                         = compute::kvCacheRowBytes(compute::KvCacheType::F16, kvDim);
-    const std::expected<compute::BufferId, compute::ErrorCode> topKIds   = b.allocate(256 * sizeof(std::uint32_t));
-    const std::expected<compute::BufferId, compute::ErrorCode> batchIds  = b.allocate(draftRows * 256 * sizeof(std::uint32_t));
-    const std::expected<compute::BufferId, compute::ErrorCode> kvCompact = b.allocate(m_kvCap * kvRowBytes);
-    if (!topKIds || !batchIds || !kvCompact) {
+    const std::expected<compute::BufferId, compute::ErrorCode> topKIds  = b.allocate(256 * sizeof(std::uint32_t));
+    const std::expected<compute::BufferId, compute::ErrorCode> batchIds = b.allocate(draftRows * 256 * sizeof(std::uint32_t));
+    if (!topKIds || !batchIds) {
         releaseExpectedBuffer(b, topKIds);
         releaseExpectedBuffer(b, batchIds);
-        releaseExpectedBuffer(b, kvCompact);
         return std::unexpected(dflashError("Failed to allocate DFlash2 scratch buffers", "alloc_failed"));
     }
     m_bufTopKIds.value      = topKIds->value;
     m_bufBatchTopKIds.value = batchIds->value;
-    m_bufKvCompact.value    = kvCompact->value;
     return { };
 }
 
 std::expected<void, herald::types::APIError> DFlash2Drafter::initializeFromView(
     const gguf::FileView& view,
-    std::shared_ptr<compute::Backend> backend)
+    std::shared_ptr<compute::Backend> backend,
+    std::size_t maxContextTokens)
 {
     if (!backend) {
         return std::unexpected(dflashError("DFlash2 backend must not be null", "null_backend"));
@@ -769,7 +784,11 @@ std::expected<void, herald::types::APIError> DFlash2Drafter::initializeFromView(
     std::tie(m_selectorSucc.type, m_selectorSucc.rowBytes, m_selectorSucc.cols, m_selectorSucc.rows) = succMeta;
     const std::size_t kvDim                                                                          = static_cast<std::size_t>(m_config.numKVHeads) * m_config.headDim;
     const std::size_t qDim                                                                           = static_cast<std::size_t>(m_config.numQHeads) * m_config.headDim;
-    m_kvCap                                                                                          = static_cast<std::size_t>(m_config.slidingWindow) + m_config.blockSize;
+    const std::size_t winLimit                                                                       = (m_config.slidingWindow > 0U)
+        ? static_cast<std::size_t>(m_config.slidingWindow)
+        : std::max<std::size_t>(maxContextTokens, 1U);
+    m_maxKvCap                                                                                       = winLimit + m_config.blockSize;
+    m_kvCap                                                                                          = (m_config.slidingWindow > 0U) ? m_maxKvCap : std::min<std::size_t>(m_maxKvCap, 4096U + m_config.blockSize);
     const std::expected<void, herald::types::APIError> ok                                            = loadLayerWeights(view, compute::kvCacheRowBytes(compute::KvCacheType::F16, kvDim));
     if (!ok) {
         return std::unexpected(ok.error());
@@ -859,6 +878,12 @@ std::expected<void, herald::types::APIError> DFlash2Drafter::restoreSnapshot(con
     if ((snap.kCaches.size() != m_layers.size()) || (snap.vCaches.size() != m_layers.size())) {
         return std::unexpected(dflashError("DFlash2 snapshot layer count mismatch", "snapshot_mismatch"));
     }
+    if ((snap.kvLen + m_config.blockSize) > m_kvCap) {
+        const std::expected<void, herald::types::APIError> gr = growKvCaches(snap.kvLen + m_config.blockSize);
+        if (!gr) {
+            return gr;
+        }
+    }
     for (std::size_t i = 0; i < m_layers.size(); ++i) {
         if (!snap.kCaches[i].empty()) {
             if (!m_backend->upload(m_layers[i].kCache, snap.kCaches[i])
@@ -872,23 +897,82 @@ std::expected<void, herald::types::APIError> DFlash2Drafter::restoreSnapshot(con
     return { };
 }
 
-std::expected<void, herald::types::APIError> DFlash2Drafter::ensureKvSpace(std::size_t incoming) noexcept
+std::expected<void, herald::types::APIError> DFlash2Drafter::growKvCaches(std::size_t neededCap) noexcept
 {
-    if (m_kvLen + incoming + m_config.blockSize <= m_kvCap) {
+    if (neededCap <= m_kvCap) {
         return { };
     }
-    constexpr std::size_t kKvCompactSlack = 128U;
-    const std::size_t maxKeep             = (m_kvCap > incoming + m_config.blockSize) ? (m_kvCap - incoming - m_config.blockSize) : 0U;
-    const std::size_t amortisedMax        = (incoming >= kKvCompactSlack) ? maxKeep : ((maxKeep > kKvCompactSlack) ? (maxKeep - kKvCompactSlack) : maxKeep);
-    const std::size_t keep                = std::min(m_kvLen, amortisedMax);
-    const std::size_t drop                = m_kvLen - keep;
-    const std::size_t rowBytes            = compute::kvCacheRowBytes(compute::KvCacheType::F16, static_cast<std::size_t>(m_config.numKVHeads) * m_config.headDim);
-    const std::size_t keepB               = keep * rowBytes;
-    const std::size_t dropB               = drop * rowBytes;
+    const std::size_t target = std::min(m_maxKvCap, std::max(neededCap, m_kvCap * 2U));
+    if (target <= m_kvCap) {
+        return std::unexpected(dflashError("DFlash2 KV capacity exceeded", "kv_cap_exceeded"));
+    }
+    const std::size_t rowBytes = compute::kvCacheRowBytes(
+        compute::KvCacheType::F16, static_cast<std::size_t>(m_config.numKVHeads) * m_config.headDim);
+    const std::size_t newBytes  = target * rowBytes;
+    const std::size_t copyBytes = m_kvLen * rowBytes;
     for (LayerWeights& layer : m_layers) {
-        if (keep == 0) {
-            continue;
+        const std::expected<compute::BufferId, compute::ErrorCode> nk = m_backend->allocate(newBytes);
+        const std::expected<compute::BufferId, compute::ErrorCode> nv = m_backend->allocate(newBytes);
+        if (!nk || !nv) {
+            releaseExpectedBuffer(*m_backend, nk);
+            releaseExpectedBuffer(*m_backend, nv);
+            return std::unexpected(dflashError("Failed to grow DFlash2 KV cache", "alloc_failed"));
         }
+        const bool cpOk = (copyBytes == 0U)
+            || (m_backend->copyBuffer(*nk, layer.kCache, copyBytes, 0U, 0U).has_value()
+                && m_backend->copyBuffer(*nv, layer.vCache, copyBytes, 0U, 0U).has_value());
+        if (!cpOk) {
+            releaseComputeBufferId(*m_backend, *nk);
+            releaseComputeBufferId(*m_backend, *nv);
+            return std::unexpected(dflashError("Failed to copy DFlash2 KV cache during growth", "copy_failed"));
+        }
+        releaseComputeBuffer(*m_backend, layer.kCache);
+        releaseComputeBuffer(*m_backend, layer.vCache);
+        layer.kCache = *nk;
+        layer.vCache = *nv;
+    }
+    m_kvCap = target;
+    return { };
+}
+
+std::expected<void, herald::types::APIError> DFlash2Drafter::ensureCompactBuffer(std::size_t keepBytes) noexcept
+{
+    if (keepBytes <= m_compactCapBytes) {
+        return { };
+    }
+    releaseComputeBuffer(*m_backend, m_bufKvCompact);
+    const std::expected<compute::BufferId, compute::ErrorCode> buf = m_backend->allocate(keepBytes);
+    if (!buf) {
+        m_compactCapBytes = 0U;
+        return std::unexpected(dflashError("Failed to allocate DFlash2 KV compact scratch", "alloc_failed"));
+    }
+    m_bufKvCompact    = *buf;
+    m_compactCapBytes = keepBytes;
+    return { };
+}
+
+std::expected<void, herald::types::APIError> DFlash2Drafter::compactKvCaches(std::size_t incoming) noexcept
+{
+    constexpr std::size_t kKvCompactSlack = 128U;
+    const std::size_t reserve             = incoming + m_config.blockSize;
+    const std::size_t maxKeep             = (m_kvCap > reserve) ? (m_kvCap - reserve) : 0U;
+    const std::size_t slack               = ((incoming < kKvCompactSlack) && (maxKeep > kKvCompactSlack)) ? kKvCompactSlack : 0U;
+    const std::size_t keep                = std::min(m_kvLen, maxKeep - slack);
+    const std::size_t drop                = m_kvLen - keep;
+    if (keep == 0U) {
+        m_kvLen = 0U;
+        m_kvStartPos += drop;
+        return { };
+    }
+    const std::size_t rowBytes = compute::kvCacheRowBytes(
+        compute::KvCacheType::F16, static_cast<std::size_t>(m_config.numKVHeads) * m_config.headDim);
+    const std::size_t keepB                               = keep * rowBytes;
+    const std::size_t dropB                               = drop * rowBytes;
+    const std::expected<void, herald::types::APIError> cb = ensureCompactBuffer(keepB);
+    if (!cb) {
+        return cb;
+    }
+    for (LayerWeights& layer : m_layers) {
         const bool ok = m_backend->copyBuffer(m_bufKvCompact, layer.kCache, keepB, 0, dropB).has_value()
             && m_backend->copyBuffer(layer.kCache, m_bufKvCompact, keepB, 0, 0).has_value()
             && m_backend->copyBuffer(m_bufKvCompact, layer.vCache, keepB, 0, dropB).has_value()
@@ -902,12 +986,31 @@ std::expected<void, herald::types::APIError> DFlash2Drafter::ensureKvSpace(std::
     return { };
 }
 
+std::expected<void, herald::types::APIError> DFlash2Drafter::ensureKvSpace(std::size_t incoming) noexcept
+{
+    const std::size_t needed = m_kvLen + incoming + m_config.blockSize;
+    if (needed <= m_kvCap) {
+        return { };
+    }
+    if ((m_kvCap < m_maxKvCap) && (incoming + m_config.blockSize <= m_maxKvCap)) {
+        const std::expected<void, herald::types::APIError> gr = growKvCaches(std::min(needed, m_maxKvCap));
+        if (!gr) {
+            return gr;
+        }
+        if (needed <= m_kvCap) {
+            return { };
+        }
+    }
+    return compactKvCaches(incoming);
+}
+
 std::expected<void, herald::types::APIError> DFlash2Drafter::sliceTailFeatures(
     compute::BufferId& concatFeaturesDev,
     std::size_t& count,
     std::size_t& startPos) noexcept
 {
-    const std::size_t keepTail = std::min<std::size_t>(m_config.slidingWindow, m_kvCap - m_config.blockSize);
+    const std::size_t maxSlots = m_maxKvCap - m_config.blockSize;
+    const std::size_t keepTail = (m_config.slidingWindow > 0U) ? std::min<std::size_t>(m_config.slidingWindow, maxSlots) : maxSlots;
     if ((keepTail == 0U) || (m_fc.cols == 0U)) {
         m_kvLen      = 0;
         m_kvStartPos = startPos + count;
@@ -987,7 +1090,13 @@ std::expected<void, herald::types::APIError> DFlash2Drafter::injectTargetFeature
     if (count == 0) {
         return { };
     }
-    if (count >= m_kvCap) {
+    if (count >= m_maxKvCap) {
+        if (m_kvCap < m_maxKvCap) {
+            const std::expected<void, herald::types::APIError> gr = growKvCaches(m_maxKvCap);
+            if (!gr) {
+                return gr;
+            }
+        }
         const std::expected<void, herald::types::APIError> sl = sliceTailFeatures(concatFeaturesDev, count, startPos);
         if (!sl || (count == 0U)) {
             return sl;
@@ -1035,7 +1144,7 @@ std::expected<void, herald::types::APIError> DFlash2Drafter::runDraftAttnCore(
     const bool ok           = this->m_backend->headRmsNormRope({ m_bufQ, m_bufQ, layer.attnQNorm, c.numQHeads, c.headDim, absPos, c.ropeFreqBase, c.ropeDim, activeBlock, c.rmsEps }).has_value()
         && m_backend->headRmsNormRope({ m_bufK, m_bufK, layer.attnKNorm, c.numKVHeads, c.headDim, absPos, c.ropeFreqBase, c.ropeDim, activeBlock, c.rmsEps }).has_value()
         && m_backend->kvCacheAppendBatch({ layer.kCache, layer.vCache, m_bufK, m_bufV, m_kvLen, kvDim, activeBlock, compute::KvCacheType::F16 }).has_value()
-        && m_backend->gqaAttentionBatch({ m_bufAttnOut, m_bufQ, layer.kCache, layer.vCache, c.numQHeads, c.numKVHeads, c.headDim, m_kvLen, activeBlock, attnScale, compute::KvCacheType::F16 }).has_value()
+        && m_backend->gqaAttentionBatch({ m_bufAttnOut, m_bufQ, layer.kCache, layer.vCache, c.numQHeads, c.numKVHeads, c.headDim, m_kvLen, activeBlock, attnScale, compute::KvCacheType::F16, c.causalAttn }).has_value()
         && matMat(m_bufProjOut, layer.attnOutput, m_bufAttnOut, activeBlock).has_value()
         && m_backend->dflash2DynamicConv({ m_bufConvOut, m_bufProjOut, m_bufConvDyn, layer.attnConvBase, c.hiddenDim, activeBlock, c.convKernelSize, c.convGroupSize, 1 }).has_value()
         && m_backend->add(m_bufX, m_bufX, m_bufConvOut, activeBlock * c.hiddenDim).has_value();
@@ -1092,11 +1201,17 @@ std::expected<void, herald::types::APIError> DFlash2Drafter::computeAndReadDraft
         && m_backend->copyFloatSlice(m_bufDraftHidden, m_bufX, c.hiddenDim, nDraft * c.hiddenDim).has_value()
         && matMatRaw(m_bufLogits, lmHead, m_bufDraftHidden, nDraft).has_value()
         && matMat(m_bufSelGate, m_selectorHidden, m_bufDraftHidden, nDraft).has_value();
-    for (std::size_t slot = 0; ok && (slot < nDraft); ++slot) {
-        ok = m_backend->copyFloatSlice(m_bufSlotLogits, m_bufLogits, slot * request.vocabSize, request.vocabSize).has_value()
-            && m_backend->topKSelect(m_bufTopKVals, m_bufTopKIds, m_bufSlotLogits, request.vocabSize, topK).has_value()
-            && m_backend->copyBuffer(m_bufBatchTopKVals, m_bufTopKVals, topK * sizeof(float), slot * topK * sizeof(float), 0).has_value()
-            && m_backend->copyBuffer(m_bufBatchTopKIds, m_bufTopKIds, topK * sizeof(std::uint32_t), slot * topK * sizeof(std::uint32_t), 0).has_value();
+    if (ok) {
+        const std::expected<void, compute::ErrorCode> batchTopK = m_backend->topKSelectBatch({ m_bufBatchTopKVals, m_bufBatchTopKIds, m_bufLogits, request.vocabSize, topK, nDraft });
+        if (!batchTopK.has_value()) {
+            ok = (batchTopK.error() == compute::ErrorCode::NotSupported);
+            for (std::size_t slot = 0; ok && (slot < nDraft); ++slot) {
+                ok = m_backend->copyFloatSlice(m_bufSlotLogits, m_bufLogits, slot * request.vocabSize, request.vocabSize).has_value()
+                    && m_backend->topKSelect(m_bufTopKVals, m_bufTopKIds, m_bufSlotLogits, request.vocabSize, topK).has_value()
+                    && m_backend->copyBuffer(m_bufBatchTopKVals, m_bufTopKVals, topK * sizeof(float), slot * topK * sizeof(float), 0).has_value()
+                    && m_backend->copyBuffer(m_bufBatchTopKIds, m_bufTopKIds, topK * sizeof(std::uint32_t), slot * topK * sizeof(std::uint32_t), 0).has_value();
+            }
+        }
     }
     if (!ok) {
         return std::unexpected(dflashError("Failed to compute DFlash2 draft logits", "draft_logits_failed"));
@@ -1146,7 +1261,8 @@ std::expected<void, herald::types::APIError> DFlash2Drafter::prepareDraftEmbeddi
     if ((request.anchorToken >= tokEmbd.vocabSize) || (c.maskTokenId >= tokEmbd.vocabSize)) {
         return std::unexpected(dflashError("DFlash2 token ID out of range", "invalid_token"));
     }
-    std::vector<float> embHost(activeBlock * c.hiddenDim);
+    m_hDraftEmb.resize(activeBlock * c.hiddenDim);
+    std::vector<float>& embHost = m_hDraftEmb;
     std::vector<float> maskEmb(c.hiddenDim);
     if (!dequantizeRowDflash(tokEmbd.data + static_cast<std::size_t>(request.anchorToken) * tokEmbd.rowBytes, tokEmbd.type, c.hiddenDim, embHost.data())
         || !dequantizeRowDflash(tokEmbd.data + static_cast<std::size_t>(c.maskTokenId) * tokEmbd.rowBytes, tokEmbd.type, c.hiddenDim, maskEmb.data())) {
@@ -1155,7 +1271,12 @@ std::expected<void, herald::types::APIError> DFlash2Drafter::prepareDraftEmbeddi
     for (std::size_t t = 1; t < activeBlock; ++t) {
         std::memcpy(embHost.data() + t * c.hiddenDim, maskEmb.data(), c.hiddenDim * sizeof(float));
     }
-    if (!this->m_backend->upload(m_bufX, std::as_bytes(std::span(embHost)))) {
+    if (std::abs(c.embeddingScale) > 0.0F) {
+        for (float& val : embHost) {
+            val *= c.embeddingScale;
+        }
+    }
+    if (!this->m_backend->uploadAsync(m_bufX, std::as_bytes(std::span(embHost)))) {
         return std::unexpected(dflashError("Failed to upload DFlash2 block embeddings", "upload_failed"));
     }
     return { };
@@ -1187,7 +1308,11 @@ std::expected<std::optional<std::uint32_t>, herald::types::APIError> DFlash2Draf
     std::size_t bestIdx = 0;
     float bestScore     = -std::numeric_limits<float>::infinity();
     for (std::size_t k = 0; k < topK; ++k) {
-        const std::optional<float> sc = scoreCandidatePair(succMeta, slotIds[k], predVec, succVec, slotVals[k] * c.logitScale);
+        float baseUnary = slotVals[k] * c.logitScale;
+        if (c.finalLogitSoftcapping > 0.0F) {
+            baseUnary = c.finalLogitSoftcapping * std::tanh(baseUnary / c.finalLogitSoftcapping);
+        }
+        const std::optional<float> sc = scoreCandidatePair(succMeta, slotIds[k], predVec, succVec, baseUnary);
         if (!sc) {
             return std::unexpected(dflashError("Failed to score DFlash2 candidate", "unsupported_type"));
         }
@@ -1230,15 +1355,20 @@ std::expected<std::vector<std::uint32_t>, herald::types::APIError> DFlash2Drafte
     }
     const DFlash2Config& c   = m_config;
     const std::size_t nDraft = std::min<std::size_t>(request.maxDrafts, c.blockSize - 1);
-    if ((nDraft == 0) || (m_kvLen + nDraft + 1U > m_kvCap)) {
+    if (nDraft == 0) {
         return std::vector<std::uint32_t> { };
+    }
+    if ((m_kvLen + nDraft + 1U) > m_kvCap) {
+        if ((m_kvCap >= m_maxKvCap) || !growKvCaches(m_kvLen + nDraft + 1U).has_value()) {
+            return std::vector<std::uint32_t> { };
+        }
     }
     const std::size_t activeBlock                          = nDraft + 1U;
     const std::expected<void, herald::types::APIError> ok3 = prepareDraftEmbeddings(request, activeBlock);
     if (!ok3) {
         return std::unexpected(ok3.error());
     }
-    const float attnScale = 1.0F / std::sqrt(static_cast<float>(c.headDim));
+    const float attnScale = (c.attentionScale > 0.0F) ? c.attentionScale : (1.0F / std::sqrt(static_cast<float>(c.headDim)));
     for (std::size_t li = 0; li < m_layers.size(); ++li) {
         const std::expected<void, herald::types::APIError> ok = this->runDraftLayer(m_layers[li], request.absPos, attnScale, activeBlock);
         if (!ok) {

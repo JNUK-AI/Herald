@@ -243,10 +243,15 @@ namespace {
             }
             return;
         }
-        // REQ-003-02: An empty non-final event signals that the first token was decoded while output is buffered (e.g. `<tool_call>`).
+        // REQ-003-02, REQ-003-03: An empty non-final event either flushes headers on the first buffered
+        // token (e.g. `<tool_call>`) or emits a WHATWG HTML §9.2 SSE keep-alive comment once headers are live.
         herald::types::ChoiceDelta choiceDelta;
         if (!ev.isReasoning && !ev.toolCall.has_value() && ev.text.empty()) {
             if (!delta.firstDelta) {
+                const std::expected<std::string_view, http::WriteErrorCode> ka = ctx.writer.writeStreamChunk(": keep-alive\n\n");
+                if (ka.has_value()) {
+                    ctx.emitWire(*ka);
+                }
                 return;
             }
             choiceDelta.index = 0;

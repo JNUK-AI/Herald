@@ -34,7 +34,13 @@ namespace {
         }
         return (gateType == gguf::TensorType::Q4_K)
             || (gateType == gguf::TensorType::Q5_K)
-            || (gateType == gguf::TensorType::IQ4_XS);
+            || (gateType == gguf::TensorType::IQ4_XS)
+            || (gateType == gguf::TensorType::IQ2_XXS)
+            || (gateType == gguf::TensorType::IQ2_XS)
+            || (gateType == gguf::TensorType::IQ2_S)
+            || (gateType == gguf::TensorType::IQ3_XXS)
+            || (gateType == gguf::TensorType::IQ3_S)
+            || (gateType == gguf::TensorType::IQ1_M);
     }
 
     /// @brief Builds the causal PLE n-gram context window ending at `tokenId` (`REQ-019-04`).
@@ -117,6 +123,8 @@ namespace {
             return backend.matVecQ5K(call.dst, call.id, call.vec, call.rows, call.cols);
         case gguf::TensorType::Q6_K:
             return backend.matVecQ6K(call.dst, call.id, call.vec, call.rows, call.cols);
+        case gguf::TensorType::IQ4_XS:
+            return backend.matVecIQ4XS(call.dst, call.id, call.vec, call.rows, call.cols);
         default:
             return std::unexpected(compute::ErrorCode::NotSupported);
         }
@@ -706,11 +714,8 @@ struct ForwardOps {
         if (!ok7) {
             return ok7;
         }
-        const std::expected<void, herald::types::APIError> ok6 = detail::wrapCompute(dev.backend->splitInterleaved(dev.bufQ, dev.bufQGate, dev.bufQFull, c.numQHeads, c.headDim));
-        if (!ok6) {
-            return ok6;
-        }
-        const std::expected<void, herald::types::APIError> ok5 = detail::wrapCompute(dev.backend->headRmsNormRope({ dev.bufQ, dev.bufQ, layer.attnQNorm.id, c.numQHeads, c.headDim, position, c.ropeFreqBase, c.ropeDim, 1, c.rmsEps }));
+        // REQ-008 / REQ-019-04: fused split + per-head RMSNorm + NeoX RoPE avoids global Q round-trip.
+        const std::expected<void, herald::types::APIError> ok5 = detail::wrapCompute(dev.backend->qSplitNormRope({ dev.bufQ, dev.bufQGate, dev.bufQFull, layer.attnQNorm.id, c.numQHeads, c.headDim, position, c.ropeFreqBase, c.ropeDim, 1, c.rmsEps }));
         if (!ok5) {
             return ok5;
         }
@@ -918,7 +923,7 @@ struct ForwardOps {
             if (!st) {
                 return std::unexpected(st.error());
             }
-            if ((layersOnCurDev == 0) || ((layersOnCurDev % 4) == 0)) {
+            if (layersOnCurDev == 3U) {
                 (void)runner.m_devices[curDev].backend->flush();
             }
             ++layersOnCurDev;

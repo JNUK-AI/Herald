@@ -831,20 +831,25 @@ std::vector<TokenEvent> StreamingToolCallParser::feed(std::string_view text)
             if (!consumeOutsideToolCall(m_buffer, events)) {
                 break;
             }
-            m_inToolCall = true;
+            m_inToolCall      = true;
+            m_closeScanOffset = 0;
             continue;
         }
-        const std::size_t closePos = m_buffer.find(closeToolTag);
+        const std::size_t closePos = m_buffer.find(closeToolTag, m_closeScanOffset);
         RestartCallCtx restartCtx { m_buffer, closePos, m_tools, m_emittedCalls, m_idPrefix, events };
         if (consumeRestartedToolCall(restartCtx)) {
+            m_closeScanOffset = 0;
             continue;
         }
         if (closePos == std::string::npos) {
+            // Advance past already-scanned bytes minus tag overlap to avoid O(N^2) rescans.
+            m_closeScanOffset = (m_buffer.size() > closeToolTag.size()) ? (m_buffer.size() - closeToolTag.size() + 1U) : 0U;
             break;
         }
         const std::string body = m_buffer.substr(0, closePos);
         m_buffer.erase(0, closePos + closeToolTag.size());
         m_inToolCall                = false;
+        m_closeScanOffset           = 0;
         std::vector<ToolCall> calls = extractToolCallsFromBody(body, m_tools, false, m_emittedCalls, m_idPrefix);
         if (!calls.empty()) {
             appendToolCallEvents(std::move(calls), events);
@@ -874,11 +879,13 @@ std::vector<TokenEvent> StreamingToolCallParser::flush()
         } else {
             // Discard truncated tool-call markup at stream end rather than emitting broken XML.
         }
-        m_inToolCall = false;
+        m_inToolCall      = false;
+        m_closeScanOffset = 0;
     } else {
         events.push_back(TokenEvent { .text = std::move(m_buffer) });
     }
     m_buffer.clear();
+    m_closeScanOffset = 0;
     return events;
 }
 

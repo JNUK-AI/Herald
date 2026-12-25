@@ -31,15 +31,6 @@ namespace {
     /// @brief ChatML turn-start sentinel used for incremental BPE boundary caching (`REQ-019-07`).
     constexpr std::string_view kChatTurnStartTag { "<|im_start|>" };
 
-    /// @brief Minimum system-prefix token length required before taking a snapshot (`REQ-019-07`).
-    constexpr std::size_t kMinSysCheckpointTokens { 256U };
-
-    /// @brief Minimum history-prefix token length required before taking a snapshot (`REQ-019-07`).
-    constexpr std::size_t kMinHistCheckpointTokens { 512U };
-
-    /// @brief Minimum unprefilled tail required to keep a mid-prompt snapshot distinct from prompt end (`REQ-019-07`).
-    constexpr std::size_t kMinMidSnapshotTailTokens { 64U };
-
     /// @brief Collects sorted `<|im_start|>` offsets plus EOF for `fullPrompt` (`REQ-019-07`).
     /// @param[in] fullPrompt Formatted ChatML prompt text.
     /// @return Monotonic exclusive byte end offsets covering `fullPrompt`.
@@ -282,7 +273,9 @@ namespace {
             if (seq.empty()) {
                 continue;
             }
-            const std::size_t found = fullText.find(seq);
+            const std::size_t tailLen = emit.size() + seq.size();
+            const std::size_t start   = (fullText.size() > tailLen) ? (fullText.size() - tailLen) : 0U;
+            const std::size_t found   = fullText.find(seq, start);
             if (found != std::string::npos) {
                 const std::size_t trim = fullText.size() - found;
                 emit.resize(trim <= emit.size() ? (emit.size() - trim) : 0);
@@ -297,18 +290,21 @@ namespace {
     /// @param[in] onToken Streaming callback.
     /// @param[in,out] toolParser Optional tool-call parser.
     /// @param[in,out] emittedStreamEvent Set to `true` once any event is delivered to `onToken`.
+    /// @param[out] forwardedAny Set to `true` when at least one wire event was forwarded.
     /// @return `false` if downstream consumer cancelled the stream.
     /// @throws std::bad_alloc if tool parser buffers grow.
     [[nodiscard]] bool routeThinkingEvent(
         const herald::types::TokenEvent& tev,
         const ModelRunner::TokenCallback& onToken,
         std::optional<herald::types::StreamingToolCallParser>& toolParser,
-        bool& emittedStreamEvent)
+        bool& emittedStreamEvent,
+        bool& forwardedAny)
     {
         if (!tev.isReasoning && toolParser.has_value()) {
             for (const herald::types::TokenEvent& ev : toolParser->feed(tev.text)) {
                 if (onToken != nullptr) {
                     emittedStreamEvent = true;
+                    forwardedAny       = true;
                     if (!onToken(ev)) {
                         return false;
                     }
@@ -320,6 +316,7 @@ namespace {
             return true;
         }
         emittedStreamEvent = true;
+        forwardedAny       = true;
         return onToken(tev);
     }
 
@@ -335,51 +332,6 @@ namespace {
         }
         const std::size_t alignedQuarter = (((spanLen + 3) / 4) + 63) & ~std::size_t { 63 };
         return std::min(maxChunk, std::max<std::size_t>(128, alignedQuarter));
-    }
-
-    /// @brief Returns the next mid-prompt prefix snapshot checkpoint boundary (`REQ-019-07`).
-    /// @param[in] cur Current prompt cursor.
-    /// @param[in] promptSize Total prompt length.
-    /// @param[in] checkpoints Pair `(sysEnd, histEnd)`.
-    /// @param[in] cacheEnabled Whether prefix caching is enabled.
-    /// @return Exclusive span end index.
-    /// @throws None (noexcept).
-    [[nodiscard]] std::size_t nextPrefillSpanEnd(
-        std::size_t cur,
-        std::size_t promptSize,
-        std::pair<std::size_t, std::size_t> checkpoints,
-        bool cacheEnabled) noexcept
-    {
-        std::size_t spanEnd = promptSize;
-        if (!cacheEnabled) {
-            return spanEnd;
-        }
-        if ((checkpoints.first >= kMinSysCheckpointTokens) && (checkpoints.first > cur) && (checkpoints.first + kMinMidSnapshotTailTokens <= promptSize) && (checkpoints.first < spanEnd)) {
-            spanEnd = checkpoints.first;
-        }
-        if ((checkpoints.second >= kMinHistCheckpointTokens) && (checkpoints.second > checkpoints.first) && (checkpoints.second > cur) && (checkpoints.second + kMinMidSnapshotTailTokens <= promptSize) && (checkpoints.second < spanEnd)) {
-            spanEnd = checkpoints.second;
-        }
-        return spanEnd;
-    }
-
-    /// @brief Checks whether `cur` matches a mid-prompt prefix cache checkpoint (`REQ-019-07`).
-    /// @param[in] cur Current token cursor.
-    /// @param[in] promptSize Total prompt length.
-    /// @param[in] checkpoints Pair `(sysEnd, histEnd)`.
-    /// @return `true` if a snapshot should be captured at `cur`.
-    /// @throws None (noexcept).
-    [[nodiscard]] bool isSnapshotCheckpoint(
-        std::size_t cur,
-        std::size_t promptSize,
-        std::pair<std::size_t, std::size_t> checkpoints) noexcept
-    {
-        if ((cur + kMinMidSnapshotTailTokens) > promptSize) {
-            return false;
-        }
-        const bool hitSys  = ((checkpoints.first >= kMinSysCheckpointTokens) && (cur == checkpoints.first));
-        const bool hitHist = ((checkpoints.second >= kMinHistCheckpointTokens) && (checkpoints.second > checkpoints.first) && (cur == checkpoints.second));
-        return hitSys || hitHist;
     }
 
     /// @brief Selected speculative or standard decode mode (`REQ-019-07`).
@@ -460,6 +412,7 @@ struct DecodeOps {
         bool hitStop { false };
         bool hasPenaltiesReq { false };
         bool emittedStreamEvent { false };
+        std::size_t silentBufferedTokens { 0 };
     };
 
     /// @brief Finds the largest cached ChatML boundary valid for `fullPrompt` within `lcp` (`REQ-019-07`).
@@ -995,6 +948,10 @@ struct DecodeOps {
         PipeChunk prev { };
         bool hasPrev = false;
         for (std::size_t ci = 0; ci < chunks.size(); ++ci) {
+            if (runner.m_shutdownRequested.load(std::memory_order_relaxed)) {
+                (void)joinAndCheckPipeStages(runner, s1Thread, s1Res, { });
+                return std::unexpected(detail::runnerError("Generation aborted due to server shutdown", "server_shutdown"));
+            }
             const PipeChunk ch = chunks[ci];
             const std::span<const std::uint32_t> toks(ctx.promptIds.data() + ch.pos, ch.len);
             const std::span<const std::uint32_t> prior(ctx.promptIds.data(), ch.pos);
@@ -1050,29 +1007,26 @@ struct DecodeOps {
         return ch.has_value() ? std::expected<std::size_t, herald::types::APIError>(end) : std::unexpected(ch.error());
     }
 
-    /// @brief Runs prompt prefill across checkpoints using 2-GPU pipelining or single chunking (`REQ-019-07`).
+    /// @brief Runs prompt prefill as one unbroken span with a single end-of-prefill snapshot (`REQ-019-07`).
     [[nodiscard]] static std::expected<void, herald::types::APIError> runPromptPrefill(
         Qwen4ExpModelRunner& runner,
         SessionCtx& ctx,
         std::pair<std::size_t, std::size_t> checkpoints)
     {
+        (void)checkpoints;
         const std::size_t maxChunk              = std::clamp<std::size_t>(runner.m_options.maxPrefillBatch, 1, Qwen4ExpModelRunner::kMaxPrefillBatch);
         const std::pair<bool, std::size_t> pipe = check2GpuPipeline(runner);
         const bool cacheOn                      = (runner.m_options.prefixCacheSlots > 0);
         std::size_t cur                         = ctx.startPos;
         while (cur < ctx.promptIds.size()) {
-            const std::size_t spanEnd                                         = nextPrefillSpanEnd(cur, ctx.promptIds.size(), checkpoints, cacheOn);
-            const std::expected<std::size_t, herald::types::APIError> nextCur = advancePrefillSpan(runner, ctx, pipe, { cur, spanEnd }, maxChunk);
+            if (runner.m_shutdownRequested.load(std::memory_order_relaxed)) {
+                return std::unexpected(detail::runnerError("Generation aborted due to server shutdown", "server_shutdown"));
+            }
+            const std::expected<std::size_t, herald::types::APIError> nextCur = advancePrefillSpan(runner, ctx, pipe, { cur, ctx.promptIds.size() }, maxChunk);
             if (!nextCur.has_value()) {
                 return std::unexpected(nextCur.error());
             }
             cur = *nextCur;
-            if (cacheOn && isSnapshotCheckpoint(cur, ctx.promptIds.size(), checkpoints)) {
-                const std::expected<void, herald::types::APIError> cp = runner.capturePrefixSnapshot(std::span<const std::uint32_t>(ctx.promptIds.data(), cur));
-                if (!cp.has_value()) {
-                    return cp;
-                }
-            }
         }
         return cacheOn ? runner.capturePrefixSnapshot(ctx.promptIds) : std::expected<void, herald::types::APIError> { };
     }
@@ -1106,16 +1060,32 @@ struct DecodeOps {
         return { };
     }
 
-    /// @brief Emits one empty sentinel event when the first decoded token was buffered (`REQ-003-02`).
-    static void emitEmptySentinelIfNeeded(SessionCtx& ctx)
+    /// @brief Emits an initial header-flush sentinel or periodic SSE keep-alive while output is buffered (`REQ-003-02`, `REQ-003-03`).
+    static void emitEmptySentinelOrKeepAlive(SessionCtx& ctx, bool forwardedAny)
     {
-        if (ctx.cancelled || ctx.emittedStreamEvent || (ctx.onToken == nullptr) || (*ctx.onToken == nullptr)) {
+        if (forwardedAny) {
+            ctx.silentBufferedTokens = 0U;
             return;
         }
-        ctx.emittedStreamEvent = true;
-        const herald::types::TokenEvent sentinel { .text = { } };
-        if (!(*ctx.onToken)(sentinel)) {
-            ctx.cancelled = true;
+        ++ctx.silentBufferedTokens;
+        if (ctx.cancelled || (ctx.onToken == nullptr) || (*ctx.onToken == nullptr)) {
+            return;
+        }
+        if (!ctx.emittedStreamEvent) {
+            ctx.emittedStreamEvent   = true;
+            ctx.silentBufferedTokens = 0U;
+            const herald::types::TokenEvent sentinel;
+            if (!(*ctx.onToken)(sentinel)) {
+                ctx.cancelled = true;
+            }
+            return;
+        }
+        if (ctx.silentBufferedTokens >= 32U) {
+            ctx.silentBufferedTokens = 0U;
+            const herald::types::TokenEvent keepAlive;
+            if (!(*ctx.onToken)(keepAlive)) {
+                ctx.cancelled = true;
+            }
         }
     }
 
@@ -1125,6 +1095,11 @@ struct DecodeOps {
         SessionCtx& ctx,
         std::uint32_t tokId)
     {
+        if (runner.m_shutdownRequested.load(std::memory_order_relaxed)) {
+            ctx.cancelled = true;
+            ctx.hitStop   = true;
+            return { };
+        }
         if (runner.m_tokenizer.isStopToken(tokId)) {
             ctx.hitStop = true;
             ctx.reason  = herald::types::FinishReason::Stop;
@@ -1150,13 +1125,14 @@ struct DecodeOps {
             ctx.hitStop = true;
             ctx.reason  = herald::types::FinishReason::Stop;
         }
+        bool forwardedAny = false;
         for (const herald::types::TokenEvent& tev : ctx.thinkParser.feed(emit)) {
-            if (!routeThinkingEvent(tev, *ctx.onToken, ctx.toolParser, ctx.emittedStreamEvent)) {
+            if (!routeThinkingEvent(tev, *ctx.onToken, ctx.toolParser, ctx.emittedStreamEvent, forwardedAny)) {
                 ctx.cancelled = true;
                 break;
             }
         }
-        emitEmptySentinelIfNeeded(ctx);
+        emitEmptySentinelOrKeepAlive(ctx, forwardedAny);
         return { };
     }
 
@@ -1234,6 +1210,11 @@ struct DecodeOps {
         SessionCtx& ctx)
     {
         for (std::uint64_t step = 0; (step < ctx.maxNew) && !ctx.cancelled && !ctx.hitStop; ++step) {
+            if (runner.m_shutdownRequested.load(std::memory_order_relaxed)) {
+                ctx.cancelled = true;
+                ctx.hitStop   = true;
+                break;
+            }
             const std::expected<std::uint32_t, herald::types::APIError> nextId = runner.sampleNextToken(*ctx.request, ctx.uniqueSeenIds, ctx.generated.size());
             if (!nextId) {
                 return std::unexpected(nextId.error());
@@ -1290,8 +1271,9 @@ struct DecodeOps {
         std::size_t adaptiveMaxDrafts { 0 };
         std::size_t blkCap { 0 };
         std::size_t lowGainStreak { 0 };
+        std::size_t blocksObserved { 0 };
         std::size_t cooldownLeft { 0 };
-        std::size_t cooldownSpan { 16U };
+        std::size_t cooldownSpan { 8U };
         std::size_t lastAccepted { 0 };
         std::size_t lastProposed { 0 };
         double emaSingleUs { 26000.0 };
@@ -1306,21 +1288,14 @@ struct DecodeOps {
         st.hasSingleSample = true;
     }
 
-    /// @brief Adjusts the Sparse-MoE DFlash2 draft cap without clamping below a profitable block (`REQ-021-02`).
+    /// @brief Keeps Sparse-MoE DFlash2 drafts within the `batch <= 4` Wave32 `matmat_small` sweet spot (`REQ-021-02`).
     static void updateDflashDraftCap(DflashLoopState& st, std::pair<std::size_t, std::size_t> accProp) noexcept
     {
-        if ((accProp.first == accProp.second) && (accProp.second > 0U)) {
-            st.adaptiveMaxDrafts = std::min<std::size_t>(st.blkCap, st.adaptiveMaxDrafts + 2U);
-            return;
-        }
-        if (accProp.first >= 2U) {
-            st.adaptiveMaxDrafts = std::max<std::size_t>(st.adaptiveMaxDrafts, std::min<std::size_t>(4U, st.blkCap));
-            return;
-        }
+        (void)accProp;
         st.adaptiveMaxDrafts = std::min<std::size_t>(st.blkCap, 3U);
     }
 
-    /// @brief Updates DFlash2 throughput EMA and trips the Sparse-MoE bypass cooldown when slower than `B = 1` (`REQ-021-02`).
+    /// @brief Updates DFlash2 throughput EMA and trips an adaptive cooldown on sustained slowdown (`REQ-021-02`).
     static void recordDflashBlockOutcome(
         DflashLoopState& st,
         std::pair<std::size_t, std::size_t> accProp,
@@ -1332,26 +1307,124 @@ struct DecodeOps {
         }
         const double tokUs = blockUs / static_cast<double>(accProp.first + 1U);
         st.emaDflashTokUs  = 0.70 * st.emaDflashTokUs + 0.30 * tokUs;
+        ++st.blocksObserved;
         updateDflashDraftCap(st, accProp);
-        if (!st.hasSingleSample) {
-            if (accProp.first <= 1U) {
-                st.cooldownLeft = 1U;
-            }
+        if (!st.hasSingleSample || (st.blocksObserved < 3U)) {
             return;
         }
-        // Compare block cost per token against measured B=1 baseline with a 2% hysteresis margin.
-        const bool lowGain = (accProp.first == 0U) || ((tokUs * 100.0) > (st.emaSingleUs * 102.0));
-        if (!lowGain) {
+        if ((accProp.first > 0U) && ((st.emaDflashTokUs * 100.0) <= (st.emaSingleUs * 102.0))) {
             st.lowGainStreak = 0U;
-            st.cooldownSpan  = 16U;
             return;
         }
         ++st.lowGainStreak;
         if (st.lowGainStreak >= 2U) {
-            st.cooldownLeft  = st.cooldownSpan;
-            st.cooldownSpan  = std::min<std::size_t>(48U, st.cooldownSpan * 2U);
+            st.cooldownLeft  = 96U;
             st.lowGainStreak = 0U;
         }
+    }
+
+    /// @brief Reduces per-rank argmax candidates into global greedy token IDs per slot (`REQ-019-06`, `REQ-021-02`).
+    static void reduceTpVerifyGreedyIds(
+        const Qwen4ExpModelRunner& runner,
+        std::size_t slotCount,
+        const std::vector<std::vector<float>>& rankVals,
+        const std::vector<std::vector<std::uint32_t>>& rankIds,
+        std::vector<std::uint32_t>& outIds)
+    {
+        outIds.resize(slotCount);
+        for (std::size_t s = 0U; s < slotCount; ++s) {
+            float bestVal         = rankVals[0][s];
+            std::uint32_t bestIdx = rankIds[0][s] + static_cast<std::uint32_t>(runner.m_lmHeadRowOffsets[0]);
+            for (std::size_t r = 1U; r < runner.m_tpSize; ++r) {
+                const std::uint32_t gid = rankIds[r][s] + static_cast<std::uint32_t>(runner.m_lmHeadRowOffsets[r]);
+                const bool tiedLower    = !(rankVals[r][s] < bestVal) && !(rankVals[r][s] > bestVal) && (gid < bestIdx);
+                if ((rankVals[r][s] > bestVal) || tiedLower) {
+                    bestVal = rankVals[r][s];
+                    bestIdx = gid;
+                }
+            }
+            outIds[s] = bestIdx;
+        }
+    }
+
+    /// @brief Computes per-slot argmax on one device using `argmaxBatch` with per-slot fallback (`REQ-021-02`).
+    [[nodiscard]] static bool runVerifyArgmaxOnDevice(
+        DeviceSlot& dev,
+        std::size_t vocabLen,
+        std::size_t slotCount) noexcept
+    {
+        const std::expected<void, compute::ErrorCode> batchRes = dev.backend->argmaxBatch({ dev.bufVerifyTopKVals, dev.bufVerifyTopKIds, dev.bufVerifyLogits, vocabLen, slotCount });
+        if (batchRes.has_value()) {
+            return true;
+        }
+        if (batchRes.error() != compute::ErrorCode::NotSupported) {
+            return false;
+        }
+        for (std::size_t s = 0U; s < slotCount; ++s) {
+            const bool kOk = dev.backend->copyFloatSlice(dev.bufLogits, dev.bufVerifyLogits, s * vocabLen, vocabLen).has_value()
+                && dev.backend->argmax(dev.bufArgmaxVal, dev.bufArgmaxIdx, dev.bufLogits, vocabLen).has_value()
+                && dev.backend->copyBuffer(dev.bufVerifyTopKVals, dev.bufArgmaxVal, sizeof(float), s * sizeof(float), 0U).has_value()
+                && dev.backend->copyBuffer(dev.bufVerifyTopKIds, dev.bufArgmaxIdx, sizeof(std::uint32_t), s * sizeof(std::uint32_t), 0U).has_value();
+            if (!kOk) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// @brief Computes per-slot top-K on one device using `topKSelectBatch` with per-slot fallback (`REQ-021-02`).
+    [[nodiscard]] static bool runVerifyTopKOnDevice(
+        DeviceSlot& dev,
+        std::size_t vocabLen,
+        std::pair<std::size_t, std::size_t> kAndStride,
+        std::size_t slotCount) noexcept
+    {
+        const std::size_t kRank  = kAndStride.first;
+        const std::size_t stride = kAndStride.second;
+        if (kRank == stride) {
+            const std::expected<void, compute::ErrorCode> batchRes = dev.backend->topKSelectBatch({ dev.bufVerifyTopKVals, dev.bufVerifyTopKIds, dev.bufVerifyLogits, vocabLen, kRank, slotCount });
+            if (batchRes.has_value()) {
+                return true;
+            }
+            if (batchRes.error() != compute::ErrorCode::NotSupported) {
+                return false;
+            }
+        }
+        for (std::size_t s = 0U; s < slotCount; ++s) {
+            const bool kOk = dev.backend->copyFloatSlice(dev.bufLogits, dev.bufVerifyLogits, s * vocabLen, vocabLen).has_value()
+                && dev.backend->topKSelect(dev.bufTopKVals, dev.bufTopKIds, dev.bufLogits, vocabLen, kRank).has_value()
+                && dev.backend->copyBuffer(dev.bufVerifyTopKVals, dev.bufTopKVals, kRank * sizeof(float), s * stride * sizeof(float), 0U).has_value()
+                && dev.backend->copyBuffer(dev.bufVerifyTopKIds, dev.bufTopKIds, kRank * sizeof(std::uint32_t), s * stride * sizeof(std::uint32_t), 0U).has_value();
+            if (!kOk) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// @brief Prefetches greedy argmax IDs across TP ranks in one parallel download (`REQ-019-06`, `REQ-021-02`).
+    [[nodiscard]] static std::expected<bool, herald::types::APIError> prefetchVerifyGreedyTp(
+        Qwen4ExpModelRunner& runner,
+        std::size_t slotCount,
+        std::vector<std::uint32_t>& outIds)
+    {
+        std::vector<std::vector<float>> rankVals(runner.m_tpSize, std::vector<float>(slotCount));
+        std::vector<std::vector<std::uint32_t>> rankIds(runner.m_tpSize, std::vector<std::uint32_t>(slotCount));
+        const std::expected<void, herald::types::APIError> ok = runner.parallelDevices([&](std::size_t r) -> std::expected<void, herald::types::APIError> {
+            DeviceSlot& dev = runner.m_devices[r];
+            if (!runVerifyArgmaxOnDevice(dev, runner.m_lmHeadShards[r].rows, slotCount)) {
+                return std::unexpected(detail::runnerError("Failed to batch TP verify argmax", "argmax_failed"));
+            }
+            (void)dev.backend->flush();
+            const bool dlOk = dev.backend->download(dev.bufVerifyTopKVals, std::as_writable_bytes(std::span(rankVals[r]))).has_value()
+                && dev.backend->download(dev.bufVerifyTopKIds, std::as_writable_bytes(std::span(rankIds[r]))).has_value();
+            return dlOk ? std::expected<void, herald::types::APIError> { } : std::unexpected(detail::runnerError("Failed to download TP verify argmax", "download_failed"));
+        });
+        if (!ok) {
+            return std::unexpected(ok.error());
+        }
+        reduceTpVerifyGreedyIds(runner, slotCount, rankVals, rankIds, outIds);
+        return true;
     }
 
     /// @brief Prefetches greedy argmax IDs for all verify slots in one blocking download (`REQ-021-02`).
@@ -1361,18 +1434,15 @@ struct DecodeOps {
         std::size_t slotCount,
         std::vector<std::uint32_t>& outIds)
     {
-        if (runner.m_tensorParallel || ctx.hasPenaltiesReq) {
+        if (ctx.hasPenaltiesReq) {
             return false;
         }
-        DeviceSlot& outDev      = runner.m_devices[runner.m_outputDeviceIdx];
-        const std::size_t vocab = runner.m_config.vocabSize;
-        for (std::size_t s = 0U; s < slotCount; ++s) {
-            const bool ok = outDev.backend->copyFloatSlice(outDev.bufLogits, outDev.bufVerifyLogits, s * vocab, vocab).has_value()
-                && outDev.backend->argmax(outDev.bufArgmaxVal, outDev.bufArgmaxIdx, outDev.bufLogits, vocab).has_value()
-                && outDev.backend->copyBuffer(outDev.bufVerifyTopKIds, outDev.bufArgmaxIdx, sizeof(std::uint32_t), s * sizeof(std::uint32_t), 0U).has_value();
-            if (!ok) {
-                return std::unexpected(detail::runnerError("Failed to batch verify argmax", "argmax_failed"));
-            }
+        if (runner.m_tensorParallel) {
+            return prefetchVerifyGreedyTp(runner, slotCount, outIds);
+        }
+        DeviceSlot& outDev = runner.m_devices[runner.m_outputDeviceIdx];
+        if (!runVerifyArgmaxOnDevice(outDev, runner.m_config.vocabSize, slotCount)) {
+            return std::unexpected(detail::runnerError("Failed to batch verify argmax", "argmax_failed"));
         }
         (void)outDev.backend->flush();
         outIds.resize(slotCount);
@@ -1405,6 +1475,68 @@ struct DecodeOps {
         }
     }
 
+    /// @brief Merges per-rank top-K verify candidates into global sorted top-K per slot (`REQ-019-06`, `REQ-021-02`).
+    static void mergeTpVerifyTopK(
+        const Qwen4ExpModelRunner& runner,
+        const SamplingSettings& cfg,
+        std::pair<std::size_t, std::size_t> slotK,
+        const std::pair<std::vector<std::vector<float>>, std::vector<std::vector<std::uint32_t>>>& perRank,
+        std::vector<TokenProbList>& outDists)
+    {
+        const std::size_t slotCount = slotK.first;
+        const std::size_t k         = slotK.second;
+        std::vector<float> mergedVals(slotCount * k);
+        std::vector<std::uint32_t> mergedIds(slotCount * k);
+        for (std::size_t s = 0U; s < slotCount; ++s) {
+            LogitPairVec all;
+            all.reserve(runner.m_tpSize * k);
+            for (std::size_t r = 0U; r < runner.m_tpSize; ++r) {
+                const auto rowOff = static_cast<std::uint32_t>(runner.m_lmHeadRowOffsets[r]);
+                for (std::size_t i = 0U; i < k; ++i) {
+                    all.emplace_back(perRank.first[r][s * k + i], perRank.second[r][s * k + i] + rowOff);
+                }
+            }
+            std::partial_sort(all.begin(), all.begin() + static_cast<std::ptrdiff_t>(k), all.end(), [](const auto& a, const auto& b) noexcept {
+                return (a.first > b.first) || ((a.first == b.first) && (a.second < b.second));
+            });
+            for (std::size_t i = 0U; i < k; ++i) {
+                mergedVals[s * k + i] = all[i].first;
+                mergedIds[s * k + i]  = all[i].second;
+            }
+        }
+        buildPrefetchedTopKDists(cfg, slotCount, k, { mergedVals, mergedIds }, outDists);
+    }
+
+    /// @brief Prefetches top-K target distributions across TP ranks (`REQ-019-06`, `REQ-021-02`).
+    [[nodiscard]] static std::expected<bool, herald::types::APIError> prefetchVerifyTopKTp(
+        Qwen4ExpModelRunner& runner,
+        const SamplingSettings& cfg,
+        std::size_t slotCount,
+        std::vector<TokenProbList>& outDists)
+    {
+        const std::size_t k = std::min<std::size_t>(cfg.topK, runner.m_config.vocabSize);
+        std::pair<std::vector<std::vector<float>>, std::vector<std::vector<std::uint32_t>>> perRank;
+        perRank.first.assign(runner.m_tpSize, std::vector<float>(slotCount * k));
+        perRank.second.assign(runner.m_tpSize, std::vector<std::uint32_t>(slotCount * k));
+        const std::expected<void, herald::types::APIError> ok = runner.parallelDevices([&](std::size_t r) -> std::expected<void, herald::types::APIError> {
+            DeviceSlot& dev         = runner.m_devices[r];
+            const std::size_t vPart = runner.m_lmHeadShards[r].rows;
+            const std::size_t kRank = std::min<std::size_t>(k, vPart);
+            if (!runVerifyTopKOnDevice(dev, vPart, { kRank, k }, slotCount)) {
+                return std::unexpected(detail::runnerError("Failed to batch TP verify top-K", "topk_failed"));
+            }
+            (void)dev.backend->flush();
+            const bool dlOk = dev.backend->download(dev.bufVerifyTopKVals, std::as_writable_bytes(std::span(perRank.first[r]))).has_value()
+                && dev.backend->download(dev.bufVerifyTopKIds, std::as_writable_bytes(std::span(perRank.second[r]))).has_value();
+            return dlOk ? std::expected<void, herald::types::APIError> { } : std::unexpected(detail::runnerError("Failed to read TP verify top-K", "download_failed"));
+        });
+        if (!ok) {
+            return std::unexpected(ok.error());
+        }
+        mergeTpVerifyTopK(runner, cfg, { slotCount, k }, perRank, outDists);
+        return true;
+    }
+
     /// @brief Prefetches top-K target distributions for all PP verify slots in two downloads (`REQ-021-02`).
     [[nodiscard]] static std::expected<bool, herald::types::APIError> prefetchVerifyTopKPp(
         Qwen4ExpModelRunner& runner,
@@ -1413,20 +1545,17 @@ struct DecodeOps {
         std::vector<TokenProbList>& outDists)
     {
         const SamplingSettings cfg = extractSampling(*ctx.request, !ctx.uniqueSeenIds.empty());
-        if (runner.m_tensorParallel || ctx.hasPenaltiesReq || (cfg.topK < 1U) || (cfg.topK > 256U)) {
+        if (ctx.hasPenaltiesReq || (cfg.topK < 1U) || (cfg.topK > 256U)) {
             return false;
+        }
+        if (runner.m_tensorParallel) {
+            return prefetchVerifyTopKTp(runner, cfg, slotCount, outDists);
         }
         DeviceSlot& outDev      = runner.m_devices[runner.m_outputDeviceIdx];
         const std::size_t vocab = runner.m_config.vocabSize;
         const std::size_t k     = std::min<std::size_t>(cfg.topK, vocab);
-        for (std::size_t s = 0U; s < slotCount; ++s) {
-            const bool ok = outDev.backend->copyFloatSlice(outDev.bufLogits, outDev.bufVerifyLogits, s * vocab, vocab).has_value()
-                && outDev.backend->topKSelect(outDev.bufTopKVals, outDev.bufTopKIds, outDev.bufLogits, vocab, k).has_value()
-                && outDev.backend->copyBuffer(outDev.bufVerifyTopKVals, outDev.bufTopKVals, k * sizeof(float), s * k * sizeof(float), 0U).has_value()
-                && outDev.backend->copyBuffer(outDev.bufVerifyTopKIds, outDev.bufTopKIds, k * sizeof(std::uint32_t), s * k * sizeof(std::uint32_t), 0U).has_value();
-            if (!ok) {
-                return std::unexpected(detail::runnerError("Failed to batch verify top-K", "topk_failed"));
-            }
+        if (!runVerifyTopKOnDevice(outDev, vocab, { k, k }, slotCount)) {
+            return std::unexpected(detail::runnerError("Failed to batch verify top-K", "topk_failed"));
         }
         (void)outDev.backend->flush();
         std::vector<float> vals(slotCount * k);
@@ -1455,31 +1584,18 @@ struct DecodeOps {
         std::optional<std::uint32_t> draftTok;
     };
 
-    /// @brief Runs greedy or Leviathan `p(x)/q(x)` verification against a resolved target distribution (`REQ-021-02`).
+    /// @brief Runs exact lossless point-mass target verification for deterministic DFlash2 drafts (`REQ-021-02`).
     [[nodiscard]] static std::optional<std::uint32_t> acceptOrResampleDflashSlot(
         DflashLoopState& st,
         const TokenProbList& targetDist,
         const DflashSlotQuery& q)
     {
-        if (!q.draftTok.has_value()) {
-            return sampleFromDistribution(targetDist, st.spec.rng);
-        }
-        const std::size_t distIdx = q.slotOff + q.slot;
-        const bool hasQ           = (distIdx < st.draftDists.size()) && !st.draftDists[distIdx].empty();
-        if (!hasQ) {
-            const TokenProbList pointDraft { { *q.draftTok, 1.0 } };
-            const double pD = lookupDistProb(targetDist, *q.draftTok);
-            std::uniform_real_distribution<double> u(0.0, 1.0);
-            return (u(st.spec.rng) < pD) ? std::optional<std::uint32_t> { } : std::optional<std::uint32_t> { resampleMtpResidual(targetDist, pointDraft, st.spec.rng) };
-        }
-        const TokenProbList& qDist = st.draftDists[distIdx];
-        const double pD            = lookupDistProb(targetDist, *q.draftTok);
-        const double qD            = lookupDistProb(qDist, *q.draftTok);
-        std::uniform_real_distribution<double> u(0.0, 1.0);
-        if ((qD > 0.0) && ((u(st.spec.rng) * qD) < pD)) {
+        // Draw once from p_target: accepts d w.p. p(d), and on mismatch emits x ~ norm(max(0, p - delta_d)).
+        const std::uint32_t sampled = sampleFromDistribution(targetDist, st.spec.rng);
+        if (q.draftTok.has_value() && (sampled == *q.draftTok)) {
             return std::nullopt;
         }
-        return resampleMtpResidual(targetDist, qDist, st.spec.rng);
+        return sampled;
     }
 
     /// @brief Evaluates one DFlash2 verify slot using exact greedy or Leviathan `p(x)/q(x)` rules (`REQ-021-02`).
@@ -1537,23 +1653,22 @@ struct DecodeOps {
         const Qwen4ExpModelRunner& runner,
         const SessionCtx& ctx,
         const DFlash2TokEmbdView& tokView,
-        const DflashLoopState& st,
         std::pair<std::uint32_t, std::size_t> anchorAndMaxD) noexcept
     {
-        const bool isSparseMoe = (runner.m_config.expertCount >= 64U);
-        const float reqTemp    = static_cast<float>(ctx.request->temperature.value_or(0.7));
+        const float reqTemp = static_cast<float>(ctx.request->temperature.value_or(0.7));
 
+        const Qwen4ExpModelRunner::DeviceWeight& lmW = runner.m_tensorParallel ? runner.m_dflashLmHead : runner.m_lmHead;
         return DFlash2DraftRequest {
             .anchorToken      = anchorAndMaxD.first,
             .absPos           = ctx.pos,
             .tokEmbd          = &tokView,
-            .lmHeadId         = runner.m_lmHead.id,
-            .lmHeadType       = runner.m_lmHead.type,
+            .lmHeadId         = lmW.id,
+            .lmHeadType       = lmW.type,
             .vocabSize        = runner.m_config.vocabSize,
             .pMin             = runner.m_options.mtpPMin,
-            .tailPMin         = isSparseMoe ? 0.12 : 0.0,
+            .tailPMin         = 0.0,
             .maxDrafts        = anchorAndMaxD.second,
-            .sample           = !st.spec.isGreedy,
+            .sample           = false,
             .temperature      = reqTemp,
             .rng              = nullptr,
             .outDistributions = nullptr,
@@ -1596,9 +1711,9 @@ struct DecodeOps {
         const bool isSparseMoe                                                          = (runner.m_config.expertCount >= 64U);
         const std::size_t cap                                                           = isSparseMoe ? std::min(st.adaptiveMaxDrafts, st.blkCap) : st.blkCap;
         const std::size_t maxD                                                          = std::min<std::size_t>({ cap, static_cast<std::size_t>(remGen - 1), remCtx - 1 });
-        DFlash2DraftRequest req                                                         = buildDflashDraftRequest(runner, ctx, tokView, st, { anchor, maxD });
+        DFlash2DraftRequest req                                                         = buildDflashDraftRequest(runner, ctx, tokView, { anchor, maxD });
         req.rng                                                                         = &st.spec.rng;
-        req.outDistributions                                                            = st.spec.isGreedy ? nullptr : &st.draftDists;
+        req.outDistributions                                                            = nullptr;
         const std::expected<std::vector<std::uint32_t>, herald::types::APIError> drafts = (maxD > 0) ? runner.m_dflash->draftBlock(req) : std::expected<std::vector<std::uint32_t>, herald::types::APIError>(std::vector<std::uint32_t> { });
         if (!drafts.has_value()) {
             runner.m_liveTokens.clear();
@@ -1624,7 +1739,11 @@ struct DecodeOps {
         st.spec.isGreedy = isGreedy;
         st.spec.rng.seed(ctx.request->seed.has_value() ? static_cast<std::uint64_t>(*ctx.request->seed) : runner.m_rng());
         st.blkCap            = (runner.m_dflash->config().blockSize > 1U) ? static_cast<std::size_t>(runner.m_dflash->config().blockSize - 1U) : 0U;
-        st.adaptiveMaxDrafts = (runner.m_config.expertCount >= 64U) ? std::min<std::size_t>(4U, st.blkCap) : st.blkCap;
+        st.adaptiveMaxDrafts = (runner.m_config.expertCount >= 64U) ? std::min<std::size_t>(3U, st.blkCap) : st.blkCap;
+        if ((runner.m_config.expertCount >= 64U) && (ctx.maxNew > 2U)) {
+            // Seed B=1 latency baseline at the active context length so the circuit breaker can calibrate.
+            st.cooldownLeft = 2U;
+        }
 
         const DFlash2TokEmbdView tokView { .data = runner.m_tokEmbd.data, .type = runner.m_tokEmbd.type, .rowBytes = runner.m_tokEmbd.rowBytes, .cols = runner.m_tokEmbd.ne0, .vocabSize = runner.m_config.vocabSize };
 
@@ -1638,6 +1757,11 @@ struct DecodeOps {
             return em2;
         }
         while (canContinueDecode({ ctx.cancelled, ctx.hitStop }, ctx.generated.size(), ctx.maxNew, ctx.pos, runner.m_options.maxContextTokens)) {
+            if (runner.m_shutdownRequested.load(std::memory_order_relaxed)) {
+                ctx.cancelled = true;
+                ctx.hitStop   = true;
+                break;
+            }
             ctx.decodeStart                                                   = ctx.decodeStart.value_or(std::chrono::steady_clock::now());
             const std::expected<std::uint32_t, herald::types::APIError> nextA = stepDflashBlock(runner, ctx, tokView, st, anchor);
             if (!nextA.has_value()) {
@@ -2000,6 +2124,11 @@ struct DecodeOps {
         }
         const std::size_t cfgDrafts = std::clamp<std::size_t>(runner.m_options.mtpDraftTokens, 1, Qwen4ExpModelRunner::kMaxSpecBatch - 1);
         while (canContinueDecode({ ctx.cancelled, ctx.hitStop }, ctx.generated.size(), ctx.maxNew, ctx.pos, runner.m_options.maxContextTokens)) {
+            if (runner.m_shutdownRequested.load(std::memory_order_relaxed)) {
+                ctx.cancelled = true;
+                ctx.hitStop   = true;
+                break;
+            }
             ctx.decodeStart            = ctx.decodeStart.value_or(std::chrono::steady_clock::now());
             const std::uint64_t remGen = ctx.maxNew - ctx.generated.size();
             const std::size_t remCtx   = runner.m_options.maxContextTokens - ctx.pos;
@@ -2111,6 +2240,17 @@ struct DecodeOps {
         return cfg;
     }
 
+    /// @brief Computes bounded draftless speculative proposal length (`REQ-020-02`).
+    [[nodiscard]] static std::size_t computeDraftlessKReq(
+        const Qwen4ExpModelRunner& runner,
+        const SessionCtx& ctx,
+        const speculative::NgramConfig& specCfg) noexcept
+    {
+        const std::size_t remCtx = (runner.m_options.maxContextTokens > ctx.pos + 1) ? (runner.m_options.maxContextTokens - ctx.pos - 1) : 0;
+        const std::size_t remGen = (ctx.maxNew > ctx.generated.size() + 1) ? static_cast<std::size_t>(ctx.maxNew - ctx.generated.size() - 1) : 0;
+        return std::min<std::size_t>(specCfg.specK - 1, std::min(remGen, remCtx));
+    }
+
     /// @brief Runs draftless SAM/PLD/n-gram speculative decode loop with greedy or Leviathan verification (`REQ-020-02`).
     [[nodiscard]] static std::expected<void, herald::types::APIError> runDraftlessLoop(
         Qwen4ExpModelRunner& runner,
@@ -2124,6 +2264,11 @@ struct DecodeOps {
         speculative::NgramProposer& proposer   = syncCachedProposer(runner, specCfg, ctx.promptIds);
         std::optional<std::uint32_t> pendingTok;
         while (canContinueDecode({ ctx.cancelled, ctx.hitStop }, ctx.generated.size(), ctx.maxNew, ctx.pos, runner.m_options.maxContextTokens)) {
+            if (runner.m_shutdownRequested.load(std::memory_order_relaxed)) {
+                ctx.cancelled = true;
+                ctx.hitStop   = true;
+                break;
+            }
             const std::expected<std::uint32_t, herald::types::APIError> t0Res = pendingTok ? std::expected<std::uint32_t, herald::types::APIError>(*pendingTok) : samplePointSpecToken(runner, ctx, spec, ctx.uniqueSeenIds, ctx.generated.size());
             pendingTok.reset();
             if (!t0Res) {
@@ -2135,9 +2280,7 @@ struct DecodeOps {
                 break;
             }
             observeProposerTokens(runner, std::span(&t0, 1));
-            const std::size_t remCtx                  = (runner.m_options.maxContextTokens > ctx.pos + 1) ? (runner.m_options.maxContextTokens - ctx.pos - 1) : 0;
-            const std::size_t remGen                  = (ctx.maxNew > ctx.generated.size() + 1) ? static_cast<std::size_t>(ctx.maxNew - ctx.generated.size() - 1) : 0;
-            const std::size_t kReq                    = std::min<std::size_t>(specCfg.specK - 1, std::min(remGen, remCtx));
+            const std::size_t kReq                    = computeDraftlessKReq(runner, ctx, specCfg);
             const std::vector<std::uint32_t> proposal = (kReq > 0) ? proposer.propose(kReq) : std::vector<std::uint32_t> { };
             if (proposal.empty()) {
                 const std::expected<void, herald::types::APIError> s = emitAndStepDraftlessMiss(runner, ctx, t0);
@@ -2274,8 +2417,9 @@ struct DecodeOps {
     static void flushAndFinish(SessionCtx& ctx)
     {
         if (!ctx.cancelled) {
+            bool forwardedAny = false;
             for (const herald::types::TokenEvent& tev : ctx.thinkParser.flush()) {
-                if (!routeThinkingEvent(tev, *ctx.onToken, ctx.toolParser, ctx.emittedStreamEvent)) {
+                if (!routeThinkingEvent(tev, *ctx.onToken, ctx.toolParser, ctx.emittedStreamEvent, forwardedAny)) {
                     ctx.cancelled = true;
                     break;
                 }
@@ -2463,7 +2607,8 @@ std::expected<herald::types::TokenUsage, herald::types::APIError> Qwen4ExpModelR
         return std::unexpected(ctx.promptIds.empty() ? detail::runnerError("Encoded prompt is empty", "empty_prompt") : herald::types::makeApiError(http::StatusCode::BadRequest, "Prompt exceeds max context length", "invalid_request_error", "context_length_exceeded"));
     }
     const std::uint64_t remCtx                               = static_cast<std::uint64_t>(m_options.maxContextTokens - ctx.promptIds.size());
-    ctx.maxNew                                               = request.maxTokens ? std::min<std::uint64_t>(*request.maxTokens, remCtx) : remCtx;
+    const std::uint64_t defaultCap                           = (m_options.defaultMaxTokens > 0U) ? std::min<std::uint64_t>(m_options.defaultMaxTokens, remCtx) : remCtx;
+    ctx.maxNew                                               = request.maxTokens ? std::min<std::uint64_t>(*request.maxTokens, remCtx) : defaultCap;
     const std::expected<void, herald::types::APIError> prep2 = DecodeOps::prepareDecodeSession(*this, ctx, formatted);
     if (!prep2) {
         return std::unexpected(prep2.error());

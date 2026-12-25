@@ -500,7 +500,9 @@ namespace {
             if (stopSeq.empty()) {
                 continue;
             }
-            const std::size_t found = accumulated.find(stopSeq);
+            const std::size_t tailLen = emit.size() + stopSeq.size();
+            const std::size_t start   = (accumulated.size() > tailLen) ? (accumulated.size() - tailLen) : 0U;
+            const std::size_t found   = accumulated.find(stopSeq, start);
             if (found != std::string_view::npos) {
                 const std::size_t trim = accumulated.size() - found;
                 if (trim <= emit.size()) {
@@ -634,16 +636,19 @@ namespace {
     [[nodiscard]] bool emitOneEvent(
         const herald::types::TokenEvent& tev,
         const ModelRunner::TokenCallback& onToken,
-        std::optional<herald::types::StreamingToolCallParser>& toolParser)
+        std::optional<herald::types::StreamingToolCallParser>& toolParser,
+        bool& forwardedAny)
     {
         if (!tev.isReasoning && toolParser.has_value()) {
             for (const herald::types::TokenEvent& ev : toolParser->feed(tev.text)) {
+                forwardedAny = true;
                 if (!onToken(ev)) {
                     return false;
                 }
             }
             return true;
         }
+        forwardedAny = true;
         return onToken(tev);
     }
 
@@ -654,6 +659,76 @@ namespace {
     [[nodiscard]] bool isControlTagPiece(std::string_view raw) noexcept
     {
         return (raw == "<think>") || (raw == "</think>") || (raw == "<tool_call>") || (raw == "</tool_call>");
+    }
+
+    /// @brief Clamps a prefill chunk length against the next checkpoint boundary (`REQ-009`).
+    /// @param[in] offset Current token offset.
+    /// @param[in] maxChunk Remaining tokens bounded by `maxPrefillBatch`.
+    /// @param[in] nextCp Next checkpoint offset (`0` if none).
+    /// @return Clamped chunk length.
+    /// @throws None (noexcept).
+    [[nodiscard]] std::size_t clampPrefillChunk(std::size_t offset, std::size_t maxChunk, std::size_t nextCp) noexcept
+    {
+        return ((nextCp > offset) && (offset + maxChunk > nextCp)) ? (nextCp - offset) : maxChunk;
+    }
+
+    /// @brief Decodes one token ID preserving `<think>` and `<tool_call>` control tags (`REQ-009`).
+    /// @param[in] tok Active BPE tokenizer.
+    /// @param[in] tokenId Token ID to decode.
+    /// @return Decoded token text, or error string on failure.
+    /// @throws std::bad_alloc if string allocation fails.
+    [[nodiscard]] std::expected<std::string, std::string> decodeTokenPreservingTags(
+        const tokenizer::BpeTokenizer& tok,
+        std::uint32_t tokenId)
+    {
+        std::expected<std::string, tokenizer::ErrorCode> piece = tok.decodeToken(tokenId, true);
+        if (!piece) {
+            return std::unexpected(std::string(tokenizer::describeError(piece.error())));
+        }
+        if (piece->empty()) {
+            const std::expected<std::string, tokenizer::ErrorCode> raw = tok.decodeToken(tokenId, false);
+            if (raw.has_value() && isControlTagPiece(*raw)) {
+                return *raw;
+            }
+        }
+        return *piece;
+    }
+
+    /// @brief Returns `true` and marks cancellation flags when shutdown was requested (`REQ-014-03`).
+    /// @param[in] flag Runner shutdown atomic flag.
+    /// @param[out] cancelled Stream cancellation flag.
+    /// @param[out] stopLoop Decode loop stop flag.
+    /// @return `true` when caller should abort immediately.
+    /// @throws None (noexcept).
+    [[nodiscard]] bool checkLoopShutdown(
+        const std::atomic<bool>& flag,
+        bool& cancelled,
+        bool& stopLoop) noexcept
+    {
+        if (!flag.load(std::memory_order_relaxed)) {
+            return false;
+        }
+        cancelled = true;
+        stopLoop  = true;
+        return true;
+    }
+
+    /// @brief Computes bounded MTP draft count for the next verification cycle (`REQ-009`).
+    /// @param[in] maxCtx Configured context window length.
+    /// @param[in] pos Current KV cache position.
+    /// @param[in] remGen Remaining generation budget (`>= 1`).
+    /// @param[in] maxDrafts Configured draft ceiling.
+    /// @return Draft count in `[0, maxDrafts]`.
+    /// @throws None (noexcept).
+    [[nodiscard]] std::size_t computeMtpDraftCount(
+        std::size_t maxCtx,
+        std::size_t pos,
+        std::uint64_t remGen,
+        std::size_t maxDrafts) noexcept
+    {
+        const std::size_t remCtx = (maxCtx > pos + 1U) ? (maxCtx - pos - 1U) : 0U;
+        const std::size_t genLim = (remGen > 1U) ? static_cast<std::size_t>(remGen - 1U) : 0U;
+        return std::min<std::size_t>(maxDrafts, std::min<std::size_t>(genLim, remCtx));
     }
 
     /// @brief Uploads raw prefix cache bytes when non-empty (`REQ-009`).
@@ -2582,6 +2657,8 @@ void Qwen35ModelRunner::releaseSlot() noexcept
 
 void Qwen35ModelRunner::cancelQueuedSlots() noexcept
 {
+    // Signal active prefill/decode loops to exit promptly before waking queued waiters (REQ-014-03).
+    m_shutdownRequested.store(true, std::memory_order_release);
     m_admission.shutdown();
 }
 
@@ -2738,11 +2815,11 @@ std::expected<void, herald::types::APIError> Qwen35ModelRunner::runPrefillLoop(
         ++cpIdx;
     }
     while (offset < ctx.promptIds.size()) {
-        std::size_t chunk        = std::min(ctx.promptIds.size() - offset, maxPrefillBatch);
-        const std::size_t nextCp = (cpIdx < checkpoints.size()) ? checkpoints[cpIdx] : 0;
-        if ((nextCp > offset) && (offset + chunk > nextCp)) {
-            chunk = nextCp - offset;
+        if (m_shutdownRequested.load(std::memory_order_relaxed)) {
+            return std::unexpected(runnerError("Generation aborted due to server shutdown", "server_shutdown"));
         }
+        const std::size_t nextCp                              = (cpIdx < checkpoints.size()) ? checkpoints[cpIdx] : 0;
+        const std::size_t chunk                               = clampPrefillChunk(offset, std::min(ctx.promptIds.size() - offset, maxPrefillBatch), nextCp);
         const bool hitCheckpoint                              = ((nextCp > offset) && (offset + chunk == nextCp));
         const bool isLast                                     = (offset + chunk == ctx.promptIds.size());
         const std::expected<void, herald::types::APIError> ok = (chunk == 1)
@@ -2797,18 +2874,38 @@ void Qwen35ModelRunner::dispatchThinkingEvents(
     if (!*ctx.onToken) {
         return;
     }
+    bool forwardedAny = false;
     for (const herald::types::TokenEvent& tev : thinkingEvents) {
-        ctx.emittedStreamEvent = true;
-        if (!emitOneEvent(tev, *ctx.onToken, ctx.toolParser)) {
+        if (!emitOneEvent(tev, *ctx.onToken, ctx.toolParser, forwardedAny)) {
             ctx.cancelled = true;
             ctx.stopLoop  = true;
             return;
+        }
+        if (forwardedAny) {
+            ctx.emittedStreamEvent   = true;
+            ctx.silentBufferedTokens = 0U;
+        }
+    }
+    if (forwardedAny) {
+        return;
+    }
+    ++ctx.silentBufferedTokens;
+    // Periodically emit an SSE keep-alive probe while `<tool_call>` buffers so peer disconnects abort promptly (REQ-003-03).
+    if (ctx.emittedStreamEvent && (ctx.silentBufferedTokens >= 32U)) {
+        ctx.silentBufferedTokens = 0U;
+        const herald::types::TokenEvent keepAlive { .text = { } };
+        if (!(*ctx.onToken)(keepAlive)) {
+            ctx.cancelled = true;
+            ctx.stopLoop  = true;
         }
     }
 }
 
 std::expected<void, herald::types::APIError> Qwen35ModelRunner::emitDecodedToken(GenerateCtx& ctx, std::uint32_t nextId)
 {
+    if (checkLoopShutdown(m_shutdownRequested, ctx.cancelled, ctx.stopLoop)) {
+        return { };
+    }
     ++ctx.completionTokens;
     ctx.seenTokens.insert(nextId);
     if (m_tokenizer->isStopToken(nextId)) {
@@ -2816,15 +2913,9 @@ std::expected<void, herald::types::APIError> Qwen35ModelRunner::emitDecodedToken
         ctx.stopLoop = true;
         return { };
     }
-    std::expected<std::string, tokenizer::ErrorCode> piece = m_tokenizer->decodeToken(nextId, true);
+    const std::expected<std::string, std::string> piece = decodeTokenPreservingTags(*m_tokenizer, nextId);
     if (!piece) {
-        return std::unexpected(runnerError(std::string(tokenizer::describeError(piece.error()))));
-    }
-    if (piece->empty()) {
-        const std::expected<std::string, tokenizer::ErrorCode> raw = m_tokenizer->decodeToken(nextId, false);
-        if (raw.has_value() && isControlTagPiece(*raw)) {
-            piece = raw;
-        }
+        return std::unexpected(runnerError(piece.error()));
     }
     std::string emit = *piece;
     ctx.accumulated.append(emit);
@@ -2903,6 +2994,9 @@ std::expected<void, herald::types::APIError> Qwen35ModelRunner::runDraftlessDeco
     speculative::NgramProposer proposer    = speculative::NgramProposer::seeded(specCfg, ctx.promptIds);
     std::optional<std::uint32_t> pendingTok;
     while (canRunLoopStep(ctx.stopLoop, ctx.completionTokens, ctx.maxGen, ctx.pos, m_options.maxContextTokens)) {
+        if (checkLoopShutdown(m_shutdownRequested, ctx.cancelled, ctx.stopLoop)) {
+            break;
+        }
         std::uint32_t t0 = 0;
         if (pendingTok) {
             t0 = *pendingTok;
@@ -2933,12 +3027,13 @@ std::expected<void, herald::types::APIError> Qwen35ModelRunner::runDraftlessDeco
         if (!ok2) {
             return std::unexpected(ok2.error());
         }
-        if (canRunLoopStep(ctx.stopLoop, ctx.completionTokens, ctx.maxGen, ctx.pos, m_options.maxContextTokens)) {
-            ctx.decodeStart                                       = ctx.decodeStart.value_or(std::chrono::steady_clock::now());
-            const std::expected<void, herald::types::APIError> ok = forwardToken(t0, ctx.pos++, true);
-            if (!ok) {
-                return std::unexpected(ok.error());
-            }
+        if (!canRunLoopStep(ctx.stopLoop, ctx.completionTokens, ctx.maxGen, ctx.pos, m_options.maxContextTokens)) {
+            continue;
+        }
+        ctx.decodeStart                                       = ctx.decodeStart.value_or(std::chrono::steady_clock::now());
+        const std::expected<void, herald::types::APIError> ok = forwardToken(t0, ctx.pos++, true);
+        if (!ok) {
+            return std::unexpected(ok.error());
         }
     }
     return { };
@@ -2947,6 +3042,11 @@ std::expected<void, herald::types::APIError> Qwen35ModelRunner::runDraftlessDeco
 std::expected<void, herald::types::APIError> Qwen35ModelRunner::runStandardDecodeLoop(GenerateCtx& ctx)
 {
     for (std::uint64_t step = 0; (step < ctx.maxGen) && (ctx.pos < m_options.maxContextTokens); ++step) {
+        if (m_shutdownRequested.load(std::memory_order_relaxed)) {
+            ctx.cancelled = true;
+            ctx.stopLoop  = true;
+            break;
+        }
         const json::JsonConstraint* activeConstraint                        = (ctx.jsonConstraint.has_value() && ctx.constraintActive) ? &(*ctx.jsonConstraint) : nullptr;
         const std::expected<std::uint32_t, herald::types::APIError> sampled = sampleNextTokenOnDevice(ctx.sampling, ctx.seenTokens, { }, ctx.rng, activeConstraint);
         if (!sampled) {
@@ -3120,9 +3220,11 @@ std::expected<void, herald::types::APIError> Qwen35ModelRunner::runMtpDecodeLoop
         return std::unexpected(runnerError("MTP hidden copy failed"));
     }
     while (!ctx.stopLoop && (ctx.completionTokens < ctx.maxGen) && (ctx.pos < m_options.maxContextTokens)) {
+        if (checkLoopShutdown(m_shutdownRequested, ctx.cancelled, ctx.stopLoop)) {
+            break;
+        }
         ctx.decodeStart              = ctx.decodeStart.value_or(std::chrono::steady_clock::now());
-        const std::size_t remCtx     = (m_options.maxContextTokens - ctx.pos > 1) ? (m_options.maxContextTokens - ctx.pos - 1) : 0;
-        const std::size_t draftCount = std::min<std::size_t>(m_mtpDraftCount, std::min<std::size_t>(static_cast<std::size_t>(ctx.maxGen - ctx.completionTokens - 1), remCtx));
+        const std::size_t draftCount = computeMtpDraftCount(m_options.maxContextTokens, ctx.pos, ctx.maxGen - ctx.completionTokens, m_mtpDraftCount);
         if (draftCount == 0) {
             if (!forwardToken(pendingTokens.back(), ctx.pos++, true)) {
                 return std::unexpected(runnerError("MTP tail token failed"));
@@ -3165,7 +3267,8 @@ std::expected<void, herald::types::APIError> Qwen35ModelRunner::configureDecodeC
 {
     const herald::types::ChatCompletionRequest& request = *ctx.request;
     const std::uint64_t remCtx                          = (m_options.maxContextTokens > ctx.promptIds.size()) ? static_cast<std::uint64_t>(m_options.maxContextTokens - ctx.promptIds.size()) : 1ULL;
-    ctx.maxGen                                          = request.maxTokens ? std::min<std::uint64_t>(*request.maxTokens, remCtx) : remCtx;
+    const std::uint64_t defaultCap                      = (m_options.defaultMaxTokens > 0U) ? std::min<std::uint64_t>(m_options.defaultMaxTokens, remCtx) : remCtx;
+    ctx.maxGen                                          = request.maxTokens ? std::min<std::uint64_t>(*request.maxTokens, remCtx) : defaultCap;
     ctx.sampling                                        = SamplingParams { .temperature = request.temperature.value_or(0.0), .topP = request.topP.value_or(1.0), .minP = request.minP.value_or(0.0), .topK = request.topK, .presencePenalty = request.presencePenalty.value_or(0.0), .repetitionPenalty = request.repetitionPenalty.value_or(1.0) };
     ctx.greedySampling                                  = SamplingParams { .temperature = 0.0, .topP = 1.0, .minP = 0.0, .topK = ctx.sampling.topK, .presencePenalty = ctx.sampling.presencePenalty, .repetitionPenalty = ctx.sampling.repetitionPenalty };
     ctx.isGreedy                                        = (ctx.sampling.temperature <= 1e-6);

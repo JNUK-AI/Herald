@@ -93,6 +93,7 @@ private:
     std::span<const ToolDefinition> m_tools; ///< Non-owning view of declared tool schemas.
     std::string m_idPrefix; ///< Prefix for synthesized tool call IDs.
     std::string m_buffer; ///< Pending text awaiting tag completion.
+    std::size_t m_closeScanOffset { 0 }; ///< Incremental offset for `</tool_call>` searches (`REQ-013-05`).
     bool m_inToolCall { false }; ///< `true` while accumulating inside `<tool_call>...</tool_call>`.
     std::size_t m_emittedCalls { 0 }; ///< Count of emitted structured `ToolCall`s.
 };
