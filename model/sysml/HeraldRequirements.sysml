@@ -1,5 +1,5 @@
 package HeraldRequirements {
-    doc /* Normative parent and atomic leaf requirements REQ-001..REQ-021 for the Herald inference server. */
+    doc /* Normative parent and atomic leaf requirements REQ-001..REQ-024 for the Herald inference server. */
     private import ScalarValues::*;
     private import HeraldTypes::*;
     private import HeraldStandards::*;
@@ -1062,6 +1062,16 @@ package HeraldRequirements {
         subject multi_arch : MultiArchModelProfile;
     }
 
+    requirement def <'REQ-019-08'> Qwen4ExpStartupPlacement :> MultiArchitectureGGUFRequirement {
+        doc /* Herald shall report Qwen4Exp device layer counts, available memory, expert residency, prefill batch limit and pipeline eligibility at startup. */
+        @NormativeRef {
+            spec_name = "Qwen4-35B-A3B";
+            clause = "Trunk layer placement and routed experts";
+            uri = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF";
+        }
+        subject multi_arch : MultiArchModelProfile;
+    }
+
     requirement def <'REQ-020'> DraftlessSpeculativeDecodingRequirement {
         doc /* The server shall provide draftless n-gram speculative decoding with exact greedy equivalence. */
         @NormativeRef {
@@ -1186,6 +1196,372 @@ package HeraldRequirements {
         subject dflash : DFlash2SpeculationProfile;
     }
 
+    requirement def <'REQ-022'> ComputeBenchmark {
+        doc /* The benchmark shall measure the selected compute backend. */
+        @NormativeRef {
+            spec_name = "OpenCL 1.2 / 3.0";
+            clause = "Host API, memory objects and command queues";
+            uri = "https://registry.khronos.org/OpenCL/";
+        }
+        subject platform : TargetPlatformProfile;
+    }
+
+    requirement def <'REQ-022-01'> BenchmarkOptions :> ComputeBenchmark {
+        doc /* The benchmark shall validate backend and suite options. */
+        @NormativeRef {
+            spec_name = "OpenCL 1.2 / 3.0";
+            clause = "Host API, memory objects and command queues";
+            uri = "https://registry.khronos.org/OpenCL/";
+        }
+        subject platform : TargetPlatformProfile;
+    }
+
+    requirement def <'REQ-022-02'> BenchmarkStorage :> ComputeBenchmark {
+        doc /* The benchmark shall release device buffers after each measurement. */
+        @NormativeRef {
+            spec_name = "OpenCL 1.2 / 3.0";
+            clause = "Host API, memory objects and command queues";
+            uri = "https://registry.khronos.org/OpenCL/";
+        }
+        subject platform : TargetPlatformProfile;
+    }
+
+    requirement def <'REQ-022-03'> BenchmarkTiming :> ComputeBenchmark {
+        doc /* The benchmark shall time repeated kernel dispatches after warm-up. */
+        @NormativeRef {
+            spec_name = "OpenCL 1.2 / 3.0";
+            clause = "Host API, memory objects and command queues";
+            uri = "https://registry.khronos.org/OpenCL/";
+        }
+        subject platform : TargetPlatformProfile;
+    }
+
+    requirement def <'REQ-022-04'> BenchmarkDense :> ComputeBenchmark {
+        doc /* The benchmark shall measure dense matrix operations for selected shapes. */
+        @NormativeRef {
+            spec_name = "OpenCL 1.2 / 3.0";
+            clause = "Host API, memory objects and command queues";
+            uri = "https://registry.khronos.org/OpenCL/";
+        }
+        subject platform : TargetPlatformProfile;
+    }
+
+    requirement def <'REQ-022-05'> BenchmarkExperts :> ComputeBenchmark {
+        doc /* The benchmark shall measure routed expert workloads. */
+        @NormativeRef {
+            spec_name = "OpenCL 1.2 / 3.0";
+            clause = "Host API, memory objects and command queues";
+            uri = "https://registry.khronos.org/OpenCL/";
+        }
+        subject platform : TargetPlatformProfile;
+    }
+
+    requirement def <'REQ-022-06'> BenchmarkAttention :> ComputeBenchmark {
+        doc /* The benchmark shall measure attention during prefill and decode. */
+        @NormativeRef {
+            spec_name = "OpenCL 1.2 / 3.0";
+            clause = "Host API, memory objects and command queues";
+            uri = "https://registry.khronos.org/OpenCL/";
+        }
+        subject platform : TargetPlatformProfile;
+    }
+
+    requirement def <'REQ-022-07'> BenchmarkRecurrent :> ComputeBenchmark {
+        doc /* The benchmark shall measure recurrent and normalisation operations. */
+        @NormativeRef {
+            spec_name = "OpenCL 1.2 / 3.0";
+            clause = "Host API, memory objects and command queues";
+            uri = "https://registry.khronos.org/OpenCL/";
+        }
+        subject platform : TargetPlatformProfile;
+    }
+
+    requirement def <'REQ-022-08'> BenchmarkTransfers :> ComputeBenchmark {
+        doc /* The benchmark shall measure device memory and host transfer bandwidth. */
+        @NormativeRef {
+            spec_name = "OpenCL 1.2 / 3.0";
+            clause = "Host API, memory objects and command queues";
+            uri = "https://registry.khronos.org/OpenCL/";
+        }
+        subject platform : TargetPlatformProfile;
+    }
+
+    requirement def <'REQ-022-09'> BenchmarkReport :> ComputeBenchmark {
+        doc /* The benchmark shall report results for each selected suite. */
+        @NormativeRef {
+            spec_name = "OpenCL 1.2 / 3.0";
+            clause = "Host API, memory objects and command queues";
+            uri = "https://registry.khronos.org/OpenCL/";
+        }
+        subject platform : TargetPlatformProfile;
+    }
+
+    requirement def <'REQ-023'> ServerStartup {
+        doc /* The command line shall configure the inference service. */
+        @NormativeRef {
+            spec_name = "POSIX.1-2024";
+            clause = "Utility conventions and process control";
+            uri = "https://pubs.opengroup.org/onlinepubs/9799919799/";
+        }
+        subject platform : TargetPlatformProfile;
+    }
+
+    requirement def <'REQ-023-01'> StartupArguments :> ServerStartup {
+        doc /* The server shall reject invalid command line arguments. */
+        @NormativeRef {
+            spec_name = "POSIX.1-2024";
+            clause = "Utility conventions and process control";
+            uri = "https://pubs.opengroup.org/onlinepubs/9799919799/";
+        }
+        subject platform : TargetPlatformProfile;
+    }
+
+    requirement def <'REQ-023-02'> StartupLimits :> ServerStartup {
+        doc /* The server shall enforce bounds on numeric command line values. */
+        @NormativeRef {
+            spec_name = "POSIX.1-2024";
+            clause = "Utility conventions and process control";
+            uri = "https://pubs.opengroup.org/onlinepubs/9799919799/";
+        }
+        subject platform : TargetPlatformProfile;
+    }
+
+    requirement def <'REQ-023-03'> StartupBackends :> ServerStartup {
+        doc /* The server shall initialise the selected compute backend. */
+        @NormativeRef {
+            spec_name = "POSIX.1-2024";
+            clause = "Utility conventions and process control";
+            uri = "https://pubs.opengroup.org/onlinepubs/9799919799/";
+        }
+        subject platform : TargetPlatformProfile;
+    }
+
+    requirement def <'REQ-023-04'> StartupLifecycle :> ServerStartup {
+        doc /* The server shall install signal handlers before serving requests. */
+        @NormativeRef {
+            spec_name = "POSIX.1-2024";
+            clause = "Utility conventions and process control";
+            uri = "https://pubs.opengroup.org/onlinepubs/9799919799/";
+        }
+        subject platform : TargetPlatformProfile;
+    }
+
+    requirement def <'REQ-024'> Qwen35Inference {
+        doc /* The runner shall maintain Qwen3.5 inference state across prompt and token processing. */
+        @NormativeRef {
+            spec_name = "Qwen3.5-4B";
+            clause = "maintain Qwen3.5 inference state across prompt and token processing";
+            uri = "https://huggingface.co/unsloth/Qwen3.5-4B-MTP-GGUF";
+        }
+        subject model_artefact : ModelArtifactProfile;
+    }
+
+    requirement def <'REQ-024-01'> Qwen35PrefixPacking :> Qwen35Inference {
+        doc /* The runner shall encode Qwen3.5 prefix snapshots at the configured precision. */
+        @NormativeRef {
+            spec_name = "Qwen3.5-4B";
+            clause = "encode Qwen3.5 prefix snapshots at the configured precision";
+            uri = "https://huggingface.co/unsloth/Qwen3.5-4B-MTP-GGUF";
+        }
+        subject model_artefact : ModelArtifactProfile;
+    }
+
+    requirement def <'REQ-024-02'> Qwen35PrefixRestore :> Qwen35Inference {
+        doc /* The runner shall restore Qwen3.5 snapshots only for matching prefixes. */
+        @NormativeRef {
+            spec_name = "Qwen3.5-4B";
+            clause = "restore Qwen3.5 snapshots only for matching prefixes";
+            uri = "https://huggingface.co/unsloth/Qwen3.5-4B-MTP-GGUF";
+        }
+        subject model_artefact : ModelArtifactProfile;
+    }
+
+    requirement def <'REQ-024-03'> Qwen35Sampling :> Qwen35Inference {
+        doc /* The runner shall apply sampling limits to Qwen3.5 candidate probabilities. */
+        @NormativeRef {
+            spec_name = "Qwen3.5-4B";
+            clause = "apply sampling limits to Qwen3.5 candidate probabilities";
+            uri = "https://huggingface.co/unsloth/Qwen3.5-4B-MTP-GGUF";
+        }
+        subject model_artefact : ModelArtifactProfile;
+    }
+
+    requirement def <'REQ-024-04'> Qwen35Penalties :> Qwen35Inference {
+        doc /* The runner shall apply configured penalties to previous Qwen3.5 tokens. */
+        @NormativeRef {
+            spec_name = "Qwen3.5-4B";
+            clause = "apply configured penalties to previous Qwen3.5 tokens";
+            uri = "https://huggingface.co/unsloth/Qwen3.5-4B-MTP-GGUF";
+        }
+        subject model_artefact : ModelArtifactProfile;
+    }
+
+    requirement def <'REQ-024-05'> Qwen35DraftVerification :> Qwen35Inference {
+        doc /* The runner shall verify Qwen3.5 proposals before emission. */
+        @NormativeRef {
+            spec_name = "Qwen3.5-4B";
+            clause = "verify Qwen3.5 proposals before emission";
+            uri = "https://huggingface.co/unsloth/Qwen3.5-4B-MTP-GGUF";
+        }
+        subject model_artefact : ModelArtifactProfile;
+    }
+
+    requirement def <'REQ-024-06'> Qwen35Prefill :> Qwen35Inference {
+        doc /* The runner shall normalise bounded batches of Qwen3.5 prompt tokens. */
+        @NormativeRef {
+            spec_name = "Qwen3.5-4B";
+            clause = "normalise bounded batches of Qwen3.5 prompt tokens";
+            uri = "https://huggingface.co/unsloth/Qwen3.5-4B-MTP-GGUF";
+        }
+        subject model_artefact : ModelArtifactProfile;
+    }
+
+    requirement def <'REQ-024-07'> Qwen35DecodeControl :> Qwen35Inference {
+        doc /* The runner shall select Qwen3.5 decode mode within the available token budget. */
+        @NormativeRef {
+            spec_name = "Qwen3.5-4B";
+            clause = "select Qwen3.5 decode mode within the available token budget";
+            uri = "https://huggingface.co/unsloth/Qwen3.5-4B-MTP-GGUF";
+        }
+        subject model_artefact : ModelArtifactProfile;
+    }
+
+    requirement def <'REQ-024-08'> Qwen35ModelInput :> Qwen35Inference {
+        doc /* The runner shall validate Qwen3.5 weight formats and metadata before execution. */
+        @NormativeRef {
+            spec_name = "Qwen3.5-4B";
+            clause = "validate Qwen3.5 weight formats and metadata before execution";
+            uri = "https://huggingface.co/unsloth/Qwen3.5-4B-MTP-GGUF";
+        }
+        subject model_artefact : ModelArtifactProfile;
+    }
+
+    requirement def <'REQ-019-09'> Qwen4KvTransfer :> MultiArchitectureGGUFRequirement {
+        doc /* The runner shall transfer Qwen4 key and value pairs within allocated capacity. */
+        @NormativeRef {
+            spec_name = "Qwen4-35B-A3B";
+            clause = "transfer Qwen4 key and value pairs within allocated capacity";
+            uri = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF";
+        }
+        subject multi_arch : MultiArchModelProfile;
+    }
+
+    requirement def <'REQ-019-10'> Qwen4ExpertRouting :> MultiArchitectureGGUFRequirement {
+        doc /* The runner shall select and evaluate the highest scoring Qwen4 experts. */
+        @NormativeRef {
+            spec_name = "Qwen4-35B-A3B";
+            clause = "select and evaluate the highest scoring Qwen4 experts";
+            uri = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF";
+        }
+        subject multi_arch : MultiArchModelProfile;
+    }
+
+    requirement def <'REQ-019-11'> Qwen4Projection :> MultiArchitectureGGUFRequirement {
+        doc /* The runner shall dispatch Qwen4 projections according to the weight encoding. */
+        @NormativeRef {
+            spec_name = "Qwen4-35B-A3B";
+            clause = "dispatch Qwen4 projections according to the weight encoding";
+            uri = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF";
+        }
+        subject multi_arch : MultiArchModelProfile;
+    }
+
+    requirement def <'REQ-019-12'> Qwen4TokenDistribution :> MultiArchitectureGGUFRequirement {
+        doc /* The runner shall normalise and truncate Qwen4 sampling probabilities. */
+        @NormativeRef {
+            spec_name = "Qwen4-35B-A3B";
+            clause = "normalise and truncate Qwen4 sampling probabilities";
+            uri = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF";
+        }
+        subject multi_arch : MultiArchModelProfile;
+    }
+
+    requirement def <'REQ-019-13'> Qwen4MemoryBudget :> MultiArchitectureGGUFRequirement {
+        doc /* The runner shall estimate available host memory for Qwen4 placement. */
+        @NormativeRef {
+            spec_name = "Qwen4-35B-A3B";
+            clause = "estimate available host memory for Qwen4 placement";
+            uri = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF";
+        }
+        subject multi_arch : MultiArchModelProfile;
+    }
+
+    requirement def <'REQ-019-14'> Qwen4SnapshotTransfer :> MultiArchitectureGGUFRequirement {
+        doc /* The runner shall retain Qwen4 snapshot boundaries and rollback buffers for active proposals. */
+        @NormativeRef {
+            spec_name = "Qwen4-35B-A3B";
+            clause = "retain Qwen4 snapshot boundaries and rollback buffers for active proposals";
+            uri = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF";
+        }
+        subject multi_arch : MultiArchModelProfile;
+    }
+    requirement def <'REQ-019-15'> Qwen4VocabularyProjection :> MultiArchitectureGGUFRequirement {
+        doc /* The runner shall preserve the global token index of every vocabulary logit across partitions before sampling. */
+        @NormativeRef {
+            spec_name = "Qwen4-35B-A3B";
+            clause = "preserve the global token index of every vocabulary logit across partitions before sampling";
+            uri = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF";
+        }
+        subject multi_arch : MultiArchModelProfile;
+    }
+    requirement def <'REQ-019-16'> Qwen4ExpertStaging :> MultiArchitectureGGUFRequirement {
+        doc /* The runner shall dispatch staged experts only after all three weight copies fit their selected buffers and enqueue successfully. */
+        @NormativeRef {
+            spec_name = "Qwen4-35B-A3B";
+            clause = "dispatch staged experts only after all three weight copies fit their selected buffers and enqueue successfully";
+            uri = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF";
+        }
+        subject multi_arch : MultiArchModelProfile;
+    }
+    requirement def <'REQ-019-17'> Qwen4PartitionWinner :> MultiArchitectureGGUFRequirement {
+        doc /* The runner shall select the lowest global token index with the maximum logit for unpenalised greedy sampling across vocabulary partitions. */
+        @NormativeRef {
+            spec_name = "Qwen4-35B-A3B";
+            clause = "select the lowest global token index with the maximum logit for unpenalised greedy sampling across vocabulary partitions";
+            uri = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF";
+        }
+        subject multi_arch : MultiArchModelProfile;
+    }
+    requirement def <'REQ-019-18'> Qwen4PartitionGather :> MultiArchitectureGGUFRequirement {
+        doc /* The runner shall gather all partitioned logits in token order before applying penalties or sampling probabilistically. */
+        @NormativeRef {
+            spec_name = "Qwen4-35B-A3B";
+            clause = "gather all partitioned logits in token order before applying penalties or sampling probabilistically";
+            uri = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF";
+        }
+        subject multi_arch : MultiArchModelProfile;
+    }
+
+    requirement def <'REQ-021-04'> DFlashWeightAccess :> DFlash2BlockSpeculativeRequirement {
+        doc /* The runner shall validate DFlash2 tensor layout before accessing weights. */
+        @NormativeRef {
+            spec_name = "DFlash2";
+            clause = "validate DFlash2 tensor layout before accessing weights";
+            uri = "https://huggingface.co/RadixArk";
+        }
+        subject dflash : DFlash2SpeculationProfile;
+    }
+
+    requirement def <'REQ-021-05'> DFlashCandidateSelection :> DFlash2BlockSpeculativeRequirement {
+        doc /* The runner shall score DFlash2 candidates and retain their proposal distributions. */
+        @NormativeRef {
+            spec_name = "DFlash2";
+            clause = "score DFlash2 candidates and retain their proposal distributions";
+            uri = "https://huggingface.co/RadixArk";
+        }
+        subject dflash : DFlash2SpeculationProfile;
+    }
+
+    requirement def <'REQ-021-06'> DFlashProjection :> DFlash2BlockSpeculativeRequirement {
+        doc /* The runner shall dispatch DFlash2 projections with compatible buffers and weights. */
+        @NormativeRef {
+            spec_name = "DFlash2";
+            clause = "dispatch DFlash2 projections with compatible buffers and weights";
+            uri = "https://huggingface.co/RadixArk";
+        }
+        subject dflash : DFlash2SpeculationProfile;
+    }
+
     dependency req001_standards from AcceptPostRequirement to OpenAIChatCompletionsSpec, RFC9110_HTTPSemantics, RFC9112_HTTP11, RFC8259_JSON;
     dependency req001_01_standards from AcceptPostRequestHandler to RFC9110_HTTPSemantics;
     dependency req001_02_standards from AcceptPostServerDispatch to OpenAIChatCompletionsSpec;
@@ -1273,6 +1649,7 @@ package HeraldRequirements {
     dependency req019_04_standards from Qwen4ExpSingleTokenForward to Qwen4_35B_A3B_Model;
     dependency req019_05_standards from Qwen4ExpBatchedPrefill to Qwen4_35B_A3B_Model;
     dependency req019_06_standards from Qwen4ExpTensorParallel to Qwen4_35B_A3B_Model;
+    dependency req019_08_standards from Qwen4ExpStartupPlacement to Qwen4_35B_A3B_Model;
     dependency req019_07_standards from Qwen4ExpSamplingAndDecode to Qwen4_35B_A3B_Model;
 
     dependency req020_standards from DraftlessSpeculativeDecodingRequirement to SAM_Decoding_Spec, ISO_IEC_14882_2024_Cpp23, Qwen35_ModelSpec, Qwen4_35B_A3B_Model;
@@ -1284,4 +1661,43 @@ package HeraldRequirements {
     dependency req021_01_standards from DFlash2DrafterModule to DFlash2_Spec;
     dependency req021_02_standards from DFlash2RunnerIntegration to Qwen4_35B_A3B_Model;
     dependency req021_03_standards from DFlash2CliOption to GGUF_v3_Spec;
+    dependency req022_standards from ComputeBenchmark to Khronos_OpenCL_Spec;
+    dependency req022_01_standards from BenchmarkOptions to Khronos_OpenCL_Spec;
+    dependency req022_02_standards from BenchmarkStorage to Khronos_OpenCL_Spec;
+    dependency req022_03_standards from BenchmarkTiming to Khronos_OpenCL_Spec;
+    dependency req022_04_standards from BenchmarkDense to Khronos_OpenCL_Spec;
+    dependency req022_05_standards from BenchmarkExperts to Khronos_OpenCL_Spec;
+    dependency req022_06_standards from BenchmarkAttention to Khronos_OpenCL_Spec;
+    dependency req022_07_standards from BenchmarkRecurrent to Khronos_OpenCL_Spec;
+    dependency req022_08_standards from BenchmarkTransfers to Khronos_OpenCL_Spec;
+    dependency req022_09_standards from BenchmarkReport to Khronos_OpenCL_Spec;
+    dependency req023_standards from ServerStartup to POSIX_2024_Interface;
+    dependency req023_01_standards from StartupArguments to POSIX_2024_Interface;
+    dependency req023_01_standards from StartupArguments to POSIX_2024_Interface;
+    dependency req023_01_standards from StartupArguments to POSIX_2024_Interface;
+    dependency req023_02_standards from StartupLimits to POSIX_2024_Interface;
+    dependency req023_03_standards from StartupBackends to POSIX_2024_Interface;
+    dependency req023_04_standards from StartupLifecycle to POSIX_2024_Interface;
+    dependency req024_standards from Qwen35Inference to Qwen35_ModelSpec;
+    dependency req024_01_standards from Qwen35PrefixPacking to Qwen35_ModelSpec;
+    dependency req024_02_standards from Qwen35PrefixRestore to Qwen35_ModelSpec;
+    dependency req024_03_standards from Qwen35Sampling to Qwen35_ModelSpec;
+    dependency req024_04_standards from Qwen35Penalties to Qwen35_ModelSpec;
+    dependency req024_05_standards from Qwen35DraftVerification to Qwen35_ModelSpec;
+    dependency req024_06_standards from Qwen35Prefill to Qwen35_ModelSpec;
+    dependency req024_07_standards from Qwen35DecodeControl to Qwen35_ModelSpec;
+    dependency req024_08_standards from Qwen35ModelInput to Qwen35_ModelSpec;
+    dependency req019_09_standards from Qwen4KvTransfer to Qwen4_35B_A3B_Model;
+    dependency req019_10_standards from Qwen4ExpertRouting to Qwen4_35B_A3B_Model;
+    dependency req019_11_standards from Qwen4Projection to Qwen4_35B_A3B_Model;
+    dependency req019_12_standards from Qwen4TokenDistribution to Qwen4_35B_A3B_Model;
+    dependency req019_13_standards from Qwen4MemoryBudget to Qwen4_35B_A3B_Model;
+    dependency req019_15_standards from Qwen4VocabularyProjection to Qwen4_35B_A3B_Model;
+    dependency req019_16_standards from Qwen4ExpertStaging to Qwen4_35B_A3B_Model;
+    dependency req019_17_standards from Qwen4PartitionWinner to Qwen4_35B_A3B_Model;
+    dependency req019_18_standards from Qwen4PartitionGather to Qwen4_35B_A3B_Model;
+    dependency req019_14_standards from Qwen4SnapshotTransfer to Qwen4_35B_A3B_Model;
+    dependency req021_04_standards from DFlashWeightAccess to DFlash2_Spec;
+    dependency req021_05_standards from DFlashCandidateSelection to DFlash2_Spec;
+    dependency req021_06_standards from DFlashProjection to DFlash2_Spec;
 }

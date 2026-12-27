@@ -27,6 +27,7 @@ void expect(bool condition, std::string_view label)
 ///          `stateToString`, and `makeApiError` across every enumerator and error branch.
 /// @return `EXIT_SUCCESS` when all checks pass.
 /// @throws None (exits with `EXIT_FAILURE` on assertion failure).
+/// @satisfies REQ-007-03
 int main()
 {
     using herald::types::FinishReason;

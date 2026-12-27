@@ -16,6 +16,7 @@
 namespace herald::server {
 
 /// @brief Runtime configuration for `InferenceServer` (`REQ-001-02`, `REQ-004-01`, `REQ-017-02`, `REQ-018-03`).
+/// @satisfies REQ-001-02
 struct ServerConfig {
     /// @brief Optional callback receiving one compact JSON access log line per completed request (`REQ-018-03`).
     using AccessLogSink = std::function<void(std::string_view)>;
@@ -29,6 +30,7 @@ struct ServerConfig {
 };
 
 /// @brief Outcome of handling a single raw HTTP/1.1 request (`HeraldServer.tla`, `TerminalCleanInv`).
+/// @satisfies REQ-001-02
 struct HandledResponse {
     http::StatusCode status { http::StatusCode::Ok }; ///< Final HTTP status code (`200/204/400/401/404/405/429/500`).
     std::string wireBytes; ///< Complete serialized HTTP/1.1 wire bytes.
@@ -42,6 +44,7 @@ struct HandledResponse {
 /// @details Composes `RequestHandler`, `ResponseSerializer`, `ModelRunner`, `http::ResponseWriter`,
 ///          and `sse::StreamEncoder`. Enforces `NoErrorAfterSSECommitInv`, `REQ005_UsageAccountingInv`,
 ///          and `TerminalCleanInv` structurally via an exhaustive `switch` with no `default:`.
+/// @satisfies REQ-001-02
 class InferenceServer {
 public:
     /// @brief Optional incremental sink receiving serialized HTTP/SSE wire chunks as they are produced (`REQ-003-02`).
@@ -93,6 +96,7 @@ public:
 
 private:
     /// @brief Compact telemetry payload passed to `recordTelemetry` (`REQ-018-03`).
+    /// @satisfies REQ-018-03
     struct TelemetryEvent {
         http::StatusCode status { http::StatusCode::Ok }; ///< Final HTTP status code.
         std::string_view route; ///< Matched route label.

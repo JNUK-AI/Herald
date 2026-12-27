@@ -13,6 +13,7 @@
 namespace herald::types {
 
 /// @brief Formatted Qwen3.5 ChatML prompt together with prefix-cache boundary offsets (`REQ-009`, `REQ-013-01`).
+/// @satisfies REQ-013-01
 struct FormattedChatPrompt {
     std::string fullPrompt; ///< Complete ChatML prompt ready for BPE tokenization.
     std::size_t systemPrefixChars { 0 }; ///< Byte length of the leading system + `<tools>` block (`0` if absent).
@@ -65,6 +66,7 @@ struct FormattedChatPrompt {
 /// @details Buffers at most a partial `<tool_call>` prefix while outside a tool block so normal
 ///          assistant text streams immediately. When `</tool_call>` completes, emits a structured
 ///          `ToolCall` with a unique call ID (`call_<idPrefix>_<index>`).
+/// @satisfies REQ-013-01
 class StreamingToolCallParser {
 public:
     /// @brief Constructs a streaming parser tied to `tools` and an identifier prefix.
@@ -104,6 +106,7 @@ private:
 ///          separators, then emits all remaining output as normal content (`isReasoning = false`).
 ///          When `startInThinking` is `false`, buffers at most a partial `"<think>"` prefix at
 ///          stream start so plain text streams with zero extra latency once diverged.
+/// @satisfies REQ-016-01
 class StreamingThinkingParser {
 public:
     /// @brief Constructs a streaming thinking-block parser (`REQ-016-01`).

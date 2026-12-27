@@ -30,6 +30,7 @@ namespace {
 
 } // namespace
 
+/// @satisfies REQ-005-01
 std::expected<TokenUsage, http::StatusCode> makeTokenUsage(
     std::uint64_t prompt,
     std::uint64_t completion,
@@ -52,6 +53,7 @@ std::expected<TokenUsage, http::StatusCode> makeTokenUsage(
     };
 }
 
+/// @satisfies REQ-004-02
 std::string_view roleToString(MessageRole role) noexcept
 {
     switch (role) {
@@ -68,6 +70,7 @@ std::string_view roleToString(MessageRole role) noexcept
     }
 }
 
+/// @satisfies REQ-004-02
 std::optional<MessageRole> parseRole(std::string_view text) noexcept
 {
     if (text == "system") {
@@ -85,6 +88,7 @@ std::optional<MessageRole> parseRole(std::string_view text) noexcept
     return std::nullopt;
 }
 
+/// @satisfies REQ-006-01
 std::string_view finishReasonToString(FinishReason reason) noexcept
 {
     switch (reason) {
@@ -103,6 +107,7 @@ std::string_view finishReasonToString(FinishReason reason) noexcept
     }
 }
 
+/// @satisfies REQ-001-02
 std::string_view stateToString(RequestState state) noexcept
 {
     const std::size_t index = static_cast<std::size_t>(state);
@@ -112,6 +117,7 @@ std::string_view stateToString(RequestState state) noexcept
     std::unreachable();
 }
 
+/// @satisfies REQ-004-01
 APIError makeApiError(
     http::StatusCode status,
     std::string message,

@@ -11,6 +11,7 @@
 namespace herald::protocol {
 
 /// @brief Parsed HTTP/1.1 request paired with its matched `EndpointRoute` (`REQ-001-01`, `REQ-012-01`).
+/// @satisfies REQ-001-01
 struct RoutedHttpRequest {
     herald::types::EndpointRoute route { herald::types::EndpointRoute::ChatCompletions }; ///< Matched endpoint route.
     http::Request request; ///< Parsed HTTP/1.1 request message.
@@ -20,6 +21,7 @@ struct RoutedHttpRequest {
 /// @details Enforces HTTP/1.1 routing (`400`/`404`/`405`), Bearer auth (`401`, `RFC 6750`),
 ///          RFC 8259 JSON parsing (`400`), Draft-07 schema validation (`400`), and sampling
 ///          parameter bounds validation (`400`).
+/// @satisfies REQ-001-01
 class RequestHandler {
 public:
     /// @brief Parses and routes an inbound HTTP/1.1 request across all Herald endpoints (`REQ-001-01`, `REQ-012-01`, `REQ-017-01`).

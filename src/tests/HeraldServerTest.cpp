@@ -1,4 +1,6 @@
 // REQ-001-01, REQ-002-01, REQ-003-01, REQ-004-01, REQ-005-01, REQ-006-01, REQ-007-02, REQ-009, REQ-010, REQ-011, REQ-021-01.
+#include "../herald/runner/DecodeOps.hpp"
+#include "../herald/runner/Qwen4ExpBatchUtils.hpp"
 #include "compute/CpuBackend.hpp"
 #include "gguf/Quant.hpp"
 #include "gguf/Types.hpp"
@@ -722,6 +724,7 @@ void testLiveQwen35PioneerIfAvailable()
 
 /// @brief Verifies incremental `WireSink` SSE emission ordering (`REQ-003-01`).
 /// @throws None (aborts via `expect` on failure).
+/// @satisfies REQ-003-02
 void testIncrementalSSESink()
 {
     herald::runner::DeterministicModelRunner runner(2, "Hi there");
@@ -745,6 +748,7 @@ void testIncrementalSSESink()
 /// @param[in] port Host-byte-order TCP port.
 /// @return Connected socket descriptor.
 /// @throws None (aborts via `expect` on failure).
+/// @satisfies REQ-001-03
 int connectLoopback(std::uint16_t port)
 {
     const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
@@ -761,6 +765,7 @@ int connectLoopback(std::uint16_t port)
 /// @param[in] fd Connected socket descriptor.
 /// @param[in] data Bytes to send.
 /// @throws None (aborts via `expect` on failure).
+/// @satisfies REQ-001-03
 void sendAllLoopback(int fd, std::string_view data)
 {
     std::size_t sent = 0;
@@ -775,6 +780,7 @@ void sendAllLoopback(int fd, std::string_view data)
 /// @param[in] fd Connected socket descriptor.
 /// @return Raw HTTP response wire bytes.
 /// @throws std::bad_alloc if buffer growth fails.
+/// @satisfies REQ-001-03
 std::string readAllLoopback(int fd)
 {
     std::string out;
@@ -789,6 +795,7 @@ std::string readAllLoopback(int fd)
 }
 
 /// @brief Controlled `ModelRunner` for deterministic concurrency and SSE disconnect tests (`REQ-003-01`, `REQ-004-01`).
+/// @satisfies REQ-014-02
 class BlockingTestRunner final : public herald::runner::ModelRunner {
 public:
     /// @brief Attempts to acquire the sole active request slot.
@@ -879,6 +886,7 @@ private:
 
 /// @brief Integration tests for hardened `herald::server::TcpServer` over loopback TCP (`REQ-001-01`, `REQ-003-01`, `REQ-004-01`, `REQ-008`).
 /// @throws None (aborts via `expect` on failure).
+/// @satisfies REQ-017-01
 void testTcpServerHardening()
 {
     BlockingTestRunner runner;
@@ -1012,6 +1020,7 @@ void testTcpServerHardening()
 
 /// @brief Verifies `top_k`, `presence_penalty`, per-request `enable_thinking`, and custom `maxContextTokens` (`REQ-004-01`, `REQ-009`).
 /// @throws None (aborts via `expect` on failure).
+/// @satisfies REQ-004-02
 void testModelCardSamplingAndThinking()
 {
     const auto gguf = buildSyntheticQwen35Gguf(true);
@@ -1115,6 +1124,7 @@ void testModelCardSamplingAndThinking()
 
 /// @brief Verifies hybrid prefix state caching (`F32`, `F16`, `Q8_0`, `Q4_0`), exact `F32` parity, and LRU eviction (`REQ-009`).
 /// @throws None (aborts via `expect` on failure).
+/// @satisfies REQ-018-04
 void testPrefixStateCaching()
 {
     const auto gguf = buildSyntheticQwen35Gguf(true);
@@ -1258,6 +1268,7 @@ void testPrefixStateCaching()
 ///          standard request fields (`max_completion_tokens`, `seed`, `n=1`, `user`), validation
 ///          rejections (`400`), and per-request reproducible `seed` on `Qwen35ModelRunner`.
 /// @throws None (aborts via `expect` on failure).
+/// @satisfies REQ-012-01
 void testClientCompatibilityEndpoints()
 {
     auto makeRaw = [](std::string_view method, std::string_view path, std::string_view authHeader = "") {
@@ -1387,6 +1398,7 @@ void testClientCompatibilityEndpoints()
 ///          typed argument coercion, JSON fallback, non-streaming and SSE streaming `tool_calls`
 ///          responses with `finish_reason == "tool_calls"`, `tool_choice == "none"`, and `400` errors.
 /// @throws None (aborts via `expect` on failure).
+/// @satisfies REQ-013-01
 void testToolCallingEndToEnd()
 {
     // 1. Prompt formatting: <tools>, assistant <tool_call>, grouped <tool_response>, tool_choice hints.
@@ -1675,6 +1687,7 @@ void testToolCallingEndToEnd()
 /// @details Covers strict FIFO wakeup order, immediate `429` on queue overflow, timeout `429`,
 ///          and prompt wakeup of queued loopback HTTP requests during `TcpServer::requestStop()`.
 /// @throws None (aborts via `expect` on failure).
+/// @satisfies REQ-014-01
 void testBoundedAdmissionQueue()
 {
     // 1. Strict FIFO wakeup ordering.
@@ -1799,6 +1812,7 @@ void testBoundedAdmissionQueue()
 
 /// @brief Verifies `response_format` validation, prompt injection, and structured output responses (`REQ-015-01`).
 /// @throws None (aborts via `expect` on assertion failure).
+/// @satisfies REQ-015-02
 void testStructuredOutputs()
 {
     herald::runner::DeterministicModelRunner runner(4, "plain text reply");
@@ -1857,6 +1871,7 @@ void testStructuredOutputs()
 
 /// @brief Verifies `StreamingThinkingParser`, `reasoning_content` serialization, and combined tool/multi-turn behavior (`REQ-016-01`).
 /// @throws None (aborts via `expect` on assertion failure).
+/// @satisfies REQ-016-01
 void testReasoningContentExtraction()
 {
     // 1. startInThinking=true with split </think> across token chunks.
@@ -1970,6 +1985,7 @@ void testReasoningContentExtraction()
 
 /// @brief Verifies CORS `OPTIONS` preflight, `Access-Control-Allow-*` headers, chunked requests, and HTTP/1.1 keep-alive (`REQ-017-01`).
 /// @throws None (aborts via `expect` on assertion failure).
+/// @satisfies REQ-017-01
 void testHttpTransportErgonomics()
 {
     // 1. CORS disabled: OPTIONS returns 405 and no Access-Control-Allow-Origin.
@@ -2106,6 +2122,7 @@ void testHttpTransportErgonomics()
 }
 
 /// @brief Test `ModelRunner` returning scripted `TokenUsage` timings and optional streaming delay (`REQ-018-01`).
+/// @satisfies REQ-018-02
 class TimedTelemetryTestRunner final : public herald::runner::ModelRunner {
 public:
     /// @brief Constructs a `TimedTelemetryTestRunner` with fixed `usage` and optional pre-token delay.
@@ -2158,6 +2175,7 @@ private:
 
 /// @brief Verifies unauthenticated `GET /metrics` Prometheus exposition and structured JSON access logging (`REQ-018-01`).
 /// @throws None (aborts via `expect` on assertion failure).
+/// @satisfies REQ-018-03
 void testOperationalTelemetry()
 {
     std::vector<std::string> logs;
@@ -2386,6 +2404,7 @@ void testOperationalTelemetry()
 /// @return Complete GGUF v3 binary image.
 /// @throws std::bad_alloc if buffer allocation fails.
 /// @brief Options for constructing synthetic `qwen4exp` GGUF v3 unit test fixtures (`REQ-019-01`, `REQ-019-06`).
+/// @satisfies REQ-019-01
 struct SyntheticQwen4Opts {
     std::uint32_t qHeads { 2 }; ///< Query head count for full-attention layers.
     std::uint32_t kvHeads { 1 }; ///< Key/value head count for full-attention layers.
@@ -2401,6 +2420,7 @@ struct SyntheticQwen4Opts {
 /// @param[in] opts Fixture geometry and optional BF16 projection encoding.
 /// @return Complete GGUF v3 binary image.
 /// @throws std::bad_alloc if buffer allocation fails.
+/// @satisfies REQ-019-01
 std::vector<std::byte> buildSyntheticQwen4ExpGguf(const SyntheticQwen4Opts& opts)
 {
     const std::uint32_t qHeads          = opts.qHeads;
@@ -2692,6 +2712,7 @@ std::vector<std::byte> buildSyntheticQwen4ExpGguf(const SyntheticQwen4Opts& opts
 }
 
 /// @brief Convenience overload forwarding positional parameters to `SyntheticQwen4Opts` (`REQ-019-01`).
+/// @satisfies REQ-019-01
 std::vector<std::byte> buildSyntheticQwen4ExpGguf(std::uint32_t qHeads = 2, std::uint32_t kvHeads = 1, std::uint32_t ssmRank = 2, bool withMtp = false, bool withQsa = false)
 {
     return buildSyntheticQwen4ExpGguf(SyntheticQwen4Opts {
@@ -2705,6 +2726,7 @@ std::vector<std::byte> buildSyntheticQwen4ExpGguf(std::uint32_t qHeads = 2, std:
 
 /// @brief Verifies synthetic `qwen4exp` loading, forward pass, usage accounting, and cleanup (`REQ-019-01`).
 /// @throws None (aborts via `expect` on failure).
+/// @satisfies REQ-019-04
 void testQwen4ExpSyntheticForward()
 {
     const auto ggufBytes = buildSyntheticQwen4ExpGguf();
@@ -3094,6 +3116,7 @@ void testQwen4ExpSyntheticForward()
 
 /// @brief Verifies native Qwen4 `blk.2` MTP speculative decoding parity across PP, TP=2, prefix cache, and stochastic mode (`REQ-019-01`).
 /// @throws None (aborts via `expect` on assertion failure).
+/// @satisfies REQ-019-07
 void testQwen4ExpMtpEquivalence()
 {
     const auto mtpGguf           = buildSyntheticQwen4ExpGguf(4U, 2U, 4U, true);
@@ -3220,6 +3243,7 @@ void testQwen4ExpMtpEquivalence()
 
 /// @brief Verifies Qwen4 QSA sparse FlashAttention across PP, TP=2, warm prefix cache, and zero leaks (`REQ-019-01`).
 /// @throws None (aborts via `expect` on assertion failure).
+/// @satisfies REQ-019-04
 void testQwen4ExpQsaSparseAttention()
 {
     const auto qsaGguf      = buildSyntheticQwen4ExpGguf(4U, 2U, 4U, false, true);
@@ -3278,6 +3302,7 @@ void testQwen4ExpQsaSparseAttention()
 ///          or `budget[d] * totalDense` exceeds `SIZE_MAX`, and checks 3-GPU share re-evaluation inside
 ///          the device-advance loop.
 /// @throws None (aborts via `expect` on assertion failure).
+/// @satisfies REQ-019-08
 void testPipelineLayerPlacementOverflow()
 {
     constexpr std::size_t miB = 1024ULL * 1024ULL;
@@ -3392,20 +3417,130 @@ void testPipelineLayerPlacementOverflow()
     }
 }
 
+/// @brief Check independent ring growth and reject a failed expert transfer.
+/// @details REQ-019-16. Scale the 144 to 176 MiB transition down to bytes on the CPU backend.
+/// @throws std::bad_alloc If the test backend cannot allocate memory.
+/// @satisfies REQ-019-16
+void testExpertStaging()
+{
+    compute::CpuBackend cpu;
+    std::array<compute::BufferId, 2> slots { compute::invalidBufferId, compute::invalidBufferId };
+    for (std::size_t layer = 30; layer < 34; ++layer) {
+        const std::size_t bytes = layer < 32 ? 144U : 176U;
+        auto& slot              = slots[layer % 2];
+        herald::runner::ensureStagingSlot(cpu, slot, bytes);
+        expect(cpu.bufferSize(slot).value_or(0) >= bytes, "independent expert ring capacity");
+    }
+    const auto src   = *cpu.allocate(176);
+    const auto down  = *cpu.allocate(176);
+    const auto small = *cpu.allocate(144);
+    const std::array<compute::BufferId, 3> inputs { src, src, src };
+    const std::array<std::size_t, 3> sizes { 176, 176, 176 };
+    std::array<compute::BufferId, 3> outputs { slots[0], slots[1], down };
+    expect(herald::runner::copyStagedExperts(cpu, outputs, inputs, sizes).has_value(), "expert triplet fits");
+    for (auto& output : outputs) {
+        const auto saved  = output;
+        output            = small;
+        const auto copied = herald::runner::copyStagedExperts(cpu, outputs, inputs, sizes);
+        expect(!copied && copied.error() == compute::ErrorCode::OutOfBounds, "reject short expert staging slot");
+        output = saved;
+    }
+}
+
+/// @brief Check that host MoE fallback disables prefill overlap.
+/// @details REQ-019-08 uses two synthetic devices with one unallocated expert layer.
+/// @throws std::bad_alloc if synthetic weights or buffers cannot be allocated.
+/// @satisfies REQ-019-08
+void testQwen4ExpSpillPlacement()
+{
+    const auto gguf = buildSyntheticQwen4ExpGguf();
+    auto d0         = std::make_shared<compute::CpuBackend>();
+    auto d1         = std::make_shared<compute::CpuBackend>();
+    herald::runner::Qwen4ExpRunnerOptions ppOpts;
+    ppOpts.gpuMoeLayers = 1;
+    auto spill          = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(
+        gguf, std::vector<std::shared_ptr<compute::Backend>> { d0, d1 }, ppOpts);
+    expect(spill && (*spill)->placementSummary().contains("device_moe_layers=1/2")
+            && (*spill)->placementSummary().contains("prefill_pipeline=ineligible"),
+        "one host expert layer excludes pipeline overlap");
+    expect((*spill)->placementSummary().contains("reason=layer_placement"), "host fallback reports placement reason");
+}
+
+/// @brief Check greedy reductions on disjoint, uneven CPU partitions.
+/// @details REQ-019-17 checks local and global ties, the peer offset and a failed reduction.
+/// @throws std::bad_alloc if CPU scratch allocation fails.
+/// @satisfies REQ-019-17
+void testPartitionWinner()
+{
+    using Ops = herald::runner::DecodeOps;
+    Ops::DeviceSlot out;
+    Ops::DeviceSlot peer;
+    peer.tailLogits.resize(3);
+    const std::array<float, 5> prefix { -4, -2, -3, -2, -5 };
+    for (auto* slot : { &out, &peer }) {
+        slot->backend          = std::make_shared<compute::CpuBackend>();
+        slot->bufArgmaxVal     = slot->backend->allocate(sizeof(float)).value();
+        slot->bufArgmaxIdx     = slot->backend->allocate(sizeof(std::uint32_t)).value();
+        const std::size_t rows = slot == &out ? prefix.size() : peer.tailLogits.size();
+        slot->bufLogits        = slot->backend->allocate(rows * sizeof(float)).value();
+    }
+    expect(out.backend->upload(out.bufLogits, std::as_bytes(std::span(prefix))).has_value(), "upload lower vocabulary rows");
+    const auto check = [&](std::array<float, 3> tail, std::uint32_t expected) {
+        expect(peer.backend->upload(peer.bufLogits, std::as_bytes(std::span(tail))).has_value(), "upload higher vocabulary rows");
+        expect(Ops::selectPartitionWinner(out, peer, prefix.size()) == expected, "partitioned greedy token matches global index");
+    };
+    check({ -3, -4, -5 }, 1U);
+    check({ -2, -2, -2 }, 1U);
+    check({ -1, -1, -3 }, 5U);
+    check({ -3, -4, 0 }, 7U);
+    expect(peer.backend->free(peer.bufLogits).has_value(), "release peer rows");
+    expect(!Ops::selectPartitionWinner(out, peer, prefix.size()), "reject failed peer argmax without reading stale scores");
+    expect(out.backend->free(out.bufLogits).has_value(), "release prefix rows");
+    for (auto* slot : { &out, &peer }) {
+        expect(slot->backend->free(slot->bufArgmaxVal).has_value(), "release maximum");
+        expect(slot->backend->free(slot->bufArgmaxIdx).has_value(), "release token");
+    }
+}
+
+/// @brief Compare gathered sampling on repeated requests with the single-device reference.
+/// @details REQ-019-18 checks penalties and seeded sampling after greedy prefix reuse.
+/// @param[in,out] reference Single-device server.
+/// @param[in,out] pipeline Partitioned server.
+/// @param[in] body Greedy request with a shared prompt.
+/// @throws std::bad_alloc if request construction fails.
+/// @satisfies REQ-019-18
+void checkGatheredSampling(herald::server::InferenceServer& reference, herald::server::InferenceServer& pipeline, const std::string& body)
+{
+    for (const std::string_view settings : { R"("temperature":0.0,"presence_penalty":1.0,"repetition_penalty":1.2)", R"("temperature":0.8,"top_k":6)" }) {
+        std::string request        = body;
+        const std::string_view key = R"("temperature":0.0)";
+        request.replace(request.find(key), key.size(), settings);
+        const auto expected = reference.handleRawRequest(makePostRequest(request));
+        const auto actual   = pipeline.handleRawRequest(makePostRequest(request));
+        expect(expected.status == http::StatusCode::Ok && actual.status == http::StatusCode::Ok, "gathered sampling HTTP 200");
+        const auto expectedJson = json::parse(extractBody(expected.wireBytes));
+        const auto actualJson   = json::parse(extractBody(actual.wireBytes));
+        expect(actualJson->find("choices")->asArray()[0].find("message")->find("content")->asString()
+                == expectedJson->find("choices")->asArray()[0].find("message")->find("content")->asString(),
+            "gathered sampling matches full vocabulary");
+    }
+}
+
 /// @brief Verifies bit-exact greedy parity for dual-device chunk-pipelined prefill (`REQ-008`, `REQ-019-01`).
-/// @details Forces multi-chunk prefill (`maxPrefillBatch = 4`) across 2 `CpuBackend` devices and
+/// @details Forces multi-chunk prefill (`maxPrefillBatch = 64`) across 2 `CpuBackend` devices and
 ///          verifies the pipelined output matches single-device execution verbatim.
 /// @throws None (aborts via `expect` on assertion failure).
+/// @satisfies REQ-019-05
 void testQwen4ExpDualDevicePipelinedPrefill()
 {
     const auto gguf        = buildSyntheticQwen4ExpGguf();
-    const std::string body = R"({"model":"qwen4exp-synth","messages":[{"role":"user","content":"abcdefghijklmnopqrstuvwx"}],"max_tokens":4,"temperature":0.0,"seed":42,"stream":false})";
+    const std::string body = R"({"model":"qwen4exp-synth","messages":[{"role":"user","content":")" + std::string(300, 'h') + R"("}],"max_tokens":4,"temperature":0.0,"seed":42,"stream":false})";
 
     auto cpuRef = std::make_shared<compute::CpuBackend>();
     herald::runner::Qwen4ExpRunnerOptions refOpts;
-    refOpts.maxContextTokens = 64;
-    refOpts.maxPrefillBatch  = 4;
-    refOpts.prefixCacheSlots = 0;
+    refOpts.maxContextTokens = 512;
+    refOpts.maxPrefillBatch  = 64;
+    refOpts.prefixCacheSlots = 4;
     refOpts.gpuMoeLayers     = 2;
     refOpts.enableMtp        = false;
     auto refRunner           = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(gguf, cpuRef, refOpts);
@@ -3427,6 +3562,14 @@ void testQwen4ExpDualDevicePipelinedPrefill()
     auto ppRunner                                = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(
         gguf, std::vector<std::shared_ptr<compute::Backend>> { d0, d1 }, ppOpts);
     expect(ppRunner.has_value() && (*ppRunner)->deviceCount() == 2, "load dual-device pipelined prefill runner");
+    // REQ-019-08: exercise the actual 256-token overlap threshold with caching enabled.
+    const std::string placement = (*ppRunner)->placementSummary();
+    // REQ-019-15 checks an uneven five-row and three-row partition against the unsplit reference.
+    expect(placement.contains("peer_vocab_rows=3") && (*refRunner)->placementSummary().contains("peer_vocab_rows=0"), "partition only the dual-device vocabulary");
+    expect(placement.contains("device_moe_layers=2/2") && placement.contains("prefill_pipeline=eligible"), "pipeline reports fully resident experts");
+    expect(placement.contains("device[0]=1 layers") && placement.contains("device[1]=1 layers"), "pipeline reports both layer partitions");
+    expect(placement.contains("ubatch_limit=64") && placement.contains("max_context=512"), "pipeline reports effective limits");
+    expect((*refRunner)->placementSummary().contains("prefill_pipeline=ineligible"), "single device excludes pipeline overlap");
     herald::server::InferenceServer ppServer(**ppRunner);
     const auto ppResp = ppServer.handleRawRequest(makePostRequest(body));
     expect(ppResp.status == http::StatusCode::Ok, "dual-device pipelined prefill HTTP 200");
@@ -3437,6 +3580,7 @@ void testQwen4ExpDualDevicePipelinedPrefill()
                                    ->find("content")
                                    ->asString();
     expect(ppText == refText, "dual-device pipelined prefill matches single-device greedy output verbatim");
+    checkGatheredSampling(refServer, ppServer, body);
     ppRunner->reset();
     refRunner->reset();
     expect(cpuRef->liveBufferCount() == 0 && d0->liveBufferCount() == 0 && d1->liveBufferCount() == 0,
@@ -3453,6 +3597,7 @@ void testQwen4ExpDualDevicePipelinedPrefill()
 /// @param[in] causalAttn Optional `dflash.attention.causal` boolean override; `std::nullopt` omits the key (defaults to `false`).
 /// @return Complete GGUF v3 binary image.
 /// @throws std::bad_alloc if buffer allocation fails.
+/// @satisfies REQ-021-01
 std::vector<std::byte> buildSyntheticDFlash2Gguf(
     std::uint32_t slidingWindow = 64U,
     std::uint32_t blockSize     = 4U,
@@ -3632,6 +3777,7 @@ std::vector<std::byte> buildSyntheticDFlash2Gguf(
 ///          `CpuBackend`, confirms drafts are proposed and accepted/rejected cleanly, and asserts
 ///          exact greedy output parity against baseline decoding.
 /// @throws None (aborts via `expect` on assertion failure).
+/// @satisfies REQ-021-01
 void testDFlash2SyntheticDraftAndParity()
 {
     const auto targetGguf                  = buildSyntheticQwen4ExpGguf();
@@ -3700,6 +3846,7 @@ void testDFlash2SyntheticDraftAndParity()
 ///          Compares `draftBlock(anchor=1, absPos=10)` against a non-compacting reference drafter fed the
 ///          surviving tail rows `[2..9]` at `startPos=2`, requiring bit-exact identical drafts.
 /// @throws None (aborts via `expect` on assertion failure).
+/// @satisfies REQ-021-01
 void testDFlash2CompactionRopeParity()
 {
     constexpr std::size_t hidden      = 8;
@@ -3883,6 +4030,7 @@ void testDFlash2CompactionRopeParity()
 
 /// @brief Tests free-VRAM-aware KV tier selection, live prefix continuation, partial rollback, and delta snapshots (`REQ-008`, `REQ-018-01`, `REQ-019-01`).
 /// @throws None (aborts via `expect` on assertion failure).
+/// @satisfies REQ-019-03
 void testQwen4ExpLongContextAndPrefixCacheOpts()
 {
     // 1. Unit tests for selectKvCacheTier (REQ-008, REQ-019-01).
@@ -4037,6 +4185,7 @@ void testQwen4ExpLongContextAndPrefixCacheOpts()
 
 /// @brief Verifies host-RAM-aware OpenZFS PLE I/O mode selection and anonymous RAM parity (`REQ-019-02`).
 /// @throws None (aborts via `expect` on assertion failure).
+/// @satisfies REQ-019-08
 void testPleIoModeDecision()
 {
     using herald::runner::PleIoMode;
@@ -4091,6 +4240,7 @@ void testPleIoModeDecision()
 
 /// @brief Verifies topology-aware `--split-mode auto` selection (`REQ-019-06`).
 /// @throws None (aborts via `expect` on assertion failure).
+/// @satisfies REQ-019-06
 void testAutoSplitModeTopologyDecision()
 {
     using herald::runner::shouldUseAutoTensorParallel;
@@ -4109,6 +4259,7 @@ void testAutoSplitModeTopologyDecision()
 
 /// @brief Verifies DFlash2 sliding-window prefix caching and rollback parity (`REQ-021-02`, `REQ-019-03`).
 /// @throws None (aborts via `expect` on assertion failure).
+/// @satisfies REQ-021-02
 void testDFlash2PrefixCacheParity()
 {
     const std::vector<std::byte> targetGguf = buildSyntheticQwen4ExpGguf();
@@ -4176,6 +4327,7 @@ void testDFlash2PrefixCacheParity()
 
 /// @brief Verifies `TP=2` on-device PLE ring parity and prefix caching against cold PP (`REQ-019-06`, `REQ-019-03`).
 /// @throws None (aborts via `expect` on assertion failure).
+/// @satisfies REQ-019-06
 void testQwen4ExpTpPleParityAndPrefixCache()
 {
     auto extractMsg = [](const std::string& wireBytes) -> std::string {
@@ -4247,6 +4399,7 @@ void testQwen4ExpTpPleParityAndPrefixCache()
 /// @brief Exercises stochastic `SAM` draftless speculation and multi-turn proposer cache reuse (`REQ-020-02`).
 /// @param[in] gguf Synthetic Qwen4Exp GGUF image.
 /// @throws None (aborts via `expect` on assertion failure).
+/// @satisfies REQ-020-02
 void verifyStochasticSamQwen4Exp(const std::vector<std::byte>& gguf)
 {
     auto cpu = std::make_shared<compute::CpuBackend>();
@@ -4292,6 +4445,7 @@ void verifyStochasticSamQwen4Exp(const std::vector<std::byte>& gguf)
 /// @brief Exercises stochastic `DFlash2` speculation at `temperature = 0.7` (`REQ-021-02`).
 /// @param[in] targetGguf Synthetic Qwen4Exp GGUF image.
 /// @throws None (aborts via `expect` on assertion failure).
+/// @satisfies REQ-021-02
 void verifyStochasticDflashQwen4Exp(const std::vector<std::byte>& targetGguf)
 {
     const std::vector<std::byte> dflashGguf = buildSyntheticDFlash2Gguf(64U, 8U);
@@ -4331,6 +4485,7 @@ void verifyStochasticDflashQwen4Exp(const std::vector<std::byte>& targetGguf)
 
 /// @brief Tests stochastic `SAM` and `DFlash2` speculation on `Qwen4ExpModelRunner` (`REQ-020-02`, `REQ-021-02`).
 /// @throws None (aborts via `expect` on assertion failure).
+/// @satisfies REQ-020-02
 void testQwen4ExpStochasticSpecAndProposerCache()
 {
     const std::vector<std::byte> gguf = buildSyntheticQwen4ExpGguf();
@@ -4339,6 +4494,7 @@ void testQwen4ExpStochasticSpecAndProposerCache()
 }
 
 /// @brief Stub runner emitting an empty first-token sentinel before a buffered tool call (`REQ-003-02`, `REQ-013-03`).
+/// @satisfies REQ-013-03
 struct BufferedToolCallRunner final : public herald::runner::ModelRunner {
     std::vector<std::string>* wireFrames { nullptr }; ///< Sink frame log sampled right after sentinel delivery.
     std::size_t framesAfterSentinel { 0U }; ///< Count of frames flushed before the tool call event arrived.
@@ -4399,6 +4555,7 @@ struct BufferedToolCallRunner final : public herald::runner::ModelRunner {
 
 /// @brief Verifies immediate SSE header commit and role-only first delta on buffered tool calls (`REQ-003-02`, `REQ-013-03`).
 /// @throws None (aborts via `expect` on assertion failure).
+/// @satisfies REQ-003-03
 void testStreamingBufferedToolCallImmediateHeaders()
 {
     std::vector<std::string> frames;
@@ -4442,6 +4599,7 @@ void testStreamingBufferedToolCallImmediateHeaders()
 
 /// @brief Tests TP geometric `--kv-grow` parity against non-growing baseline (`REQ-019-01`, `REQ-019-03`).
 /// @throws None (aborts via `expect` on assertion failure).
+/// @satisfies REQ-019-06
 void testQwen4ExpTpKvGrowParity()
 {
     auto extractMsg = [](const std::string& wireBytes) -> std::string {
@@ -4491,6 +4649,7 @@ void testQwen4ExpTpKvGrowParity()
 
 /// @brief Tests TP=2 batched prefill (`batch = 20`) and DFlash2 verify (`batch = 4`) parity vs single-device (`REQ-019-06`, `REQ-020-02`).
 /// @throws None (aborts via `expect` on assertion failure).
+/// @satisfies REQ-019-06
 void testQwen4ExpTpBatch20AndVerifyParity()
 {
     auto extractMsg = [](const std::string& wireBytes) -> std::string {
@@ -4549,6 +4708,7 @@ void testQwen4ExpTpBatch20AndVerifyParity()
 
 /// @brief Tests on-device strided `DFlash2` tap parity at `batch = 16` (`> kMaxSpecBatch`) (`REQ-021-02`).
 /// @throws None (aborts via `expect` on assertion failure).
+/// @satisfies REQ-021-02
 void testDFlash2StridedTapBatch16Parity()
 {
     const std::vector<std::byte> targetGguf = buildSyntheticQwen4ExpGguf();
@@ -4599,6 +4759,7 @@ void testDFlash2StridedTapBatch16Parity()
 }
 
 /// @brief Stub runner emitting repeated empty keep-alive probes simulating buffered `<tool_call>` decoding (`REQ-003-03`, `REQ-013-05`).
+/// @satisfies REQ-003-02
 struct SilentHeartbeatRunner final : public herald::runner::ModelRunner {
     std::atomic<std::size_t> probesSent { 0U }; ///< Count of empty sentinel/keep-alive frames delivered.
 
@@ -4651,6 +4812,7 @@ struct SilentHeartbeatRunner final : public herald::runner::ModelRunner {
 
 /// @brief Verifies `defaultMaxTokens` caps omitted `max_tokens` while honouring explicit overrides (`REQ-019-02`).
 /// @throws None (aborts via `expect` on assertion failure).
+/// @satisfies REQ-006-02
 void testQwen4ExpDefaultMaxTokensCap()
 {
     const auto ggufBytes = buildSyntheticQwen4ExpGguf();
@@ -4689,6 +4851,7 @@ void testQwen4ExpDefaultMaxTokensCap()
 
 /// @brief Verifies `cancelQueuedSlots()` aborts an active streaming decode promptly (`REQ-014-03`).
 /// @throws None (aborts via `expect` on assertion failure).
+/// @satisfies REQ-014-03
 void testQwen4ExpShutdownCancelActiveDecode()
 {
     const auto ggufBytes = buildSyntheticQwen4ExpGguf();
@@ -4729,6 +4892,7 @@ void testQwen4ExpShutdownCancelActiveDecode()
 
 /// @brief Verifies SSE keep-alive comments detect peer disconnects during buffered `<tool_call>` output (`REQ-003-03`, `REQ-013-05`).
 /// @throws None (aborts via `expect` on assertion failure).
+/// @satisfies REQ-003-02
 void testBufferedToolCallKeepAliveDisconnect()
 {
     SilentHeartbeatRunner runner;
@@ -4770,6 +4934,7 @@ void testBufferedToolCallKeepAliveDisconnect()
 /// @brief Entry point for Herald core server end-to-end tests (`REQ-001-01`..`REQ-021-01`).
 /// @return `EXIT_SUCCESS` when all assertions pass.
 /// @throws None (aborts via `expect` on assertion failure).
+/// @satisfies REQ-007-02
 int main()
 {
     testNonStreamingSuccess();
@@ -4793,6 +4958,9 @@ int main()
     testQwen4ExpSyntheticForward();
     testQwen4ExpMtpEquivalence();
     testQwen4ExpQsaSparseAttention();
+    testExpertStaging();
+    testQwen4ExpSpillPlacement();
+    testPartitionWinner();
     testQwen4ExpDualDevicePipelinedPrefill();
     testQwen4ExpLongContextAndPrefixCacheOpts();
     testDFlash2SyntheticDraftAndParity();

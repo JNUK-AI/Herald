@@ -20,6 +20,7 @@
 namespace herald::runner {
 
 /// @brief Architectural hyperparameters parsed from a `dflash` GGUF v3 header (`REQ-021-01`).
+/// @satisfies REQ-021-01
 struct DFlash2Config {
     std::uint32_t numLayers { 0 }; ///< Transformer block count (`dflash.block_count`).
     std::uint32_t blockSize { 8 }; ///< Parallel draft block width including anchor (`dflash.block_size`).
@@ -47,6 +48,7 @@ struct DFlash2Config {
 };
 
 /// @brief Read-only view of the target model's host-mapped token embedding table (`REQ-021-01`).
+/// @satisfies REQ-021-01
 struct DFlash2TokEmbdView {
     const std::byte* data { nullptr }; ///< Raw embedding tensor bytes.
     gguf::TensorType type { gguf::TensorType::F32 }; ///< Element quantization format.
@@ -59,6 +61,7 @@ struct DFlash2TokEmbdView {
 using DFlash2SlotDist = std::vector<std::pair<std::uint32_t, double>>;
 
 /// @brief Parameters bundled for `DFlash2Drafter::draftBlock` (`REQ-021-01`).
+/// @satisfies REQ-021-01
 struct DFlash2DraftRequest {
     std::uint32_t anchorToken { 0 }; ///< Last committed target token ID.
     std::size_t absPos { 0 }; ///< Absolute sequence position of `anchorToken`.
@@ -80,9 +83,11 @@ struct DFlash2DraftRequest {
 ///          maintains a compact `F16` sliding-window KV cache seeded from target-layer stream-mean
 ///          features, executes grouped dynamic causal convolutions per layer, and greedily walks
 ///          the low-rank predecessor/successor candidate lattice on the host.
+/// @satisfies REQ-021-01
 class DFlash2Drafter final {
 public:
     /// @brief Pass-key restricting `std::make_unique<DFlash2Drafter>` to factory loaders (`REQ-021-01`).
+    /// @satisfies REQ-021-02
     struct PassKey { };
 
     /// @brief Constructs an empty drafter via private-intent `PassKey` (`REQ-021-01`).
@@ -158,6 +163,7 @@ public:
     }
 
     /// @brief Host snapshot of the DFlash2 sliding-window KV cache (`REQ-021-01`).
+    /// @satisfies REQ-021-01
     struct Snapshot {
         std::size_t kvLen { 0 }; ///< Active committed KV row count.
         std::size_t kvStartPos { 0 }; ///< Absolute sequence position of KV slot `0`.
@@ -201,6 +207,7 @@ public:
 
 private:
     /// @brief Weight descriptor on `m_backend`.
+    /// @satisfies REQ-021-02
     struct DeviceWeight {
         compute::BufferId id { compute::invalidBufferId }; ///< Device buffer handle.
         gguf::TensorType type { gguf::TensorType::F32 }; ///< Storage format (`Q8_0`, `F32`, `Q4_K`, etc.).
@@ -209,6 +216,7 @@ private:
     };
 
     /// @brief Host mmap'd embedding table view for selector predecessor/successor rows.
+    /// @satisfies REQ-021-01
     struct HostTableView {
         const std::byte* data { nullptr }; ///< Raw mmap pointer.
         gguf::TensorType type { gguf::TensorType::F32 }; ///< Storage format.
@@ -218,6 +226,7 @@ private:
     };
 
     /// @brief Per-layer DFlash2 weights and sliding-window KV cache buffers.
+    /// @satisfies REQ-021-02
     struct LayerWeights {
         compute::BufferId attnNorm { compute::invalidBufferId }; ///< `[hiddenDim]` F32.
         compute::BufferId attnConvBase { compute::invalidBufferId }; ///< `[2 * kernel * hiddenDim]` F32.
@@ -334,6 +343,7 @@ private:
         std::size_t activeBlock);
 
     /// @brief Batched host readout of selector gates and top-K draft candidates (`REQ-021-01`).
+    /// @satisfies REQ-021-01
     struct DraftBatchReadout {
         std::vector<float> gates; ///< Selector gate matrix `[nDraft * selectorRank]`.
         std::vector<float> topVals; ///< Top-K logit values `[nDraft * topK]`.

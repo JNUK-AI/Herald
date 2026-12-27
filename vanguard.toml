@@ -156,6 +156,8 @@ python_roots = [
     "tools/check_tla.py",
     "tools/check_sysml.py",
     "tools/bench_herald.py",
+    "tools/bench_headless.py",
+    "tools/bench_prompts.py",
 ]
 
 [coverage]
@@ -176,6 +178,8 @@ min_file_line_pct = 90.0
 min_file_branch_pct = 50.0
 
 [sanitisers]
+# Clang compiles the full host suite and its library dependencies serially.
+timeout_s = 360.0
 compiler = "/usr/bin/clang++"
 require_all_globs = [
     "src/herald/types/*.cpp",
@@ -250,6 +254,30 @@ sources = [
     "src/herald/runner/ModelRunner.cpp",
     "src/herald/runner/DFlash2Drafter.cpp",
     "src/herald/runner/Qwen35Runner.cpp",
+    "src/herald/runner/DFlash2Forward.cpp",
+    "src/herald/runner/Qwen35Decode.cpp",
+    "src/herald/runner/Qwen35Forward.cpp",
+    "src/herald/runner/Qwen35Sampling.cpp",
+    "src/herald/runner/Qwen4ExpBatchBuffers.cpp",
+    "src/herald/runner/Qwen4ExpBatchLayers.cpp",
+    "src/herald/runner/Qwen4ExpDraft.cpp",
+    "src/herald/runner/Qwen4ExpExpertPool.cpp",
+    "src/herald/runner/Qwen4ExpExperts.cpp",
+    "src/herald/runner/Qwen4ExpMtp.cpp",
+    "src/herald/runner/Qwen4ExpPipeline.cpp",
+    "src/herald/runner/Qwen4ExpPlacement.cpp",
+    "src/herald/runner/Qwen4ExpPrefill.cpp",
+    "src/herald/runner/Qwen4ExpQuant.cpp",
+    "src/herald/runner/Qwen4ExpRelease.cpp",
+    "src/herald/runner/Qwen4ExpSampling.cpp",
+    "src/herald/runner/Qwen4ExpSharding.cpp",
+    "src/herald/runner/Qwen4ExpSnapshots.cpp",
+    "src/herald/runner/Qwen4ExpSpecDecode.cpp",
+    "src/herald/runner/Qwen4ExpTpCollectives.cpp",
+    "src/herald/runner/Qwen4ExpTpInit.cpp",
+    "src/herald/runner/Qwen4ExpTpLayers.cpp",
+    "src/herald/runner/Qwen4ExpVerify.cpp",
+    "src/herald/runner/Qwen4ExpWeights.cpp",
     "src/herald/runner/Qwen4ExpRunner.cpp",
     "src/herald/runner/Qwen4ExpState.cpp",
     "src/herald/runner/Qwen4ExpForward.cpp",
@@ -272,6 +300,8 @@ python_roots = [
     "tools/check_tla.py",
     "tools/check_sysml.py",
     "tools/bench_herald.py",
+    "tools/bench_headless.py",
+    "tools/bench_prompts.py",
 ]
 cpp_roots = [
     "include",
@@ -342,6 +372,14 @@ cmd = ["python3", "-m", "pytest", "-q", "tools/tests"]
 tests_run = 42
 
 [[testing.gates]]
+id = "smoke_bench"
+category = "smoke"
+driver = "command"
+cmd = ["{source_root}/build/herald_bench", "--backend", "cpu", "--suite", "bw", "--target-mib", "1"]
+stdout_regex = "copyBuffer"
+max_wall_s = 10.0
+
+[[testing.gates]]
 id = "smoke_cli"
 category = "smoke"
 driver = "command"
@@ -407,6 +445,8 @@ category = "resilience"
 driver = "command"
 cmd = ["python3", "tools/check_tla.py", "--skip-tlc"]
 stdout_regex = "PASSED"
+tests_run_regex = "([0-9]+)/[0-9]+ invariants"
+min_tests = 8
 
 [[testing.waivers]]
 category = "usability"

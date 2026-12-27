@@ -11,6 +11,7 @@ namespace herald::protocol {
 /// @details Assembles JSON payloads, verifies `REQ-005-02` token usage accounting, validates every
 ///          serialized structure against the corresponding Draft-07 schema in `Schemas.hpp`, and
 ///          emits compact single-line RFC 8259 JSON via `lib/json`.
+/// @satisfies REQ-002-02
 class ResponseSerializer {
 public:
     /// @brief Serializes a non-streaming `ChatCompletionResponse` (`REQ-002-02`, `REQ-005-02`, `REQ-006-01`).

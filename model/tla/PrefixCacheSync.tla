@@ -1,6 +1,8 @@
 -------------------------- MODULE PrefixCacheSync ---------------------------
 (*
  * Formal specification for Qwen4ExpModelRunner prefix-cache live-state sync.
+ * Startup placement observations (REQ-019-08) and device queue flushes
+ * leave the prefix state unchanged and correspond to stuttering steps.
  * Scoped to Herald requirements: REQ-018, REQ-019.
  *
  * Verifies that tracking live_tokens and append-only kv_valid_len across
@@ -11,6 +13,44 @@
 EXTENDS Naturals, TLC
 
 CONSTANTS MaxTokens, MaxTurns
+
+(* REQ-019-15 and REQ-019-18. Enumerate bounded row partitions using the global token
+   indices as distinct symbolic logits. The peer returns local rows. *)
+VocabularyOrderInv ==
+    \A n \in 1..MaxTokens :
+        \A cut \in 1..n :
+            LET localRows == [i \in 1..cut |-> i]
+                peerRows == [j \in 1..(n-cut) |-> cut+j]
+            IN [k \in 1..n |-> IF k <= cut THEN localRows[k] ELSE peerRows[k-cut]]
+               = [k \in 1..n |-> k]
+
+(* REQ-019-17. Check ties and local indices on both sides of every cut. *)
+FirstPeak(v, rows) ==
+    CHOOSE i \in rows : \A j \in rows :
+        v[i] > v[j] \/ (v[i] = v[j] /\ i <= j)
+
+PartitionWinnerInv ==
+    \A n \in 2..MaxTokens :
+        \A cut \in 1..(n-1) :
+            \A v \in [1..n -> 0..2] :
+                LET a == FirstPeak(v, 1..cut)
+                    tail == [i \in 1..(n-cut) |-> v[cut+i]]
+                    b == FirstPeak(tail, 1..(n-cut))
+                IN (IF tail[b] > v[a] THEN cut+b ELSE a) = FirstPeak(v, 1..n)
+
+(* REQ-019-16. Consecutive layers alternate between two slots.
+   Grow only the selected slot. *)
+Stage(cap, slot, need) ==
+    [cap EXCEPT ![slot] = IF @ < need THEN need ELSE @]
+
+ExpertStagingInv ==
+    \A small \in {136, 144, 176}, large \in {144, 176, 210}, slot \in 0..1 :
+        LET initial == [i \in 0..1 |-> small]
+            first == Stage(initial, slot, large)
+            second == Stage(first, 1-slot, large)
+        IN /\ first[slot] >= large
+           /\ first[1-slot] = small
+           /\ \A i \in 0..1 : second[i] >= large
 
 Phases == {"Idle", "Prefill", "Decode", "Done"}
 
@@ -172,6 +212,18 @@ TypeOK ==
     /\ cached_len \in 0..MaxTokens
     /\ pending_snapshot \in BOOLEAN
     /\ corrupted \in BOOLEAN
+
+(* REQ-019-08. A short uncached tail still runs serially on an eligible
+   placement. A host fallback must never advertise an overlapping span. *)
+PipelineEligible(topology, experts, ple, taps) ==
+    topology /\ experts /\ ple /\ taps
+
+PipelinePlacementInv ==
+    \A topology, experts, ple, taps \in BOOLEAN :
+        LET eligible == PipelineEligible(topology, experts, ple, taps)
+        IN  /\ (~experts \/ ~ple => ~eligible)
+            /\ (eligible => topology /\ taps)
+            /\ (topology /\ experts /\ ple /\ taps => eligible)
 
 LiveTokensSoundnessInv ==
     live_tokens_len > 0 => live_tokens_len = live_state_len

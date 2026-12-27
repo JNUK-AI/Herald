@@ -21,6 +21,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+if __package__:
+    from .bench_prompts import build_prompt_for_target_tokens, build_salted_prompt
+else:
+    from bench_prompts import build_prompt_for_target_tokens, build_salted_prompt
+
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_BINARY = ROOT / "build" / "herald"
 DEFAULT_MODEL = Path("/models/unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-Q4_K_M.gguf")
@@ -74,35 +79,6 @@ MODEL_CARD_PROFILES: dict[str, dict[str, Any]] = {
         "server_gaps": [],
     },
 }
-
-FILLER_SENTENCE = (
-    "The quick brown fox jumps over the lazy dog near the quiet river bank "
-    "while scientists measure optical diffraction patterns across crystal lattices. "
-)
-
-
-def build_prompt_for_target_tokens(target_prompt_tokens: int) -> str:
-    """Construct a deterministic prompt whose Qwen3.5 ChatML length approximates target_prompt_tokens.
-
-    ChatML wrapper adds ~13 tokens. Each repetition of FILLER_SENTENCE is ~22 tokens.
-    """
-    if target_prompt_tokens <= 36:
-        return "Summarise in one short sentence why formal verification helps protocol servers."
-    content_budget_chars = max(64, (target_prompt_tokens - 16) * 4)
-    chunks: list[str] = []
-    cur = 0
-    while cur < content_budget_chars:
-        chunks.append(FILLER_SENTENCE)
-        cur += len(FILLER_SENTENCE)
-    body = "".join(chunks)[:content_budget_chars].rstrip()
-    return f"{body}\nQuestion: Summarise the passage above in two detailed sentences."
-
-
-def build_salted_prompt(salt: str, target_prompt_tokens: int) -> str:
-    """Construct a unique deterministic prompt of ~target_prompt_tokens to bypass prefix caching."""
-    base = build_prompt_for_target_tokens(max(36, target_prompt_tokens - 16))
-    return f"[Benchmark case: {salt}]\n{base}"
-
 
 def run_cmd_capture(cmd: list[str]) -> str:
     """Run a short diagnostic command and return stripped stdout, or empty on failure."""

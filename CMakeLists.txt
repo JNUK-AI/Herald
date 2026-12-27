@@ -37,6 +37,30 @@ add_library(herald_core STATIC
     src/herald/runner/ModelRunner.cpp
     src/herald/runner/DFlash2Drafter.cpp
     src/herald/runner/Qwen35Runner.cpp
+    src/herald/runner/DFlash2Forward.cpp
+    src/herald/runner/Qwen35Decode.cpp
+    src/herald/runner/Qwen35Forward.cpp
+    src/herald/runner/Qwen35Sampling.cpp
+    src/herald/runner/Qwen4ExpBatchBuffers.cpp
+    src/herald/runner/Qwen4ExpBatchLayers.cpp
+    src/herald/runner/Qwen4ExpDraft.cpp
+    src/herald/runner/Qwen4ExpExpertPool.cpp
+    src/herald/runner/Qwen4ExpExperts.cpp
+    src/herald/runner/Qwen4ExpMtp.cpp
+    src/herald/runner/Qwen4ExpPipeline.cpp
+    src/herald/runner/Qwen4ExpPlacement.cpp
+    src/herald/runner/Qwen4ExpPrefill.cpp
+    src/herald/runner/Qwen4ExpQuant.cpp
+    src/herald/runner/Qwen4ExpRelease.cpp
+    src/herald/runner/Qwen4ExpSampling.cpp
+    src/herald/runner/Qwen4ExpSharding.cpp
+    src/herald/runner/Qwen4ExpSnapshots.cpp
+    src/herald/runner/Qwen4ExpSpecDecode.cpp
+    src/herald/runner/Qwen4ExpTpCollectives.cpp
+    src/herald/runner/Qwen4ExpTpInit.cpp
+    src/herald/runner/Qwen4ExpTpLayers.cpp
+    src/herald/runner/Qwen4ExpVerify.cpp
+    src/herald/runner/Qwen4ExpWeights.cpp
     src/herald/runner/Qwen4ExpRunner.cpp
     src/herald/runner/Qwen4ExpState.cpp
     src/herald/runner/Qwen4ExpForward.cpp
@@ -69,12 +93,16 @@ target_compile_features(herald_core PUBLIC cxx_std_23)
 target_compile_options(herald_core PRIVATE -Wall -Wextra -Wpedantic -Werror -Werror=switch)
 
 add_executable(herald
+    src/herald/app/CommandLine.cpp
     src/herald/app/main.cpp
 )
 target_link_libraries(herald PRIVATE herald_core)
 target_compile_options(herald PRIVATE -Wall -Wextra -Wpedantic -Werror -Werror=switch)
 
 add_executable(herald_bench
+    src/herald/bench/AttentionBench.cpp
+    src/herald/bench/DenseBench.cpp
+    src/herald/bench/ExpertBench.cpp
     src/herald/bench/HeraldBench.cpp
 )
 target_link_libraries(herald_bench PRIVATE compute opencl gguf)
@@ -101,3 +129,26 @@ if(BUILD_TESTING)
         )
     endif()
 endif()
+
+# Check the direct target edges explored by BuildClosure.tla (REQ-007-01, REQ-010).
+function(herald_check_links target)
+    get_target_property(links ${target} LINK_LIBRARIES)
+    if(links STREQUAL "links-NOTFOUND")
+        set(links "")
+    endif()
+    if(NOT "${links}" STREQUAL "${ARGN}")
+        message(FATAL_ERROR "${target} dependencies differ from BuildClosure.tla: ${links}")
+    endif()
+endfunction()
+herald_check_links(herald_core sse json http gguf tokenizer speculative compute opencl)
+herald_check_links(herald herald_core)
+herald_check_links(herald_bench compute opencl gguf)
+if(BUILD_TESTING)
+    herald_check_links(herald_tests herald_core)
+endif()
+herald_check_links(opencl compute ${CMAKE_DL_LIBS})
+herald_check_links(tokenizer gguf)
+herald_check_links(compute gguf)
+foreach(lib IN ITEMS sse json http gguf speculative)
+    herald_check_links(${lib})
+endforeach()

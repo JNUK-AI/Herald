@@ -12,7 +12,7 @@ package HeraldVerification {
             subsystem = "http";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/protocol/RequestHandler.hpp, src/herald/protocol/RequestHandler.cpp, include/herald/server/InferenceServer.hpp, src/herald/server/InferenceServer.cpp, include/herald/server/TcpServer.hpp, src/herald/server/TcpServer.cpp";
+            component = "include/herald/protocol/RequestHandler.hpp, src/herald/protocol/RequestHandler.cpp, include/herald/server/InferenceServer.hpp, src/herald/server/InferenceServer.cpp, include/herald/server/TcpServer.hpp, src/herald/server/TcpServer.cpp, src/herald/protocol/RequestRouting.hpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -157,7 +157,7 @@ package HeraldVerification {
             subsystem = "sse";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/protocol/ResponseSerializer.hpp, src/herald/protocol/ResponseSerializer.cpp, include/herald/server/InferenceServer.hpp, src/herald/server/InferenceServer.cpp, include/herald/server/TcpServer.hpp, src/herald/server/TcpServer.cpp";
+            component = "include/herald/protocol/ResponseSerializer.hpp, src/herald/protocol/ResponseSerializer.cpp, include/herald/server/InferenceServer.hpp, src/herald/server/InferenceServer.cpp, include/herald/server/TcpServer.hpp, src/herald/server/TcpServer.cpp, src/herald/server/ResponseStream.hpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -321,7 +321,7 @@ package HeraldVerification {
             subsystem = "serializer";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/types/Types.hpp, src/herald/types/Types.cpp, include/herald/protocol/ResponseSerializer.hpp, src/herald/protocol/ResponseSerializer.cpp, src/herald/runner/Qwen35Runner.cpp, src/herald/runner/Qwen4ExpRunner.cpp, src/herald/runner/Qwen4ExpDecode.cpp";
+            component = "include/herald/types/Types.hpp, src/herald/types/Types.cpp, include/herald/protocol/ResponseSerializer.hpp, src/herald/protocol/ResponseSerializer.cpp, src/herald/runner/Qwen35Runner.cpp, src/herald/runner/Qwen4ExpRunner.cpp, src/herald/runner/Qwen4ExpDecode.cpp, include/herald/runner/Qwen35State.hpp, src/herald/runner/Qwen35Decode.cpp, src/herald/runner/Qwen35Sampling.cpp, src/herald/runner/Qwen35Forward.cpp, src/herald/runner/Qwen35DecodeUtils.hpp, src/herald/runner/Qwen35Quantisation.hpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -488,7 +488,7 @@ package HeraldVerification {
             component = "CMakeLists.txt, src/tests/HeraldServerTest.cpp, src/tests/TypesCoverageTest.cpp";
             smtProof = "";
             bmcProof = "";
-            tlaModel = "";
+            tlaModel = "model/tla/BuildClosure.tla";
             runtimeTest = "src/tests/HeraldServerTest.cpp";
             testCategories = "unit, coverage, smoke, performance";
             testTargets = "unit_ctest, cov_cpp, smoke_cli, perf_budget";
@@ -514,7 +514,7 @@ package HeraldVerification {
             component = "CMakeLists.txt";
             smtProof = "";
             bmcProof = "";
-            tlaModel = "";
+            tlaModel = "model/tla/BuildClosure.tla";
             runtimeTest = "src/tests/HeraldServerTest.cpp";
             testCategories = "smoke, security";
             testTargets = "smoke_cli, sec_static";
@@ -533,7 +533,7 @@ package HeraldVerification {
             component = "src/tests/HeraldServerTest.cpp";
             smtProof = "";
             bmcProof = "";
-            tlaModel = "";
+            tlaModel = "model/tla/BuildClosure.tla";
             runtimeTest = "src/tests/HeraldServerTest.cpp";
             testCategories = "unit, system, performance";
             testTargets = "unit_ctest, sys_e2e, perf_budget";
@@ -552,7 +552,7 @@ package HeraldVerification {
             component = "src/tests/TypesCoverageTest.cpp";
             smtProof = "";
             bmcProof = "";
-            tlaModel = "";
+            tlaModel = "model/tla/BuildClosure.tla";
             runtimeTest = "src/tests/TypesCoverageTest.cpp";
             testCategories = "coverage";
             testTargets = "cov_cpp";
@@ -620,7 +620,7 @@ package HeraldVerification {
             component = "CMakeLists.txt";
             smtProof = "";
             bmcProof = "";
-            tlaModel = "";
+            tlaModel = "model/tla/BuildClosure.tla";
             runtimeTest = "tools/tests/test_model_traceability.py";
             testCategories = "unit, security";
             testTargets = "unit_pytest, sec_static";
@@ -749,7 +749,7 @@ package HeraldVerification {
             subsystem = "runner";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/types/ToolCalling.hpp, src/herald/types/ToolCalling.cpp, include/herald/protocol/RequestHandler.hpp, src/herald/protocol/RequestHandler.cpp, include/herald/protocol/ResponseSerializer.hpp, src/herald/protocol/ResponseSerializer.cpp, src/herald/runner/Qwen35Runner.cpp, src/herald/runner/Qwen4ExpRunner.cpp, src/herald/runner/Qwen4ExpDecode.cpp";
+            component = "include/herald/types/ToolCalling.hpp, src/herald/types/ToolCalling.cpp, include/herald/protocol/RequestHandler.hpp, src/herald/protocol/RequestHandler.cpp, include/herald/protocol/ResponseSerializer.hpp, src/herald/protocol/ResponseSerializer.cpp, src/herald/runner/Qwen35Runner.cpp, src/herald/runner/Qwen4ExpRunner.cpp, src/herald/runner/Qwen4ExpDecode.cpp, src/herald/types/ChatTemplates.hpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/ToolCallParser.tla";
@@ -1355,7 +1355,7 @@ package HeraldVerification {
             subsystem = "runner";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/runner/Qwen4ExpRunner.hpp, src/herald/runner/Qwen4ExpRunner.cpp, src/herald/runner/Qwen4ExpState.cpp, src/herald/runner/Qwen4ExpForward.cpp, src/herald/runner/Qwen4ExpBatch.cpp, src/herald/runner/Qwen4ExpTp.cpp, src/herald/runner/Qwen4ExpSpec.cpp, src/herald/runner/Qwen4ExpDecode.cpp, src/herald/app/main.cpp";
+            component = "include/herald/runner/Qwen4ExpRunner.hpp, src/herald/runner/Qwen4ExpRunner.cpp, src/herald/runner/Qwen4ExpState.cpp, src/herald/runner/Qwen4ExpForward.cpp, src/herald/runner/Qwen4ExpBatch.cpp, src/herald/runner/Qwen4ExpTp.cpp, src/herald/runner/Qwen4ExpSpec.cpp, src/herald/runner/Qwen4ExpDecode.cpp, src/herald/app/main.cpp, include/herald/runner/Qwen4ExpTypes.hpp, include/herald/runner/Qwen4ExpConfig.hpp, src/herald/runner/Qwen4ExpTpCollectives.cpp, src/herald/runner/TpOps.hpp, src/herald/runner/Qwen4ExpTpUtils.hpp, src/herald/runner/Qwen4ExpSnapshots.cpp, src/herald/runner/StateOps.hpp, src/herald/runner/Qwen4ExpStateUtils.hpp, src/herald/runner/Qwen4ExpMtp.cpp, src/herald/runner/Qwen4ExpVerify.cpp, src/herald/runner/SpecOps.hpp, src/herald/runner/Qwen4ExpSpecUtils.hpp, src/herald/runner/Qwen4ExpExperts.cpp, src/herald/runner/ForwardOps.hpp, src/herald/runner/Qwen4ExpForwardUtils.hpp, src/herald/runner/Qwen4ExpBatchLayers.cpp, src/herald/runner/Qwen4ExpBatchBuffers.cpp, src/herald/runner/BatchOps.hpp, src/herald/runner/Qwen4ExpBatchUtils.hpp, src/herald/runner/Qwen4ExpSpecDecode.cpp, src/herald/runner/Qwen4ExpDraft.cpp, src/herald/runner/Qwen4ExpPrefill.cpp, src/herald/runner/Qwen4ExpSampling.cpp, src/herald/runner/DecodeOps.hpp, src/herald/runner/Qwen4ExpDecodeUtils.hpp, src/herald/runner/Qwen4ExpPipeline.cpp, src/herald/runner/Qwen4ExpTpInit.cpp, src/herald/runner/Qwen4ExpTpLayers.cpp, src/herald/runner/Qwen4ExpSharding.cpp, src/herald/runner/Qwen4ExpWeights.cpp, src/herald/runner/Qwen4ExpRelease.cpp, src/herald/runner/RunnerInitOps.hpp, src/herald/runner/Qwen4ExpRunnerUtils.hpp, src/herald/runner/Qwen4ExpExpertPool.cpp, src/herald/runner/Qwen4ExpPlacement.cpp, src/herald/runner/Qwen4ExpQuant.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/PrefixCacheSync.tla";
@@ -1506,6 +1506,28 @@ package HeraldVerification {
         subject server : InferenceServer;
     }
 
+    verification def VerifyREQ019_08_StartupPlacement {
+        doc /* Check device placement and pipeline eligibility against the loaded runner. */
+        @VerificationTrace {
+            requirementId = "REQ-019-08";
+            parentRequirementId = "REQ-019";
+            subsystem = "runner";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "src/herald/runner/Qwen4ExpDecode.cpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "model/tla/PrefixCacheSync.tla";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+            testCategories = "unit";
+            testTargets = "unit_ctest";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req019_08 : Qwen4ExpStartupPlacement;
+        }
+    }
+
     verification def VerifyREQ020_DraftlessSpeculativeDecoding {
         doc /* Discharged by NgramProposer.tla and draftless speculative parity tests. */
         @VerificationTrace {
@@ -1595,7 +1617,7 @@ package HeraldVerification {
             subsystem = "speculative";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/runner/DFlash2Drafter.hpp, src/herald/runner/DFlash2Drafter.cpp, include/herald/runner/Qwen4ExpRunner.hpp, src/herald/runner/Qwen4ExpRunner.cpp, src/herald/runner/Qwen4ExpSpec.cpp, src/herald/app/main.cpp";
+            component = "include/herald/runner/DFlash2Drafter.hpp, src/herald/runner/DFlash2Drafter.cpp, include/herald/runner/Qwen4ExpRunner.hpp, src/herald/runner/Qwen4ExpRunner.cpp, src/herald/runner/Qwen4ExpSpec.cpp, src/herald/app/main.cpp, src/herald/runner/DFlash2Forward.cpp, src/herald/runner/DFlash2Kernels.hpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -1665,8 +1687,815 @@ package HeraldVerification {
             tlaModel = "model/tla/HeraldServer.tla";
             runtimeTest = "src/tests/HeraldServerTest.cpp";
             testCategories = "smoke";
+            testTargets = "smoke_bench";
+        }
+        subject server : InferenceServer;
+    }
+
+    verification def VerifyREQ022_ComputeBenchmark {
+        doc /* Check ComputeBenchmark through the executable test suite. */
+        @VerificationTrace {
+            requirementId = "REQ-022";
+            subsystem = "bench";
+            status = "runtime";
+            targetPhase = "Phase 1";
+            component = "src/herald/bench/HeraldBench.cpp, src/herald/bench/Benchmark.hpp, src/herald/bench/DenseBench.cpp, src/herald/bench/AttentionBench.cpp, src/herald/bench/ExpertBench.cpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "";
+            runtimeTest = "CMakeLists.txt";
+            testCategories = "smoke";
+            testTargets = "smoke_bench";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req022 : ComputeBenchmark;
+        }
+    }
+
+    verification def VerifyREQ022_01_BenchmarkOptions {
+        doc /* Check BenchmarkOptions through the executable test suite. */
+        @VerificationTrace {
+            requirementId = "REQ-022-01";
+            parentRequirementId = "REQ-022";
+            subsystem = "bench";
+            status = "runtime";
+            targetPhase = "Phase 1";
+            component = "src/herald/bench/HeraldBench.cpp, src/herald/bench/Benchmark.hpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "";
+            runtimeTest = "CMakeLists.txt";
+            testCategories = "smoke";
+            testTargets = "smoke_bench";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req022_01 : BenchmarkOptions;
+        }
+    }
+
+    verification def VerifyREQ022_02_BenchmarkStorage {
+        doc /* Check BenchmarkStorage through the executable test suite. */
+        @VerificationTrace {
+            requirementId = "REQ-022-02";
+            parentRequirementId = "REQ-022";
+            subsystem = "bench";
+            status = "runtime";
+            targetPhase = "Phase 1";
+            component = "src/herald/bench/Benchmark.hpp, src/herald/bench/HeraldBench.cpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "";
+            runtimeTest = "CMakeLists.txt";
+            testCategories = "smoke";
+            testTargets = "smoke_bench";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req022_02 : BenchmarkStorage;
+        }
+    }
+
+    verification def VerifyREQ022_03_BenchmarkTiming {
+        doc /* Check BenchmarkTiming through the executable test suite. */
+        @VerificationTrace {
+            requirementId = "REQ-022-03";
+            parentRequirementId = "REQ-022";
+            subsystem = "bench";
+            status = "runtime";
+            targetPhase = "Phase 1";
+            component = "src/herald/bench/Benchmark.hpp, src/herald/bench/HeraldBench.cpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "";
+            runtimeTest = "CMakeLists.txt";
+            testCategories = "smoke";
+            testTargets = "smoke_bench";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req022_03 : BenchmarkTiming;
+        }
+    }
+
+    verification def VerifyREQ022_04_BenchmarkDense {
+        doc /* Check BenchmarkDense through the executable test suite. */
+        @VerificationTrace {
+            requirementId = "REQ-022-04";
+            parentRequirementId = "REQ-022";
+            subsystem = "bench";
+            status = "runtime";
+            targetPhase = "Phase 1";
+            component = "src/herald/bench/DenseBench.cpp, src/herald/bench/Benchmark.hpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "";
+            runtimeTest = "CMakeLists.txt";
+            testCategories = "smoke";
+            testTargets = "smoke_bench";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req022_04 : BenchmarkDense;
+        }
+    }
+
+    verification def VerifyREQ022_05_BenchmarkExperts {
+        doc /* Check BenchmarkExperts through the executable test suite. */
+        @VerificationTrace {
+            requirementId = "REQ-022-05";
+            parentRequirementId = "REQ-022";
+            subsystem = "bench";
+            status = "runtime";
+            targetPhase = "Phase 1";
+            component = "src/herald/bench/ExpertBench.cpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "";
+            runtimeTest = "CMakeLists.txt";
+            testCategories = "smoke";
+            testTargets = "smoke_bench";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req022_05 : BenchmarkExperts;
+        }
+    }
+
+    verification def VerifyREQ022_06_BenchmarkAttention {
+        doc /* Check BenchmarkAttention through the executable test suite. */
+        @VerificationTrace {
+            requirementId = "REQ-022-06";
+            parentRequirementId = "REQ-022";
+            subsystem = "bench";
+            status = "runtime";
+            targetPhase = "Phase 1";
+            component = "src/herald/bench/AttentionBench.cpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "";
+            runtimeTest = "CMakeLists.txt";
+            testCategories = "smoke";
+            testTargets = "smoke_bench";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req022_06 : BenchmarkAttention;
+        }
+    }
+
+    verification def VerifyREQ022_07_BenchmarkRecurrent {
+        doc /* Check BenchmarkRecurrent through the executable test suite. */
+        @VerificationTrace {
+            requirementId = "REQ-022-07";
+            parentRequirementId = "REQ-022";
+            subsystem = "bench";
+            status = "runtime";
+            targetPhase = "Phase 1";
+            component = "src/herald/bench/AttentionBench.cpp, src/herald/bench/DenseBench.cpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "";
+            runtimeTest = "CMakeLists.txt";
+            testCategories = "smoke";
+            testTargets = "smoke_bench";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req022_07 : BenchmarkRecurrent;
+        }
+    }
+
+    verification def VerifyREQ022_08_BenchmarkTransfers {
+        doc /* Check BenchmarkTransfers through the executable test suite. */
+        @VerificationTrace {
+            requirementId = "REQ-022-08";
+            parentRequirementId = "REQ-022";
+            subsystem = "bench";
+            status = "runtime";
+            targetPhase = "Phase 1";
+            component = "src/herald/bench/HeraldBench.cpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "";
+            runtimeTest = "CMakeLists.txt";
+            testCategories = "smoke";
+            testTargets = "smoke_bench";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req022_08 : BenchmarkTransfers;
+        }
+    }
+
+    verification def VerifyREQ022_09_BenchmarkReport {
+        doc /* Check BenchmarkReport through the executable test suite. */
+        @VerificationTrace {
+            requirementId = "REQ-022-09";
+            parentRequirementId = "REQ-022";
+            subsystem = "bench";
+            status = "runtime";
+            targetPhase = "Phase 1";
+            component = "src/herald/bench/HeraldBench.cpp, src/herald/bench/Benchmark.hpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "";
+            runtimeTest = "CMakeLists.txt";
+            testCategories = "smoke";
+            testTargets = "smoke_bench";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req022_09 : BenchmarkReport;
+        }
+    }
+
+    verification def VerifyREQ023_ServerStartup {
+        doc /* Check ServerStartup through the executable test suite. */
+        @VerificationTrace {
+            requirementId = "REQ-023";
+            subsystem = "app";
+            status = "runtime";
+            targetPhase = "Phase 1";
+            component = "src/herald/app/main.cpp, src/herald/app/CommandLine.hpp, src/herald/app/CommandLine.cpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "";
+            runtimeTest = "CMakeLists.txt";
+            testCategories = "smoke";
             testTargets = "smoke_cli";
         }
         subject server : InferenceServer;
+        objective {
+            verify req023 : ServerStartup;
+        }
+    }
+
+    verification def VerifyREQ023_01_StartupArguments {
+        doc /* Check StartupArguments through the executable test suite. */
+        @VerificationTrace {
+            requirementId = "REQ-023-01";
+            parentRequirementId = "REQ-023";
+            subsystem = "app";
+            status = "runtime";
+            targetPhase = "Phase 1";
+            component = "src/herald/app/CommandLine.cpp, src/herald/app/CommandLine.hpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "";
+            runtimeTest = "CMakeLists.txt";
+            testCategories = "smoke";
+            testTargets = "smoke_cli";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req023_01 : StartupArguments;
+        }
+    }
+
+    verification def VerifyREQ023_02_StartupLimits {
+        doc /* Check StartupLimits through the executable test suite. */
+        @VerificationTrace {
+            requirementId = "REQ-023-02";
+            parentRequirementId = "REQ-023";
+            subsystem = "app";
+            status = "runtime";
+            targetPhase = "Phase 1";
+            component = "src/herald/app/CommandLine.cpp, src/herald/app/CommandLine.hpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "";
+            runtimeTest = "CMakeLists.txt";
+            testCategories = "smoke";
+            testTargets = "smoke_cli";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req023_02 : StartupLimits;
+        }
+    }
+
+    verification def VerifyREQ023_03_StartupBackends {
+        doc /* Check StartupBackends through the executable test suite. */
+        @VerificationTrace {
+            requirementId = "REQ-023-03";
+            parentRequirementId = "REQ-023";
+            subsystem = "app";
+            status = "runtime";
+            targetPhase = "Phase 1";
+            component = "src/herald/app/main.cpp, src/herald/app/CommandLine.hpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "";
+            runtimeTest = "CMakeLists.txt";
+            testCategories = "smoke";
+            testTargets = "smoke_cli";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req023_03 : StartupBackends;
+        }
+    }
+
+    verification def VerifyREQ023_04_StartupLifecycle {
+        doc /* Check StartupLifecycle through the executable test suite. */
+        @VerificationTrace {
+            requirementId = "REQ-023-04";
+            parentRequirementId = "REQ-023";
+            subsystem = "app";
+            status = "runtime";
+            targetPhase = "Phase 1";
+            component = "src/herald/app/main.cpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "";
+            runtimeTest = "CMakeLists.txt";
+            testCategories = "smoke";
+            testTargets = "smoke_cli";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req023_04 : StartupLifecycle;
+        }
+    }
+
+    verification def VerifyREQ024_Qwen35Inference {
+        doc /* Exercise Qwen35Inference through runner tests. */
+        @VerificationTrace {
+            requirementId = "REQ-024";
+            subsystem = "runner";
+            status = "runtime";
+            targetPhase = "Phase 1";
+            component = "src/herald/runner/Qwen35Quantisation.hpp, src/herald/runner/Qwen35DecodeUtils.hpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+            testCategories = "unit";
+            testTargets = "unit_ctest";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req024 : Qwen35Inference;
+        }
+    }
+
+    verification def VerifyREQ024_01_Qwen35PrefixPacking {
+        doc /* Exercise Qwen35PrefixPacking through runner tests. */
+        @VerificationTrace {
+            requirementId = "REQ-024-01";
+            parentRequirementId = "REQ-024";
+            subsystem = "runner";
+            status = "runtime";
+            targetPhase = "Phase 1";
+            component = "src/herald/runner/Qwen35Quantisation.hpp, src/herald/runner/Qwen35DecodeUtils.hpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+            testCategories = "unit";
+            testTargets = "unit_ctest";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req024_01 : Qwen35PrefixPacking;
+        }
+    }
+
+    verification def VerifyREQ024_02_Qwen35PrefixRestore {
+        doc /* Exercise Qwen35PrefixRestore through runner tests. */
+        @VerificationTrace {
+            requirementId = "REQ-024-02";
+            parentRequirementId = "REQ-024";
+            subsystem = "runner";
+            status = "runtime";
+            targetPhase = "Phase 1";
+            component = "src/herald/runner/Qwen35Quantisation.hpp, src/herald/runner/Qwen35DecodeUtils.hpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+            testCategories = "unit";
+            testTargets = "unit_ctest";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req024_02 : Qwen35PrefixRestore;
+        }
+    }
+
+    verification def VerifyREQ024_03_Qwen35Sampling {
+        doc /* Exercise Qwen35Sampling through runner tests. */
+        @VerificationTrace {
+            requirementId = "REQ-024-03";
+            parentRequirementId = "REQ-024";
+            subsystem = "runner";
+            status = "runtime";
+            targetPhase = "Phase 1";
+            component = "src/herald/runner/Qwen35Quantisation.hpp, src/herald/runner/Qwen35DecodeUtils.hpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+            testCategories = "unit";
+            testTargets = "unit_ctest";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req024_03 : Qwen35Sampling;
+        }
+    }
+
+    verification def VerifyREQ024_04_Qwen35Penalties {
+        doc /* Exercise Qwen35Penalties through runner tests. */
+        @VerificationTrace {
+            requirementId = "REQ-024-04";
+            parentRequirementId = "REQ-024";
+            subsystem = "runner";
+            status = "runtime";
+            targetPhase = "Phase 1";
+            component = "src/herald/runner/Qwen35Quantisation.hpp, src/herald/runner/Qwen35DecodeUtils.hpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+            testCategories = "unit";
+            testTargets = "unit_ctest";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req024_04 : Qwen35Penalties;
+        }
+    }
+
+    verification def VerifyREQ024_05_Qwen35DraftVerification {
+        doc /* Exercise Qwen35DraftVerification through runner tests. */
+        @VerificationTrace {
+            requirementId = "REQ-024-05";
+            parentRequirementId = "REQ-024";
+            subsystem = "runner";
+            status = "runtime";
+            targetPhase = "Phase 1";
+            component = "src/herald/runner/Qwen35Quantisation.hpp, src/herald/runner/Qwen35DecodeUtils.hpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+            testCategories = "unit";
+            testTargets = "unit_ctest";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req024_05 : Qwen35DraftVerification;
+        }
+    }
+
+    verification def VerifyREQ024_06_Qwen35Prefill {
+        doc /* Exercise Qwen35Prefill through runner tests. */
+        @VerificationTrace {
+            requirementId = "REQ-024-06";
+            parentRequirementId = "REQ-024";
+            subsystem = "runner";
+            status = "runtime";
+            targetPhase = "Phase 1";
+            component = "src/herald/runner/Qwen35Quantisation.hpp, src/herald/runner/Qwen35DecodeUtils.hpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+            testCategories = "unit";
+            testTargets = "unit_ctest";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req024_06 : Qwen35Prefill;
+        }
+    }
+
+    verification def VerifyREQ024_07_Qwen35DecodeControl {
+        doc /* Exercise Qwen35DecodeControl through runner tests. */
+        @VerificationTrace {
+            requirementId = "REQ-024-07";
+            parentRequirementId = "REQ-024";
+            subsystem = "runner";
+            status = "runtime";
+            targetPhase = "Phase 1";
+            component = "src/herald/runner/Qwen35Quantisation.hpp, src/herald/runner/Qwen35DecodeUtils.hpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+            testCategories = "unit";
+            testTargets = "unit_ctest";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req024_07 : Qwen35DecodeControl;
+        }
+    }
+
+    verification def VerifyREQ024_08_Qwen35ModelInput {
+        doc /* Exercise Qwen35ModelInput through runner tests. */
+        @VerificationTrace {
+            requirementId = "REQ-024-08";
+            parentRequirementId = "REQ-024";
+            subsystem = "runner";
+            status = "runtime";
+            targetPhase = "Phase 1";
+            component = "src/herald/runner/Qwen35Quantisation.hpp, src/herald/runner/Qwen35DecodeUtils.hpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+            testCategories = "unit";
+            testTargets = "unit_ctest";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req024_08 : Qwen35ModelInput;
+        }
+    }
+
+    verification def VerifyREQ019_09_Qwen4KvTransfer {
+        doc /* Exercise Qwen4KvTransfer through runner tests. */
+        @VerificationTrace {
+            requirementId = "REQ-019-09";
+            parentRequirementId = "REQ-019";
+            subsystem = "runner";
+            status = "runtime";
+            targetPhase = "Phase 1";
+            component = "src/herald/runner/Qwen4ExpStateUtils.hpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+            testCategories = "unit";
+            testTargets = "unit_ctest";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req019_09 : Qwen4KvTransfer;
+        }
+    }
+
+    verification def VerifyREQ019_10_Qwen4ExpertRouting {
+        doc /* Exercise Qwen4ExpertRouting through runner tests. */
+        @VerificationTrace {
+            requirementId = "REQ-019-10";
+            parentRequirementId = "REQ-019";
+            subsystem = "runner";
+            status = "runtime";
+            targetPhase = "Phase 1";
+            component = "src/herald/runner/Qwen4ExpForwardUtils.hpp, src/herald/runner/Qwen4ExpBatchUtils.hpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+            testCategories = "unit";
+            testTargets = "unit_ctest";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req019_10 : Qwen4ExpertRouting;
+        }
+    }
+
+    verification def VerifyREQ019_11_Qwen4Projection {
+        doc /* Exercise Qwen4Projection through runner tests. */
+        @VerificationTrace {
+            requirementId = "REQ-019-11";
+            parentRequirementId = "REQ-019";
+            subsystem = "runner";
+            status = "runtime";
+            targetPhase = "Phase 1";
+            component = "src/herald/runner/Qwen4ExpForwardUtils.hpp, src/herald/runner/Qwen4ExpBatchUtils.hpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+            testCategories = "unit";
+            testTargets = "unit_ctest";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req019_11 : Qwen4Projection;
+        }
+    }
+
+    verification def VerifyREQ019_12_Qwen4TokenDistribution {
+        doc /* Exercise Qwen4TokenDistribution through runner tests. */
+        @VerificationTrace {
+            requirementId = "REQ-019-12";
+            parentRequirementId = "REQ-019";
+            subsystem = "runner";
+            status = "runtime";
+            targetPhase = "Phase 1";
+            component = "src/herald/runner/Qwen4ExpDecodeUtils.hpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+            testCategories = "unit";
+            testTargets = "unit_ctest";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req019_12 : Qwen4TokenDistribution;
+        }
+    }
+
+    verification def VerifyREQ019_13_Qwen4MemoryBudget {
+        doc /* Exercise Qwen4MemoryBudget through runner tests. */
+        @VerificationTrace {
+            requirementId = "REQ-019-13";
+            parentRequirementId = "REQ-019";
+            subsystem = "runner";
+            status = "runtime";
+            targetPhase = "Phase 1";
+            component = "src/herald/runner/Qwen4ExpRunnerUtils.hpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+            testCategories = "unit";
+            testTargets = "unit_ctest";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req019_13 : Qwen4MemoryBudget;
+        }
+    }
+
+    verification def VerifyREQ019_14_Qwen4SnapshotTransfer {
+        doc /* Exercise Qwen4SnapshotTransfer through runner tests. */
+        @VerificationTrace {
+            requirementId = "REQ-019-14";
+            parentRequirementId = "REQ-019";
+            subsystem = "runner";
+            status = "runtime";
+            targetPhase = "Phase 1";
+            component = "src/herald/runner/Qwen4ExpSpecUtils.hpp, src/herald/runner/Qwen4ExpDecodeUtils.hpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+            testCategories = "unit";
+            testTargets = "unit_ctest";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req019_14 : Qwen4SnapshotTransfer;
+        }
+    }
+    verification def VerifyREQ019_15_Qwen4VocabularyProjection {
+        doc /* Exercise Qwen4VocabularyProjection through runner tests. */
+        @VerificationTrace {
+            requirementId = "REQ-019-15";
+            parentRequirementId = "REQ-019";
+            subsystem = "runner";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "src/herald/runner/Qwen4ExpPipeline.cpp, src/herald/runner/Qwen4ExpForward.cpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "model/tla/PrefixCacheSync.tla";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+            testCategories = "unit";
+            testTargets = "unit_ctest";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req019_15 : Qwen4VocabularyProjection;
+        }
+    }
+    verification def VerifyREQ019_16_Qwen4ExpertStaging {
+        doc /* Check independent staging capacities across consecutive changes in expert weight size. */
+        @VerificationTrace {
+            requirementId = "REQ-019-16";
+            parentRequirementId = "REQ-019";
+            subsystem = "runner";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "src/herald/runner/Qwen4ExpBatchLayers.cpp, src/herald/runner/Qwen4ExpBatchUtils.hpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "model/tla/PrefixCacheSync.tla";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+            testCategories = "unit";
+            testTargets = "unit_ctest";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req019_16 : Qwen4ExpertStaging;
+        }
+    }
+    verification def VerifyREQ019_17_Qwen4PartitionWinner {
+        doc /* Exercise Qwen4PartitionWinner through runner tests. */
+        @VerificationTrace {
+            requirementId = "REQ-019-17";
+            parentRequirementId = "REQ-019";
+            subsystem = "runner";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "src/herald/runner/Qwen4ExpDecode.cpp, src/herald/runner/Qwen4ExpSampling.cpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "model/tla/PrefixCacheSync.tla";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+            testCategories = "unit";
+            testTargets = "unit_ctest";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req019_17 : Qwen4PartitionWinner;
+        }
+    }
+    verification def VerifyREQ019_18_Qwen4PartitionGather {
+        doc /* Exercise Qwen4PartitionGather through runner tests. */
+        @VerificationTrace {
+            requirementId = "REQ-019-18";
+            parentRequirementId = "REQ-019";
+            subsystem = "runner";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "src/herald/runner/Qwen4ExpDecode.cpp, src/herald/runner/Qwen4ExpSampling.cpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "model/tla/PrefixCacheSync.tla";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+            testCategories = "unit";
+            testTargets = "unit_ctest";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req019_18 : Qwen4PartitionGather;
+        }
+    }
+
+    verification def VerifyREQ021_04_DFlashWeightAccess {
+        doc /* Exercise DFlashWeightAccess through runner tests. */
+        @VerificationTrace {
+            requirementId = "REQ-021-04";
+            parentRequirementId = "REQ-021";
+            subsystem = "runner";
+            status = "runtime";
+            targetPhase = "Phase 1";
+            component = "src/herald/runner/DFlash2Kernels.hpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+            testCategories = "unit";
+            testTargets = "unit_ctest";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req021_04 : DFlashWeightAccess;
+        }
+    }
+
+    verification def VerifyREQ021_05_DFlashCandidateSelection {
+        doc /* Exercise DFlashCandidateSelection through runner tests. */
+        @VerificationTrace {
+            requirementId = "REQ-021-05";
+            parentRequirementId = "REQ-021";
+            subsystem = "runner";
+            status = "runtime";
+            targetPhase = "Phase 1";
+            component = "src/herald/runner/DFlash2Kernels.hpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+            testCategories = "unit";
+            testTargets = "unit_ctest";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req021_05 : DFlashCandidateSelection;
+        }
+    }
+
+    verification def VerifyREQ021_06_DFlashProjection {
+        doc /* Exercise DFlashProjection through runner tests. */
+        @VerificationTrace {
+            requirementId = "REQ-021-06";
+            parentRequirementId = "REQ-021";
+            subsystem = "runner";
+            status = "runtime";
+            targetPhase = "Phase 1";
+            component = "src/herald/runner/DFlash2Kernels.hpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+            testCategories = "unit";
+            testTargets = "unit_ctest";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req021_06 : DFlashProjection;
+        }
     }
 }

@@ -497,6 +497,7 @@ namespace {
 
 } // namespace
 
+/// @satisfies REQ-004-02
 const json::Value& chatCompletionRequestSchema()
 {
     static const json::Value schema = parseStaticSchema(
@@ -505,6 +506,7 @@ const json::Value& chatCompletionRequestSchema()
     return schema;
 }
 
+/// @satisfies REQ-002-01
 const json::Value& chatCompletionResponseSchema()
 {
     static const json::Value schema = parseStaticSchema(
@@ -513,6 +515,7 @@ const json::Value& chatCompletionResponseSchema()
     return schema;
 }
 
+/// @satisfies REQ-003-01
 const json::Value& chatCompletionChunkSchema()
 {
     static const json::Value schema = parseStaticSchema(
@@ -521,6 +524,7 @@ const json::Value& chatCompletionChunkSchema()
     return schema;
 }
 
+/// @satisfies REQ-004-03
 const json::Value& apiErrorSchema()
 {
     static const json::Value schema = parseStaticSchema(
@@ -556,6 +560,7 @@ const json::Value& apiErrorSchema()
     return schema;
 }
 
+/// @satisfies REQ-012-03
 const json::Value& modelsListResponseSchema()
 {
     static const json::Value schema = parseStaticSchema(
@@ -586,6 +591,7 @@ const json::Value& modelsListResponseSchema()
     return schema;
 }
 
+/// @satisfies REQ-012-03
 const json::Value& healthResponseSchema()
 {
     static const json::Value schema = parseStaticSchema(

@@ -25,6 +25,7 @@ namespace herald::runner {
 /// @param[in,out] backend Active compute backend owning the buffer.
 /// @param[in,out] id Buffer identifier to release; reset to `compute::invalidBufferId`.
 /// @throws None (noexcept).
+/// @satisfies REQ-008
 inline void releaseComputeBuffer(compute::Backend& backend, compute::BufferId& id) noexcept
 {
     if (id != compute::invalidBufferId) {
@@ -38,6 +39,7 @@ inline void releaseComputeBuffer(compute::Backend& backend, compute::BufferId& i
 /// @param[in,out] backend Active compute backend owning the buffer.
 /// @param[in] id Buffer identifier to release if valid.
 /// @throws None (noexcept).
+/// @satisfies REQ-008
 inline void releaseComputeBufferId(compute::Backend& backend, compute::BufferId id) noexcept
 {
     compute::BufferId localId = id;
@@ -45,6 +47,7 @@ inline void releaseComputeBufferId(compute::Backend& backend, compute::BufferId 
 }
 
 /// @brief Diagnostics snapshot summarizing bounded FIFO admission queue behavior (`REQ-014-01`).
+/// @satisfies REQ-014-01
 struct AdmissionStats {
     std::uint64_t admittedImmediate { 0 }; ///< Requests admitted without waiting in the FIFO queue.
     std::uint64_t admittedQueued { 0 }; ///< Requests admitted after waiting in the FIFO queue.
@@ -56,6 +59,7 @@ struct AdmissionStats {
 };
 
 /// @brief Lock-free snapshot of runner operational telemetry for `GET /metrics` (`REQ-018-02`).
+/// @satisfies REQ-018-02
 struct RunnerTelemetry {
     AdmissionStats admission { }; ///< Bounded FIFO admission queue counters (`REQ-014-01`).
     std::uint64_t prefixCacheHits { 0 }; ///< Cumulative prefix cache hits (`REQ-009`).
@@ -71,6 +75,7 @@ struct RunnerTelemetry {
 };
 
 /// @brief Diagnostics summarizing MTP speculative draft acceptance for the most recent request (`REQ-009`, `REQ-019-01`).
+/// @satisfies REQ-018-02
 struct MtpStats {
     std::uint64_t draftsProposed { 0 }; ///< Total speculative draft tokens proposed.
     std::uint64_t draftsAccepted { 0 }; ///< Total speculative draft tokens accepted by the trunk verifier.
@@ -80,6 +85,7 @@ struct MtpStats {
 /// @details Uses a monotonic ticket sequence and pre-reserved backing storage so `acquire()`
 ///          performs zero heap allocations and wakes waiters promptly on `release()` or `shutdown()`
 ///          (`ISO/IEC 14882:2024 [thread.condition]`, `RFC 6585 §4`, `POSIX.1-2024`).
+/// @satisfies REQ-014-01
 class AdmissionQueue {
 public:
     /// @brief Default-constructs an unconfigured admission queue (`configure()` must be called before use).
@@ -134,9 +140,11 @@ private:
 /// @brief Abstract inference backend corresponding to `ModelRunner` in `model/sysml/HeraldBlocks.sysml` (`REQ-005-01`, `REQ-006-02`, `REQ-008`, `REQ-009`).
 /// @details Isolates GGUF v3 loading, KV/recurrent state management, and AMD `gfx1200` execution
 ///          behind a narrow interface so HTTP/JSON/SSE logic remains unit-testable without GPU hardware.
+/// @satisfies REQ-014-02
 class ModelRunner {
 public:
     /// @brief Result emitted by `ModelRunner::generate`.
+    /// @satisfies REQ-006-02
     struct GenerationOutput {
         std::vector<herald::types::TokenEvent> events; ///< Ordered token events ending with `isFinal == true`.
         herald::types::TokenUsage usage; ///< Validated token accounting (`REQ-005-01`).
@@ -214,6 +222,7 @@ public:
 /// @details Provides deterministic token generation for protocol verification tests, configurable
 ///          concurrency limiting (`429`), optional simulated pre-commit failure (`500`), and real
 ///          read-only GGUF v3 file mapping via `lib/gguf`.
+/// @satisfies REQ-014-02
 class DeterministicModelRunner final : public ModelRunner {
 public:
     /// @brief Constructs a `DeterministicModelRunner`.

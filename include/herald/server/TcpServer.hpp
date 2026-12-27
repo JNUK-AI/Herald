@@ -19,6 +19,7 @@
 namespace herald::server {
 
 /// @brief Runtime configuration for the hardened POSIX.1-2024 `TcpServer` (`REQ-001-03`, `REQ-004-01`, `REQ-008`).
+/// @satisfies REQ-001-03
 struct TcpServerConfig {
     std::string host { "127.0.0.1" }; ///< IPv4 bind address.
     std::uint16_t port { 8080 }; ///< TCP listen port (`0` requests an ephemeral OS-assigned port).
@@ -35,6 +36,7 @@ struct TcpServerConfig {
 namespace detail {
 
     /// @brief Bound listener socket and shutdown self-pipe descriptor bundle (`REQ-001-03`).
+    /// @satisfies REQ-001-03
     struct SocketHandles {
         int listenFd { -1 }; ///< Bound and listening TCP socket descriptor.
         std::uint16_t boundPort { 0 }; ///< Actual bound host-byte-order port.
@@ -46,6 +48,7 @@ namespace detail {
     /// @param[in,out] config Validated and clamped TCP server configuration.
     /// @return Descriptor bundle on success, or descriptive POSIX error string.
     /// @throws std::bad_alloc if constructing error strings fails.
+    /// @satisfies REQ-001-03
     [[nodiscard]] std::expected<SocketHandles, std::string> openSocketHandles(TcpServerConfig& config);
 
 } // namespace detail
@@ -56,9 +59,11 @@ namespace detail {
 ///          HTTP `429 Too Many Requests` instead of stalling in the listen backlog, writes with
 ///          `MSG_NOSIGNAL` so mid-stream SSE disconnects cannot crash the process, and exposes an
 ///          async-signal-safe `requestStop()` backed by a non-blocking self-pipe.
+/// @satisfies REQ-001-03
 class TcpServer {
 private:
     /// @brief Private pass-key restricting `std::make_unique<TcpServer>` to `TcpServer::bind`.
+    /// @satisfies REQ-001-03
     struct PassKey { };
 
     /// @brief Internal descriptor bundle alias.

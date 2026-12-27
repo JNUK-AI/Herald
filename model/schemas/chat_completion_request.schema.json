@@ -125,6 +125,7 @@
       ]
     },
     "temperature": {
+      "description": "Zero requests greedy token selection.",
       "anyOf": [
         { "type": "number", "minimum": 0, "maximum": 2 },
         { "type": "null" }
