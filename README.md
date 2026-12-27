@@ -1,153 +1,163 @@
-# Herald: Formal SysML v2 & TLA+ Model for a GGUF Inference Server
+# Herald
 
-> **Note:** The 8 standalone reusable libraries (`sse`, `json`, `http`, `gguf`, `tokenizer`, `speculative`, `compute`, `opencl`) and their 4 fuzz targets now live in `../victorios/userspace/libs/`. CMake consumes them via `VICTORIOS_LIBS_DIR`.
+![HMS Herald](docs/images/herald.webp)
 
-Model-driven design and formal verification suite for an OpenAI-compatible `POST /v1/chat/completions` inference server over GGUF models, intended to drive a C++23 implementation.
+Herald is a fast, local, OpenAI-compatible HTTP inference server for GGUF models. It compiles in C++23 with zero third-party C++ dependencies and runs on CPU or OpenCL GPUs.
 
-## Repository Layout
+## Features
 
-```text
-Herald/
-├── AGENTS.md                          # Contributor/agent rules, WebKit/Doxygen, commits
-├── ARCHITECTURE.md                    # System/behavioral architecture & spec citations
-├── .clang-format                      # WebKit C++23 formatting configuration
-├── CMakeLists.txt                     # Root C++23 CMake/CTest build (zero third-party deps)
-├── Doxyfile                           # Strict Doxygen configuration (scans lib, include, src)
-├── lib/                               # Reusable, isolated C++23 sub-libraries (REQ-010, REQ-011)
-│   ├── sse/                           # Outbound SSE frame encoder + SSEModel.sysml / SSEEncoder.tla
-│   ├── json/                          # RFC 8259 codec + 13-keyword Draft-07 + JsonModel.sysml / JsonCodec.tla
-│   ├── http/                          # HTTP/1.1 subset + Bearer + commit writer + HttpModel.sysml / .tla
-│   ├── gguf/                          # GGUF v3 reader + mmap + Q4_K/Q5_K/Q6_K/Q8_0 + GgufModel.sysml / GgufLoader.tla
-│   ├── compute/                       # Compute::Backend HAL + kernels/{generic,x86_64/generic,amd/zen3} + qwen/qwen35 + ComputeModel.sysml / .tla
-│   ├── opencl/                        # dlopen OpenCL 1.2/3.0 + kernels/{generic,amd/gfx1200} + qwen/qwen35 (127 kernels: 82 generic + 45 amd/gfx1200) + OpenCLModel.sysml / .tla
-│   ├── speculative/                   # Draftless SAM/PLD, ngram-simple, ngram-map-k + SpeculativeModel.sysml / NgramProposer.tla
-│   └── tokenizer/                     # BPE tokenizer & chat template + TokenizerModel.sysml / BpeTokenizer.tla
-├── include/herald/                    # Herald core headers (Types, Schemas, Handler, Serializer, ToolCalling, Runner, Qwen35Runner, Qwen4ExpRunner, Server)
-├── src/                               # Herald core implementation, POSIX TCP main.cpp, bench/HeraldBench.cpp (herald_bench), and herald_tests
-├── benchmarks/                        # Baseline, optimization HTTP, and HAL roofline reports (gfx1200, incl. ROOFLINE_GFX1200.md)
-├── model/
-│   ├── sysml/
-│   │   ├── HeraldTypes.sysml          # Enums, value attributes, message/SSE items, VerificationRecord
-│   │   ├── HeraldStandards.sysml      # Normative specifications catalog & citation metadata
-│   │   ├── HeraldRequirements.sysml   # REQ-001..REQ-020 with constraints & standard links
-│   │   ├── HeraldBlocks.sysml         # Ports, parts, flows, realized bindings, assert satisfy
-│   │   ├── HeraldBehavior.sysml       # HandleChatCompletion state machine (13 states)
-│   │   └── HeraldVerification.sysml   # verification def objectives & verdicts for REQ-001..REQ-020
-│   ├── schemas/
-│   │   ├── chat_completion_request.schema.json
-│   │   ├── chat_completion_response.schema.json
-│   │   ├── chat_completion_chunk.schema.json
-│   │   ├── api_error.schema.json
-│   │   ├── models_list_response.schema.json
-│   │   └── health_response.schema.json
-│   └── tla/
-│       ├── HeraldServer.tla           # TLA+ formal model, invariants, and liveness
-│       ├── HeraldServer.cfg           # TLC model-checking configuration
-│       ├── ToolCallParser.tla         # Streaming <tool_call> parser safety model
-│       ├── ToolCallParser.cfg         # TLC configuration for ToolCallParser
-│       ├── PrefixCacheSync.tla        # Decode/prefix-cache live token sync model
-│       └── PrefixCacheSync.cfg        # TLC configuration for PrefixCacheSync
-└── tools/
-    ├── check_sysml.py                 # Static SysML v2 structure & traceability checker
-    ├── check_tla.py                   # Exhaustive Python BFS/SCC checker + TLC runner
-    ├── verify_all.py                  # Runs the full verification pipeline
-    ├── bench_herald.py                # HTTP benchmark harness for Qwen3.5-4B and Qwen4-35B-A3B on live OpenCL
-    ├── install_hooks.py               # Installs tracked Git pre-commit hook
-    ├── hooks/
-    │   └── pre-commit                 # Runs verify_all.py, clang-format, and Doxygen
-    └── tests/
-        ├── test_schemas.py            # Draft-07 schema, usage, and SSE wire tests
-        └── test_model_traceability.py # Cross-artifact consistency checks
-```
+- **Drop-in OpenAI API:** Serve `POST /v1/chat/completions`, `GET /v1/models`, `GET /health`, and `GET /metrics`.
+- **Streaming responses:** Emit Server-Sent Events (`SSE`) tokens in real time with `stream: true`.
+- **Tool calling:** Support native OpenAI `tools`, `tool_choice`, and `tool_calls` for Qwen3.5 and Qwen4 models.
+- **Structured outputs:** Constrain token generation to match `json_object` or `json_schema` response formats.
+- **Reasoning extraction:** Parse `<think>...</think>` blocks into the `reasoning_content` response field.
+- **GGUF v3 models:** Run `Qwen3.5` and sharded `Qwen4` MoE models directly from disk.
+- **Flexible hardware:** Auto-detect OpenCL GPUs (`amd/gfx1200` and generic profiles) or fall back to CPU.
+- **Caching and speed:** Reuse conversation prefixes, quantise the KV cache, and enable speculative decoding.
+- **Built-in observability:** Expose Prometheus metrics on `GET /metrics` and compact JSON request logs.
 
-## Documentation & Conventions
+## Prerequisites
 
-- **[ARCHITECTURE.md](file:///home/jon/Documents/Code/JNUKAi/Herald/ARCHITECTURE.md)** documents structural and behavioural diagrams, standards, formal invariants, and C++23 derivation rules.
-- **[AGENTS.md](file:///home/jon/Documents/Code/JNUKAi/Herald/AGENTS.md)** defines model-first rules, requirement traceability, commits, WebKit style, Doxygen tags, and inline citations.
+- **C++23 compiler:** `g++` or `clang++` supporting `ISO/IEC 14882:2024`.
+- **Build tools:** `CMake >= 3.22`, `Ninja`, and `Python 3`.
+- **VictoriOS libraries:** Check out `../victorios/userspace/libs` next to Herald, or pass `-DVICTORIOS_LIBS_DIR=<path>`.
+- **OpenCL (optional):** Install a system `libOpenCL.so` runtime for GPU acceleration (Herald loads it via `dlopen`).
 
-## Target Implementation & Platform
+## Quick Start
 
-- **Language & Dependencies:** C++23 (`ISO/IEC 14882:2024`) and the C++ standard library **exclusively**, with zero third-party C/C++ libraries.
-- **Target Hardware (`REQ-008`):** Targets portable **POSIX.1-2024** hosts via a pluggable compute HAL. Backends cover C++23 CPU, `dlopen` OpenCL (`gfx1200`, Polaris, Kepler, Maxwell), and Apple Metal (M1).
-- **Reference / Pioneer Model:** `/models/unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-Q4_K_M.gguf` (GGUF v3, `Q4_K_M`, hybrid Gated DeltaNet + full GQA attention + MTP).
-- **Reusable Libraries (`REQ-010`, `REQ-011`):** Shared libraries (`lib/json/`, `lib/http/`, `lib/sse/`, `lib/gguf/`) isolate zero back-dependencies on Herald. Each library includes scoped formal models under `lib/<name>/model/`.
+### 1. Build
 
-## Requirements Traceability
-
-| ID | Summary | Status | Normative Standard(s) | SysML v2 | TLA+ / Model Checker | JSON Schema / Tests |
-|---|---|---|---|---|---|---|
-| REQ-001 | Accept `POST /v1/chat/completions` | **PASS** | OpenAI API, RFC 9110 §9.3.3, RFC 9112 §3, RFC 8259 §2 | `AcceptPostRequirement` | Reachability: `POST /v1/chat/completions` → `Dispatch`; `HttpResponseCommit.tla` | `test_model_traceability.py`, `http_tests`, `json_tests`, `herald_tests` |
-| REQ-002 | Non-streaming 200 matches schema | **PASS** | OpenAI API, RFC 9110 §15.3.1, RFC 8259 §4, JSON Schema Draft-07 | `ResponseSchemaRequirement` | `REQ002_ResponseSchemaInv` | `chat_completion_response.schema.json`, `json_tests`, `herald_tests` |
-| REQ-003 | SSE frames `data: {json}\n\n` + `[DONE]` | **PASS** | WHATWG HTML §9.2.6, OpenAI API, RFC 9112 §6, JSON Schema Draft-07 | `StreamSSERequirement` | `REQ003_SSESyntaxInv`, `NoErrorAfterSSECommitInv`, `REQ003_StreamCommitLiveness`, `SSEEncoder.tla` | `chat_completion_chunk.schema.json`, incremental streaming (`generateStreaming`/`WireSink`), `sse_tests`, `herald_tests` |
-| REQ-004 | OpenAI error envelope + HTTP status | **PASS** | OpenAI API, RFC 9110 §15, RFC 6750 §2.1/§3.1, RFC 6585 §4, JSON Schema Draft-07 | `ErrorSchemaRequirement` | `REQ004_ErrorSchemaInv` (statuses `400/401/404/405/429/500`) | `api_error.schema.json`, `http_tests`, `json_tests`, `herald_tests` |
-| REQ-005 | `total_tokens = prompt + completion` | **PASS** | OpenAI API, JSON Schema Draft-07 | `UsageAccountingRequirement` | `REQ005_UsageAccountingInv` | `test_response_schema_and_req005_req006`, `herald_tests` |
-| REQ-006 | `finish_reason` enum constraint | **PASS** | OpenAI API, JSON Schema Draft-07 | `FinishReasonsRequirement` | `REQ006_FinishReasonInv` | `test_finish_reasons_aligned_across_all_artifacts`, `herald_tests` |
-| REQ-007 | C++23 + stdlib exclusively (0 third-party C/C++ deps) | **PASS** | ISO/IEC 14882:2024, POSIX.1-2024, System V AMD64 ABI | `StdlibOnlyCpp23Requirement` | Build/link audit | `CMakeLists.txt`, `clang-format` (incl. `*.cl`), `doxygen` (incl. `*.cl`), 16/16 CTest (9 C++23 suites + 7 Vanguard gates) |
-| REQ-008 | Portable POSIX.1-2024 compute HAL (`generic/` + `<manufacturer>/<model>/`: `x86_64/generic`, `amd/zen3`, `amd/gfx1200` WMMA, `qwen/qwen35`, Metal M1) | **PARTIAL** | POSIX.1-2024, OpenCL 1.2/3.0, AMD RDNA 4 ISA, AMD Zen 3 ISA, System V AMD64 ABI, Apple Metal | `PortableComputePlatformRequirement` | `ComputeBackend.tla`, `OpenCLBackend.tla` (`transfer_queue_live`, `live_events`) | `lib/compute` (`x86_64/generic` SSE2, `amd/zen3` AVX2+FMA3+F16C, `copyBufferAsyncOnTransferQueue` test) + `lib/opencl` (`generic` + `amd/gfx1200` **148 kernels**: 94 generic + 54 `amd/gfx1200`, `CL_DEVICE_TOPOLOGY_AMD`/sysfs VRAM+PCIe walk, `O(1)` buffer/fence tables, `PinnedHostZeroCopy`, dual-queue `m_transferQueue`, native `F16` matVec/matMat, on-device PLE, `hcUpCombine`, 7 tiered MoE remap kernels, VGPR-resident 13-arg `gated_deltanet_batch_snap`) verified live in `opencl_tests`; Apple Metal M1 pending |
-| REQ-009 | Pioneer model `Qwen3.5-4B-Q4_K_M.gguf` (GGUF v3, hybrid + MTP + KV/prefix cache + model-card controls) | **PASS** | GGUF v3, Qwen3.5-4B | `PioneerModelQwen35GGUFRequirement` | `GgufLoader.tla` (57 states), `BpeTokenizer.tla` (16 states) | `gguf_tests` (`Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`/`Q4_0`, `fp32↔fp16`), `tokenizer_tests`, hybrid DeltaNet + GQA + Split-K + `blk.32` MTP + quantized active KV cache (`--kv-cache-type f16\|q8_0\|q4_0\|f32`) + zero-copy/parallel prefix state cache (`--prefix-cache-type f16\|q8_0\|q4_0\|f32`) + `top_k`/`presence_penalty`/`enable_thinking` + `--max-context` verified on live `gfx1200` |
-| REQ-010 | Reusable components isolated under `lib/` (zero Herald back-deps) | **PASS** | ISO/IEC 25010:2023, ISO/IEC 14882:2024 | `ReusableLibraryIsolationRequirement` | Include boundary audit | `check_library_isolation` (across 8 isolated sub-libraries) |
-| REQ-011 | Each `lib/<name>/` individually formally verified (Herald scope only) | **PASS** | IEEE Std 1012-2016, OMG SysML v2.0, TLA+ / TLC | `ScopedLibraryFormalVerificationRequirement` | 9 per-library `model/*.tla` + `.cfg` across 8 libraries | `check_library_formal_verification`, `syster` & `sysml-v2-lsp` (0 problems) |
-| REQ-012 | OpenAI drop-in client compatibility (`GET /v1/models`, `GET /health`, `stream_options.include_usage`, `max_completion_tokens`, `seed`, `n=1`, `user`) | **PASS** | OpenAI API, RFC 9110 §9.3.1/§15, RFC 6750 §2.1, RFC 8259 §4, JSON Schema Draft-07 | `ClientCompatibilityEndpointsRequirement` | `HeraldServer.tla` (10,080 states, `ParseHTTP_Health`, `ValidateAuth_AcceptModels`, `usage_chunk`) | `models_list_response.schema.json`, `health_response.schema.json`, `--model-id` CLI, `testClientCompatibilityEndpoints`, `test_schemas.py` |
-| REQ-013 | Native OpenAI tool calling (`tools`, `tool_choice`, `tool_calls`, `role: "tool"`, Qwen3.5/Qwen4 XML) | **PASS** | OpenAI API, Qwen3.5-4B, Qwen4-35B-A3B, JSON Schema Draft-07, RFC 8259 §4 | `ToolCallingRequirement` | `ToolCallParser.tla` (120 states), `HeraldServer.tla` (`FinishReasons` includes `"tool_calls"`) | `include/herald/types/ToolCalling.hpp`, `src/herald/types/ToolCalling.cpp` (verbatim `formatQwen4ChatPrompt` system/user/tool whitespace), unique per-turn IDs, truncated/restarted markup suppression, `test_tool_calling_schemas_req013`, `testToolCallingEndToEnd`, live `gfx1200` multi-turn `edit_file` |
-| REQ-014 | Bounded FIFO request admission queue (`--max-queued`, `--queue-timeout-ms`, `429`, shutdown wakeup) | **PASS** | RFC 6585 §4, POSIX.1-2024, ISO/IEC 14882:2024 | `BoundedAdmissionQueueRequirement` | `HeraldServer.tla` (`Dispatch_RateLimit`) | `AdmissionQueue` (`src/herald/runner/ModelRunner.cpp`), `testBoundedAdmissionQueue`, live `gfx1200` concurrent multi-client test |
-| REQ-015 | Structured outputs (`response_format`: `text`, `json_object`, `json_schema`) with token-level constrained decoding | **PASS** | OpenAI API, RFC 8259 §2, JSON Schema Draft-07 | `StructuredOutputsRequirement` | `JsonConstraint.tla` (34 states) | `lib/json/include/json/Constraint.hpp`, `lib/json/src/Constraint.cpp`, `test_response_format_schemas_req015`, `testStructuredOutputs`, live `gfx1200` test |
-| REQ-016 | Structured reasoning extraction (`reasoning_content` from Qwen3.5/Qwen4 `<think>...</think>`) | **PASS** | OpenAI API, Qwen3.5-4B, Qwen4-35B-A3B, JSON Schema Draft-07 | `ReasoningContentExtractionRequirement` | `HeraldServer.tla` | `StreamingThinkingParser` (`src/herald/types/ToolCalling.cpp`), `reasoning_effort` / `startsInThinking` parser phase sync, `test_reasoning_content_schemas_req016`, `testReasoningContentExtraction`, live `gfx1200` thinking + `json_schema` test |
-| REQ-017 | Browser & proxy HTTP/1.1 ergonomics (CORS `OPTIONS` 204 preflight, `Transfer-Encoding: chunked` decoding, keep-alive) | **PASS** | RFC 9112 §6.3/§7.1/§9.3, RFC 9110 §9.3.7/§15.3.5 | `HttpTransportErgonomicsRequirement` | `HttpResponseCommit.tla` (17 states) | `lib/http` (`Parser`, `ResponseWriter`, `wantsKeepAlive`), `fuzz_http`, `--cors-origin` / `--keep-alive-*`, `testHttpTransportErgonomics`, live `gfx1200` test |
-| REQ-018 | Operational telemetry (`GET /metrics` Prometheus exposition + `--log-requests` JSON access logging) | **PASS** | RFC 9110 §9.3.1/§15.3.1/§15.5.6, RFC 8259 §4 | `OperationalTelemetryRequirement` | `HeraldServer.tla` | `renderPrometheusMetrics()`, `RunnerTelemetry`, `--log-requests`, `testOperationalTelemetry`, live `gfx1200` test |
-| REQ-019 | Multi-architecture sharded GGUF v3 support (`qwen35` + `qwen4exp`, Hyper-Connections, PLE, Sparse MoE, `IQ4_NL`/`IQ4_XS`) | **PASS** | GGUF v3, Qwen3.5-4B, Qwen4-35B-A3B | `MultiArchitectureGGUFRequirement` | `PrefixCacheSync.tla` (incl. `pending_snapshot`), `GgufLoader.tla` (57 states), `BpeTokenizer.tla` (incl. `DirectVocabHit`) | `Qwen4ExpModelRunner`, `tokenizer_tests` (Qwen3.5/Qwen4 pre-tokenizer & `ignore_merges`), Release default build, topology-aware `--gpus auto` ordering, `--kv-grow`/`--no-kv-grow` (`kvGrowStep=4` test) + `--kv-streaming`, on-GPU `f32ToF16` prefix snapshots, `--ubatch <64..2048>` (default `512`) + 2-slot cold-expert staging ring, native device `F16` 2D projections, `blk.40` MTP (`DeviceLocal` preferred, `PinnedHostZeroCopy` fallback), `--moe-profile`/`--moe-profile-out`/`--pcie-frac`/`--mtp-p-min`/`--pipeline-windows`, QSA sparse FlashAttention, live dual `gfx1200` |
-| REQ-020 | Draftless SAM/PLD & n-gram speculative decoding (`lib/speculative/`, `--spec-type`, zero-refeed rollback) | **PASS** | SAM-Decoding / PLD, ISO/IEC 14882:2024, Qwen3.5-4B, Qwen4-35B-A3B | `DraftlessSpeculativeDecodingRequirement` | `NgramProposer.tla` (35 states) | `lib/speculative`, `speculative_tests`, `herald_tests` (`testDraftlessSpeculativeQwen35`, `qwen4exp` PP & TP=2 parity), `GET /metrics` `herald_spec_drafts_*`, `benchmarks/QWEN4_OPT6_SAM_PLD.md` |
-
-## Key Refinements Over the Initial Sketch
-
-- **Spec-compliant SysML v2.0**: Uses OMG SysML v2.0 definitions (`enum def`, `attribute def`, `item def`, `port def`, `part def`, `requirement def`, `state def`, `verification def`).
-- **Closed `TokenUsage` dataflow**: Adds `ModelRunner.usage_out : TokenUsagePort` connected to `ResponseSerializer.usage_in`.
-- **Typed SSE streaming**: Adds `ChoiceDelta`, `ChatCompletionChunk`, `TokenEvent`, and `SSEFrame` types.
-- **Refined `HandleChatCompletion` semantics** (preserving all 13 states):
-  - `ParseHTTP` separates `400` (malformed HTTP), `404` (wrong path), and `405` (wrong method).
-  - `Dispatch` models `429` rate-limiting/capacity rejection.
-  - `Generate` separates pre-commit `500` errors from post-commit SSE streaming. Once `headers_sent = TRUE`, `SendError` stays unreachable and streams close with `data: [DONE]\n\n`.
-
-## Running Verification
-
-Herald is formally verified using the **Vanguard** submodule (`tools/vanguard/`, `https://github.com/JNUK-AI/Vanguard.git`), configured in [vanguard.toml](vanguard.toml), pinned by `verification/toolchain.lock`, and bounded by `verification/TCB.md`.
-
-Provision local tool links and install the Git pre-commit hook (enforces Vanguard `format`, `dag`, `ste100`, `doxygen`, and `sysml-verify` on every commit):
+Configure and compile Herald in Release mode:
 
 ```bash
-python3 tools/provision_vanguard_tools.py --write-lock
-python3 tools/install_hooks.py
+cmake -S . -B build -G Ninja
+cmake --build build -j
 ```
 
-Run the suite manually:
+Pass `-DVICTORIOS_LIBS_DIR=/path/to/victorios/userspace/libs` if VictoriOS lives outside the default sibling directory.
+
+### 2. Start the server
+
+Run Herald with any supported GGUF model:
 
 ```bash
-python3 tools/verify_all.py
-cmake -S . -B build -G Ninja && cmake --build build && ctest --test-dir build --output-on-failure
+./build/herald --model /path/to/model.gguf
 ```
 
-Individual Vanguard gates:
+Herald listens on `http://127.0.0.1:8080` and selects OpenCL automatically when available. Pass `--backend cpu` to force CPU execution.
+
+### 3. Send a request
+
+Send a chat completion request with `curl`:
 
 ```bash
-python3 tools/vanguard/vanguard.py sysml-verify . build
-python3 tools/vanguard/vanguard.py format .
-python3 tools/vanguard/vanguard.py dag .
-python3 tools/vanguard/vanguard.py ste100 .
-python3 tools/vanguard/vanguard.py doxygen . build
-python3 tools/vanguard/vanguard.py coverage . build
-python3 tools/vanguard/vanguard.py sanitizers . build
+curl http://127.0.0.1:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "local",
+    "messages": [
+      {"role": "user", "content": "Hello! Give me a one-line greeting."}
+    ]
+  }'
 ```
 
-Run TLC with `tla2tools.jar` at `.tools/tla2tools.jar` (or `--tlc-jar <path>`). Set `SYSTER_STDLIB_PATH` or use `.tools/sysml.library`.
+Add `"stream": true` to the JSON body to stream tokens over `SSE`. Point any OpenAI-compatible client or `SDK` at base URL `http://127.0.0.1:8080/v1`.
+
+## HTTP Endpoints
+
+| Method & Path | Purpose |
+|---|---|
+| `POST /v1/chat/completions` | Run chat completion (streaming or non-streaming). |
+| `GET /v1/models` | List the active model identifier (`--model-id`). |
+| `GET /health` | Return service health and readiness status. |
+| `GET /metrics` | Expose Prometheus counters and latency histograms. |
+
+## Common Recipes
+
+### Multi-GPU and long context
+
+Use all detected GPUs, expand context to 32768 tokens, and quantise the KV cache:
+
+```bashv
+./build/herald \
+  --model /path/to/model.gguf \
+  --gpus auto \
+  --max-context 32768 \
+  --kv-cache-type q4_0 \
+  --ubatch 1024
+```
+
+### Reasoning models
+
+Enable `<think>...</think>` reasoning mode by default for requests that omit thinking settings:
 
 ```bash
-mkdir -p .tools
-curl -fL -o .tools/tla2tools.jar https://github.com/tlaplus/tlaplus/releases/latest/download/tla2tools.jar
-curl -fL -o .tools/syster-base.tar.gz https://github.com/jade-codes/syster-base/archive/refs/heads/main.tar.gz
-tar -xzf .tools/syster-base.tar.gz -C .tools --strip-components=1 syster-base-main/sysml.library
-rm -f .tools/syster-base.tar.gz
-python3 tools/verify_all.py
+./build/herald --model /path/to/model.gguf --enable-thinking
 ```
+
+### Speculative decoding
+
+Enable draftless `SAM` speculative decoding, disable built-in MTP, or attach a DFlash2 draft model:
+
+```bash
+# Draftless Suffix Automaton (SAM) speculation
+./build/herald --model /path/to/model.gguf --spec-type sam
+
+# Disable built-in MTP heads
+./build/herald --model /path/to/model.gguf --no-mtp
+
+# Use an external DFlash2 draft GGUF model
+./build/herald --model /path/to/model.gguf --dflash-model /path/to/dflash.gguf
+```
+
+### Authenticated network serving
+
+Bind to all interfaces, require a Bearer token, and allow a browser origin via CORS:
+
+```bash
+./build/herald \
+  --model /path/to/model.gguf \
+  --host 0.0.0.0 \
+  --port 8080 \
+  --api-key change-me \
+  --cors-origin http://localhost:3000
+```
+
+## Common CLI Options
+
+| Flag | Default | Description |
+|---|---|---|
+| `--model <path>` | none | Load a GGUF v3 model file (or first shard). |
+| `--host <ipv4>` | `127.0.0.1` | Set the IPv4 listen address. |
+| `--port <port>` | `8080` | Set the TCP listen port. |
+| `--api-key <token>` | none | Require `Authorization: Bearer <token>` on requests. |
+| `--backend <mode>` | `auto` | Choose `auto`, `opencl`, or `cpu`. |
+| `--gpus <auto\|N>` | `auto` | Select how many OpenCL GPUs to use. |
+| `--split-mode <mode>` | `layer` | Split multi-GPU models by `layer` or `tensor`. |
+| `--max-context <n>` | `2048` | Set maximum KV context length (`64..262144`). |
+| `--kv-cache-type <fmt>` | `f16` | Store active KV cache as `f16`, `q8_0`, `q4_0`, or `f32`. |
+| `--prefix-cache-slots <n>` | `4` | Cache up to `n` prefix snapshots (`0` disables). |
+| `--ubatch <n>` | `512` | Set prefill microbatch size (`64..2048`). |
+| `--enable-thinking` | off | Enable thinking mode by default. |
+| `--spec-type <mode>` | `off` | Set `off`, `pld`, `sam`, `prompt-lookup`, `ngram-simple`, or `ngram-map-k`. |
+| `--no-mtp` | MTP on | Disable built-in Multi-Token Prediction heads. |
+| `--log-requests` | on | Emit compact JSON access logs (`--no-log-requests` disables). |
+
+Run `./build/herald --help` to list every supported flag and value range.
+
+## Architecture, Verification & Contributing
+
+Run the test and verification suite with:
+
+```bash
+ctest --test-dir build --output-on-failure
+```
+
+Read these guides for deeper engineering details:
+
+- **[ARCHITECTURE.md](ARCHITECTURE.md):** System design, formal models, standards citations, and module architecture.
+- **`AGENTS.md`:** Model-first workflow, coding style, Doxygen rules, commit format, and verification commands.
 
 ## Why Herald?
 
-The name continues the Royal Navy ship theme and honours HMS *Herald* ([HMS Herald](https://en.wikipedia.org/wiki/HMS_Herald)). A herald delivers news, and Herald returns the model reply.
+The name continues a Royal Navy ship theme and honours HMS *Herald* ([HMS Herald](https://en.wikipedia.org/wiki/HMS_Herald_(1824))). A herald delivers news, and Herald returns the model reply.
