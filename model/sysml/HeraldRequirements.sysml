@@ -724,7 +724,7 @@ package HeraldRequirements {
     }
 
     requirement def <'REQ-015-01'> StructuredOutputValidation :> StructuredOutputsRequirement {
-        doc /* The request handler shall validate response_format schemas before model dispatch. */
+        doc /* The request handler shall reject invalid or unsupported strict response schemas before model dispatch. */
         @NormativeRef {
             spec_name = "JSON Schema Draft-07";
             clause = "draft-handrews-json-schema-01 (schema-constrained decoding)";
@@ -734,7 +734,17 @@ package HeraldRequirements {
     }
 
     requirement def <'REQ-015-02'> StructuredOutputDecoding :> StructuredOutputsRequirement {
-        doc /* The Qwen3.5 runner shall apply token-level constraints matching requested JSON schemas. */
+        doc /* The Qwen3.5 and Qwen4 runners shall constrain each strict response token to the requested schema. */
+        @NormativeRef {
+            spec_name = "RFC 8259";
+            clause = "§2 JSON Grammar";
+            uri = "https://www.rfc-editor.org/rfc/rfc8259#section-2";
+        }
+        subject structured : StructuredOutputProfile;
+    }
+
+    requirement def <'REQ-015-03'> StructuredOutputCompletion :> StructuredOutputsRequirement {
+        doc /* The runners shall report normal completion of a strict response only after a complete schema match. */
         @NormativeRef {
             spec_name = "RFC 8259";
             clause = "§2 JSON Grammar";
@@ -1621,6 +1631,7 @@ package HeraldRequirements {
     dependency req015_standards from StructuredOutputsRequirement to OpenAIChatCompletionsSpec, RFC8259_JSON, JSONSchemaDraft07;
     dependency req015_01_standards from StructuredOutputValidation to JSONSchemaDraft07;
     dependency req015_02_standards from StructuredOutputDecoding to RFC8259_JSON;
+    dependency req015_03_standards from StructuredOutputCompletion to RFC8259_JSON;
 
     dependency req016_standards from ReasoningContentExtractionRequirement to OpenAIChatCompletionsSpec, Qwen35_ModelSpec, Qwen4_35B_A3B_Model, JSONSchemaDraft07;
     dependency req016_01_standards from ReasoningThinkingParser to Qwen35_ModelSpec;

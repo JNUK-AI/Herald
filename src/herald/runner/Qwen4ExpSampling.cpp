@@ -346,11 +346,37 @@ auto DecodeOps::gatherTopKTp(
     return cand;
 }
 
+/// @brief Retain the highest scoring grammar continuations.
+/// @details REQ-015-02 applies the grammar before top-k so rare mandatory tokens remain reachable.
+/// @param[in] runner Model with the active tokenizer.
+/// @param[in,out] candidates Full vocabulary sorted and compacted in place.
+/// @param[in] keep Maximum number of legal tokens.
+/// @param[in] constraint Current Draft-07 grammar state.
+/// @throws std::bad_alloc on token or grammar state allocation.
+void DecodeOps::filterStrict(Qwen4ExpModelRunner& runner, LogitPairVec& candidates, std::size_t keep, const json::JsonConstraint& constraint)
+{
+    std::sort(candidates.begin(), candidates.end(), rankLogitPairDesc);
+    std::size_t count = 0;
+    for (const LogitPair& candidate : candidates) {
+        if (runner.m_tokenizer.isStopToken(candidate.second) || !std::isfinite(candidate.first)) {
+            continue;
+        }
+        const std::expected<std::string, tokenizer::ErrorCode> piece = runner.m_tokenizer.decodeToken(candidate.second, true);
+        if (piece.has_value() && !piece->empty() && constraint.canFeed(*piece)) {
+            candidates[count++] = candidate;
+            if (count == keep) {
+                break;
+            }
+        }
+    }
+    candidates.resize(count);
+}
+
 /// @brief Downloads full vocabulary logits and sorts top candidates (`REQ-019-07`).
 auto DecodeOps::gatherFullVocabCandidates(
     Qwen4ExpModelRunner& runner,
     std::size_t topK,
-    float effTemp) -> std::expected<LogitPairVec, herald::types::APIError>
+    float effTemp, const json::JsonConstraint* constraint) -> std::expected<LogitPairVec, herald::types::APIError>
 {
     std::vector<float> logits(runner.m_config.vocabSize);
     if (!runner.m_tensorParallel) {
@@ -373,8 +399,15 @@ auto DecodeOps::gatherFullVocabCandidates(
         cand.emplace_back(logits[i] / effTemp, i);
     }
     const std::size_t keep = std::min<std::size_t>(topK > 0 ? topK : cand.size(), cand.size());
-    std::partial_sort(cand.begin(), cand.begin() + static_cast<std::ptrdiff_t>(keep), cand.end(), rankLogitPairDesc);
-    cand.resize(keep);
+    if (constraint != nullptr) {
+        filterStrict(runner, cand, keep, *constraint);
+        if (cand.empty()) {
+            return std::unexpected(detail::runnerError("No legal response token", "decode_error"));
+        }
+    } else {
+        std::partial_sort(cand.begin(), cand.begin() + static_cast<std::ptrdiff_t>(keep), cand.end(), rankLogitPairDesc);
+        cand.resize(keep);
+    }
     return cand;
 }
 
@@ -382,8 +415,12 @@ auto DecodeOps::gatherFullVocabCandidates(
 auto DecodeOps::gatherCandidates(
     Qwen4ExpModelRunner& runner,
     const SamplingSettings& cfg,
-    float effTemp) -> std::expected<LogitPairVec, herald::types::APIError>
+    float effTemp, const json::JsonConstraint* constraint) -> std::expected<LogitPairVec, herald::types::APIError>
 {
+    if (constraint != nullptr) {
+        const bool greedy = effTemp <= 0.0F;
+        return gatherFullVocabCandidates(runner, greedy ? 1U : cfg.topK, greedy ? 1.0F : effTemp, constraint);
+    }
     if ((cfg.topK >= 1) && (cfg.topK <= 256)) {
         return gatherTopKCandidates(runner, cfg.topK, effTemp);
     }

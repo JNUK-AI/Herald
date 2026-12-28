@@ -352,6 +352,13 @@ std::expected<ModelRunner::GenerationOutput, herald::types::APIError> Determinis
         ? std::vector<std::string> { R"({"ok":true})" }
         : splitPseudoTokens(m_replyText);
 
+    // REQ-015-02. A deterministic fixture must also satisfy the requested grammar.
+    if (request.responseFormat.strict) {
+        std::optional<json::JsonConstraint> grammar = request.responseFormat.grammar;
+        if (!grammar || !grammar->feed(fullTokens.front()) || !grammar->isComplete()) {
+            return std::unexpected(herald::types::makeApiError(http::StatusCode::InternalServerError, "Fixture cannot satisfy schema", "server_error", "decode_error"));
+        }
+    }
     GenerationOutput output;
     const std::pair<std::uint64_t, herald::types::FinishReason> emitted = emitDeterministicTokens(fullTokens, request, output);
     output.events.push_back(herald::types::TokenEvent { .text = "", .isFinal = true, .finishReason = emitted.second });

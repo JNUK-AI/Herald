@@ -1,6 +1,8 @@
 // REQ-019-07, REQ-005-04, REQ-013-05, REQ-016-05, REQ-018-05.
 #include "DecodeOps.hpp"
 
+#include "StrictOutput.hpp"
+
 namespace herald::runner {
 
 /// @cond INTERNAL
@@ -299,6 +301,9 @@ auto DecodeOps::emitToken(
     if (ctx.uniqueSeenSet.insert(tokId).second) {
         ctx.uniqueSeenIds.push_back(tokId);
     }
+    if (ctx.constraint) {
+        return emitStrictContent(*ctx.constraint, ctx.fullText, *piece, *ctx.onToken, StrictFinish { ctx.reason, ctx.cancelled, ctx.hitStop });
+    }
     std::string emit = *piece;
     ctx.fullText.append(emit);
     if (matchStopSequences(ctx.request->stop, ctx.fullText, emit)) {
@@ -395,7 +400,7 @@ auto DecodeOps::runStandardLoop(
             ctx.hitStop   = true;
             break;
         }
-        const std::expected<std::uint32_t, herald::types::APIError> nextId = runner.sampleNextToken(*ctx.request, ctx.uniqueSeenIds, ctx.generated.size());
+        const std::expected<std::uint32_t, herald::types::APIError> nextId = runner.sampleNextToken(*ctx.request, ctx.uniqueSeenIds, ctx.generated.size(), ctx.activeGrammar());
         if (!nextId) {
             return std::unexpected(nextId.error());
         }

@@ -576,13 +576,13 @@ private:
     ///          downloading full-vocabulary logits over PCIe (`REQ-008`, `REQ-009`, `REQ-019-01`).
     /// @param[in] request Active request parameters.
     /// @param[in] uniqueSeenIds Unique token IDs generated so far (for `repetition_penalty` / `presence_penalty`).
+    /// @param[in] constraint Active strict output grammar, or null for ordinary sampling (REQ-015-02).
     /// @param[in] stepIndex Decode step index used to advance the per-request seeded PRNG.
     /// @return Sampled token ID on success, or `500` `APIError`.
     /// @throws std::bad_alloc if candidate buffer growth fails.
     [[nodiscard]] std::expected<std::uint32_t, herald::types::APIError> sampleNextToken(
-        const herald::types::ChatCompletionRequest& request,
-        std::span<const std::uint32_t> uniqueSeenIds,
-        std::size_t stepIndex);
+        const herald::types::ChatCompletionRequest& request, std::span<const std::uint32_t> uniqueSeenIds,
+        std::size_t stepIndex, const json::JsonConstraint* constraint = nullptr);
 
     /// @brief Builds a normalized `(tokenId, probability)` distribution from active `bufLogits` (`REQ-019-07`).
     /// @details Used by stochastic MTP speculative decoding for exact Leviathan et al. residual resampling.

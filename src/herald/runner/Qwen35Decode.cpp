@@ -380,7 +380,7 @@ std::expected<herald::types::TokenUsage, herald::types::APIError> Qwen35ModelRun
     const TokenCallback& onToken)
 {
     std::lock_guard<std::mutex> lock(m_execMutex);
-    const bool effectiveThinking                       = request.enableThinking.value_or(m_options.enableThinking);
+    const bool effectiveThinking                       = !request.responseFormat.strict && request.enableThinking.value_or(m_options.enableThinking);
     const herald::types::FormattedChatPrompt formatted = herald::types::formatQwen35ChatPrompt(request, effectiveThinking);
     GenerateCtx ctx;
     ctx.request        = &request;

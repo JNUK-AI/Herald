@@ -1,5 +1,6 @@
 // REQ-001-01, REQ-004-02, REQ-007-01, REQ-010.
 #include "RequestRouting.hpp"
+#include "StrictSchema.hpp"
 
 namespace herald::protocol {
 
@@ -478,8 +479,6 @@ namespace {
         return std::unexpected(makeParamError("Parameter 'tool_choice' references undeclared tool '" + wanted + "'", "invalid_value", "tool_choice"));
     }
 
-    /// @brief Parses `response_format.json_schema` and validates its Draft-07 schema (`REQ-015-01`).
-    /// @param[in] rfNode `response_format` JSON object.
     /// @brief Compiles and serialises an optional `response_format.json_schema.schema` (`REQ-015-01`).
     /// @param[in] jsNode Validated `json_schema` object.
     /// @param[in,out] req Destination typed request.
@@ -488,23 +487,33 @@ namespace {
     [[nodiscard]] std::expected<void, herald::types::APIError> compileResponseSchema(const json::Value& jsNode, herald::types::ChatCompletionRequest& req)
     {
         const json::Value* const schemaNode = jsNode.find("schema");
+        if (req.responseFormat.strict && ((schemaNode == nullptr) || !schemaNode->isObject() || !StrictSchema::accepts(*schemaNode))) {
+            return std::unexpected(makeParamError("Strict schema requires a closed object, all properties required and supported keywords", "invalid_schema", "response_format"));
+        }
         if ((schemaNode == nullptr) || schemaNode->isNull()) {
             return { };
         }
         if (!schemaNode->isObject()) {
             return std::unexpected(makeParamError("Parameter 'response_format.json_schema.schema' must be an object", "invalid_schema", "response_format"));
         }
-        const std::expected<json::JsonConstraint, json::ConstraintError> compiled = json::JsonConstraint::fromSchema(*schemaNode);
+        std::expected<json::JsonConstraint, json::ConstraintError> compiled = json::JsonConstraint::fromSchema(*schemaNode);
         if (!compiled) {
             return std::unexpected(makeParamError("Invalid response_format schema: " + compiled.error().detail, "invalid_schema", "response_format"));
         }
         std::expected<std::string, json::SerializeErrorCode> ser = json::serialize(*schemaNode);
-        if (ser.has_value()) {
-            req.responseFormat.schemaJson = std::move(*ser);
+        if (!ser) {
+            return std::unexpected(makeParamError("Cannot serialise response schema", "invalid_schema", "response_format"));
+        }
+        req.responseFormat.schemaJson = std::move(*ser);
+        if (req.responseFormat.strict) {
+            req.responseFormat.grammar.emplace(std::move(*compiled));
         }
         return { };
     }
 
+    /// @brief Parses `response_format.json_schema` and validates its Draft-07 schema (`REQ-015-01`).
+    /// @param[in] rfNode `response_format` JSON object.
+    /// @details REQ-015-01 bounds the schema name before grammar compilation.
     /// @param[in,out] req Destination typed request.
     /// @return Empty expected on success, or `400` `APIError`.
     /// @throws std::bad_alloc if copying strings or compiling schemas fails.
@@ -512,9 +521,9 @@ namespace {
     {
         const json::Value* const jsNode   = rfNode.find("json_schema");
         const json::Value* const nameNode = (jsNode != nullptr) ? jsNode->find("name") : nullptr;
-        const bool badName                = (jsNode == nullptr) || !jsNode->isObject() || (nameNode == nullptr) || !nameNode->isString() || nameNode->asString().empty();
-        if (badName) {
-            return std::unexpected(makeParamError("Parameter 'response_format.json_schema.name' must be a non-empty string", "invalid_value", "response_format"));
+        const bool badName                = (nameNode == nullptr) || !nameNode->isString() || nameNode->asString().empty();
+        if (badName || (nameNode->asString().size() > 64) || (nameNode->asString().find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != std::string::npos)) {
+            return std::unexpected(makeParamError("Parameter 'response_format.json_schema.name' requires 1 to 64 letters, digits, underscores or hyphens", "invalid_value", "response_format"));
         }
         req.responseFormat.type       = herald::types::ResponseFormatType::JsonSchema;
         req.responseFormat.schemaName = nameNode->asString();
@@ -716,6 +725,10 @@ std::expected<herald::types::ChatCompletionRequest, herald::types::APIError> Req
     const std::expected<void, herald::types::APIError> ok2 = parseStopSequences(root, req);
     if (!ok2) {
         return std::unexpected(ok2.error());
+    }
+    const bool activeTools = !req.tools.empty() && (req.toolChoiceMode != herald::types::ToolChoiceMode::None);
+    if (req.responseFormat.strict && (activeTools || !req.stop.empty())) {
+        return std::unexpected(makeParamError("Strict output cannot use active tools or stop sequences", "invalid_value", "response_format"));
     }
     return req;
 }

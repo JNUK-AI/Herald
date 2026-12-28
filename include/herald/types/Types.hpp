@@ -1,6 +1,7 @@
 #pragma once
 
 #include "http/Types.hpp"
+#include "json/Constraint.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -238,7 +239,8 @@ struct ResponseFormat {
     std::optional<std::string> schemaName { }; ///< Required schema identifier when `type == JsonSchema`.
     std::optional<std::string> schemaDescription { }; ///< Optional human-readable schema description.
     std::optional<std::string> schemaJson { }; ///< Optional compact JSON Schema Draft-07 string.
-    bool strict { true }; ///< Enforces strict schema adherence when `true`.
+    std::optional<json::JsonConstraint> grammar; ///< Initial strict grammar copied into each decode session (REQ-015-02).
+    bool strict { false }; ///< Enforces strict schema adherence when `true`.
 };
 
 /// @brief Validated OpenAI chat completion request (`HeraldTypes::ChatCompletionRequest`, `REQ-001-01`).

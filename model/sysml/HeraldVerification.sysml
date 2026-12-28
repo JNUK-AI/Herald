@@ -951,7 +951,7 @@ package HeraldVerification {
             subsystem = "runner";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/protocol/RequestHandler.hpp, src/herald/protocol/RequestHandler.cpp, src/herald/runner/Qwen35Runner.cpp";
+            component = "include/herald/protocol/RequestHandler.hpp, src/herald/protocol/RequestHandler.cpp, src/herald/runner/Qwen35Runner.cpp, src/herald/runner/Qwen4ExpDecode.cpp, src/herald/protocol/StrictSchema.hpp, src/herald/runner/StrictOutput.hpp, src/herald/runner/Qwen35Sampling.cpp, src/herald/runner/Qwen4ExpSampling.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -977,7 +977,7 @@ package HeraldVerification {
             subsystem = "http";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/protocol/RequestHandler.hpp, src/herald/protocol/RequestHandler.cpp";
+            component = "src/herald/protocol/StrictSchema.hpp, src/herald/protocol/RequestHandler.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -989,14 +989,33 @@ package HeraldVerification {
     }
 
     verification def VerifyREQ015_02_StructuredDecoding {
-        doc /* Leaf trace for Qwen3.5 constrained token decoding. */
+        doc /* Check strict token selection in both Qwen runners. */
         @VerificationTrace {
             requirementId = "REQ-015-02";
             parentRequirementId = "REQ-015";
             subsystem = "runner";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "src/herald/runner/Qwen35Runner.cpp";
+            component = "src/herald/runner/Qwen35Runner.cpp, src/herald/runner/Qwen4ExpDecode.cpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "model/tla/HeraldServer.tla";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+            testCategories = "unit";
+            testTargets = "unit_ctest";
+        }
+        subject server : InferenceServer;
+    }
+
+    verification def VerifyREQ015_03_StructuredCompletion {
+        doc /* Check streaming completion and token budget exhaustion in both Qwen runners. */
+        @VerificationTrace {
+            requirementId = "REQ-015-03";
+            parentRequirementId = "REQ-015";
+            subsystem = "runner";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "src/herald/runner/StrictOutput.hpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";

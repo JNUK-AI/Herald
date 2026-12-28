@@ -1,6 +1,8 @@
 // REQ-005-03, REQ-006-01, REQ-007-01, REQ-008, REQ-009, REQ-018-04.
 #include "Qwen35DecodeUtils.hpp"
 
+#include "StrictOutput.hpp"
+
 namespace herald::runner {
 
 void Qwen35ModelRunner::ensureVocabPiecesCached()
@@ -151,6 +153,9 @@ std::expected<void, herald::types::APIError> Qwen35ModelRunner::selectFullVocabH
             ? applyHostLogitPenalty(logits[i], ctx.params->repetitionPenalty, ctx.params->presencePenalty, ctx.hasRepPenalty, ctx.hasPenalty)
             : logits[i];
         outCandidates.push_back(SampleCandidate { .logit = val, .id = id });
+    }
+    if (outCandidates.empty() && (ctx.constraint != nullptr)) {
+        return std::unexpected(runnerError("No legal response token"));
     }
     if (outCandidates.empty()) {
         const std::optional<std::uint32_t> eosId = m_tokenizer ? m_tokenizer->eosTokenId() : std::nullopt;
@@ -459,11 +464,16 @@ std::expected<void, herald::types::APIError> Qwen35ModelRunner::initGenerateCons
     bool toolsActive,
     bool effectiveThinking)
 {
+    if (ctx.request->responseFormat.strict && (!ctx.request->responseFormat.grammar || toolsActive)) {
+        return std::unexpected(runnerError("Missing strict response grammar"));
+    }
     if (toolsActive || (ctx.request->responseFormat.type == herald::types::ResponseFormatType::Text)) {
         return { };
     }
     ensureVocabPiecesCached();
-    if ((ctx.request->responseFormat.type == herald::types::ResponseFormatType::JsonObject) || !ctx.request->responseFormat.schemaJson) {
+    if (ctx.request->responseFormat.grammar) {
+        ctx.jsonConstraint = ctx.request->responseFormat.grammar;
+    } else if ((ctx.request->responseFormat.type == herald::types::ResponseFormatType::JsonObject) || !ctx.request->responseFormat.schemaJson) {
         ctx.jsonConstraint.emplace(json::JsonConstraint::jsonObject());
     } else {
         const std::expected<json::Value, json::ParseError> parsed = json::parse(*ctx.request->responseFormat.schemaJson);
@@ -529,6 +539,9 @@ std::expected<void, herald::types::APIError> Qwen35ModelRunner::emitDecodedToken
     const std::expected<std::string, std::string> piece = decodeTokenPreservingTags(*m_tokenizer, nextId);
     if (!piece) {
         return std::unexpected(runnerError(piece.error()));
+    }
+    if (ctx.request->responseFormat.strict) {
+        return emitStrictContent(*ctx.jsonConstraint, ctx.accumulated, *piece, *ctx.onToken, StrictFinish { ctx.reason, ctx.cancelled, ctx.stopLoop });
     }
     std::string emit = *piece;
     ctx.accumulated.append(emit);

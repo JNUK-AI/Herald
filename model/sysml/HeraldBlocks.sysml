@@ -245,6 +245,9 @@ package HeraldBlocks {
         assert satisfy requirement req013 : ToolCallingRequirement by tool_calling;
         assert satisfy requirement req014 : BoundedAdmissionQueueRequirement by admission_queue;
         assert satisfy requirement req015 : StructuredOutputsRequirement by structured_outputs;
+        assert satisfy requirement req015_01 : StructuredOutputValidation by structured_outputs;
+        assert satisfy requirement req015_02 : StructuredOutputDecoding by structured_outputs;
+        assert satisfy requirement req015_03 : StructuredOutputCompletion by structured_outputs;
         assert satisfy requirement req016 : ReasoningContentExtractionRequirement by reasoning_extraction;
         assert satisfy requirement req017 : HttpTransportErgonomicsRequirement by http_transport;
         assert satisfy requirement req018 : OperationalTelemetryRequirement by operational_telemetry;

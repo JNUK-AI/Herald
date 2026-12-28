@@ -265,8 +265,10 @@
               "type": "object",
               "additionalProperties": false,
               "required": ["name"],
+              "if": { "required": ["strict"], "properties": { "strict": { "const": true } } },
+              "then": { "required": ["schema"], "properties": { "schema": { "type": "object" } } },
               "properties": {
-                "name": { "type": "string", "minLength": 1 },
+                "name": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9_-]+$" },
                 "description": {
                   "anyOf": [
                     { "type": "string" },

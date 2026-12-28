@@ -63,6 +63,37 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 
 Add `"stream": true` to the JSON body to stream tokens over `SSE`. Point any OpenAI-compatible client or `SDK` at base URL `http://127.0.0.1:8080/v1`.
 
+## Strict structured output
+
+Set `response_format` in a chat completion request to constrain Qwen3.5 or Qwen4 to a JSON schema.
+
+```json
+{
+  "model": "local",
+  "messages": [{"role": "user", "content": "Is 17 prime?"}],
+  "response_format": {
+    "type": "json_schema",
+    "json_schema": {
+      "name": "primality",
+      "strict": true,
+      "schema": {
+        "type": "object",
+        "properties": {"prime": {"type": "boolean"}},
+        "required": ["prime"],
+        "additionalProperties": false
+      }
+    }
+  }
+}
+```
+
+Read the JSON text from `choices[0].message.content`. For streaming, concatenate `delta.content` values. Parse the result only when `finish_reason` is `stop`. A `length` result can contain incomplete JSON.
+
+- Use an object at the root. List every property in `required` and set `additionalProperties` to `false` on each object. Each object can have up to 64 properties.
+- Use scalar types, nullable type pairs, nested objects, arrays with `items`, nested `anyOf` or local references to typed entries in the root `$defs`.
+- Use `minimum` and `maximum` for numbers and `minItems` and `maxItems` for arrays. Single scalar types also accept `const` or `enum` with up to 64 values.
+- Herald rejects unsupported assertions, active tools and custom stop sequences with HTTP 400. Strict decoding disables thinking and speculative decoding. Qwen4 filters vocabulary scores on the host, which can reduce throughput.
+
 ## HTTP Endpoints
 
 | Method & Path | Purpose |

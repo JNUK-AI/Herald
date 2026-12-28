@@ -300,12 +300,17 @@ FormattedChatPrompt formatQwen4ChatPrompt(const ChatCompletionRequest& request, 
 {
     FormattedChatPrompt result;
     std::string& out              = result.fullPrompt;
-    const std::string_view effort = resolveQwen4Effort(request, enableThinking);
+    const std::string_view effort = request.responseFormat.strict ? std::string_view { "off" } : resolveQwen4Effort(request, enableThinking);
     const bool toolsActive        = !request.tools.empty() && (request.toolChoiceMode != ToolChoiceMode::None);
 
     out.append("<|im_start|>system\nReasoning effort is set to ");
     out.append(effort);
     out.push_back('.');
+    // REQ-015-02. Include the contract in the cached system prefix.
+    if (request.responseFormat.strict && request.responseFormat.schemaJson.has_value()) {
+        out.append("\n\nRespond ONLY with valid JSON conforming to the following JSON Schema:\n");
+        out.append(*request.responseFormat.schemaJson);
+    }
     if (toolsActive) {
         appendQwen4ToolsSection(request, out);
     }

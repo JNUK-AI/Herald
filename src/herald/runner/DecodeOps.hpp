@@ -14,6 +14,16 @@ struct DecodeOps {
 
     /// @brief Mutable state threaded across prefill and decode for one request (`REQ-019-07`).
     struct SessionCtx {
+        /// @brief Access the active strict grammar.
+        /// @details REQ-015-02 leaves unconstrained sampling unchanged.
+        /// @return Session grammar or null.
+        /// @throws None (noexcept).
+        [[nodiscard]] const json::JsonConstraint* activeGrammar() const noexcept
+        {
+            return constraint ? &*constraint : nullptr;
+        }
+
+        std::optional<json::JsonConstraint> constraint; ///< Per-request REQ-015-02 grammar state.
         const herald::types::ChatCompletionRequest* request { nullptr };
         const ModelRunner::TokenCallback* onToken { nullptr };
         std::vector<std::uint32_t> promptIds;
@@ -55,8 +65,9 @@ struct DecodeOps {
     [[nodiscard]] static std::expected<std::uint32_t, herald::types::APIError> selectGreedyToken(Qwen4ExpModelRunner& runner);
     [[nodiscard]] static std::expected<LogitPairVec, herald::types::APIError> gatherTopKCandidates(Qwen4ExpModelRunner& runner, std::size_t topK, float effTemp);
     [[nodiscard]] static std::expected<LogitPairVec, herald::types::APIError> gatherTopKTp(Qwen4ExpModelRunner& runner, std::size_t k, float effTemp);
-    [[nodiscard]] static std::expected<LogitPairVec, herald::types::APIError> gatherFullVocabCandidates(Qwen4ExpModelRunner& runner, std::size_t topK, float effTemp);
-    [[nodiscard]] static std::expected<LogitPairVec, herald::types::APIError> gatherCandidates(Qwen4ExpModelRunner& runner, const SamplingSettings& cfg, float effTemp);
+    [[nodiscard]] static std::expected<LogitPairVec, herald::types::APIError> gatherFullVocabCandidates(Qwen4ExpModelRunner& runner, std::size_t topK, float effTemp, const json::JsonConstraint* constraint = nullptr);
+    static void filterStrict(Qwen4ExpModelRunner& runner, LogitPairVec& candidates, std::size_t keep, const json::JsonConstraint& constraint);
+    [[nodiscard]] static std::expected<LogitPairVec, herald::types::APIError> gatherCandidates(Qwen4ExpModelRunner& runner, const SamplingSettings& cfg, float effTemp, const json::JsonConstraint* constraint = nullptr);
     [[nodiscard]] static std::pair<std::size_t, std::size_t> findLongestCachedPrefix(const Qwen4ExpModelRunner& runner, std::span<const std::uint32_t> promptIds) noexcept;
     [[nodiscard]] static std::expected<std::size_t, herald::types::APIError> resolvePrefix(Qwen4ExpModelRunner& runner, std::span<const std::uint32_t> promptIds);
     [[nodiscard]] static std::expected<std::size_t, herald::types::APIError> restoreMatchedSnapshot(Qwen4ExpModelRunner& runner, std::size_t bestIdx, std::size_t bestLen);

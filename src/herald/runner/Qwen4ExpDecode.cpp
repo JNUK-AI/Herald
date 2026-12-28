@@ -9,6 +9,10 @@ auto DecodeOps::prepareDecodeSession(
     Qwen4ExpModelRunner& runner,
     SessionCtx& ctx) -> std::expected<void, herald::types::APIError>
 {
+    ctx.constraint = ctx.request->responseFormat.grammar;
+    if (ctx.request->responseFormat.strict && !ctx.constraint) {
+        return std::unexpected(detail::runnerError("Missing strict response grammar", "invalid_schema"));
+    }
     const std::chrono::steady_clock::time_point prefillStart           = std::chrono::steady_clock::now();
     const std::expected<std::size_t, herald::types::APIError> startPos = resolvePrefix(runner, ctx.promptIds);
     if (!startPos) {
@@ -43,6 +47,10 @@ auto DecodeOps::runDecodeDispatch(
     Qwen4ExpModelRunner& runner,
     SessionCtx& ctx) -> std::expected<void, herald::types::APIError>
 {
+    // REQ-015-02. Speculative verification has no per-draft grammar state.
+    if (ctx.constraint) {
+        return runStandardLoop(runner, ctx);
+    }
     const float reqTemp    = static_cast<float>(ctx.request->temperature.value_or(0.7));
     const bool isGreedy    = (reqTemp <= 0.0F);
     const bool dflashOn    = runner.dflashActive();
@@ -153,43 +161,62 @@ std::expected<void, herald::types::APIError> Qwen4ExpModelRunner::buildSamplingD
     return { };
 }
 
-std::expected<std::uint32_t, herald::types::APIError> Qwen4ExpModelRunner::sampleNextToken(
-    const herald::types::ChatCompletionRequest& request,
-    std::span<const std::uint32_t> uniqueSeenIds,
-    std::size_t stepIndex)
+/// @brief Sample from the retained legal vocabulary.
+/// @details REQ-015-02 preserves seeded sampling after grammar filtering.
+/// @param[in] cand Ranked legal candidates.
+/// @param[in] cfg Sampling settings.
+/// @param[in] request Request with optional seed.
+/// @param[in] stepIndex Generated token count.
+/// @param[in,out] rng Default random source.
+/// @return Selected token identifier.
+/// @throws std::bad_alloc on probability allocation.
+/// @satisfies REQ-015-02
+static std::uint32_t drawCandidate(const LogitPairVec& cand, const SamplingSettings& cfg, const herald::types::ChatCompletionRequest& request, std::size_t stepIndex, std::mt19937_64& rng)
 {
-    const SamplingSettings cfg = extractSampling(request, !uniqueSeenIds.empty());
-    // REQ-019-17. Partition maxima suffice for unpenalised greedy selection.
-    if (!m_devices.front().tailLogits.empty() && !cfg.hasPenalties && (cfg.temperature <= 0.0F)) {
-        return DecodeOps::selectPartitionWinner(m_devices[m_outputDeviceIdx], m_devices.front(), m_lmHead.rows);
-    }
-    const std::expected<void, herald::types::APIError> pen = prepareSamplingLogits(request, uniqueSeenIds);
-    if (!pen) {
-        return std::unexpected(pen.error());
-    }
-    if (cfg.temperature <= 0.0F) {
-        return DecodeOps::selectGreedyToken(*this);
-    }
-    const std::expected<LogitPairVec, herald::types::APIError> cand = DecodeOps::gatherCandidates(*this, cfg, cfg.temperature);
-    if (!cand) {
-        return std::unexpected(cand.error());
-    }
-    const std::vector<double> probs = computeTruncatedProbs(*cand, cfg.minP, cfg.topP);
+    const std::vector<double> probs = computeTruncatedProbs(cand, cfg.minP, cfg.topP);
     const double renorm             = std::accumulate(probs.begin(), probs.end(), 0.0);
     std::mt19937_64 localRng;
     if (request.seed) {
         localRng.seed(static_cast<std::uint64_t>(*request.seed) + stepIndex);
     }
     std::uniform_real_distribution<double> dist(0.0, renorm);
-    const double target = dist(request.seed ? localRng : m_rng);
+    const double target = dist(request.seed ? localRng : rng);
     double run          = 0.0;
     for (std::size_t i = 0; i < probs.size(); ++i) {
         run += probs[i];
         if (run >= target) {
-            return (*cand)[i].second;
+            return cand[i].second;
         }
     }
-    return (*cand)[probs.size() - 1].second;
+    return cand[probs.size() - 1].second;
+}
+
+std::expected<std::uint32_t, herald::types::APIError> Qwen4ExpModelRunner::sampleNextToken(
+    const herald::types::ChatCompletionRequest& request,
+    std::span<const std::uint32_t> uniqueSeenIds,
+    std::size_t stepIndex, const json::JsonConstraint* constraint)
+{
+    const SamplingSettings cfg = extractSampling(request, !uniqueSeenIds.empty());
+    // REQ-019-17. Partition maxima suffice for unpenalised greedy selection.
+    if ((constraint == nullptr) && !m_devices.front().tailLogits.empty() && !cfg.hasPenalties && (cfg.temperature <= 0.0F)) {
+        return DecodeOps::selectPartitionWinner(m_devices[m_outputDeviceIdx], m_devices.front(), m_lmHead.rows);
+    }
+    const std::expected<void, herald::types::APIError> pen = prepareSamplingLogits(request, uniqueSeenIds);
+    if (!pen) {
+        return std::unexpected(pen.error());
+    }
+    const bool greedy = cfg.temperature <= 0.0F;
+    if (greedy && (constraint == nullptr)) {
+        return DecodeOps::selectGreedyToken(*this);
+    }
+    const std::expected<LogitPairVec, herald::types::APIError> cand = DecodeOps::gatherCandidates(*this, cfg, cfg.temperature, constraint);
+    if (!cand) {
+        return std::unexpected(cand.error());
+    }
+    if (greedy) {
+        return cand->front().second;
+    }
+    return drawCandidate(*cand, cfg, request, stepIndex, m_rng);
 }
 
 std::expected<ModelRunner::GenerationOutput, herald::types::APIError> Qwen4ExpModelRunner::generate(

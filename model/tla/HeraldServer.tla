@@ -463,6 +463,16 @@ REQ006_FinishReasonInv ==
     (response_valid /\ http_path = "/v1/chat/completions") =>
         finish_reason \in FinishReasons
 
+(* REQ-015-03. A strict prefix may exhaust the budget but cannot signal normal completion. *)
+StrictFinish(complete, exhausted) ==
+    IF complete THEN "stop" ELSE IF exhausted THEN "length" ELSE "continue"
+
+REQ015_StrictFinishInv ==
+    \A complete, exhausted \in BOOLEAN :
+        LET result == StrictFinish(complete, exhausted)
+        IN /\ (result = "stop") <=> complete
+           /\ (result = "length") <=> (exhausted /\ ~complete)
+
 NoErrorAfterSSECommitInv ==
     headers_sent => pc # "SendError"
 

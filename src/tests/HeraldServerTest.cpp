@@ -289,10 +289,11 @@ void appendGgufStr(std::vector<std::byte>& buf, std::string_view s)
 }
 
 /// @brief Builds a tiny synthetic 4-layer Qwen3.5 GGUF v3 model (3 DeltaNet + 1 GQA, optional MTP) for offline testing (`REQ-009`).
+/// @param[in] strictTokens Provide a three-token structured response for REQ-015-02.
 /// @param[in] includeMtp When `true`, appends a `blk.4` NextN/MTP layer with `Q8_0` `eh_proj` weights.
 /// @return Complete GGUF v3 binary image.
 /// @throws std::bad_alloc if buffer allocation fails.
-std::vector<std::byte> buildSyntheticQwen35Gguf(bool includeMtp = false)
+std::vector<std::byte> buildSyntheticQwen35Gguf(bool includeMtp = false, bool strictTokens = false)
 {
     constexpr std::uint32_t layers    = 4;
     constexpr std::uint32_t hidden    = 16;
@@ -408,10 +409,13 @@ std::vector<std::byte> buildSyntheticQwen35Gguf(bool includeMtp = false)
         addTensor(p + "attn_output.weight", { qHeads * headDim, hidden }, 0.02F);
     }
 
-    const std::vector<std::string> vocabTokens {
+    std::vector<std::string> vocabTokens {
         "h", "i", "o", "k", " ", "\xC4\xA0", "\xC4\x8A",
         "<|endoftext|>", "<|im_start|>", "<|im_end|>", "<think>", "</think>"
     };
+    if (strictTokens) {
+        vocabTokens = { "h", "i", R"({"items":[{"ok":)", "true", "}]}", "x", "y", "<|endoftext|>", "<|im_start|>", "<|im_end|>", "<think>", "</think>" };
+    }
     const std::vector<std::int32_t> vocabTypes { 1, 1, 1, 1, 1, 1, 1, 3, 3, 3, 4, 4 };
 
     std::vector<std::byte> buf;
@@ -1820,6 +1824,8 @@ void testStructuredOutputs()
 
     // 1. Reject invalid response_format shapes with 400 Bad Request.
     for (const std::string_view badBody : {
+             R"({"model":"qwen3.5","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_schema","json_schema":{"name":"missing","strict":true}}})",
+             R"({"model":"qwen3.5","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_schema","json_schema":{"name":"bad name"}}})",
              R"({"model":"qwen3.5","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"xml"}})",
              R"({"model":"qwen3.5","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_schema"}})",
              R"({"model":"qwen3.5","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_schema","json_schema":{"name":""}}})",
@@ -2406,6 +2412,7 @@ void testOperationalTelemetry()
 /// @brief Options for constructing synthetic `qwen4exp` GGUF v3 unit test fixtures (`REQ-019-01`, `REQ-019-06`).
 /// @satisfies REQ-019-01
 struct SyntheticQwen4Opts {
+    bool strictTokens { false }; ///< Supply structured response tokens (REQ-015-02).
     std::uint32_t qHeads { 2 }; ///< Query head count for full-attention layers.
     std::uint32_t kvHeads { 1 }; ///< Key/value head count for full-attention layers.
     std::uint32_t ssmRank { 2 }; ///< DeltaNet recurrent time-step rank.
@@ -2643,10 +2650,13 @@ std::vector<std::byte> buildSyntheticQwen4ExpGguf(const SyntheticQwen4Opts& opts
             pushStr(s);
     };
 
-    const std::vector<std::string> tokens = {
+    std::vector<std::string> tokens = {
         "h", "i", " ", "o", "k", "<|im_start|>", "<|im_end|>", "\n"
     };
 
+    if (opts.strictTokens) {
+        tokens = { "h", "i", R"({"items":[{"ok":)", "true", "}]}", "<|im_start|>", "<|im_end|>", "x" };
+    }
     std::uint64_t kvCount = 32U + (withQsa ? 4U : 0U);
     pushU32(0x46554747U); // "GGUF"
     pushU32(3U);
@@ -2722,6 +2732,60 @@ std::vector<std::byte> buildSyntheticQwen4ExpGguf(std::uint32_t qHeads = 2, std:
         .withMtp         = withMtp,
         .withQsa         = withQsa,
         .bf16Projections = false });
+}
+
+/// @brief Exercise strict decoding through the real HTTP and CPU sampling paths.
+/// @details REQ-015-02 includes token budget exhaustion and streaming.
+/// @param[in] runner Synthetic model with one representable structured answer.
+/// @throws std::bad_alloc on allocation failure.
+/// @satisfies REQ-015-03
+void checkStrictDecode(herald::runner::ModelRunner& runner)
+{
+    herald::server::InferenceServer server(runner);
+    const std::string prefix = R"({"model":"local","messages":[{"role":"user","content":"hi"}],"top_k":1,"response_format":{"type":"json_schema","json_schema":{"name":"result","strict":true,"schema":)";
+    const std::string schema = R"({"type":"object","properties":{"items":{"type":"array","minItems":1,"items":{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false}}},"required":["items"],"additionalProperties":false})";
+    const std::string body   = prefix + schema + "}},";
+    const auto response      = server.handleRawRequest(makePostRequest(body + R"("temperature":0,"max_tokens":3})"));
+    expect(response.status == http::StatusCode::Ok, "strict greedy response");
+    const auto envelope = json::parse(extractBody(response.wireBytes));
+    expect(envelope.has_value(), "strict response envelope");
+    const auto& choice = envelope->find("choices")->asArray().front();
+    expect(choice.find("finish_reason")->asString() == "stop", "complete on final permitted token");
+    expect(choice.find("message")->find("content")->asString() == R"({"items":[{"ok":true}]})", "nested strict JSON matches");
+    const std::string referenced = R"({"type":"object","$defs":{"flag":{"type":"boolean","enum":[true]}},"properties":{"items":{"type":"array","items":{"type":"object","properties":{"ok":{"anyOf":[{"$ref":"#/$defs/flag"},{"type":"null"}]}},"required":["ok"],"additionalProperties":false}}},"required":["items"],"additionalProperties":false})";
+    const auto refReply          = server.handleRawRequest(makePostRequest(prefix + referenced + R"(}},"max_tokens":3})"));
+    expect(refReply.wireBytes.contains(R"("finish_reason":"stop")"), "strict local references and anyOf");
+    const auto incompatible = server.handleRawRequest(makePostRequest(body + R"("stop":"true"})"));
+    expect(incompatible.status == http::StatusCode::BadRequest, "stop cannot truncate strict output");
+    const auto shortReply = server.handleRawRequest(makePostRequest(body + R"("max_tokens":1})"));
+    expect(shortReply.wireBytes.contains(R"("finish_reason":"length")"), "strict truncation reports length");
+    const auto stream = server.handleRawRequest(makePostRequest(body + R"("stream":true,"temperature":0.8,"max_tokens":4})"));
+    expect(stream.wireBytes.contains(R"("content":"true")") && stream.wireBytes.contains(R"("finish_reason":"stop")") && stream.wireBytes.contains("data: [DONE]"), "strict sampling streams legal deltas");
+    for (const std::string_view bad : { "null", R"({"type":"string"})", R"({"type":"object","properties":{},"required":[]})",
+             R"({"type":"object","properties":{"x":{"type":"string"}},"required":[],"additionalProperties":false})",
+             R"({"type":"object","properties":{"x":{"type":"string","pattern":"a"}},"required":["x"],"additionalProperties":false})" }) {
+        const auto invalid = server.handleRawRequest(makePostRequest(prefix + std::string(bad) + "}}}"));
+        expect(invalid.status == http::StatusCode::BadRequest, "unsupported strict schema rejected before dispatch");
+    }
+}
+
+/// @brief Verify strict output with both synthetic Qwen runners.
+/// @details REQ-015-02 uses CPU inference with thinking enabled by default.
+/// @throws std::bad_alloc on allocation failure.
+/// @satisfies REQ-015-03
+void testStrictDecode()
+{
+    auto cpu          = std::make_shared<compute::CpuBackend>();
+    const auto bytes4 = buildSyntheticQwen4ExpGguf(SyntheticQwen4Opts { .strictTokens = true });
+    auto q4           = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(bytes4, cpu,
+        herald::runner::Qwen4ExpRunnerOptions { .maxConcurrent = 1, .maxContextTokens = 512, .enableThinking = true, .moeThreads = 1 });
+    expect(q4.has_value(), "load strict Qwen4");
+    checkStrictDecode(**q4);
+    const auto bytes35 = buildSyntheticQwen35Gguf(false, true);
+    auto q35           = herald::runner::Qwen35ModelRunner::loadFromBuffer(bytes35, cpu,
+        herald::runner::Qwen35RunnerOptions { .maxConcurrent = 1, .maxContextTokens = 512, .enableThinking = true });
+    expect(q35.has_value(), "load strict Qwen3.5");
+    checkStrictDecode(**q35);
 }
 
 /// @brief Verifies synthetic `qwen4exp` loading, forward pass, usage accounting, and cleanup (`REQ-019-01`).
@@ -4955,6 +5019,7 @@ int main()
     testHttpTransportErgonomics();
     testOperationalTelemetry();
     testPipelineLayerPlacementOverflow();
+    testStrictDecode();
     testQwen4ExpSyntheticForward();
     testQwen4ExpMtpEquivalence();
     testQwen4ExpQsaSparseAttention();

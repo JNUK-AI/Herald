@@ -418,7 +418,7 @@ def test_response_format_schemas_req015():
                 "schema": {
                     "type": "object",
                     "properties": {"name": {"type": "string"}, "age": {"type": "integer"}},
-                    "required": ["name"],
+                    "required": ["name", "age"],
                     "additionalProperties": False,
                 },
                 "strict": True,
@@ -447,6 +447,9 @@ def test_response_format_schemas_req015():
         {"type": "xml"},
         {"type": "json_schema"},
         {"type": "json_schema", "json_schema": {"name": ""}},
+        {"type": "json_schema", "json_schema": {"name": "bad name"}},
+        {"type": "json_schema", "json_schema": {"name": "answer", "strict": True}},
+        {"type": "json_schema", "json_schema": {"name": "answer", "strict": True, "schema": None}},
         {"type": "text", "extra": 1},
     ):
         with pytest.raises(fastjsonschema.JsonSchemaException):
