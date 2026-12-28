@@ -2451,6 +2451,132 @@ package HeraldVerification {
             verify req019_18 : Qwen4PartitionGather;
         }
     }
+    verification def VerifyREQ019_19_Qwen4DecodeUpload {
+        doc /* Exercise Qwen4DecodeUpload through runner tests. */
+        @VerificationTrace {
+            requirementId = "REQ-019-19";
+            parentRequirementId = "REQ-019";
+            subsystem = "runner";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "src/herald/runner/Qwen4ExpForward.cpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "model/tla/PrefixCacheSync.tla";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+            testCategories = "unit";
+            testTargets = "unit_ctest";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req019_19 : Qwen4DecodeUpload;
+        }
+    }
+    verification def VerifyREQ019_20_Qwen4PartitionCandidates {
+        doc /* Exercise Qwen4PartitionCandidates through runner tests. */
+        @VerificationTrace {
+            requirementId = "REQ-019-20";
+            parentRequirementId = "REQ-019";
+            subsystem = "runner";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "src/herald/runner/Qwen4ExpSampling.cpp, src/herald/runner/Qwen4ExpDecode.cpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "model/tla/PrefixCacheSync.tla";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+            testCategories = "unit";
+            testTargets = "unit_ctest";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req019_20 : Qwen4PartitionCandidates;
+        }
+    }
+    verification def VerifyREQ019_21_Qwen4PenaltyHistory {
+        doc /* Exercise Qwen4PenaltyHistory through runner tests. */
+        @VerificationTrace {
+            requirementId = "REQ-019-21";
+            parentRequirementId = "REQ-019";
+            subsystem = "runner";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "src/herald/runner/Qwen4ExpDecode.cpp, src/herald/runner/Qwen4ExpPrefill.cpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "model/tla/PrefixCacheSync.tla";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+            testCategories = "unit";
+            testTargets = "unit_ctest";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req019_21 : Qwen4PenaltyHistory;
+        }
+    }
+    verification def VerifyREQ019_22_Qwen4CandidateBudget {
+        doc /* Exercise Qwen4CandidateBudget through runner tests. */
+        @VerificationTrace {
+            requirementId = "REQ-019-22";
+            parentRequirementId = "REQ-019";
+            subsystem = "runner";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "src/herald/runner/Qwen4ExpPipeline.cpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "model/tla/PrefixCacheSync.tla";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+            testCategories = "unit";
+            testTargets = "unit_ctest";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req019_22 : Qwen4CandidateBudget;
+        }
+    }
+    verification def VerifyREQ019_23_Qwen4VocabularyBalance {
+        doc /* Exercise Qwen4VocabularyBalance through runner tests. */
+        @VerificationTrace {
+            requirementId = "REQ-019-23";
+            parentRequirementId = "REQ-019";
+            subsystem = "runner";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "src/herald/runner/Qwen4ExpPipeline.cpp, src/herald/runner/RunnerInitOps.hpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "model/tla/PrefixCacheSync.tla";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+            testCategories = "unit";
+            testTargets = "unit_ctest";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req019_23 : Qwen4VocabularyBalance;
+        }
+    }
+    verification def VerifyREQ019_24_Qwen4BoundarySubmission {
+        doc /* Exercise Qwen4BoundarySubmission through runner tests. */
+        @VerificationTrace {
+            requirementId = "REQ-019-24";
+            parentRequirementId = "REQ-019";
+            subsystem = "runner";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "src/herald/runner/Qwen4ExpForward.cpp, src/herald/runner/ForwardOps.hpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "model/tla/PrefixCacheSync.tla";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+            testCategories = "unit";
+            testTargets = "unit_ctest";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req019_24 : Qwen4BoundarySubmission;
+        }
+    }
 
     verification def VerifyREQ021_04_DFlashWeightAccess {
         doc /* Exercise DFlashWeightAccess through runner tests. */

@@ -77,3 +77,63 @@ The affected operations accounted for about 2.095 ms in the archived trace.
 They still read 356,515,840 packed weight bytes per token. Reaching 60 tokens/s
 from 46.36 requires a 4.90 ms reduction per token. A [guarded headless run](QWEN4_HEADLESS.md)
 is necessary to measure the combined throughput and check device results.
+
+## Follow-up on recurrent layers
+
+The [decode budget](QWEN4_DECODE_BUDGET.md) separates recurrent and
+attention calls by the preceding kernel. Recurrent calls took a median
+51.08 and 71.32 µs on the two stages. Attention calls took 36.04 and
+36.68 µs respectively. These events predate both versions of the
+dedicated kernel. They cannot identify a specific memory stall.
+
+Both callers supply the same dimensions and encoding. The backend has
+no producer identifier. The revised kernel shares scales on all 30
+recurrent and ten attention projections. The existing dispatch, packed
+weights, activation buffers and reduction tree stay unchanged.
+
+### Share two scales within each group of four lanes
+
+Each group of eight lanes consumes one 34-byte block per row per iteration.
+Two groups of four lanes cover that block. Each lane in a quartet loads
+the two 16-bit scale fields for one of four consecutive iterations.
+A register permutation broadcasts the pair to the quartet. The kernel
+converts each half to FP32 before use.
+
+For lane $l$ and iteration $i$, the source lane is
+$4\lfloor l/4\rfloor + (i \bmod 4)$. Both lanes belong to the same
+eight-lane group. The source therefore reads the original block
+$\lfloor l/8\rfloor + 4i$ for each row. The last block is 127.
+The two scale reads retain two-byte alignment.
+
+### Offline evidence
+
+The comparison uses VictoriOS `a395605` as the baseline and the same
+compiler options as above. Counts cover eight passes through the loop
+for one pair of rows on gfx1200.
+
+| Assembly measure | Dedicated | Shared scales |
+|---|---:|---:|
+| Global scale loads | 64 | 16 |
+| All global loads | 160 | 112 |
+| Load wait instructions | 120 | 72 |
+| Quad permutations | 0 | 32 |
+| Vector registers | 66 | 59 |
+| Compiler occupancy | 16 | 16 |
+| Scratch bytes | 0 | 0 |
+
+The instruction counts exclude loop setup. The matrix still occupies
+8,912,896 bytes. The compiler emitted fewer dual instructions and the
+new scale loads span several blocks. Cache behaviour and scheduling
+can offset the reduction in load instructions.
+
+The OpenCL temporal model checks the source lane and final scale
+addresses. A host test checks all 1,024 combinations of lane and
+iteration. The CPU comparison used the two dedicated kernel bodies,
+emulated quad permutations and the same seed and matrices as above.
+All 61,440 recurrent and 20,480 attention outputs matched bit for bit.
+The guard checks rejected invalid dimensions, an excess group and the
+wrong local width before accessing memory.
+
+No GPU measurement covers this change. Compare the two producers
+separately at the same layer split in a future headless run. Check
+both output parity and end-to-end latency before claiming a gain.

@@ -2,6 +2,7 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "$id": "https://herald.local/schemas/chat_completion_request.schema.json",
   "title": "ChatCompletionRequest",
+  "$comment": "REQ-019-19 preserves decode inputs internally without requiring a client transfer option. REQ-019-23 and REQ-019-24 leave the request contract unchanged.",
   "description": "OpenAI-compatible request payload for POST /v1/chat/completions.",
   "type": "object",
   "additionalProperties": false,
@@ -138,6 +139,7 @@
       ]
     },
     "top_k": {
+      "$comment": "REQ-019-20 preserves global candidate order when devices split the vocabulary.",
       "anyOf": [
         { "type": "integer", "minimum": 1 },
         { "type": "null" }

@@ -1,6 +1,8 @@
 // REQ-001-01, REQ-002-01, REQ-003-01, REQ-004-01, REQ-005-01, REQ-006-01, REQ-007-02, REQ-009, REQ-010, REQ-011, REQ-021-01.
 #include "../herald/runner/DecodeOps.hpp"
+#include "../herald/runner/ForwardOps.hpp"
 #include "../herald/runner/Qwen4ExpBatchUtils.hpp"
+#include "../herald/runner/RunnerInitOps.hpp"
 #include "compute/CpuBackend.hpp"
 #include "gguf/Quant.hpp"
 #include "gguf/Types.hpp"
@@ -3530,6 +3532,112 @@ void testQwen4ExpSpillPlacement()
     expect((*spill)->placementSummary().contains("reason=layer_placement"), "host fallback reports placement reason");
 }
 
+/// @brief Check exact candidate order on uneven vocabulary partitions.
+/// @details REQ-019-20 covers ties across the cut, local truncation, temperature scaling and a failed peer.
+/// @throws std::bad_alloc if CPU scratch allocation fails.
+/// @satisfies REQ-019-20
+void testPartitionCandidates()
+{
+    using Ops = herald::runner::DecodeOps;
+    Ops::DeviceSlot out;
+    Ops::DeviceSlot peer;
+    peer.tailLogits.resize(3);
+    const std::array<float, 8> scores { 2, -1, 3, 2, 1, 3, 5, 2 };
+    constexpr std::size_t cut = 5;
+    for (auto* slot : { &out, &peer }) {
+        slot->backend     = std::make_shared<compute::CpuBackend>();
+        const auto rows   = (slot == &out) ? std::span(scores).first(cut) : std::span(scores).subspan(cut);
+        slot->bufLogits   = slot->backend->allocate(rows.size_bytes()).value();
+        slot->bufTopKVals = slot->backend->allocate(rows.size_bytes()).value();
+        slot->bufTopKIds  = slot->backend->allocate(rows.size_bytes()).value();
+        expect(slot->backend->upload(slot->bufLogits, std::as_bytes(rows)).has_value(), "upload candidate rows");
+    }
+    const std::array<std::uint32_t, 8> order { 6, 2, 5, 0, 3, 7, 4, 1 };
+    for (std::size_t k = 1; k <= scores.size(); ++k) {
+        const auto result = Ops::gatherPartitionTopK(out, peer, cut, k, 0.7F);
+        expect(result && (result->size() == k), "merge bounded candidates");
+        for (std::size_t i = 0; i < k; ++i) {
+            expect((*result)[i] == herald::runner::LogitPair { scores[order[i]] / 0.7F, order[i] }, "global candidate order and exact scaling");
+        }
+    }
+    expect(!Ops::gatherPartitionTopK(out, peer, cut, 0, 1.0F), "reject empty selection");
+    expect(!Ops::gatherPartitionTopK(out, peer, cut, 257, 1.0F), "reject excessive selection");
+    expect(peer.backend->free(peer.bufLogits).has_value(), "release peer rows");
+    expect(!Ops::gatherPartitionTopK(out, peer, cut, 2, 1.0F), "reject failed peer selection");
+    expect(out.backend->free(out.bufLogits).has_value(), "release output rows");
+    for (auto* slot : { &out, &peer }) {
+        expect(slot->backend->free(slot->bufTopKVals).has_value(), "release candidate scores");
+        expect(slot->backend->free(slot->bufTopKIds).has_value(), "release candidate indices");
+    }
+}
+
+/// @brief Check penalty history without changing the generated sequence.
+/// @details REQ-019-21 excludes inactive penalties and retains the first occurrence of each penalised token.
+/// @throws std::bad_alloc if history allocation fails.
+/// @satisfies REQ-019-21
+void testPenaltyHistory()
+{
+    herald::runner::DecodeOps::SessionCtx ctx;
+    ctx.trackPenalty(2);
+    expect(ctx.uniqueSeenSet.empty() && ctx.uniqueSeenIds.empty(), "skip disabled penalty history");
+    ctx.hasPenaltiesReq = true;
+    ctx.trackPenalty(2);
+    ctx.trackPenalty(2);
+    ctx.trackPenalty(1);
+    expect(ctx.uniqueSeenIds == std::vector<std::uint32_t> { 2, 1 }, "preserve distinct tokens in generation order");
+}
+
+/// @brief Check peer placement at both budget thresholds.
+/// @details REQ-019-23 checks the GGUF v3 Q8_0 shape and the original fallback.
+/// @throws std::bad_alloc if the test configuration cannot allocate.
+/// @satisfies REQ-019-23
+void testVocabularyBalance()
+{
+    using Ops  = herald::runner::RunnerInitOps;
+    using Type = gguf::TensorType;
+    herald::runner::Qwen4ExpConfig config { };
+    config.vocabSize              = 248320U;
+    config.hiddenDim              = 2048U;
+    constexpr std::size_t output  = 540344320U;
+    constexpr std::size_t half    = 270172160U + 496640U + 2056U;
+    constexpr std::size_t smaller = 216137728U + 397312U + 2056U;
+    expect(Ops::planPeerRows(config, Type::Q8_0, output, half) == 124160U, "equal partition fits exactly");
+    expect(Ops::planPeerRows(config, Type::Q8_0, output, half - 1U) == 99328U, "retain smaller peer when one byte short");
+    expect(Ops::planPeerRows(config, Type::Q8_0, output, smaller) == 99328U, "smaller partition fits exactly");
+    expect(Ops::planPeerRows(config, Type::Q8_0, output, smaller - 1U) == 0U, "preserve the unsplit fallback");
+    expect(Ops::planPeerRows(config, Type::Q8_0, std::numeric_limits<std::size_t>::max(), half) == 0U, "avoid overflow in the proportional charge");
+    expect(Ops::planPeerRows(config, Type::Q4_K, output, half) == 99328U, "retain split for other encodings");
+    config.hiddenDim = 4096U;
+    expect(Ops::planPeerRows(config, Type::Q8_0, output, half) == 99328U, "retain split for wider heads");
+    config.hiddenDim = 2048U;
+    config.vocabSize = 248319U;
+    expect(Ops::planPeerRows(config, Type::Q8_0, output, half) == 99296U, "align other vocabulary partitions");
+    config.vocabSize = 8U;
+    expect(Ops::planPeerRows(config, Type::Q8_0, output, half) == 0U, "leave small device heads intact");
+}
+
+/// @brief Check every two-stage cut of the profiled trunk.
+/// @details REQ-019-24 checks that only a blocking read replaces a scheduled flush.
+/// @throws std::bad_alloc if the layer vector cannot allocate.
+/// @satisfies REQ-019-24
+void testBoundarySubmission()
+{
+    using Ops = herald::runner::ForwardOps;
+    std::vector<Ops::LayerWeights> layers(40);
+    for (std::size_t cut = 1; cut < layers.size(); ++cut) {
+        layers[cut - 1U].deviceIdx = 0U;
+        for (std::size_t i = cut; i < layers.size(); ++i) {
+            layers[i].deviceIdx = 1U;
+        }
+        for (std::size_t i = 0; i < layers.size(); ++i) {
+            const std::size_t local = i < cut ? i : i - cut;
+            const bool scheduled    = ((local % 4U) == 0U) && (i + 1U != cut);
+            expect(Ops::shouldFlushLayer(layers, i, local) == scheduled, "preserve submission cadence away from the handoff");
+        }
+    }
+    expect(!Ops::shouldFlushLayer({ }, 0U, 0U), "empty pipeline has no submissions");
+}
+
 /// @brief Check greedy reductions on disjoint, uneven CPU partitions.
 /// @details REQ-019-17 checks local and global ties, the peer offset and a failed reduction.
 /// @throws std::bad_alloc if CPU scratch allocation fails.
@@ -3568,6 +3676,7 @@ void testPartitionWinner()
 
 /// @brief Compare gathered sampling on repeated requests with the single-device reference.
 /// @details REQ-019-18 checks penalties and seeded sampling after greedy prefix reuse.
+///          REQ-019-19 checks repeated transfers during a longer greedy continuation.
 /// @param[in,out] reference Single-device server.
 /// @param[in,out] pipeline Partitioned server.
 /// @param[in] body Greedy request with a shared prompt.
@@ -3575,10 +3684,15 @@ void testPartitionWinner()
 /// @satisfies REQ-019-18
 void checkGatheredSampling(herald::server::InferenceServer& reference, herald::server::InferenceServer& pipeline, const std::string& body)
 {
-    for (const std::string_view settings : { R"("temperature":0.0,"presence_penalty":1.0,"repetition_penalty":1.2)", R"("temperature":0.8,"top_k":6)" }) {
+    for (const std::string_view settings : { R"("temperature":0.0)", R"("temperature":0.0,"presence_penalty":1.0,"repetition_penalty":1.2)", R"("temperature":0.8,"top_k":6)", R"("temperature":0.7,"top_k":2,"min_p":0.05)", R"("temperature":0.8,"top_k":257)", R"("temperature":0.7,"top_k":2,"presence_penalty":0.25)" }) {
         std::string request        = body;
         const std::string_view key = R"("temperature":0.0)";
         request.replace(request.find(key), key.size(), settings);
+        if (settings == key) {
+            // REQ-019-19. Reuse the cached prefix and overwrite host scratch across successive handoffs.
+            constexpr std::string_view limit = R"("max_tokens":4)";
+            request.replace(request.find(limit), limit.size(), R"("max_tokens":16)");
+        }
         const auto expected = reference.handleRawRequest(makePostRequest(request));
         const auto actual   = pipeline.handleRawRequest(makePostRequest(request));
         expect(expected.status == http::StatusCode::Ok && actual.status == http::StatusCode::Ok, "gathered sampling HTTP 200");
@@ -5025,6 +5139,10 @@ int main()
     testQwen4ExpQsaSparseAttention();
     testExpertStaging();
     testQwen4ExpSpillPlacement();
+    testPenaltyHistory();
+    testPartitionCandidates();
+    testVocabularyBalance();
+    testBoundarySubmission();
     testPartitionWinner();
     testQwen4ExpDualDevicePipelinedPrefill();
     testQwen4ExpLongContextAndPrefixCacheOpts();

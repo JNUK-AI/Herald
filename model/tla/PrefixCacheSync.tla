@@ -10,7 +10,7 @@
  * rollback, full cache-hit restore, cache misses, and forward errors prevents
  * using stale or corrupted device KV/DeltaNet/conv1d/PLE state.
  *)
-EXTENDS Naturals, TLC
+EXTENDS Naturals, TLC, FiniteSets
 
 CONSTANTS MaxTokens, MaxTurns
 
@@ -51,6 +51,53 @@ ExpertStagingInv ==
         IN /\ first[slot] >= large
            /\ first[1-slot] = small
            /\ \A i \in 0..1 : second[i] >= large
+
+(* REQ-019-19. Overwriting host scratch between submissions cannot
+   change the ordered inputs seen by the next layer. *)
+DecodeUploadInv ==
+    \A residual, hidden \in 0..2, reused \in 0..2 :
+        LET first == [host |-> residual, staged |-> <<residual>>]
+            second == [host |-> hidden, staged |-> <<first.staged[1], hidden>>]
+            pending == [second EXCEPT !.host = reused]
+        IN pending.staged = <<residual, hidden>>
+
+(* REQ-019-20. Lower global indices win ties before scaling.
+   Retain k from each side even when one partition is shorter than k. *)
+BestRows(v, rows, k) ==
+    {i \in rows : Cardinality({j \in rows : v[j] > v[i] \/ (v[j] = v[i] /\ j < i)}) < k}
+
+PartitionCandidatesInv ==
+    \A n \in 2..MaxTokens, v \in [1..MaxTokens -> 0..2] :
+        \A cut \in 1..(n-1), k \in 1..n :
+            LET leftRows == BestRows(v, 1..cut, k)
+                rightRows == BestRows(v, (cut+1)..n, k)
+            IN BestRows(v, leftRows \cup rightRows, k) = BestRows(v, 1..n, k)
+
+(* REQ-019-21. Filtering the history leaves each penalty decision unchanged. *)
+PenaltyHistoryInv ==
+    \A active \in BOOLEAN, prior \in SUBSET (1..MaxTokens), token \in 1..MaxTokens :
+        LET kept == IF active THEN prior ELSE {}
+        IN (active /\ token \in kept) = (active /\ token \in prior)
+
+(* REQ-019-23. Ten equal cost units model 248320 rows.
+   The old peer share is four units. Keep the layer placement fixed. *)
+VocabularyBalanceInv ==
+    \A budget \in 0..10, eligible \in BOOLEAN :
+        LET peer == IF eligible /\ budget >= 5 THEN 5 ELSE IF budget >= 4 THEN 4 ELSE 0
+            cut == 10 - peer
+        IN /\ peer <= budget
+           /\ (1..cut) \cup ((cut+1)..10) = 1..10
+           /\ (1..cut) \cap ((cut+1)..10) = {}
+           /\ (eligible /\ budget >= 5 => cut = peer)
+
+(* REQ-019-24. A blocking residual read submits all preceding work.
+   A periodic flush still applies elsewhere, including the last stage. *)
+BoundarySubmissionInv ==
+    \A index \in 0..39, handoff \in BOOLEAN :
+        LET scheduled == index % 4 = 0
+            explicit == scheduled /\ ~handoff
+        IN /\ (explicit \/ handoff) = (scheduled \/ handoff)
+           /\ ~(explicit /\ handoff)
 
 Phases == {"Idle", "Prefill", "Decode", "Done"}
 

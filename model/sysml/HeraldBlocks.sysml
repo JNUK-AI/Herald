@@ -288,6 +288,12 @@ package HeraldBlocks {
         assert satisfy requirement req019_16 : Qwen4ExpertStaging by multi_arch_model;
         assert satisfy requirement req019_17 : Qwen4PartitionWinner by multi_arch_model;
         assert satisfy requirement req019_18 : Qwen4PartitionGather by multi_arch_model;
+        assert satisfy requirement req019_19 : Qwen4DecodeUpload by multi_arch_model;
+        assert satisfy requirement req019_20 : Qwen4PartitionCandidates by multi_arch_model;
+        assert satisfy requirement req019_21 : Qwen4PenaltyHistory by multi_arch_model;
+        assert satisfy requirement req019_22 : Qwen4CandidateBudget by multi_arch_model;
+        assert satisfy requirement req019_23 : Qwen4VocabularyBalance by multi_arch_model;
+        assert satisfy requirement req019_24 : Qwen4BoundarySubmission by multi_arch_model;
         assert satisfy requirement req021_04 : DFlashWeightAccess by dflash2_speculation;
         assert satisfy requirement req021_05 : DFlashCandidateSelection by dflash2_speculation;
         assert satisfy requirement req021_06 : DFlashProjection by dflash2_speculation;

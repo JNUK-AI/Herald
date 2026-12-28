@@ -61,21 +61,52 @@ auto RunnerInitOps::computePpDeviceBudgets(
 /// @details REQ-019-15 leaves draft and verification passes on the complete head.
 /// @param[in] runner Model and decoding options.
 /// @param[in] plan Assigned pipeline stages.
-/// @return True for an active pair with ordinary decoding and valid matrix dimensions.
+/// @return Encoding for a compatible pair or no value for an indivisible head.
 /// @throws std::bad_alloc if tensor lookup fails to allocate.
-auto RunnerInitOps::canPartitionVocabulary(const Qwen4ExpModelRunner& runner, const PipelineLayerPlan& plan) -> bool
+auto RunnerInitOps::partitionWeightType(const Qwen4ExpModelRunner& runner, const PipelineLayerPlan& plan) -> std::optional<gguf::TensorType>
 {
     const Qwen4ExpRunnerOptions& opts = runner.m_options;
     if ((runner.m_devices.size() != 2U) || (plan.outputDeviceIdx != 1U) || (plan.layerDevice.front() != 0U)) {
-        return false;
+        return std::nullopt;
     }
     if (opts.enableMtp || opts.specConfig.enabled() || !opts.dflashModelPath.empty()) {
-        return false;
+        return std::nullopt;
     }
     const std::optional<gguf::TensorRef> head = runner.m_model->findTensor("output.weight");
-    return head.has_value() && (head->info->dimensionCount == 2U)
+    const bool valid                          = head.has_value() && (head->info->dimensionCount == 2U)
         && (head->info->dimensions[0] == runner.m_config.hiddenDim)
         && (head->info->dimensions[1] == runner.m_config.vocabSize);
+    return valid ? std::optional { head->info->type } : std::nullopt;
+}
+
+/// @brief Choose a peer partition within the remaining device budget.
+/// @details REQ-019-23. Balance the profiled GGUF v3 Q8_0 head when the reserved space permits.
+/// @param[in] config Model dimensions.
+/// @param[in] type Output matrix encoding.
+/// @param[in] outputBytes Full output footprint in bytes.
+/// @param[in] budget Available bytes after reserves and assigned layers.
+/// @return Peer rows or zero for a single projection.
+/// @throws None (noexcept).
+/// @satisfies REQ-019-23
+auto RunnerInitOps::planPeerRows(const Qwen4ExpConfig& config, gguf::TensorType type, std::size_t outputBytes, std::size_t budget) noexcept -> std::size_t
+{
+    const std::uint64_t vocab = config.vocabSize;
+    if ((vocab < 131072U) || (outputBytes == 0U)) {
+        return 0U;
+    }
+    const auto fits = [&](std::uint64_t rows) noexcept {
+        // REQ-019-23. Divide before scaling. Both remainder factors fit in 32 bits.
+        const std::uint64_t tail    = (outputBytes % vocab) * rows;
+        const std::uint64_t weights = (outputBytes / vocab) * rows + (tail + vocab - 1U) / vocab;
+        // REQ-019-22. Reserve logits, one maximum and 256 score and index pairs.
+        const std::uint64_t scratch = rows * sizeof(float) + 257U * (sizeof(float) + sizeof(std::uint32_t));
+        return (budget >= scratch) && (weights <= budget - scratch);
+    };
+    if ((vocab == 248320U) && (config.hiddenDim == 2048U) && (type == gguf::TensorType::Q8_0) && (fits(124160U))) {
+        return 124160U;
+    }
+    const std::size_t fallback = static_cast<std::size_t>((vocab * 2U / 5U) & ~std::uint64_t { 31 });
+    return fits(fallback) ? fallback : 0U;
 }
 
 /// @brief Select a contiguous tail of the vocabulary for the first pipeline stage.
@@ -88,7 +119,8 @@ auto RunnerInitOps::canPartitionVocabulary(const Qwen4ExpModelRunner& runner, co
 /// @throws std::bad_alloc if tensor lookup fails to allocate.
 auto RunnerInitOps::peerVocabularyRows(const Qwen4ExpModelRunner& runner, const PipelineLayerPlan& plan, const LayerFootprints& fp, std::size_t budget) -> std::size_t
 {
-    if (!canPartitionVocabulary(runner, plan)) {
+    const std::optional<gguf::TensorType> type = partitionWeightType(runner, plan);
+    if (!type) {
         return 0;
     }
     const compute::BackendInfo& first = runner.m_devices.front().backend->info();
@@ -98,18 +130,18 @@ auto RunnerInitOps::peerVocabularyRows(const Qwen4ExpModelRunner& runner, const 
     if ((first.kind == compute::BackendKind::CpuReference) && (last.kind == compute::BackendKind::CpuReference)) {
         return (vocab * 2U) / 5U;
     }
-    if ((first.kernelProfile != "amd/gfx1200") || (last.kernelProfile != "amd/gfx1200") || (vocab < 131072U)) {
+    if ((first.kernelProfile != "amd/gfx1200") || (last.kernelProfile != "amd/gfx1200")) {
         return 0;
     }
-    const std::size_t rows     = (vocab * 2U / 5U) & ~std::size_t { 31 };
-    const std::size_t headroom = fp.outputBytes * rows / vocab + rows * sizeof(float) + sizeof(float) + sizeof(std::uint32_t);
     for (std::size_t i = 0; i < plan.layerDevice.size(); ++i) {
         if (plan.layerDevice[i] == 0U) {
-            const std::size_t bytes = fp.denseBytes[i] + (plan.wantMoeOnDevice[i] ? fp.moeBytes[i] : 0U);
-            budget -= std::min(budget, bytes);
+            budget -= std::min(budget, fp.denseBytes[i]);
+            if (plan.wantMoeOnDevice[i]) {
+                budget -= std::min(budget, fp.moeBytes[i]);
+            }
         }
     }
-    return budget >= headroom ? rows : 0U;
+    return planPeerRows(runner.m_config, *type, fp.outputBytes, budget);
 }
 
 /// @brief Upload disjoint GGUF row slices without duplicating the projection.
@@ -127,15 +159,10 @@ auto RunnerInitOps::loadPpVocabulary(Qwen4ExpModelRunner& runner, std::string_vi
         return uploadDeviceOn(out, *runner.m_model, name, runner.m_lmHead);
     }
     const std::size_t cut = runner.m_config.vocabSize - count;
-    if (!allocF32On(*peer.backend, count, peer.bufLogits) || !allocF32On(*peer.backend, 1, peer.bufArgmaxVal)) {
-        return std::unexpected(detail::runnerError("Failed to allocate peer logits", "alloc_failed"));
+    // REQ-019-22. The peer needs its own bounded selection buffers before decoding.
+    if (!allocOutputScratch(*peer.backend, count, peer)) {
+        return std::unexpected(detail::runnerError("Failed to allocate peer sampling buffers", "alloc_failed"));
     }
-    // REQ-019-17. Keep both scalar results on the peer until selection.
-    const std::expected<BufId, compute::ErrorCode> index = peer.backend->allocate(sizeof(std::uint32_t));
-    if (!index) {
-        return std::unexpected(detail::runnerError("Failed to allocate peer index", "alloc_failed"));
-    }
-    peer.bufArgmaxIdx  = *index;
     const ApiVoid tail = uploadRowSliceOn(*peer.backend, *runner.m_model, name, SliceRange { cut, count }, peer.vocabularyTail);
     if (!tail) {
         return tail;

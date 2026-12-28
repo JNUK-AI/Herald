@@ -36,7 +36,8 @@ auto DecodeOps::prepareDecodeSession(
     if (toolsActive) {
         ctx.toolParser.emplace(request.tools, "q4_" + std::to_string(request.seed ? static_cast<std::uint64_t>(*request.seed) : (runner.m_nextToolCallBatchId.fetch_add(1, std::memory_order_relaxed) + 1)));
     }
-    ctx.hasPenaltiesReq    = (std::abs(request.presencePenalty.value_or(0.0)) > 1e-6) || (std::abs(request.repetitionPenalty.value_or(1.0) - 1.0) > 1e-6);
+    // REQ-019-21. Use the same float thresholds as the sampler once a token has been seen.
+    ctx.hasPenaltiesReq    = extractSampling(request, true).hasPenalties;
     runner.m_lastSpecStats = { };
     runner.m_lastMtpStats  = { };
     return { };
@@ -112,7 +113,7 @@ std::expected<void, herald::types::APIError> Qwen4ExpModelRunner::prepareSamplin
     std::span<const std::uint32_t> seenIds) noexcept
 {
     const SamplingSettings cfg = extractSampling(request, !seenIds.empty());
-    // REQ-019-18. Restore the full vocabulary before penalties, filtering or distribution construction.
+    // REQ-019-18. Restore all rows for penalties, grammar filtering and full vocabulary sampling.
     DeviceSlot& peer = m_devices.front();
     if (!peer.tailLogits.empty()) {
         DeviceSlot& out = m_devices[m_outputDeviceIdx];
@@ -175,13 +176,16 @@ static std::uint32_t drawCandidate(const LogitPairVec& cand, const SamplingSetti
 {
     const std::vector<double> probs = computeTruncatedProbs(cand, cfg.minP, cfg.topP);
     const double renorm             = std::accumulate(probs.begin(), probs.end(), 0.0);
-    std::mt19937_64 localRng;
-    if (request.seed) {
-        localRng.seed(static_cast<std::uint64_t>(*request.seed) + stepIndex);
-    }
     std::uniform_real_distribution<double> dist(0.0, renorm);
-    const double target = dist(request.seed ? localRng : rng);
-    double run          = 0.0;
+    const double target = [&] {
+        if (!request.seed) {
+            return dist(rng);
+        }
+        // REQ-019-07. Seed only the per-step stream and leave the shared generator untouched.
+        std::mt19937_64 localRng(static_cast<std::uint64_t>(*request.seed) + stepIndex);
+        return dist(localRng);
+    }();
+    double run = 0.0;
     for (std::size_t i = 0; i < probs.size(); ++i) {
         run += probs[i];
         if (run >= target) {
@@ -191,15 +195,36 @@ static std::uint32_t drawCandidate(const LogitPairVec& cand, const SamplingSetti
     return cand[probs.size() - 1].second;
 }
 
+/// @brief Check whether independent partition reductions preserve sampling semantics.
+/// @details REQ-019-18 retains the complete gather for grammar filtering and active penalties.
+/// @param[in] cfg Effective sampling settings.
+/// @param[in] constraint Optional grammar.
+/// @return True when local maxima or bounded candidates suffice.
+/// @throws None (noexcept).
+/// @satisfies REQ-019-20
+static bool canReducePartitions(const SamplingSettings& cfg, const json::JsonConstraint* constraint) noexcept
+{
+    return (constraint == nullptr) && !cfg.hasPenalties && ((cfg.temperature <= 0.0F) || ((cfg.topK >= 1U) && (cfg.topK <= 256U)));
+}
+
 std::expected<std::uint32_t, herald::types::APIError> Qwen4ExpModelRunner::sampleNextToken(
     const herald::types::ChatCompletionRequest& request,
     std::span<const std::uint32_t> uniqueSeenIds,
     std::size_t stepIndex, const json::JsonConstraint* constraint)
 {
     const SamplingSettings cfg = extractSampling(request, !uniqueSeenIds.empty());
-    // REQ-019-17. Partition maxima suffice for unpenalised greedy selection.
-    if ((constraint == nullptr) && !m_devices.front().tailLogits.empty() && !cfg.hasPenalties && (cfg.temperature <= 0.0F)) {
-        return DecodeOps::selectPartitionWinner(m_devices[m_outputDeviceIdx], m_devices.front(), m_lmHead.rows);
+    if (!m_devices.front().tailLogits.empty() && canReducePartitions(cfg, constraint)) {
+        DeviceSlot& out  = m_devices[m_outputDeviceIdx];
+        DeviceSlot& peer = m_devices.front();
+        if (cfg.temperature <= 0.0F) {
+            return DecodeOps::selectPartitionWinner(out, peer, m_lmHead.rows);
+        }
+        // REQ-019-20. A row below local rank k cannot enter the global first k.
+        const std::expected<LogitPairVec, herald::types::APIError> candidates = DecodeOps::gatherPartitionTopK(out, peer, m_lmHead.rows, cfg.topK, cfg.temperature);
+        if (!candidates) {
+            return std::unexpected(candidates.error());
+        }
+        return drawCandidate(*candidates, cfg, request, stepIndex, m_rng);
     }
     const std::expected<void, herald::types::APIError> pen = prepareSamplingLogits(request, uniqueSeenIds);
     if (!pen) {

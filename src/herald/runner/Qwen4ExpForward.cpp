@@ -6,6 +6,7 @@ namespace herald::runner {
 /// @cond INTERNAL
 /// @brief Overlap independent vocabulary projections on the two pipeline queues.
 /// @details REQ-019-15 preserves token order in disjoint buffers until the sampler selects its reduction.
+///          REQ-019-19 transfers the hidden vector before the peer projection consumes it.
 /// @param[in,out] runner Pipeline owner after final hidden-state mixing.
 /// @return Success once both projections are queued, or the first backend error.
 /// @throws std::bad_alloc if error construction fails.
@@ -25,12 +26,13 @@ auto ForwardOps::projectVocabulary(Qwen4ExpModelRunner& runner) -> std::expected
     if (!local) {
         return local;
     }
-    // OpenCL 1.2 §5.13. Submit the larger partition before the peer transfer.
+    // OpenCL 1.2 §5.13. Submit the output partition before the peer transfer.
     const std::expected<void, herald::types::APIError> submit = detail::wrapCompute(out.backend->flush());
     if (!submit) {
         return submit;
     }
-    const std::expected<void, herald::types::APIError> copy = detail::wrapCompute(peer.backend->upload(peer.bufMixed, std::as_bytes(mixed)));
+    // REQ-019-19. The peer owns a copy even if projection submission fails and the runner reuses mixed.
+    const std::expected<void, herald::types::APIError> copy = detail::wrapCompute(peer.backend->uploadStaged(peer.bufMixed, std::as_bytes(mixed)));
     if (!copy) {
         return copy;
     }
@@ -186,6 +188,13 @@ auto ForwardOps::injectResidualAndMaybeNorm(
 }
 
 /// @brief Moves `bufResHc` between two device slots across a pipeline boundary (`REQ-019-04`).
+/// @details REQ-019-19 keeps the producer read blocking and orders the destination write before its next layer.
+/// @param[in,out] runner Owner of the reusable host residual.
+/// @param[in] srcDev Producing device index.
+/// @param[in] dstDev Consuming device index.
+/// @return The first transfer error or successful submission.
+/// @throws None (noexcept).
+/// @satisfies REQ-019-19
 auto ForwardOps::transferResidual(
     Qwen4ExpModelRunner& runner,
     std::size_t srcDev,
@@ -195,7 +204,8 @@ auto ForwardOps::transferResidual(
     if (!dl) {
         return dl;
     }
-    return detail::wrapCompute(runner.m_devices[dstDev].backend->upload(runner.m_devices[dstDev].bufResHc, std::as_bytes(std::span(runner.m_hResHc))));
+    // REQ-019-19. Queue order protects the device input while the host reuses the residual.
+    return detail::wrapCompute(runner.m_devices[dstDev].backend->uploadStaged(runner.m_devices[dstDev].bufResHc, std::as_bytes(std::span(runner.m_hResHc))));
 }
 
 /// @brief Runs optional PLE step on device or host fallback (`REQ-019-04`).
@@ -217,7 +227,7 @@ auto ForwardOps::runLayerPleIfPresent(
     if (!p) {
         return p;
     }
-    return detail::wrapCompute(dev.backend->upload(dev.bufResHc, std::as_bytes(std::span(runner.m_hResHc))));
+    return detail::wrapCompute(dev.backend->uploadStaged(dev.bufResHc, std::as_bytes(std::span(runner.m_hResHc))));
 }
 
 /// @brief Runs optional DFlash2 tap and PLE injection before a single-token layer (`REQ-019-04`).
@@ -294,6 +304,13 @@ auto ForwardOps::runSingleLayerStep(
 }
 
 /// @brief Embeds `tokenId`, uploads to `curDev`, and optionally pre-uploads PLE row (`REQ-019-04`).
+/// @details REQ-019-19 separates the lifetime of both embedding rows from the next token.
+/// @param[in,out] runner Owner of the embedding and host scratch buffers.
+/// @param[in] tokenId Input token.
+/// @param[in] curDev Initial device index.
+/// @return The preloaded layer index, the missing-layer sentinel or an upload error.
+/// @throws std::bad_alloc if host allocation fails.
+/// @satisfies REQ-019-19
 auto ForwardOps::embedAndUploadToken(
     Qwen4ExpModelRunner& runner,
     std::uint32_t tokenId,
@@ -307,7 +324,8 @@ auto ForwardOps::embedAndUploadToken(
     for (std::size_t s = 1; s < runner.m_config.hcCount; ++s) {
         std::memcpy(runner.m_hResHc.data() + s * hidden, runner.m_hResHc.data(), hidden * sizeof(float));
     }
-    const std::expected<void, herald::types::APIError> up = detail::wrapCompute(runner.m_devices[curDev].backend->upload(runner.m_devices[curDev].bufResHc, std::as_bytes(std::span(runner.m_hResHc))));
+    // REQ-019-19. A later preparation failure can return before either upload finishes.
+    const std::expected<void, herald::types::APIError> up = detail::wrapCompute(runner.m_devices[curDev].backend->uploadStaged(runner.m_devices[curDev].bufResHc, std::as_bytes(std::span(runner.m_hResHc))));
     if (!up) {
         return std::unexpected(up.error());
     }
@@ -317,12 +335,29 @@ auto ForwardOps::embedAndUploadToken(
         if (!p2) {
             return std::unexpected(p2.error());
         }
-        const std::expected<void, herald::types::APIError> pu = detail::wrapCompute(runner.m_devices[curDev].backend->upload(runner.m_devices[curDev].bufPleEmb, std::as_bytes(std::span(runner.m_hPleEmb))));
+        const std::expected<void, herald::types::APIError> pu = detail::wrapCompute(runner.m_devices[curDev].backend->uploadStaged(runner.m_devices[curDev].bufPleEmb, std::as_bytes(std::span(runner.m_hPleEmb))));
         if (!pu) {
             return std::unexpected(pu.error());
         }
     }
     return prePle;
+}
+
+/// @brief Check the periodic submission after one layer.
+/// @details REQ-019-24. OpenCL 1.2 §5.13 makes a blocking handoff read flush the source queue.
+/// @param[in] layers Ordered device assignments.
+/// @param[in] layer Global layer index.
+/// @param[in] localIndex Zero-based index within the current stage.
+/// @return True if the scheduled flush is still necessary.
+/// @throws None (noexcept).
+/// @satisfies REQ-019-24
+auto ForwardOps::shouldFlushLayer(std::span<const LayerWeights> layers, std::size_t layer, std::size_t localIndex) noexcept -> bool
+{
+    if (((localIndex % 4U) != 0U) || (layer >= layers.size())) {
+        return false;
+    }
+    // REQ-019-24. Only a device transition guarantees the next operation is a blocking read.
+    return (layer + 1U == layers.size()) || (layers[layer + 1U].deviceIdx == layers[layer].deviceIdx);
 }
 
 /// @brief Runs all trunk layers for single-token forward pass (`REQ-019-04`).
@@ -350,7 +385,7 @@ auto ForwardOps::runAllSingleLayers(
         }
         // REQ-019-04 / OpenCL 1.2 §5.13: submit early, then overlap subsequent
         // groups with host dispatch without waiting for queue completion.
-        if ((layersOnCurDev % 4U) == 0U) {
+        if (shouldFlushLayer(runner.m_layers, il, layersOnCurDev)) {
             (void)runner.m_devices[curDev].backend->flush();
         }
         ++layersOnCurDev;
@@ -473,7 +508,7 @@ std::expected<void, herald::types::APIError> Qwen4ExpModelRunner::runPleLayer(
     if (!ok2) {
         return ok2;
     }
-    const std::expected<void, herald::types::APIError> up2 = detail::wrapCompute(dev.backend->upload(dev.bufPleEmb, std::as_bytes(std::span(m_hPleEmb))));
+    const std::expected<void, herald::types::APIError> up2 = detail::wrapCompute(dev.backend->uploadStaged(dev.bufPleEmb, std::as_bytes(std::span(m_hPleEmb))));
     if (!up2) {
         return up2;
     }

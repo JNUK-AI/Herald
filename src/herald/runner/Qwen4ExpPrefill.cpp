@@ -298,9 +298,8 @@ auto DecodeOps::emitToken(
         }
     }
     ctx.generated.push_back(tokId);
-    if (ctx.uniqueSeenSet.insert(tokId).second) {
-        ctx.uniqueSeenIds.push_back(tokId);
-    }
+    // REQ-019-21. Only active penalties consume the distinct-token history.
+    ctx.trackPenalty(tokId);
     if (ctx.constraint) {
         return emitStrictContent(*ctx.constraint, ctx.fullText, *piece, *ctx.onToken, StrictFinish { ctx.reason, ctx.cancelled, ctx.hitStop });
     }
@@ -324,7 +323,7 @@ auto DecodeOps::emitToken(
 /// @brief Appends `tok` to `ctx.evalSeen` when not yet tracked (`REQ-019-07`).
 auto DecodeOps::appendEvalUnique(SessionCtx& ctx, std::size_t baseCommitted, std::uint32_t tok) -> void
 {
-    if (ctx.uniqueSeenSet.contains(tok)) {
+    if (!ctx.hasPenaltiesReq || ctx.uniqueSeenSet.contains(tok)) {
         return;
     }
     for (std::size_t i = baseCommitted; i < ctx.evalSeen.size(); ++i) {

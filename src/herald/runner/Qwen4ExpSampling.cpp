@@ -269,6 +269,103 @@ auto DecodeOps::selectGreedyToken(Qwen4ExpModelRunner& runner) -> std::expected<
     return bestId;
 }
 
+/// @brief Download a bounded set of raw scores and global token indices.
+/// @details REQ-019-20 rejects indices outside the selected partition before adding its offset.
+/// @param[in,out] device Source device after local selection.
+/// @param[in] rows Number of local vocabulary rows.
+/// @param[in] offset First global token index.
+/// @param[out] pairs Storage for the selected rows.
+/// @return Success or the first transfer or range error.
+/// @throws std::bad_alloc if error construction fails.
+/// @satisfies REQ-019-20
+static auto readPartition(DecodeOps::DeviceSlot& device, std::size_t rows, std::size_t offset, std::span<LogitPair> pairs) -> std::expected<void, herald::types::APIError>
+{
+    std::array<float, 256> scores { };
+    std::array<std::uint32_t, 256> ids { };
+    const std::expected<void, herald::types::APIError> values = detail::wrapCompute(device.backend->download(device.bufTopKVals, std::as_writable_bytes(std::span(scores).first(pairs.size()))));
+    if (!values) {
+        return values;
+    }
+    const std::expected<void, herald::types::APIError> indices = detail::wrapCompute(device.backend->download(device.bufTopKIds, std::as_writable_bytes(std::span(ids).first(pairs.size()))));
+    if (!indices) {
+        return indices;
+    }
+    for (std::size_t i = 0; i < pairs.size(); ++i) {
+        if (ids[i] >= rows) {
+            return std::unexpected(detail::runnerError("Invalid partition candidate", "invalid_token"));
+        }
+        pairs[i] = { scores[i], static_cast<std::uint32_t>(offset + ids[i]) };
+    }
+    return { };
+}
+
+/// @brief Check both row ranges and the bounded selection size.
+/// @details REQ-019-20 keeps every global candidate index representable.
+/// @param[in] cut Number of lower rows.
+/// @param[in] rows Number of upper rows.
+/// @param[in] k Requested candidate count.
+/// @param[in] temperature Sampling temperature.
+/// @return True for a valid selection.
+/// @throws None (noexcept).
+/// @satisfies REQ-019-20
+static bool validPartitionSelection(std::size_t cut, std::size_t rows, std::size_t k, float temperature) noexcept
+{
+    constexpr std::size_t limit = std::numeric_limits<std::uint32_t>::max();
+    return (cut > 0U) && (rows > 0U) && (cut <= limit) && (rows <= limit - cut) && (k > 0U) && (k <= 256U) && (temperature > 0.0F);
+}
+
+/// @brief Merge bounded candidates from two disjoint vocabulary ranges.
+/// @details REQ-019-20 ranks raw logits before scaling and resolves ties by global token index.
+/// @param[in,out] out Device holding the lower token indices.
+/// @param[in,out] peer Device holding the remaining token indices.
+/// @param[in] cut Number of rows on the output device.
+/// @param[in] k Requested candidate count from one to 256.
+/// @param[in] temperature Positive sampling temperature.
+/// @return Ranked candidates or the first selection or transfer error.
+/// @throws std::bad_alloc if candidate allocation fails.
+/// @satisfies REQ-019-20
+auto DecodeOps::gatherPartitionTopK(DeviceSlot& out, DeviceSlot& peer, std::size_t cut, std::size_t k, float temperature) -> std::expected<LogitPairVec, herald::types::APIError>
+{
+    const std::size_t rows = peer.tailLogits.size();
+    if (!validPartitionSelection(cut, rows, k, temperature)) {
+        return std::unexpected(detail::runnerError("Invalid partition selection", "invalid_parameter"));
+    }
+    const std::size_t headCount = std::min(k, cut);
+    const std::size_t tailCount = std::min(k, rows);
+    // REQ-019-20. Submit the larger reduction before waiting for either device.
+    const std::expected<void, herald::types::APIError> head = detail::wrapCompute(out.backend->topKSelect(out.bufTopKVals, out.bufTopKIds, out.bufLogits, cut, headCount));
+    if (!head) {
+        return std::unexpected(head.error());
+    }
+    const std::expected<void, herald::types::APIError> submit = detail::wrapCompute(out.backend->flush());
+    if (!submit) {
+        return std::unexpected(submit.error());
+    }
+    const std::expected<void, herald::types::APIError> tail = detail::wrapCompute(peer.backend->topKSelect(peer.bufTopKVals, peer.bufTopKIds, peer.bufLogits, rows, tailCount));
+    if (!tail) {
+        return std::unexpected(tail.error());
+    }
+    std::array<LogitPair, 256> high { };
+    std::array<LogitPair, 256> low { };
+    const std::span<LogitPair> upper                             = std::span(high).first(tailCount);
+    const std::span<LogitPair> lower                             = std::span(low).first(headCount);
+    const std::expected<void, herald::types::APIError> upperRead = readPartition(peer, rows, cut, upper);
+    if (!upperRead) {
+        return std::unexpected(upperRead.error());
+    }
+    const std::expected<void, herald::types::APIError> lowerRead = readPartition(out, cut, 0, lower);
+    if (!lowerRead) {
+        return std::unexpected(lowerRead.error());
+    }
+    LogitPairVec merged(headCount + tailCount);
+    std::merge(lower.begin(), lower.end(), upper.begin(), upper.end(), merged.begin(), rankLogitPairDesc);
+    merged.resize(std::min(k, cut + rows));
+    for (LogitPair& candidate : merged) {
+        candidate.first /= temperature;
+    }
+    return merged;
+}
+
 /// @brief Gathers top-K candidates from device(s) scaled by `effTemp` (`REQ-019-07`).
 auto DecodeOps::gatherTopKCandidates(
     Qwen4ExpModelRunner& runner,

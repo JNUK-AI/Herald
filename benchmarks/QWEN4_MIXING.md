@@ -69,3 +69,82 @@ reach 60 tokens/s. Mixing alone cannot account for the full gap.
 
 Device parity and throughput remain unmeasured. Use the
 [guarded headless procedure](QWEN4_HEADLESS.md) for the eventual comparison.
+
+## Follow-up on the 260 × 8,192 split-K projection
+
+### Archived event selection
+
+Select the `matvec_q8_0_splitk` events with 33,280 global items, 128 local
+items and one token from the [decode trace](QWEN4_DECODE_BUDGET.md).
+Each step contains 34 matches on the first stage and 46 on the second.
+Exclude the 30 calls with 64 rows and the single call with 256 rows.
+The stage columns show median calls. The last column takes the median
+of each step's combined duration.
+
+| Prompt tokens | Steps | First stage (µs/call) | Second stage (µs/call) | Combined (ms/token) |
+|---|---:|---:|---:|---:|
+| 167 | 15 | 15.04 | 14.20 | 1.211 |
+| 5,319 | 31 | 15.00 | 14.20 | 1.210 |
+
+Each matrix contains 2,263,040 packed bytes. The 80 projections read
+181,043,200 weight bytes per token. At the [vector addition reference
+rate](ROOFLINE_GFX1200.md) of 300.4 GB/s, that volume would take 0.603 ms.
+This comparison omits activation reads, arithmetic and synchronisation.
+It cannot predict a saving. Even the full historical 1.210 ms represents
+only about a quarter of the 4.902 ms gap to 60 tokens/s.
+
+### Four-wave scale sharing
+
+The [tall projections](QWEN4_ATTENTION_Q8_0.md) and these split rows
+both require sixteen ordered products per work item. The shared helper
+uses a stride of four blocks for tall rows and sixteen for split rows.
+Each group of four lanes loads four scales and broadcasts them in order.
+
+For local index $l$ and iteration $i$, the split path reads block
+$\lfloor l/8\rfloor + 16i$ and starts at input position $4l + 512i$.
+Item 127 finishes block 255 at input 8,191. The wrapper still validates
+the 32,768 input bytes, 1,040 output bytes and full packed matrix.
+All 128 items reach the same barrier. Item zero adds the first two wave
+sums and the last two wave sums before combining the pairs.
+
+Only the exact shape takes the new branch. Other split rows keep the
+variable-length loop. An incorrect local width or excess group returns
+before accessing memory.
+
+### Offline comparison
+
+ROCm Clang compiled both complete OpenCL C 1.2 sources with the options
+above. The table counts the executed projection path per wave. The
+baseline already includes the lane-zero reduction.
+
+| Measure | Previous loop | Shared loop |
+|---|---:|---:|
+| Loop passes | 16 | 4 |
+| Scale loads | 16 | 4 |
+| All global loads | 48 | 36 |
+| Load wait instructions | 32 | 20 |
+| Four-lane broadcasts | 0 | 16 |
+| Vector registers | 19 | 47 |
+| Compiler occupancy | 16 | 16 |
+| Scratch bytes | 0 | 0 |
+
+The loop issues nine loads before its first load wait, up from three.
+The kernel uses more registers even for fallback shapes. Device timings
+must establish whether the extra broadcasts and register use offset the
+reduction in load instructions. The packed matrix size remains unchanged.
+The tall kernel retained the same instruction sequence. Both builds
+produced the same warning types and counts.
+
+### Correctness checks
+
+The temporal model and host tests check the scale owner, original block
+order and last addresses across all four waves. A CPU harness compiled
+both kernel bodies with address and undefined behaviour sanitisers.
+It emulated wave exchanges and barriers with 128 host threads. The
+harness generated a distinct FP32 input for each matrix with seed 73.
+
+All 20,800 outputs matched bit for bit across 40 attention and 40
+feed-forward down projections from the original model. Checks also
+passed for eight fallback shapes, the first and last 16 rows of each
+tall shape and invalid workgroups. The comparison covers the tested
+inputs under CPU emulation. Device parity and throughput remain open.

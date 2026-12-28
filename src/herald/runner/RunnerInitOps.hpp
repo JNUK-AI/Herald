@@ -265,7 +265,17 @@ struct RunnerInitOps {
     [[nodiscard]] static std::size_t computeSinglePpDeviceBudget(const compute::Backend& b, std::size_t devIdx, std::size_t numDevices, std::size_t baseReserve) noexcept;
     [[nodiscard]] static std::vector<std::size_t> computePpDeviceBudgets(const Qwen4ExpModelRunner& runner, std::size_t& totalBudget);
 
-    [[nodiscard]] static bool canPartitionVocabulary(const Qwen4ExpModelRunner& runner, const PipelineLayerPlan& plan);
+    [[nodiscard]] static std::optional<gguf::TensorType> partitionWeightType(const Qwen4ExpModelRunner& runner, const PipelineLayerPlan& plan);
+    /// @brief Choose a peer partition within the remaining device budget.
+    /// @details REQ-019-23. Balance the profiled GGUF v3 Q8_0 head when the reserved space permits.
+    /// @param[in] config Model dimensions.
+    /// @param[in] type Output matrix encoding.
+    /// @param[in] outputBytes Full output footprint in bytes.
+    /// @param[in] budget Available bytes after reserves and assigned layers.
+    /// @return Peer rows or zero for a single projection.
+    /// @throws None (noexcept).
+    /// @satisfies REQ-019-23
+    [[nodiscard]] static std::size_t planPeerRows(const Qwen4ExpConfig& config, gguf::TensorType type, std::size_t outputBytes, std::size_t budget) noexcept;
     [[nodiscard]] static std::size_t peerVocabularyRows(const Qwen4ExpModelRunner& runner, const PipelineLayerPlan& plan, const LayerFootprints& fp, std::size_t budget);
     [[nodiscard]] static ApiVoid loadPpVocabulary(Qwen4ExpModelRunner& runner, std::string_view name);
     static void releasePpOutputPages(const gguf::ShardedModel& model, const compute::Backend& outB, const ModelDims& dims) noexcept;

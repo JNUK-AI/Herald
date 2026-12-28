@@ -34,6 +34,15 @@ struct ForwardOps {
     [[nodiscard]] static std::expected<bool, herald::types::APIError> prepareSingleLayer(Qwen4ExpModelRunner& runner, DeviceSlot& dev, std::size_t il, std::uint32_t tokenId, std::pair<bool, bool> preUpAndNorm);
     [[nodiscard]] static std::expected<void, herald::types::APIError> runSingleLayerStep(Qwen4ExpModelRunner& runner, std::size_t il, std::uint32_t tokenId, std::size_t position, std::pair<std::size_t, std::size_t>& statePair);
     [[nodiscard]] static std::expected<std::size_t, herald::types::APIError> embedAndUploadToken(Qwen4ExpModelRunner& runner, std::uint32_t tokenId, std::size_t curDev);
+    /// @brief Check the periodic submission after one layer.
+    /// @details REQ-019-24. OpenCL 1.2 §5.13 makes a blocking handoff read flush the source queue.
+    /// @param[in] layers Ordered device assignments.
+    /// @param[in] layer Global layer index.
+    /// @param[in] localIndex Zero-based index within the current stage.
+    /// @return True if the scheduled flush is still necessary.
+    /// @throws None (noexcept).
+    /// @satisfies REQ-019-24
+    [[nodiscard]] static bool shouldFlushLayer(std::span<const LayerWeights> layers, std::size_t layer, std::size_t localIndex) noexcept;
     [[nodiscard]] static std::expected<std::pair<std::size_t, bool>, herald::types::APIError> runAllSingleLayers(Qwen4ExpModelRunner& runner, std::uint32_t tokenId, std::size_t position, std::size_t curDev, std::pair<std::size_t, std::size_t>& statePair);
     [[nodiscard]] static std::expected<void, herald::types::APIError> finalizeForwardOutput(Qwen4ExpModelRunner& runner, std::uint32_t tokenId, std::size_t position, bool computeLogits, bool normReady);
 };

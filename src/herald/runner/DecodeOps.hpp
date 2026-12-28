@@ -14,6 +14,18 @@ struct DecodeOps {
 
     /// @brief Mutable state threaded across prefill and decode for one request (`REQ-019-07`).
     struct SessionCtx {
+        /// @brief Record the first occurrence of a token for active penalties.
+        /// @details REQ-019-21 leaves generated tokens and the prefix cache independent of penalty tracking.
+        /// @param[in] token Generated token identifier.
+        /// @throws std::bad_alloc if the history grows.
+        /// @satisfies REQ-019-21
+        void trackPenalty(std::uint32_t token)
+        {
+            if (hasPenaltiesReq && uniqueSeenSet.insert(token).second) {
+                uniqueSeenIds.push_back(token);
+            }
+        }
+
         /// @brief Access the active strict grammar.
         /// @details REQ-015-02 leaves unconstrained sampling unchanged.
         /// @return Session grammar or null.
@@ -54,6 +66,17 @@ struct DecodeOps {
     [[nodiscard]] static std::expected<std::uint32_t, herald::types::APIError> samplePointSpecToken(Qwen4ExpModelRunner& runner, SessionCtx& ctx, DeterministicSpecState& spec, std::span<const std::uint32_t> seen, std::size_t stepIndex);
     [[nodiscard]] static std::expected<std::optional<std::uint32_t>, herald::types::APIError> checkDeterministicDraftSlot(Qwen4ExpModelRunner& runner, SessionCtx& ctx, DeterministicSpecState& spec, std::optional<std::uint32_t> draftTok, std::size_t stepIndex);
     [[nodiscard]] static std::expected<void, herald::types::APIError> applyPenaltiesOne(DeviceSlot& dev, std::pair<std::size_t, std::size_t> shardRange, std::span<const std::uint32_t> seenIds, const SamplingSettings& cfg) noexcept;
+    /// @brief Merge bounded candidates from two disjoint vocabulary ranges.
+    /// @details REQ-019-20 ranks raw logits before scaling and resolves ties by global token index.
+    /// @param[in,out] out Device holding the lower token indices.
+    /// @param[in,out] peer Device holding the remaining token indices.
+    /// @param[in] cut Number of rows on the output device.
+    /// @param[in] k Requested candidate count from one to 256.
+    /// @param[in] temperature Positive sampling temperature.
+    /// @return Ranked candidates or the first selection or transfer error.
+    /// @throws std::bad_alloc if candidate allocation fails.
+    /// @satisfies REQ-019-20
+    [[nodiscard]] static std::expected<LogitPairVec, herald::types::APIError> gatherPartitionTopK(DeviceSlot& out, DeviceSlot& peer, std::size_t cut, std::size_t k, float temperature);
     /// @brief Reduce two disjoint vocabulary partitions to one global token.
     /// @details REQ-019-17 uses the in-order queues (OpenCL 1.2 §5.13) and reads only two scores and the winning index.
     /// @param[in,out] out Device with the lower token indices.

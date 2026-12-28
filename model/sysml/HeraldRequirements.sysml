@@ -1533,11 +1533,65 @@ package HeraldRequirements {
         subject multi_arch : MultiArchModelProfile;
     }
     requirement def <'REQ-019-18'> Qwen4PartitionGather :> MultiArchitectureGGUFRequirement {
-        doc /* The runner shall gather all partitioned logits in token order before applying penalties or sampling probabilistically. */
+        doc /* The runner shall gather partitioned logits in token order for active penalties, grammar filtering or full vocabulary sampling. */
         @NormativeRef {
             spec_name = "Qwen4-35B-A3B";
-            clause = "gather all partitioned logits in token order before applying penalties or sampling probabilistically";
+            clause = "gather partitioned logits in token order for active penalties, grammar filtering or full vocabulary sampling";
             uri = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF";
+        }
+        subject multi_arch : MultiArchModelProfile;
+    }
+    requirement def <'REQ-019-19'> Qwen4DecodeUpload :> MultiArchitectureGGUFRequirement {
+        doc /* The runner shall preserve decode input bytes until the device consumes them even when the caller reuses host storage. */
+        @NormativeRef {
+            spec_name = "OpenCL 1.2 / 3.0";
+            clause = "clEnqueueWriteBuffer, host memory lifetime and queue order";
+            uri = "https://registry.khronos.org/OpenCL/";
+        }
+        subject multi_arch : MultiArchModelProfile;
+    }
+    requirement def <'REQ-019-20'> Qwen4PartitionCandidates :> MultiArchitectureGGUFRequirement {
+        doc /* The runner shall merge unpenalised partition candidates by descending raw logit and ascending global token index before temperature scaling. */
+        @NormativeRef {
+            spec_name = "Qwen4-35B-A3B";
+            clause = "merge unpenalised partition candidates by descending raw logit and ascending global token index before temperature scaling";
+            uri = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF";
+        }
+        subject multi_arch : MultiArchModelProfile;
+    }
+    requirement def <'REQ-019-21'> Qwen4PenaltyHistory :> MultiArchitectureGGUFRequirement {
+        doc /* The runner shall track unique generated tokens only when sampling penalties require them. */
+        @NormativeRef {
+            spec_name = "Qwen4-35B-A3B";
+            clause = "track unique generated tokens only when sampling penalties require them";
+            uri = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF";
+        }
+        subject multi_arch : MultiArchModelProfile;
+    }
+    requirement def <'REQ-019-22'> Qwen4CandidateBudget :> MultiArchitectureGGUFRequirement {
+        doc /* The runner shall reserve peer candidate storage within the existing device budget before splitting the vocabulary. */
+        @NormativeRef {
+            spec_name = "Qwen4-35B-A3B";
+            clause = "reserve peer candidate storage within the existing device budget before splitting the vocabulary";
+            uri = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF";
+        }
+        subject multi_arch : MultiArchModelProfile;
+    }
+    requirement def <'REQ-019-23'> Qwen4VocabularyBalance :> MultiArchitectureGGUFRequirement {
+        doc /* The runner shall prefer equal vocabulary partitions for the profiled 248320 by 2048 quantised output when the reserved peer budget permits. */
+        @NormativeRef {
+            spec_name = "Qwen4-35B-A3B";
+            clause = "prefer equal vocabulary partitions for the profiled 248320 by 2048 quantised output when the reserved peer budget permits";
+            uri = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF";
+        }
+        subject multi_arch : MultiArchModelProfile;
+    }
+    requirement def <'REQ-019-24'> Qwen4BoundarySubmission :> MultiArchitectureGGUFRequirement {
+        doc /* The runner shall omit a scheduled queue flush immediately before a blocking residual handoff on the same queue. */
+        @NormativeRef {
+            spec_name = "OpenCL 1.2 / 3.0";
+            clause = "OpenCL 1.2 section 5.13, implicit queue flush on a blocking read";
+            uri = "https://registry.khronos.org/OpenCL/";
         }
         subject multi_arch : MultiArchModelProfile;
     }
@@ -1707,6 +1761,12 @@ package HeraldRequirements {
     dependency req019_16_standards from Qwen4ExpertStaging to Qwen4_35B_A3B_Model;
     dependency req019_17_standards from Qwen4PartitionWinner to Qwen4_35B_A3B_Model;
     dependency req019_18_standards from Qwen4PartitionGather to Qwen4_35B_A3B_Model;
+    dependency req019_19_standards from Qwen4DecodeUpload to Khronos_OpenCL_Spec;
+    dependency req019_20_standards from Qwen4PartitionCandidates to Qwen4_35B_A3B_Model;
+    dependency req019_21_standards from Qwen4PenaltyHistory to Qwen4_35B_A3B_Model;
+    dependency req019_22_standards from Qwen4CandidateBudget to Qwen4_35B_A3B_Model;
+    dependency req019_23_standards from Qwen4VocabularyBalance to Qwen4_35B_A3B_Model;
+    dependency req019_24_standards from Qwen4BoundarySubmission to Khronos_OpenCL_Spec;
     dependency req019_14_standards from Qwen4SnapshotTransfer to Qwen4_35B_A3B_Model;
     dependency req021_04_standards from DFlashWeightAccess to DFlash2_Spec;
     dependency req021_05_standards from DFlashCandidateSelection to DFlash2_Spec;
