@@ -3587,6 +3587,29 @@ void testPenaltyHistory()
     expect(ctx.uniqueSeenIds == std::vector<std::uint32_t> { 2, 1 }, "preserve distinct tokens in generation order");
 }
 
+/// @brief Check encoded token storage at the host budget boundary.
+/// @details `REQ-019-25` keeps the GGUF v3 encoding intact after the mapping changes.
+/// @throws None (terminates the test process on failure).
+/// @satisfies REQ-019-25
+void testTokenEmbeddingStorage()
+{
+    using Ops                     = herald::runner::RunnerInitOps;
+    constexpr std::size_t reserve = 8ULL * 1024ULL * 1024ULL * 1024ULL;
+    std::array<std::byte, 68> rows { };
+    rows.front()                             = std::byte { 0x81 };
+    rows[34]                                 = std::byte { 0xff };
+    rows.back()                              = std::byte { 0x7f };
+    const std::array<std::byte, 68> expected = rows;
+    const std::size_t budget                 = reserve + 2U * rows.size();
+    expect(!Ops::copyTokenEmbeddings({ }, budget, true), "leave empty mappings unchanged");
+    expect(!Ops::copyTokenEmbeddings(rows, budget, false), "retain ordinary file mappings");
+    expect(!Ops::copyTokenEmbeddings(rows, 0U, true), "retain mapping when memory is unknown");
+    expect(!Ops::copyTokenEmbeddings(rows, budget - 1U, true), "account for both source and destination");
+    const std::unique_ptr<const std::byte[]> storage = Ops::copyTokenEmbeddings(rows, budget, true);
+    rows.fill(std::byte { 0 });
+    expect(storage && std::equal(expected.begin(), expected.end(), storage.get()), "retain all bytes independently at the exact budget");
+}
+
 /// @brief Check peer placement at both budget thresholds.
 /// @details REQ-019-23 checks the GGUF v3 Q8_0 shape and the original fallback.
 /// @throws std::bad_alloc if the test configuration cannot allocate.
@@ -5141,6 +5164,7 @@ int main()
     testQwen4ExpSpillPlacement();
     testPenaltyHistory();
     testPartitionCandidates();
+    testTokenEmbeddingStorage();
     testVocabularyBalance();
     testBoundarySubmission();
     testPartitionWinner();

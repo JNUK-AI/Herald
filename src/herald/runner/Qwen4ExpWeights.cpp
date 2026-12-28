@@ -4,6 +4,51 @@
 namespace herald::runner {
 
 /// @cond INTERNAL
+/// @brief Copy eligible token rows into host memory after loading the PLE table.
+/// @details `REQ-019-25` preserves GGUF v3 tensor bytes and reserves space for both mappings.
+/// @param[in] rows Complete encoded token table from the validated tensor.
+/// @param[in] available Available host bytes excluding reclaimable ZFS cache.
+/// @param[in] isZfs Whether the token shard uses ZFS.
+/// @return Owned bytes on success or a null pointer to retain the original mapping.
+/// @throws None (noexcept).
+/// @satisfies REQ-019-25
+std::unique_ptr<const std::byte[]> RunnerInitOps::copyTokenEmbeddings(std::span<const std::byte> rows, std::size_t available, bool isZfs) noexcept
+{
+    constexpr std::size_t maxTableBytes = 640ULL * 1024ULL * 1024ULL;
+    constexpr std::size_t reserveBytes  = 8ULL * 1024ULL * 1024ULL * 1024ULL;
+    // REQ-019-25. A cold source can consume file cache while the destination becomes resident.
+    if (!isZfs || rows.empty() || (rows.size() > maxTableBytes) || (available < reserveBytes) || (rows.size() > (available - reserveBytes) / 2U)) {
+        return nullptr;
+    }
+    try {
+        auto copy = std::make_unique_for_overwrite<std::byte[]>(rows.size());
+        std::memcpy(copy.get(), rows.data(), rows.size());
+        return copy;
+    } catch (const std::bad_alloc&) {
+        // The shard still owns the original rows. Failure only removes the latency optimisation.
+        return nullptr;
+    }
+}
+
+/// @brief Retain a private token table after the PLE allocation succeeds.
+/// @details `REQ-019-25` keeps the original GGUF v3 mapping until every encoded row has an owner.
+/// @param[in,out] runner Owner of the mapping and optional private table.
+/// @throws None (noexcept).
+/// @satisfies REQ-019-25
+void RunnerInitOps::cacheTokenEmbeddings(Qwen4ExpModelRunner& runner) noexcept
+{
+    const std::optional<gguf::TensorRef> tokens = runner.m_model->findTensor("token_embd.weight");
+    if (!tokens || (tokens->data.data() != runner.m_tokEmbd.data)) {
+        return;
+    }
+    // REQ-019-25. Charge the PLE table first. Publish the replacement only after the complete GGUF v3 copy.
+    runner.m_tokenStorage = copyTokenEmbeddings(tokens->data, queryHostEffectiveMemAvailableBytes(false), runner.m_model->isShardZfs(tokens->shardIndex));
+    if (runner.m_tokenStorage) {
+        runner.m_tokEmbd.data = runner.m_tokenStorage.get();
+        runner.m_model->releaseTensorPages(*tokens);
+    }
+}
+
 /// @brief Returns `true` when `t` can stay natively quantized on device (`REQ-019-01`).
 auto RunnerInitOps::isNativeQuant(gguf::TensorType t) noexcept -> bool
 {
@@ -172,6 +217,7 @@ auto RunnerInitOps::finalizePleTable(Qwen4ExpModelRunner& runner) noexcept -> vo
     const bool isZfs = runner.m_model->isShardZfs(ref->shardIndex);
     if (runner.m_activePleIoMode == PleIoMode::Ram) {
         if (materializePleToAnonRam(runner, *ref)) {
+            cacheTokenEmbeddings(runner);
             return;
         }
         runner.m_activePleIoMode = isZfs ? PleIoMode::Pread : PleIoMode::Mmap;

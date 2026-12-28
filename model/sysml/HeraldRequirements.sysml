@@ -1596,6 +1596,16 @@ package HeraldRequirements {
         subject multi_arch : MultiArchModelProfile;
     }
 
+    requirement def <'REQ-019-25'> Qwen4TokenEmbeddingResidency :> MultiArchitectureGGUFRequirement {
+        doc /* The runner shall preserve encoded token rows when copying eligible ZFS embeddings to available host memory or retaining mapped storage. */
+        @NormativeRef {
+            spec_name = "GGUF v3";
+            clause = "GGUF tensor data and quantised row layout";
+            uri = "https://github.com/ggml-org/ggml/blob/master/docs/gguf.md";
+        }
+        subject multi_arch : MultiArchModelProfile;
+    }
+
     requirement def <'REQ-021-04'> DFlashWeightAccess :> DFlash2BlockSpeculativeRequirement {
         doc /* The runner shall validate DFlash2 tensor layout before accessing weights. */
         @NormativeRef {
@@ -1767,6 +1777,7 @@ package HeraldRequirements {
     dependency req019_22_standards from Qwen4CandidateBudget to Qwen4_35B_A3B_Model;
     dependency req019_23_standards from Qwen4VocabularyBalance to Qwen4_35B_A3B_Model;
     dependency req019_24_standards from Qwen4BoundarySubmission to Khronos_OpenCL_Spec;
+    dependency req019_25_standards from Qwen4TokenEmbeddingResidency to GGUF_v3_Spec;
     dependency req019_14_standards from Qwen4SnapshotTransfer to Qwen4_35B_A3B_Model;
     dependency req021_04_standards from DFlashWeightAccess to DFlash2_Spec;
     dependency req021_05_standards from DFlashCandidateSelection to DFlash2_Spec;

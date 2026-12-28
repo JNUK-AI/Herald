@@ -674,8 +674,8 @@ private:
     std::mt19937_64 m_rng; ///< Sampling PRNG.
     ExpertPool m_expertPool; ///< Persistent thread pool for parallel top-K MoE execution.
 
-    // Model-level tensors.
-    HostTensor m_tokEmbd; ///< Zero-copy `token_embd.weight`.
+    std::unique_ptr<const std::byte[]> m_tokenStorage; ///< Optional host copy of encoded GGUF v3 token rows (`REQ-019-25`).
+    HostTensor m_tokEmbd; ///< Token rows backed by the shard or `m_tokenStorage`.
     HostTensor m_pleTable; ///< Shard-2 `per_layer_token_embd.weight`.
     void* m_pleAnonPtr { nullptr }; ///< Anonymous THP RAM mapping when `m_activePleIoMode == PleIoMode::Ram`.
     std::size_t m_pleAnonBytes { 0 }; ///< Byte size of `m_pleAnonPtr`.

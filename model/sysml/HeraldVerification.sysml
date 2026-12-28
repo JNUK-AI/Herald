@@ -2578,6 +2578,28 @@ package HeraldVerification {
         }
     }
 
+    verification def VerifyREQ019_25_Qwen4TokenEmbeddingResidency {
+        doc /* Exercise Qwen4TokenEmbeddingResidency through runner tests. */
+        @VerificationTrace {
+            requirementId = "REQ-019-25";
+            parentRequirementId = "REQ-019";
+            subsystem = "runner";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "src/herald/runner/Qwen4ExpWeights.cpp, include/herald/runner/Qwen4ExpRunner.hpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "model/tla/PrefixCacheSync.tla";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+            testCategories = "unit";
+            testTargets = "unit_ctest";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req019_25 : Qwen4TokenEmbeddingResidency;
+        }
+    }
+
     verification def VerifyREQ021_04_DFlashWeightAccess {
         doc /* Exercise DFlashWeightAccess through runner tests. */
         @VerificationTrace {

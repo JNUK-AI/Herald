@@ -14,6 +14,18 @@ EXTENDS Naturals, TLC, FiniteSets
 
 CONSTANTS MaxTokens, MaxTurns
 
+(* REQ-019-25. Symbolic bytes distinguish rows. Budget units scale
+   to 128 MiB. Keep 8 GiB available after both copies during startup. *)
+TokenEmbeddingInv ==
+    \A size \in 0..6, free \in {0, 64, 65, 66, 73, 74, 76}, zfs, ram, allocated \in BOOLEAN :
+        LET eligible == zfs /\ ram /\ size > 0 /\ size <= 5 /\ free >= 64 + 2 * size
+            copied == eligible /\ allocated
+            mapped == [i \in 1..size |-> i]
+            backing == IF copied THEN [i \in 1..size |-> mapped[i]] ELSE mapped
+        IN /\ backing = mapped
+           /\ (copied => free - 2 * size >= 64)
+           /\ ((size = 0 \/ size > 5 \/ ~allocated \/ ~ram \/ ~zfs) => ~copied)
+
 (* REQ-019-15 and REQ-019-18. Enumerate bounded row partitions using the global token
    indices as distinct symbolic logits. The peer returns local rows. *)
 VocabularyOrderInv ==

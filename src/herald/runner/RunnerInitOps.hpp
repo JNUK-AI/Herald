@@ -94,6 +94,23 @@ struct RunnerInitOps {
     [[nodiscard]] static bool materializePleToAnonRam(Qwen4ExpModelRunner& runner, const gguf::TensorRef& ref) noexcept;
     [[nodiscard]] static ApiVoid bindPleTable(Qwen4ExpModelRunner& runner);
 
+    /// @brief Copy eligible token rows into host memory after loading the PLE table.
+    /// @details `REQ-019-25` preserves GGUF v3 tensor bytes and reserves space for both mappings.
+    /// @param[in] rows Complete encoded token table from the validated tensor.
+    /// @param[in] available Available host bytes excluding reclaimable ZFS cache.
+    /// @param[in] isZfs Whether the token shard uses ZFS.
+    /// @return Owned bytes on success or a null pointer to retain the original mapping.
+    /// @throws None (noexcept).
+    /// @satisfies REQ-019-25
+    [[nodiscard]] static std::unique_ptr<const std::byte[]> copyTokenEmbeddings(std::span<const std::byte> rows, std::size_t available, bool isZfs) noexcept;
+
+    /// @brief Retain a private token table after the PLE allocation succeeds.
+    /// @details `REQ-019-25` keeps the original GGUF v3 mapping until every encoded row has an owner.
+    /// @param[in,out] runner Owner of the mapping and optional private table.
+    /// @throws None (noexcept).
+    /// @satisfies REQ-019-25
+    static void cacheTokenEmbeddings(Qwen4ExpModelRunner& runner) noexcept;
+
     static void finalizePleTable(Qwen4ExpModelRunner& runner) noexcept;
     [[nodiscard]] static ApiVoid loadHostF32(const gguf::ShardedModel& model, std::string_view name, std::vector<float>& out);
     [[nodiscard]] static std::size_t tensorDeviceBytes(const gguf::ShardedModel& model, std::string_view name, bool forceF32 = false) noexcept;
