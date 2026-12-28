@@ -31,6 +31,8 @@ HOST = "127.0.0.1"
 PORT = 19873
 URL = f"http://{HOST}:{PORT}"
 LONG = (2, 3, 4)
+PREFILL_INDEX = 7
+PREFILL_TOKENS = 128 * 1024
 
 
 def require(condition: bool, reason: str) -> None:
@@ -141,23 +143,27 @@ def placement(log: str) -> str:
 
 
 def request(index: int, previous: list) -> dict:
-    """Recreate the previous seven prompts plus a bounded four-token smoke test."""
-    repeats = (0, 8, 130, 330, 330, 330, 0, 0)[index + 1]
+    """Preserve the smoke test and seven reference prompts before the full prefill."""
     sentence = "The red fox crossed a river and walked along the forest path under the trees. "
-    text = f"Test {index}. " + sentence * repeats + "Write a detailed 500 word essay about forests."
+    if index == PREFILL_INDEX:
+        # The Qwen4 template and fixed text contribute 39 tokens. Add 8189 × 16 + 9.
+        body = sentence * 8189 + "The red fox crossed a river and walked along "
+    else:
+        body = sentence * (0, 8, 130, 330, 330, 330, 0, 0)[index + 1]
+    text = f"Test {index}. " + body + "Write a detailed 500 word essay about forests."
     messages = [{"role": "user", "content": text}]
     if index == 5:
         messages = previous + [{"role": "user", "content": "List three important points in detail."}]
-    limit = {-1: 4, 0: 16}.get(index, 96)
+    limit = {-1: 4, 0: 16, PREFILL_INDEX: 1}.get(index, 96)
     payload = dict(model=MODEL, messages=messages, temperature=0.0, max_tokens=limit, stream=False)
     if index == 6:
         payload.update(temperature=0.7, top_p=0.95, seed=42)
     return payload
 
 
-def post(payload: dict) -> list:
+def post(payload: dict, timeout: int = 180) -> list:
     """Send one bounded loopback request without proxies or redirects."""
-    conn = http.client.HTTPConnection(HOST, PORT, timeout=180)
+    conn = http.client.HTTPConnection(HOST, PORT, timeout=timeout)
     try:
         conn.request("POST", "/v1/chat/completions", json.dumps(payload), {"Content-Type": "application/json"})
         response = conn.getresponse()
@@ -180,9 +186,20 @@ def telemetry(log: str) -> list[dict]:
     return rows
 
 
+def full_prefill(row: dict, digest: str) -> dict:
+    """Reject truncation, prefix reuse and invalid timing on the extra request."""
+    require(row["prompt_tokens"] == PREFILL_TOKENS and row["cached_tokens"] == 0, "Expected cold 128k prefill")
+    require(row["completion_tokens"] == 1, "Expected one completion token after 128k prefill")
+    for key in ("prefill_ms", "prefill_tokens_per_sec"):
+        value = row[key]
+        require(isinstance(value, (float, int)) and math.isfinite(value) and value > 0, "Invalid 128k timing")
+    return {"prompt_tokens": PREFILL_TOKENS, "prefill_ms": row["prefill_ms"],
+            "prefill_tokens_per_sec": row["prefill_tokens_per_sec"], "choice_sha256": digest}
+
+
 def report(rows: list[dict], hashes: list[str]) -> dict:
     """Separate the smoke test and cached follow-up from the cold median."""
-    require(len(rows) == 8 and len(hashes) == 7, "Incomplete request sequence")
+    require(len(rows) == PREFILL_INDEX + 2 and len(hashes) == PREFILL_INDEX + 1, "Incomplete request sequence")
     require(all(row["status"] == 200 for row in rows), "Failed request")
     cold = [rows[i + 1] for i in LONG]
     for row in cold:
@@ -195,7 +212,8 @@ def report(rows: list[dict], hashes: list[str]) -> dict:
         require(all(math.isfinite(v) and v > 0 for v in values), "Invalid timing")
         rates[stage] = statistics.median(values)
     gap = 1000 / rates["decode"] - 1000 / 60
-    return {"median_tokens_per_s": rates, "gap_ms_per_token": gap, "requests": rows, "choice_sha256": hashes}
+    return {"median_tokens_per_s": rates, "gap_ms_per_token": gap, "requests": rows,
+            "choice_sha256": hashes[:-1], "prefill_128k": full_prefill(rows[-1], hashes[-1])}
 
 
 def driver_guard(start: int) -> None:
@@ -224,17 +242,17 @@ def measure(proc: subprocess.Popen, log: Path, start: int) -> dict:
     plan = ready(proc, log)
     previous = []
     hashes = []
-    for index in range(-1, 7):
+    for index in range(-1, PREFILL_INDEX + 1):
         driver_guard(start)
         cards = check_host()["cards"]
         require(all(c["free_bytes"] >= 2**31 for c in cards.values()), "Insufficient request headroom")
         require(proc.poll() is None, "Herald exited before request")
         payload = request(index, previous)
-        choices = post(payload)
+        choices = post(payload, 900) if index == PREFILL_INDEX else post(payload)
         previous = payload["messages"] + [{"role": "assistant", "content": choices[0]["message"]["content"]}]
         if index >= 0:
             hashes.append(hashlib.sha256(str(choices).encode()).hexdigest())
-        print(f"Completed request {index + 2}/8", flush=True)
+        print(f"Completed request {index + 2}/{PREFILL_INDEX + 2}", flush=True)
     driver_guard(start)
     return {"placement": plan, **report(telemetry(log.read_text(errors="replace")), hashes)}
 
@@ -308,6 +326,7 @@ def run() -> None:
     (directory / "result.json").write_text(json.dumps(result, indent=2) + "\n")
     print(result["placement"])
     print("Median tokens/s", result["median_tokens_per_s"])
+    print("128k prefill tokens/s", result["prefill_128k"]["prefill_tokens_per_sec"])
     print("Gap to 60 tokens/s in ms/token", round(result["gap_ms_per_token"], 3))
 
 

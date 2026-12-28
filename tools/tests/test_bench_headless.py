@@ -155,9 +155,10 @@ def test_simulated_benchmark(simulated, tmp_path, monkeypatch):
         i = len(calls)
         calls.append(payload)
         row = dict(ts=i, status=200, method=method, completion_tokens=payload["max_tokens"],
-                   prompt_tokens=[39, 167, 2119, 5319, 5319, 5319, 5434, 39][i],
-                   cached_tokens=5414 if i == 6 else 0, prefill_tokens_per_sec=1560,
-                   decode_tokens_per_sec=[1, 1, 1, 48, 46, 47, 1, 1][i])
+                   prompt_tokens=[39, 167, 2119, 5319, 5319, 5319, 5434, 39, 131072][i],
+                   cached_tokens=5414 if i == 6 else 0, prefill_ms=131072,
+                   prefill_tokens_per_sec=1000 if i == 8 else 1560,
+                   decode_tokens_per_sec=[1, 1, 1, 48, 46, 47, 1, 1, 0][i])
         with (tmp_path / "server.log").open("a") as stream:
             print(json.dumps(row), file=stream)
 
@@ -174,11 +175,30 @@ def test_simulated_benchmark(simulated, tmp_path, monkeypatch):
     assert calls[0]["max_tokens"] == 4
     assert calls[6]["messages"][1]["content"] == "answer"
     assert calls[7]["seed"] == 42
+    assert calls[8]["max_tokens"] == 1
+    assert len(calls[8]["messages"]) == 1
+    assert len(calls[8]["messages"][0]["content"]) == 638841
+    assert result["prefill_128k"]["prefill_tokens_per_sec"] == 1000
+    assert result["prefill_128k"]["prefill_ms"] == 131072
+    assert len(result["prefill_128k"]["choice_sha256"]) == 64
+    assert [call.kwargs["timeout"] for call in bench.http.client.HTTPConnection.call_args_list] == [180] * 8 + [900]
     bench.os.killpg.assert_called_once_with(simulated.pid, signal.SIGINT)
     rows = result["requests"]
     rows[4]["cached_tokens"] = 1
     with pytest.raises(RuntimeError):
-        bench.report(rows, result["choice_sha256"])
+        bench.report(rows, result["choice_sha256"] + [result["prefill_128k"]["choice_sha256"]])
+
+
+@pytest.mark.parametrize("field,value", [
+    ("prompt_tokens", 131071), ("prompt_tokens", 131073), ("cached_tokens", 1),
+    ("completion_tokens", 0), ("prefill_ms", None), ("prefill_tokens_per_sec", float("nan")),
+])
+def test_reject_invalid_full_prefill(field, value):
+    row = dict(prompt_tokens=131072, cached_tokens=0, completion_tokens=1,
+               prefill_ms=131072, prefill_tokens_per_sec=1000)
+    row[field] = value
+    with pytest.raises(RuntimeError, match="128k"):
+        bench.full_prefill(row, "digest")
 
 
 def test_host_memory_low(monkeypatch):

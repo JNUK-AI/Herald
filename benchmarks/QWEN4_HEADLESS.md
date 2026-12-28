@@ -1,4 +1,4 @@
-# Guarded dual-GPU decode benchmark
+# Guarded dual-GPU prefill and decode benchmark
 
 The runner uses Jon's existing `/home/jon/Scripts/run_herald_qwen4.sh` and
 the Release executable in this checkout. It never stops KWin, switches
@@ -61,8 +61,19 @@ The runner requires both cards to own layers or shards, all 40 expert
 sets in device memory and no pinned expert layers. A four-token smoke
 test precedes the seven historical requests. The median includes only
 three uncached 5,319-token prompts with 96 generated tokens each. A cached
-follow-up must reuse a prefix. The final seeded request is separate.
+follow-up must reuse a prefix. The seeded request stays separate.
 Completion hashes help detect differences but do not measure model quality.
+
+The ninth request measures cold prefill at 128k. The Qwen4 chat template and
+message together occupy 131,072 tokens. The request allows one completion
+token within the existing 131,074-token context. Its HTTP timeout is 900 s.
+The overall 2,700 s limit and all resource checks still apply.
+
+The runner rejects a different prompt length, any prefix hit, a missing
+completion token or invalid prefill timing. The `prefill_128k` result
+records the prompt count, elapsed milliseconds, tokens per second and
+response hash. This single measurement leaves the three-request medians
+and seven reference hashes unchanged.
 
 Check `split=pp` versus `split=tp` in the recorded placement. Headless
 operation can change free memory and automatic placement. Compare against
