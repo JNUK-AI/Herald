@@ -330,6 +330,10 @@ auto ForwardOps::embedAndUploadToken(
         return std::unexpected(up.error());
     }
     const std::size_t prePle = findPreUploadedPleLayer(runner.m_layers, curDev);
+    // REQ-019-31. The sentinel routes the read through the consumer after layer zero submits.
+    if (shouldDeferPle(runner.m_layers, prePle, runner.m_pleUsePread)) {
+        return runner.m_layers.size();
+    }
     if (prePle < runner.m_layers.size()) {
         const std::expected<void, herald::types::APIError> p2 = runner.preparePleEmbeddingHost(tokenId);
         if (!p2) {
@@ -341,6 +345,20 @@ auto ForwardOps::embedAndUploadToken(
         }
     }
     return prePle;
+}
+
+/// @brief Check whether the first layer can cover the positional reads.
+/// @details REQ-019-31 relies on the first submission under OpenCL 1.2 §5.13.
+/// @param[in] layers Ordered layer assignments.
+/// @param[in] candidate Unique device embedding layer or the layer count.
+/// @param[in] positionalReads True for file-backed positional reads.
+/// @return True for an independent predecessor on the same queue.
+/// @throws None (noexcept).
+/// @satisfies REQ-019-31
+auto ForwardOps::shouldDeferPle(std::span<const LayerWeights> layers, std::size_t candidate, bool positionalReads) noexcept -> bool
+{
+    return positionalReads && (candidate == 1U) && (layers.size() > 1U) && !layers[0].hasPle
+        && layers[1].hasPle && (layers[0].deviceIdx == layers[1].deviceIdx);
 }
 
 /// @brief Check the periodic submission after one layer.

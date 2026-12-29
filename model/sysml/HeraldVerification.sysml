@@ -2578,6 +2578,50 @@ package HeraldVerification {
         }
     }
 
+    verification def VerifyREQ019_31_Qwen4EmbeddingOverlap {
+        doc /* Exercise Qwen4EmbeddingOverlap through runner tests. */
+        @VerificationTrace {
+            requirementId = "REQ-019-31";
+            parentRequirementId = "REQ-019";
+            subsystem = "runner";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "src/herald/runner/Qwen4ExpForward.cpp, src/herald/runner/ForwardOps.hpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "model/tla/PrefixCacheSync.tla";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+            testCategories = "unit";
+            testTargets = "unit_ctest";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req019_31 : Qwen4EmbeddingOverlap;
+        }
+    }
+
+    verification def VerifyREQ019_32_Qwen4EmbeddingReuse {
+        doc /* Exercise Qwen4EmbeddingReuse through runner tests. */
+        @VerificationTrace {
+            requirementId = "REQ-019-32";
+            parentRequirementId = "REQ-019";
+            subsystem = "runner";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "src/herald/runner/Qwen4ExpBatch.cpp, src/herald/runner/Qwen4ExpBatchUtils.hpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "model/tla/PrefixCacheSync.tla";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+            testCategories = "unit";
+            testTargets = "unit_ctest";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req019_32 : Qwen4EmbeddingReuse;
+        }
+    }
+
     verification def VerifyREQ019_25_Qwen4TokenEmbeddingResidency {
         doc /* Exercise Qwen4TokenEmbeddingResidency through runner tests. */
         @VerificationTrace {

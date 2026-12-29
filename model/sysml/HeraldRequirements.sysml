@@ -1596,6 +1596,26 @@ package HeraldRequirements {
         subject multi_arch : MultiArchModelProfile;
     }
 
+    requirement def <'REQ-019-31'> Qwen4EmbeddingOverlap :> MultiArchitectureGGUFRequirement {
+        doc /* The runner shall stage deferred embedding reads after the independent first layer and before the consuming projection. */
+        @NormativeRef {
+            spec_name = "OpenCL 1.2 / 3.0";
+            clause = "OpenCL 1.2 sections 5.2.2 and 5.13, in-order writes and queue submission";
+            uri = "https://registry.khronos.org/OpenCL/";
+        }
+        subject multi_arch : MultiArchModelProfile;
+    }
+
+    requirement def <'REQ-019-32'> Qwen4EmbeddingReuse :> MultiArchitectureGGUFRequirement {
+        doc /* The runner shall reuse completed prefill embedding rows only for identical token contexts within the current batch. */
+        @NormativeRef {
+            spec_name = "Qwen4-35B-A3B";
+            clause = "Per-layer embedding lookup by token history and head";
+            uri = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF";
+        }
+        subject multi_arch : MultiArchModelProfile;
+    }
+
     requirement def <'REQ-019-25'> Qwen4TokenEmbeddingResidency :> MultiArchitectureGGUFRequirement {
         doc /* The runner shall preserve encoded token rows when copying eligible ZFS embeddings to available host memory or retaining mapped storage. */
         @NormativeRef {
@@ -1827,6 +1847,8 @@ package HeraldRequirements {
     dependency req019_22_standards from Qwen4CandidateBudget to Qwen4_35B_A3B_Model;
     dependency req019_23_standards from Qwen4VocabularyBalance to Qwen4_35B_A3B_Model;
     dependency req019_24_standards from Qwen4BoundarySubmission to Khronos_OpenCL_Spec;
+    dependency req019_31_standards from Qwen4EmbeddingOverlap to Khronos_OpenCL_Spec;
+    dependency req019_32_standards from Qwen4EmbeddingReuse to Qwen4_35B_A3B_Model;
     dependency req019_25_standards from Qwen4TokenEmbeddingResidency to GGUF_v3_Spec;
     dependency req019_26_standards from Qwen4PipelinePageAdvice to LinuxPageAdvice;
     dependency req019_27_standards from Qwen4WeightStaging to POSIX_2024_Interface, GGUF_v3_Spec;

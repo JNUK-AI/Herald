@@ -182,6 +182,11 @@ If two table copies and a reserve of 8589934592 bytes exceed available memory, H
 Other file systems use mapped rows in automatic mode. Explicit modes override this decision.
 Check the loaded model line for the selected mode. See `benchmarks/QWEN4_WEIGHT_LOADING.md` for startup measurements.
 
+For the dual gfx1200 measurements, see `benchmarks/QWEN4_EMBEDDING_READS.md`.
+Two runs with equal vocabulary partitions reached 55.04 and 54.95 tokens per second during decode.
+Mean prefill throughput at 131072 tokens remained near 2319 tokens per second.
+The private benchmark build enforced device memory limits. The standard binary does not enforce those benchmark limits.
+
 ## Architecture, Verification & Contributing
 
 Run the test and verification suite with:

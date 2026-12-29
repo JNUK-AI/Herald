@@ -14,6 +14,27 @@ EXTENDS Naturals, TLC, FiniteSets
 
 CONSTANTS MaxTokens, MaxTurns
 
+(* REQ-019-31. A positional read can follow independent work only
+   when layer one consumes the staged row on the initial queue. *)
+EmbeddingOverlapInv ==
+    \A layer \in 0..2, same, reads, independent, success \in BOOLEAN :
+        LET defer == reads /\ same /\ independent /\ layer = 1
+            queue == IF ~success THEN <<>> ELSE
+                     IF defer THEN <<"first","write","use">> ELSE <<"write","use">>
+        IN /\ (defer => same /\ independent /\ layer > 0)
+           /\ (success => queue[Cardinality(DOMAIN queue)-1] = "write")
+           /\ (~success => Cardinality(DOMAIN queue) = 0)
+
+(* REQ-019-32. Three symbolic contexts share one lookup bucket.
+   Only an earlier original row may supply a later duplicate. *)
+EmbeddingReuseInv ==
+    \A keys \in [1..4 -> 1..3] :
+        LET owner == [i \in 1..4 |-> IF keys[i] = keys[1] THEN 1 ELSE i]
+        IN \A i \in 1..4 :
+            /\ owner[i] <= i
+            /\ owner[owner[i]] = owner[i]
+            /\ keys[owner[i]] = keys[i]
+
 (* REQ-019-30. One unit represents 16 MiB. Allow two units each for
    the read buffer and its source, plus an eight GiB reserve and two GiB runtime margin. *)
 ReadAheadInv ==

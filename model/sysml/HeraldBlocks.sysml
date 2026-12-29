@@ -294,6 +294,8 @@ package HeraldBlocks {
         assert satisfy requirement req019_22 : Qwen4CandidateBudget by multi_arch_model;
         assert satisfy requirement req019_23 : Qwen4VocabularyBalance by multi_arch_model;
         assert satisfy requirement req019_24 : Qwen4BoundarySubmission by multi_arch_model;
+        assert satisfy requirement req019_31 : Qwen4EmbeddingOverlap by multi_arch_model;
+        assert satisfy requirement req019_32 : Qwen4EmbeddingReuse by multi_arch_model;
         assert satisfy requirement req019_25 : Qwen4TokenEmbeddingResidency by multi_arch_model;
         assert satisfy requirement req019_26 : Qwen4PipelinePageAdvice by multi_arch_model;
         assert satisfy requirement req019_27 : Qwen4WeightStaging by multi_arch_model;

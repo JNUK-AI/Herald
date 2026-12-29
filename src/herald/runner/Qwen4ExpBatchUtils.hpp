@@ -183,6 +183,60 @@ struct MatMatCall {
     return ctx;
 }
 
+/// @brief One-based source indices for REQ-019-32. Zero requires an independent gather.
+using PleSources = std::array<std::uint16_t, 1024>;
+
+/// @brief Find repeated embedding contexts within a bounded batch.
+/// @details REQ-019-32 uses the full Qwen4 embedding history to resolve collisions.
+/// @param[in] prior Token history before this batch.
+/// @param[in] tokens Current batch in input order.
+/// @param[in] nGram Context width in tokens.
+/// @param[in] eos Token that resets the context.
+/// @return Direct gather sources or all zeroes for unsupported dimensions.
+/// @throws None (noexcept).
+/// @satisfies REQ-019-32
+[[nodiscard]] inline PleSources planPleReuse(std::span<const std::uint32_t> prior, std::span<const std::uint32_t> tokens, std::size_t nGram, std::uint64_t eos) noexcept
+{
+    PleSources sources { };
+    if ((tokens.size() > sources.size()) || (nGram > 8U) || (nGram == 0U)) {
+        return sources;
+    }
+    PleSources buckets { };
+    for (std::size_t i = 0; i < tokens.size(); ++i) {
+        const std::array<std::uint64_t, 8> context = buildBatchPleContext(prior, tokens, i, nGram, eos);
+        std::uint64_t hash                         = 0;
+        for (const std::uint64_t value : context) {
+            hash = (hash * 131U) ^ value;
+        }
+        // REQ-019-32. Only an independent gather can own a bucket, so copies never form chains.
+        std::uint16_t& first = buckets[hash % buckets.size()];
+        if (first == 0U) {
+            first = static_cast<std::uint16_t>(i + 1U);
+        } else if (buildBatchPleContext(prior, tokens, first - 1U, nGram, eos) == context) {
+            sources[i] = first;
+        } else {
+            // REQ-019-32. A collision needs its own gather and leaves the original source intact.
+        }
+    }
+    return sources;
+}
+
+/// @brief Copy completed embedding rows after the worker barrier.
+/// @details REQ-019-32 preserves each token position for the Qwen4 recurrent updates.
+/// @param[in] sources Direct gather indices from planPleReuse.
+/// @param[in] width Number of floats per embedding.
+/// @param[in,out] rows Batch storage with successful gathers.
+/// @throws None (noexcept).
+/// @satisfies REQ-019-32
+inline void copyPleRows(const PleSources& sources, std::size_t width, std::span<float> rows) noexcept
+{
+    for (std::size_t i = 0; i < sources.size(); ++i) {
+        if (sources[i] != 0U) {
+            std::copy_n(rows.data() + (sources[i] - 1U) * width, width, rows.data() + i * width);
+        }
+    }
+}
+
 /// @brief Selects top-K experts and normalizes their weights (`REQ-019-05`).
 /// @param[in,out] probs Router probabilities (clobbered to `-1.0F`).
 /// @param[in] count Expert count.

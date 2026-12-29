@@ -86,3 +86,5 @@ All eight recorded response hashes matched the reference. The follow-up reused 5
 The 128k request generated one completion token and measures prefill only.
 The final run was about 2.5 percent slower on median long decode and 1 percent slower on 128k prefill than the earlier resident-table trials.
 One successful launch cannot establish a lower bound on throughput or available memory across different file cache and desktop workloads.
+
+See [embedding reads during generation](QWEN4_EMBEDDING_READS.md) for the later decode recovery and the remaining prefill gap.

@@ -3792,6 +3792,50 @@ void testVocabularyBalance()
     expect(Ops::planPeerRows(config, Type::Q8_0, output, half) == 0U, "leave small device heads intact");
 }
 
+/// @brief Check positional reads across device boundaries.
+/// @details REQ-019-31 requires independent work on the same queue.
+/// @throws std::bad_alloc if layer allocation fails.
+/// @satisfies REQ-019-31
+void testEmbeddingOverlap()
+{
+    using Ops = herald::runner::ForwardOps;
+    std::vector<Ops::LayerWeights> layers(2);
+    layers[1].hasPle = true;
+    expect(Ops::shouldDeferPle(layers, 1U, true), "cover positional reads");
+    expect(!Ops::shouldDeferPle(layers, 1U, false), "retain resident path");
+    expect(!Ops::shouldDeferPle(layers, 2U, true), "reject missing candidate");
+    expect(!Ops::shouldDeferPle({ }, 1U, true), "reject empty pipeline");
+    layers[0].hasPle = true;
+    expect(!Ops::shouldDeferPle(layers, 1U, true), "first layer needs embedding");
+    layers[0].hasPle    = false;
+    layers[1].deviceIdx = 1U;
+    expect(!Ops::shouldDeferPle(layers, 1U, true), "reject handoff");
+}
+
+/// @brief Check direct copies and history boundaries.
+/// @details REQ-019-32 requires exact Qwen4 contexts even for hash collisions.
+/// @throws None.
+/// @satisfies REQ-019-32
+void testEmbeddingReuse()
+{
+    using herald::runner::planPleReuse;
+    const std::array<std::uint32_t, 2> prior { 7, 8 };
+    const std::array<std::uint32_t, 7> tokens { 9, 7, 8, 9, 7, 8, 9 };
+    const herald::runner::PleSources sources = planPleReuse(prior, tokens, 3, 99);
+    expect((sources[3] == 1U) && (sources[6] == 1U), "direct history sources");
+    expect(planPleReuse({ }, tokens, 3, 99)[3] == 0U, "different history");
+    std::array<float, 14> rows { 1, 2, 3, 4, 5, 6 };
+    herald::runner::copyPleRows(sources, 2, rows);
+    expect((rows[6] == 1) && (rows[13] == 2) && (rows[8] == 3), "copy complete rows");
+    const std::array<std::uint32_t, 4> reset { 9, 7, 99, 9 };
+    expect(planPleReuse({ }, reset, 3, 99)[3] == 1U, "end token resets history");
+    const std::array<std::uint32_t, 3> collision { 1, 1025, 1 };
+    const herald::runner::PleSources hits = planPleReuse({ }, collision, 1, 99);
+    expect((hits[1] == 0U) && (hits[2] == 1U), "hash collision");
+    const std::array<std::uint32_t, 1025> large { };
+    expect(planPleReuse({ }, large, 3, 99) == herald::runner::PleSources { }, "oversized batch");
+}
+
 /// @brief Check every two-stage cut of the profiled trunk.
 /// @details REQ-019-24 checks that only a blocking read replaces a scheduled flush.
 /// @throws std::bad_alloc if the layer vector cannot allocate.
@@ -5330,6 +5374,8 @@ int main()
     testPipelinePageAdvice();
     testTokenEmbeddingStorage();
     testVocabularyBalance();
+    testEmbeddingOverlap();
+    testEmbeddingReuse();
     testBoundarySubmission();
     testPartitionWinner();
     testQwen4ExpDualDevicePipelinedPrefill();

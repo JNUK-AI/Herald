@@ -141,6 +141,16 @@ Otherwise the automatic OpenZFS reader can warm the cache with a reusable buffer
 It checks for the reserve, a runtime margin of 2147483648 bytes and two block lengths before each read.
 See `benchmarks/QWEN4_FIRST_LONG_REQUEST.md` and `benchmarks/QWEN4_WEIGHT_LOADING.md` for the measured effects.
 
+### Embedding reads during inference
+
+Under REQ-019-31, the first layer can execute while Herald reads the embedding for the next layer on the same device.
+The queue orders the staged write before both projections.
+
+Under REQ-019-32, batches of up to 1024 tokens can reuse rows for identical embedding contexts.
+The runner compares the full history window after it applies token boundaries.
+A hash collision alone cannot select a source. Workers complete all reads before the runner copies rows.
+Each token retains its own recurrent update.
+
 ## 4. Behavioural Architecture (`HandleChatCompletion`)
 
 The request lifecycle state machine in `model/sysml/HeraldBehavior.sysml` and `model/tla/HeraldServer.tla` comprises exactly **13 states** and **24 transitions** (verified for 1:1 state-set equality by `tools/tests/test_model_traceability.py`).

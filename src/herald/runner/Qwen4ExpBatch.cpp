@@ -147,7 +147,8 @@ std::expected<void, herald::types::APIError> Qwen4ExpModelRunner::runPleLayerDev
         if (!p2) {
             return p2;
         }
-        const std::expected<void, herald::types::APIError> u = detail::wrapCompute(dev.backend->upload(dev.bufPleEmb, std::as_bytes(std::span(m_hPleEmb))));
+        // REQ-019-31. OpenCL 1.2 §5.2.2 orders the staged write before both projections.
+        const std::expected<void, herald::types::APIError> u = detail::wrapCompute(dev.backend->uploadStaged(dev.bufPleEmb, std::as_bytes(std::span(m_hPleEmb))));
         if (!u) {
             return u;
         }
@@ -189,9 +190,13 @@ std::expected<void, herald::types::APIError> Qwen4ExpModelRunner::preparePleEmbe
         return { };
     }
     outEmb.resize(batch * pleTotalDim);
+    const PleSources sources = m_pleUsePread ? planPleReuse(priorHistory, tokens, m_config.pleNgramSize, m_config.pleEosTokenId) : PleSources { };
     std::atomic<bool> failed { false };
     std::expected<void, herald::types::APIError> firstErr;
     const std::function<void(std::size_t)> fillRow = [&](std::size_t t) {
+        if ((t < sources.size()) && (sources[t] != 0U)) {
+            return;
+        }
         const std::array<std::uint64_t, 8> ctx               = buildBatchPleContext(priorHistory, tokens, t, m_config.pleNgramSize, m_config.pleEosTokenId);
         const std::expected<void, herald::types::APIError> r = BatchOps::gatherPleRow(*this, ctx, outEmb.data() + t * pleTotalDim);
         if (!r && !failed.exchange(true, std::memory_order_relaxed)) {
@@ -208,7 +213,12 @@ std::expected<void, herald::types::APIError> Qwen4ExpModelRunner::preparePleEmbe
             fillRow(t);
         }
     }
-    return failed.load(std::memory_order_relaxed) ? firstErr : std::expected<void, herald::types::APIError> { };
+    if (failed.load(std::memory_order_relaxed)) {
+        return firstErr;
+    }
+    // REQ-019-32. No worker may still be writing a source row.
+    copyPleRows(sources, pleTotalDim, outEmb);
+    return { };
 }
 
 std::expected<void, herald::types::APIError> Qwen4ExpModelRunner::runPleLayerBatchDevice(
