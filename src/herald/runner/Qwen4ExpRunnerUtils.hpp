@@ -49,44 +49,12 @@ using ApiRunner = std::expected<std::unique_ptr<Qwen4ExpModelRunner>, herald::ty
     return res.ec == std::errc { };
 }
 
-/// @brief Queries reclaimable OpenZFS ARC bytes (`max(0, size - c_min)`) (`REQ-019-02`).
-/// @return Reclaimable ARC bytes, or `0` if unavailable.
+/// @brief Read current host headroom from Linux MemAvailable.
+/// @details `REQ-019-29` excludes speculative reclamation of the OpenZFS cache during uploads.
+/// @return Available bytes or zero for unknown host capacity.
 /// @throws None (noexcept).
 /// @satisfies REQ-019-13
-[[nodiscard]] inline std::size_t queryReclaimableZfsArcBytes() noexcept
-{
-    std::ifstream arcstats("/proc/spl/kstat/zfs/arcstats");
-    if (!arcstats.is_open()) {
-        return 0U;
-    }
-    std::size_t arcSize = 0U;
-    std::size_t arcMin  = 0U;
-    std::string line;
-    while (std::getline(arcstats, line)) {
-        std::size_t val = 0U;
-        if (line.starts_with("size ")) {
-            std::size_t sp = line.rfind(' ');
-            if ((sp != std::string::npos) && parseLeadingUint(std::string_view(line).substr(sp + 1U), "", val)) {
-                arcSize = val;
-            }
-        } else if (line.starts_with("c_min ")) {
-            std::size_t sp = line.rfind(' ');
-            if ((sp != std::string::npos) && parseLeadingUint(std::string_view(line).substr(sp + 1U), "", val)) {
-                arcMin = val;
-            }
-        } else {
-            // Other ARC statistics are irrelevant to reclaimable headroom.
-        }
-    }
-    return (arcSize > arcMin) ? (arcSize - arcMin) : 0U;
-}
-
-/// @brief Queries Linux `MemAvailable` plus optional reclaimable OpenZFS ARC in bytes (`REQ-019-02`).
-/// @param[in] isZfs When `true`, adds reclaimable ZFS ARC bytes with saturation.
-/// @return Effective available host RAM in bytes, or `0` if unavailable.
-/// @throws None (noexcept).
-/// @satisfies REQ-019-13
-[[nodiscard]] inline std::size_t queryHostEffectiveMemAvailableBytes(bool isZfs) noexcept
+[[nodiscard]] inline std::size_t queryHostAvailableBytes() noexcept
 {
     std::ifstream meminfo("/proc/meminfo");
     if (!meminfo.is_open()) {
@@ -103,12 +71,7 @@ using ApiRunner = std::expected<std::unique_ptr<Qwen4ExpModelRunner>, herald::ty
             break;
         }
     }
-    if (!isZfs || (availBytes == 0U)) {
-        return availBytes;
-    }
-    const std::size_t arcReclaim = queryReclaimableZfsArcBytes();
-    const std::size_t maxSz      = std::numeric_limits<std::size_t>::max();
-    return (availBytes <= (maxSz - arcReclaim)) ? (availBytes + arcReclaim) : maxSz;
+    return availBytes;
 }
 
 [[nodiscard]] std::expected<Qwen4ExpConfig, herald::types::APIError> parseConfig(const gguf::FileView& view);

@@ -14,17 +14,77 @@ EXTENDS Naturals, TLC, FiniteSets
 
 CONSTANTS MaxTokens, MaxTurns
 
+(* REQ-019-30. One unit represents 16 MiB. Allow two units each for
+   the read buffer and its source, plus an eight GiB reserve and two GiB runtime margin. *)
+ReadAheadInv ==
+    \A n \in 0..9, free \in {0,512,640,643,644,654}, storage \in BOOLEAN :
+        \A pos \in 0..n :
+            LET allowed == storage /\ free >= 644
+                count == IF ~allowed THEN 0 ELSE IF n-pos < 2 THEN n-pos ELSE 2
+            IN /\ pos + count <= n
+               /\ count <= 2
+               /\ (count > 0 => free >= 640 + 2 + count)
+               /\ (allowed /\ pos < n => count > 0)
+               /\ (~allowed => count = 0)
+
+(* REQ-019-29. Each budget unit represents four GiB. The final
+   measurement excludes reclaimable file system cache. *)
+HostBudgetInv ==
+    \A after \in 0..9, size \in 1..4, cache \in 0..3 :
+        LET eligible == after >= 2 /\ size <= (after - 2) \div 2
+            resident == IF eligible THEN size ELSE 0
+            source == IF eligible THEN size ELSE 0
+        IN /\ (eligible => after >= source + resident + 2)
+           /\ (after < 2 + 2 * size /\ after + cache >= 2 + 2 * size => resident = 0)
+           /\ (after = 2 + 2 * size => eligible)
+
+(* REQ-019-28. Model disjoint two-byte stripes and incomplete tails.
+   The publishing thread waits for all readers, including itself. *)
+WeightStripesInv ==
+    \A n \in 1..17 :
+        LET stripes == 0..((n-1) \div 2)
+            covered == [k \in stripes |-> {i \in 0..(n-1) : i \div 2 = k}]
+        IN /\ UNION {covered[k] : k \in stripes} = 0..(n-1)
+           /\ (\A i, j \in stripes : i # j => covered[i] \cap covered[j] = {})
+           /\ (\A done \in SUBSET stripes :
+                (UNION {covered[k] : k \in done} = 0..(n-1)) <=> done = stripes)
+
+(* REQ-019-27. Use symbolic bytes for a bounded weight upload.
+   A partial read leaves a poisoned suffix and cannot supply the device. *)
+WeightStagingInv ==
+    \A n \in 0..5, available \in {0,32,33,35,36}, zfs, gpu, allocated \in BOOLEAN :
+        \A readCount \in 0..n :
+            LET eligible == gpu /\ zfs /\ n > 0 /\ n <= 4 /\ available >= 32 + n
+                mapped == [i \in 1..n |-> i]
+                scratch == [i \in 1..n |-> IF i <= readCount THEN mapped[i] ELSE 0]
+                used == eligible /\ allocated /\ readCount = n
+                upload == IF used THEN scratch ELSE mapped
+            IN /\ upload = mapped
+               /\ (used => available >= 32 + n)
+               /\ (readCount < n => ~used)
+
+(* REQ-019-26. Page advice precedes the copy. Partition symbolic rows
+   into ordinary or large pages, including the final partial page. *)
+PipelinePageInv ==
+    \A devices \in 1..3, paired, pipeline, supported, accepted \in BOOLEAN :
+        LET ordinary == devices = 2 /\ paired /\ pipeline /\ supported
+            width == IF ordinary /\ accepted THEN 1 ELSE 2
+            rows == [i \in 0..4 |-> i + 1]
+            page == [k \in 0..(4 \div width) |-> [j \in 0..(width-1) |-> k * width + j + 1]]
+        IN /\ (ordinary => devices = 2 /\ pipeline /\ paired)
+           /\ (\A i \in 0..4 : page[i \div width][i % width] = rows[i])
+
 (* REQ-019-25. Symbolic bytes distinguish rows. Budget units scale
    to 128 MiB. Keep 8 GiB available after both copies during startup. *)
 TokenEmbeddingInv ==
-    \A size \in 0..6, free \in {0, 64, 65, 66, 73, 74, 76}, zfs, ram, allocated \in BOOLEAN :
-        LET eligible == zfs /\ ram /\ size > 0 /\ size <= 5 /\ free >= 64 + 2 * size
+    \A size \in 0..6, free \in {0, 64, 65, 66, 73, 74, 76}, zfs, ram, autoPread, allocated \in BOOLEAN :
+        LET eligible == zfs /\ (ram \/ autoPread) /\ size > 0 /\ size <= 5 /\ free >= 64 + 2 * size
             copied == eligible /\ allocated
             mapped == [i \in 1..size |-> i]
             backing == IF copied THEN [i \in 1..size |-> mapped[i]] ELSE mapped
         IN /\ backing = mapped
            /\ (copied => free - 2 * size >= 64)
-           /\ ((size = 0 \/ size > 5 \/ ~allocated \/ ~ram \/ ~zfs) => ~copied)
+           /\ ((size = 0 \/ size > 5 \/ ~allocated \/ ~(ram \/ autoPread) \/ ~zfs) => ~copied)
 
 (* REQ-019-15 and REQ-019-18. Enumerate bounded row partitions using the global token
    indices as distinct symbolic logits. The peer returns local rows. *)

@@ -130,6 +130,17 @@ flowchart LR
 
 ---
 
+### Qwen4 host memory during startup
+
+Under REQ-019-26 through REQ-019-30, the dual gfx1200 pipeline can stage one OpenZFS expert tensor at a time.
+Readers use disjoint stripes of 4194304 bytes and finish before upload. Staging permits 268435456 bytes and reserves 8589934592 bytes for the host.
+
+Automatic embedding placement samples Linux `MemAvailable` after upload without adding reclaimable file system cache.
+When the resident table fits, the pipeline requests ordinary pages to reduce memory compaction.
+Otherwise the automatic OpenZFS reader can warm the cache with a reusable buffer of 33554432 bytes.
+It checks for the reserve, a runtime margin of 2147483648 bytes and two block lengths before each read.
+See `benchmarks/QWEN4_FIRST_LONG_REQUEST.md` and `benchmarks/QWEN4_WEIGHT_LOADING.md` for the measured effects.
+
 ## 4. Behavioural Architecture (`HandleChatCompletion`)
 
 The request lifecycle state machine in `model/sysml/HeraldBehavior.sysml` and `model/tla/HeraldServer.tla` comprises exactly **13 states** and **24 transitions** (verified for 1:1 state-set equality by `tools/tests/test_model_traceability.py`).

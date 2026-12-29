@@ -449,12 +449,12 @@ compute::MemoryTier selectKvCacheTier(
     return compute::MemoryTier::PinnedHostZeroCopy;
 }
 
-/// @satisfies REQ-019-08
+/// @satisfies REQ-019-29
 PleIoMode resolvePleIoMode(
     PleIoMode requested,
     bool isZfs,
     std::size_t pleBytes,
-    std::size_t effectiveMemAvailableBytes) noexcept
+    std::size_t availableBytes) noexcept
 {
     if (requested != PleIoMode::Auto) {
         return requested;
@@ -462,10 +462,11 @@ PleIoMode resolvePleIoMode(
     if (!isZfs) {
         return PleIoMode::Mmap;
     }
-    if (effectiveMemAvailableBytes == 0U) {
+    if (availableBytes < kPleMmapHeadroomBytes) {
         return PleIoMode::Pread;
     }
-    const bool fitsRam = (pleBytes <= effectiveMemAvailableBytes) && ((effectiveMemAvailableBytes - pleBytes) >= kPleMmapHeadroomBytes);
+    // REQ-019-29. Divide the remaining budget to avoid doubling an untrusted length.
+    const bool fitsRam = pleBytes <= (availableBytes - kPleMmapHeadroomBytes) / 2U;
     return fitsRam ? PleIoMode::Ram : PleIoMode::Pread;
 }
 

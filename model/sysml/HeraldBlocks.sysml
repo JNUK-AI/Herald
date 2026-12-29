@@ -295,6 +295,11 @@ package HeraldBlocks {
         assert satisfy requirement req019_23 : Qwen4VocabularyBalance by multi_arch_model;
         assert satisfy requirement req019_24 : Qwen4BoundarySubmission by multi_arch_model;
         assert satisfy requirement req019_25 : Qwen4TokenEmbeddingResidency by multi_arch_model;
+        assert satisfy requirement req019_26 : Qwen4PipelinePageAdvice by multi_arch_model;
+        assert satisfy requirement req019_27 : Qwen4WeightStaging by multi_arch_model;
+        assert satisfy requirement req019_28 : Qwen4WeightStripes by multi_arch_model;
+        assert satisfy requirement req019_29 : Qwen4HostBudget by multi_arch_model;
+        assert satisfy requirement req019_30 : Qwen4EmbeddingReadAhead by multi_arch_model;
         assert satisfy requirement req021_04 : DFlashWeightAccess by dflash2_speculation;
         assert satisfy requirement req021_05 : DFlashCandidateSelection by dflash2_speculation;
         assert satisfy requirement req021_06 : DFlashProjection by dflash2_speculation;

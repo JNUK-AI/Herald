@@ -166,36 +166,36 @@ struct Qwen4ExpConfig {
 /// @brief Host I/O strategy for the shard-2 PLE n-gram embedding table (`REQ-019-01`, `REQ-019-02`).
 /// @satisfies REQ-019-02
 enum class PleIoMode : std::uint8_t {
-    Auto, ///< Keep `mmap` on non-ZFS; on OpenZFS use resident anonymous THP `ram` when RAM fits, else `pread()`.
-    Ram, ///< Materialise the PLE table into read-only anonymous THP RAM and release file VFS pages.
+    Auto, ///< Keep `mmap` on non-ZFS; on OpenZFS use resident anonymous `ram` when RAM fits, else `pread()`.
+    Ram, ///< Materialise the PLE table into read-only anonymous RAM and release file VFS pages.
     Mmap, ///< Force zero-copy `mmap` lookups regardless of filesystem type.
     Pread ///< Force `pread()` lookups and drop VFS page-cache pages for the PLE tensor.
 };
 
-/// @brief Minimum host `MemAvailable` headroom preserved above the PLE table size for automatic `ram`/`mmap` (`8 GiB`, `REQ-019-01`).
+/// @brief Minimum host `MemAvailable` headroom preserved above both PLE copies for automatic `ram`/`mmap` (`8 GiB`, `REQ-019-01`).
 inline constexpr std::size_t kPleMmapHeadroomBytes = 8ULL * 1024ULL * 1024ULL * 1024ULL;
 
 /// @brief Resolves the effective PLE table I/O policy for this host (`REQ-019-02`).
 /// @details Honours explicit `Ram`, `Mmap`, or `Pread` overrides. Under `Auto`, keeps zero-copy `mmap`
-///          on non-ZFS filesystems. On OpenZFS, never returns `Mmap`: picks anonymous THP `Ram` when
-///          `effectiveMemAvailableBytes` holds `pleBytes + kPleMmapHeadroomBytes`, else `Pread`.
+///          on non-ZFS filesystems. On OpenZFS, never returns `Mmap`: picks anonymous `Ram` when
+///          `availableBytes` covers both copies and `kPleMmapHeadroomBytes` after upload, else `Pread` (`REQ-019-29`).
 /// @param[in] requested Configured PLE I/O policy.
 /// @param[in] isZfs `true` when the shard resides on an OpenZFS filesystem.
 /// @param[in] pleBytes Byte footprint of `per_layer_token_embd.weight`.
-/// @param[in] effectiveMemAvailableBytes Host `MemAvailable` plus reclaimable ZFS ARC in bytes (`0` when unknown).
+/// @param[in] availableBytes Host `MemAvailable` after upload in bytes (`0` when unknown).
 /// @return Effective `PleIoMode` (`Ram`, `Mmap`, or `Pread`).
 /// @throws None (noexcept).
 [[nodiscard]] PleIoMode resolvePleIoMode(
     PleIoMode requested,
     bool isZfs,
     std::size_t pleBytes,
-    std::size_t effectiveMemAvailableBytes) noexcept;
+    std::size_t availableBytes) noexcept;
 
 /// @brief Decides whether `m_pleTable` lookups should use `pread()` rather than RAM/`mmap` (`REQ-019-02`).
 /// @param[in] mode Configured PLE I/O policy.
 /// @param[in] isZfs `true` when the shard resides on an OpenZFS filesystem.
 /// @param[in] pleBytes Byte footprint of `per_layer_token_embd.weight`.
-/// @param[in] hostMemAvailableBytes Linux `MemAvailable` (plus reclaimable ARC on OpenZFS) in bytes (`0` when unknown).
+/// @param[in] hostMemAvailableBytes Linux `MemAvailable` after upload in bytes (`0` when unknown).
 /// @return `true` when `resolvePleIoMode(...) == PleIoMode::Pread`.
 /// @throws None (noexcept).
 [[nodiscard]] bool shouldUseZfsPlePread(

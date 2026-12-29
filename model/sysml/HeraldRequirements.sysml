@@ -1606,6 +1606,56 @@ package HeraldRequirements {
         subject multi_arch : MultiArchModelProfile;
     }
 
+    requirement def <'REQ-019-26'> Qwen4PipelinePageAdvice :> MultiArchitectureGGUFRequirement {
+        doc /* The runner shall request ordinary pages where supported for resident per-layer embeddings on two pipelined gfx1200 devices. */
+        @NormativeRef {
+            spec_name = "Linux madvise";
+            clause = "MADV_NOHUGEPAGE";
+            uri = "https://man7.org/linux/man-pages/man2/madvise.2.html";
+        }
+        subject multi_arch : MultiArchModelProfile;
+    }
+
+    requirement def <'REQ-019-27'> Qwen4WeightStaging :> MultiArchitectureGGUFRequirement {
+        doc /* The runner shall preserve encoded expert weights during bounded ZFS reads by using the original mapping whenever staging fails. */
+        @NormativeRef {
+            spec_name = "POSIX.1-2024";
+            clause = "pread";
+            uri = "https://pubs.opengroup.org/onlinepubs/9799919799/functions/pread.html";
+        }
+        subject multi_arch : MultiArchModelProfile;
+    }
+
+    requirement def <'REQ-019-28'> Qwen4WeightStripes :> MultiArchitectureGGUFRequirement {
+        doc /* The runner shall complete disjoint weight stripes with at most eight readers before publishing the destination. */
+        @NormativeRef {
+            spec_name = "POSIX.1-2024";
+            clause = "pread";
+            uri = "https://pubs.opengroup.org/onlinepubs/9799919799/functions/pread.html";
+        }
+        subject multi_arch : MultiArchModelProfile;
+    }
+
+    requirement def <'REQ-019-29'> Qwen4HostBudget :> MultiArchitectureGGUFRequirement {
+        doc /* The runner shall budget automatic ZFS embedding residency after weight upload for both copies and a reserve of 8589934592 bytes. */
+        @NormativeRef {
+            spec_name = "POSIX.1-2024";
+            clause = "pread";
+            uri = "https://pubs.opengroup.org/onlinepubs/9799919799/functions/pread.html";
+        }
+        subject multi_arch : MultiArchModelProfile;
+    }
+
+    requirement def <'REQ-019-30'> Qwen4EmbeddingReadAhead :> MultiArchitectureGGUFRequirement {
+        doc /* The runner shall bound automatic ZFS embedding read-ahead with reusable storage and check host headroom before each block. */
+        @NormativeRef {
+            spec_name = "POSIX.1-2024";
+            clause = "pread";
+            uri = "https://pubs.opengroup.org/onlinepubs/9799919799/functions/pread.html";
+        }
+        subject multi_arch : MultiArchModelProfile;
+    }
+
     requirement def <'REQ-021-04'> DFlashWeightAccess :> DFlash2BlockSpeculativeRequirement {
         doc /* The runner shall validate DFlash2 tensor layout before accessing weights. */
         @NormativeRef {
@@ -1778,6 +1828,11 @@ package HeraldRequirements {
     dependency req019_23_standards from Qwen4VocabularyBalance to Qwen4_35B_A3B_Model;
     dependency req019_24_standards from Qwen4BoundarySubmission to Khronos_OpenCL_Spec;
     dependency req019_25_standards from Qwen4TokenEmbeddingResidency to GGUF_v3_Spec;
+    dependency req019_26_standards from Qwen4PipelinePageAdvice to LinuxPageAdvice;
+    dependency req019_27_standards from Qwen4WeightStaging to POSIX_2024_Interface, GGUF_v3_Spec;
+    dependency req019_28_standards from Qwen4WeightStripes to POSIX_2024_Interface, GGUF_v3_Spec;
+    dependency req019_29_standards from Qwen4HostBudget to POSIX_2024_Interface, GGUF_v3_Spec;
+    dependency req019_30_standards from Qwen4EmbeddingReadAhead to POSIX_2024_Interface, GGUF_v3_Spec;
     dependency req019_14_standards from Qwen4SnapshotTransfer to Qwen4_35B_A3B_Model;
     dependency req021_04_standards from DFlashWeightAccess to DFlash2_Spec;
     dependency req021_05_standards from DFlashCandidateSelection to DFlash2_Spec;

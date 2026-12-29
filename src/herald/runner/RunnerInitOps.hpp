@@ -90,7 +90,62 @@ struct RunnerInitOps {
     [[nodiscard]] static std::size_t quantBlockSize(gguf::TensorType t) noexcept;
     [[nodiscard]] static ApiVoid bindHost(const gguf::ShardedModel& model, std::string_view name, HostTensor& out);
 
-    static void populatePleAnonStripes(const gguf::ShardedModel& model, std::size_t shardIdx, std::span<const std::byte> src, std::byte* dst);
+    /// @brief Select ordinary pages for the resident dual-device embedding table.
+    /// @details `REQ-019-26` avoids requesting Linux huge pages during pipelined gfx1200 startup.
+    /// @param[in] count Number of devices.
+    /// @param[in] tensorParallel Whether the runner shards layers across devices.
+    /// @param[in] first First kernel profile.
+    /// @param[in] last Last kernel profile.
+    /// @return True for a pair of pipelined gfx1200 devices.
+    /// @throws None (noexcept).
+    /// @satisfies REQ-019-26
+    [[nodiscard]] static bool ordinaryPlePages(std::size_t count, bool tensorParallel, std::string_view first, std::string_view last) noexcept;
+
+    /// @brief Warm the file cache without retaining a private copy of the table.
+    /// @details `REQ-019-30` stops optional reads when memory falls or the source becomes unavailable.
+    /// @tparam Available Non-throwing query for current host capacity.
+    /// @tparam Read Non-throwing synchronous reader for one block of encoded weights.
+    /// @param[in] bytes Length of the validated GGUF v3 tensor in bytes.
+    /// @param[in] available Query host headroom before each read.
+    /// @param[in] read Fetch a block at the supplied tensor offset into reusable storage.
+    /// @throws None (noexcept).
+    /// @satisfies REQ-019-30
+    template <typename Available, typename Read>
+    static void warmEmbeddingCache(std::size_t bytes, Available available, Read read) noexcept
+    {
+        constexpr std::size_t block  = 32ULL * 1024ULL * 1024ULL;
+        constexpr std::size_t margin = 2ULL * 1024ULL * 1024ULL * 1024ULL;
+        // REQ-019-30. Allow for both the scratch block and file data plus runtime allocations.
+        constexpr std::size_t threshold = kPleMmapHeadroomBytes + margin + 2U * block;
+        std::unique_ptr<std::byte[]> storage;
+        for (std::size_t offset = 0U; offset < bytes;) {
+            if (available() < threshold) {
+                return;
+            }
+            const std::size_t length = std::min(block, bytes - offset);
+            if (!storage) {
+                try {
+                    storage = std::make_unique_for_overwrite<std::byte[]>(length);
+                } catch (const std::bad_alloc&) {
+                    return;
+                }
+            }
+            if (!read(offset, std::span<std::byte>(storage.get(), length))) {
+                return;
+            }
+            offset += length;
+        }
+    }
+
+    /// @brief Fill disjoint stripes from a validated tensor on the owning shard.
+    /// @details `REQ-019-28` joins all readers before publication and restores failed POSIX.1-2024 pread ranges from the mapping.
+    /// @param[in] model Owner of the GGUF v3 shard descriptors.
+    /// @param[in] ref Original tensor bytes and shard index.
+    /// @param[out] dst Separate storage covering the exact tensor extent.
+    /// @return False for mismatched extents, otherwise true after all copies finish.
+    /// @throws None (noexcept).
+    /// @satisfies REQ-019-28
+    [[nodiscard]] static bool readWeightStripes(const gguf::ShardedModel& model, const gguf::TensorRef& ref, std::span<std::byte> dst) noexcept;
     [[nodiscard]] static bool materializePleToAnonRam(Qwen4ExpModelRunner& runner, const gguf::TensorRef& ref) noexcept;
     [[nodiscard]] static ApiVoid bindPleTable(Qwen4ExpModelRunner& runner);
 
@@ -301,7 +356,47 @@ struct RunnerInitOps {
     [[nodiscard]] static ApiVoid loadPpLayerAttn(Qwen4ExpModelRunner& runner, compute::Backend& devB, const ModelDims& dims, const std::string& pfx, LayerWeights& layer);
 
     static void releaseOptBuf(compute::Backend& devB, const std::expected<BufId, compute::ErrorCode>& buf) noexcept;
-    [[nodiscard]] static bool uploadMoeTriplet(compute::Backend& devB, const std::array<BufId, 3>& ids, const std::array<std::span<const std::byte>, 3>& datas, LayerWeights& layer) noexcept;
+
+    /// @brief Read a complete expert weight into bounded temporary storage.
+    /// @details `REQ-019-27` discards partial POSIX.1-2024 pread results and preserves the mapped fallback.
+    /// @tparam Reader Non-throwing callable that fills the entire destination on success.
+    /// @param[in] bytes Validated GGUF v3 tensor length in bytes.
+    /// @param[in] available Available host bytes excluding reclaimable ZFS cache.
+    /// @param[in] read Read the original encoded range without conversion.
+    /// @return Owned bytes or a null pointer to use the original mapping.
+    /// @throws None (noexcept).
+    /// @satisfies REQ-019-27
+    template <typename Reader>
+    [[nodiscard]] static std::unique_ptr<const std::byte[]> stageExpertWeight(std::size_t bytes, std::size_t available, Reader read) noexcept
+    {
+        constexpr std::size_t reserve = 8ULL * 1024ULL * 1024ULL * 1024ULL;
+        constexpr std::size_t limit   = 256ULL * 1024ULL * 1024ULL;
+        if ((bytes == 0U) || (bytes > limit) || (available < reserve + bytes)) {
+            return nullptr;
+        }
+        try {
+            std::unique_ptr<std::byte[]> data = std::make_unique_for_overwrite<std::byte[]>(bytes);
+            if (read(std::span<std::byte>(data.get(), bytes))) {
+                return data;
+            }
+        } catch (const std::bad_alloc&) {
+            // REQ-019-27. Optional storage cannot invalidate the original mapping.
+            return nullptr;
+        }
+        return nullptr;
+    }
+
+    /// @brief Upload three expert tensors and their router weights in order.
+    /// @details `REQ-019-27` retains one complete source until each synchronous upload returns.
+    /// @param[in,out] devB Destination backend.
+    /// @param[in] ids Allocated gate, up and down buffers.
+    /// @param[in] refs Validated GGUF v3 tensor ranges in destination order.
+    /// @param[in,out] layer Owner of the router weights and device identifiers.
+    /// @param[in] model Owner of the tensor mappings and shard descriptors.
+    /// @return True when every upload succeeds.
+    /// @throws None (noexcept).
+    /// @satisfies REQ-019-27
+    [[nodiscard]] static bool uploadMoeTriplet(compute::Backend& devB, const std::array<BufId, 3>& ids, const std::array<gguf::TensorRef, 3>& refs, LayerWeights& layer, const gguf::ShardedModel& model) noexcept;
 
     static void commitMoeDescriptors(LayerWeights& layer, const Qwen4ExpConfig& c, const std::array<BufId, 3>& ids, bool pinned) noexcept;
 

@@ -2600,6 +2600,116 @@ package HeraldVerification {
         }
     }
 
+    verification def VerifyREQ019_26_Qwen4PipelinePageAdvice {
+        doc /* Exercise Qwen4PipelinePageAdvice through runner tests. */
+        @VerificationTrace {
+            requirementId = "REQ-019-26";
+            parentRequirementId = "REQ-019";
+            subsystem = "runner";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "src/herald/runner/Qwen4ExpWeights.cpp, src/herald/runner/RunnerInitOps.hpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "model/tla/PrefixCacheSync.tla";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+            testCategories = "unit";
+            testTargets = "unit_ctest";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req019_26 : Qwen4PipelinePageAdvice;
+        }
+    }
+
+    verification def VerifyREQ019_27_Qwen4WeightStaging {
+        doc /* Exercise Qwen4WeightStaging through runner tests. */
+        @VerificationTrace {
+            requirementId = "REQ-019-27";
+            parentRequirementId = "REQ-019";
+            subsystem = "runner";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "src/herald/runner/RunnerInitOps.hpp, src/herald/runner/Qwen4ExpPipeline.cpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "model/tla/PrefixCacheSync.tla";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+            testCategories = "unit";
+            testTargets = "unit_ctest";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req019_27 : Qwen4WeightStaging;
+        }
+    }
+
+    verification def VerifyREQ019_28_Qwen4WeightStripes {
+        doc /* Exercise Qwen4WeightStripes through runner tests. */
+        @VerificationTrace {
+            requirementId = "REQ-019-28";
+            parentRequirementId = "REQ-019";
+            subsystem = "runner";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "src/herald/runner/RunnerInitOps.hpp, src/herald/runner/Qwen4ExpWeights.cpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "model/tla/PrefixCacheSync.tla";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+            testCategories = "unit";
+            testTargets = "unit_ctest";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req019_28 : Qwen4WeightStripes;
+        }
+    }
+
+    verification def VerifyREQ019_29_Qwen4HostBudget {
+        doc /* Exercise Qwen4HostBudget through runner tests. */
+        @VerificationTrace {
+            requirementId = "REQ-019-29";
+            parentRequirementId = "REQ-019";
+            subsystem = "runner";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "src/herald/runner/Qwen4ExpPlacement.cpp, src/herald/runner/Qwen4ExpWeights.cpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "model/tla/PrefixCacheSync.tla";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+            testCategories = "unit";
+            testTargets = "unit_ctest";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req019_29 : Qwen4HostBudget;
+        }
+    }
+
+    verification def VerifyREQ019_30_Qwen4EmbeddingReadAhead {
+        doc /* Exercise Qwen4EmbeddingReadAhead through runner tests. */
+        @VerificationTrace {
+            requirementId = "REQ-019-30";
+            parentRequirementId = "REQ-019";
+            subsystem = "runner";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "src/herald/runner/RunnerInitOps.hpp, src/herald/runner/Qwen4ExpWeights.cpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "model/tla/PrefixCacheSync.tla";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+            testCategories = "unit";
+            testTargets = "unit_ctest";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req019_30 : Qwen4EmbeddingReadAhead;
+        }
+    }
+
     verification def VerifyREQ021_04_DFlashWeightAccess {
         doc /* Exercise DFlashWeightAccess through runner tests. */
         @VerificationTrace {

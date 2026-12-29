@@ -42,7 +42,7 @@ void RunnerInitOps::cacheTokenEmbeddings(Qwen4ExpModelRunner& runner) noexcept
         return;
     }
     // REQ-019-25. Charge the PLE table first. Publish the replacement only after the complete GGUF v3 copy.
-    runner.m_tokenStorage = copyTokenEmbeddings(tokens->data, queryHostEffectiveMemAvailableBytes(false), runner.m_model->isShardZfs(tokens->shardIndex));
+    runner.m_tokenStorage = copyTokenEmbeddings(tokens->data, queryHostAvailableBytes(), runner.m_model->isShardZfs(tokens->shardIndex));
     if (runner.m_tokenStorage) {
         runner.m_tokEmbd.data = runner.m_tokenStorage.get();
         runner.m_model->releaseTensorPages(*tokens);
@@ -121,41 +121,70 @@ auto RunnerInitOps::bindHost(const gguf::ShardedModel& model, std::string_view n
     return { };
 }
 
-/// @brief Binds the host PLE embedding table and configures ZFS `pread` or non-ZFS `MADV_RANDOM` (`REQ-019-01`).
-/// @brief Populates an anonymous RAM mapping in 4 MiB stripes across worker threads (`REQ-019-02`).
-auto RunnerInitOps::populatePleAnonStripes(
-    const gguf::ShardedModel& model,
-    std::size_t shardIdx,
-    std::span<const std::byte> src,
-    std::byte* dst) -> void
+/// @brief Fill disjoint stripes from a validated tensor on the owning shard.
+/// @details `REQ-019-28` joins all readers before publication and restores failed POSIX.1-2024 pread ranges from the mapping.
+/// @param[in] model Owner of the GGUF v3 shard descriptors.
+/// @param[in] ref Original tensor bytes and shard index.
+/// @param[out] dst Separate storage covering the exact tensor extent.
+/// @return False for mismatched extents, otherwise true after all copies finish.
+/// @throws None (noexcept).
+/// @satisfies REQ-019-28
+bool RunnerInitOps::readWeightStripes(const gguf::ShardedModel& model, const gguf::TensorRef& ref, std::span<std::byte> dst) noexcept
 {
-    constexpr std::size_t kStripeBytes = 4ULL * 1024ULL * 1024ULL;
-    const std::size_t totalBytes       = src.size();
-    const std::size_t stripeCount      = (totalBytes + kStripeBytes - 1U) / kStripeBytes;
-    const std::size_t workers          = std::min<std::size_t>(8U, std::max<std::size_t>(1U, stripeCount));
-    std::atomic<std::size_t> nextStripe { 0U };
-    auto runWorker = [&]() noexcept {
-        for (std::size_t s = nextStripe.fetch_add(1U, std::memory_order_relaxed); s < stripeCount; s = nextStripe.fetch_add(1U, std::memory_order_relaxed)) {
-            const std::size_t off = s * kStripeBytes;
-            const std::size_t len = std::min(kStripeBytes, totalBytes - off);
-            const std::span<const std::byte> srcSlice(src.data() + off, len);
-            const std::span<std::byte> dstSlice(dst + off, len);
-            if (!model.readTensorBytes(shardIdx, srcSlice, dstSlice)) {
-                std::memcpy(dst + off, src.data() + off, len);
+    if (dst.size() != ref.data.size()) {
+        return false;
+    }
+    constexpr std::size_t stripeBytes = 4ULL * 1024ULL * 1024ULL;
+    const std::size_t count           = dst.size() / stripeBytes + static_cast<std::size_t>((dst.size() % stripeBytes) != 0U);
+    std::atomic<std::size_t> next { 0U };
+    const auto copy = [&]() noexcept {
+        for (std::size_t i = next.fetch_add(1U, std::memory_order_relaxed); i < count; i = next.fetch_add(1U, std::memory_order_relaxed)) {
+            const std::size_t offset             = i * stripeBytes;
+            const std::size_t length             = std::min(stripeBytes, dst.size() - offset);
+            const std::span<const std::byte> src = ref.data.subspan(offset, length);
+            if (!model.readTensorBytes(ref.shardIndex, src, dst.subspan(offset, length))) {
+                // REQ-019-28. Replace the entire stripe even after a partial read.
+                std::memcpy(dst.data() + offset, src.data(), length);
             }
         }
     };
-    std::vector<std::thread> threads;
-    for (std::size_t w = 1U; w < workers; ++w) {
-        threads.emplace_back(runWorker);
+    // REQ-019-28. The caller drains unclaimed stripes if a worker cannot start.
+    // Destroy the joining threads before the shared cursor and captured spans.
+    std::array<std::jthread, 7> readers;
+    try {
+        for (std::size_t i = 0; (i < readers.size()) && (i + 1U < count); ++i) {
+            readers[i] = std::jthread(copy);
+        }
+    } catch (const std::system_error&) {
+        // The remaining readers share the same cursor.
+    } catch (const std::bad_alloc&) {
+        // No extra work queue is required for the caller.
     }
-    runWorker();
-    for (std::thread& t : threads) {
-        t.join();
-    }
+    copy();
+    return true;
 }
 
-/// @brief Materialises `m_pleTable` into read-only anonymous THP RAM (`REQ-019-02`).
+/// @brief Select ordinary pages for the resident dual-device embedding table.
+/// @details `REQ-019-26` avoids requesting Linux huge pages during pipelined gfx1200 startup.
+/// @param[in] count Number of devices.
+/// @param[in] tensorParallel Whether the runner shards layers across devices.
+/// @param[in] first First kernel profile.
+/// @param[in] last Last kernel profile.
+/// @return True for a pair of pipelined gfx1200 devices.
+/// @throws None (noexcept).
+/// @satisfies REQ-019-26
+bool RunnerInitOps::ordinaryPlePages(std::size_t count, bool tensorParallel, std::string_view first, std::string_view last) noexcept
+{
+    return (count == 2U) && !tensorParallel && (first == "amd/gfx1200") && (last == "amd/gfx1200");
+}
+
+/// @brief Copy per-layer embeddings into a private read-only mapping.
+/// @details `REQ-019-02` and `REQ-019-26` preserve GGUF v3 rows independently of Linux page advice.
+/// @param[in,out] runner Owner of the mapping and initialised devices.
+/// @param[in] ref Validated per-layer tensor.
+/// @return False when the caller must retain file-backed access.
+/// @throws None (noexcept).
+/// @satisfies REQ-019-26
 auto RunnerInitOps::materializePleToAnonRam(
     Qwen4ExpModelRunner& runner,
     const gguf::TensorRef& ref) noexcept -> bool
@@ -168,13 +197,22 @@ auto RunnerInitOps::materializePleToAnonRam(
     if (ptr == MAP_FAILED) {
         return false;
     }
-#ifdef MADV_HUGEPAGE
+#if defined(MADV_NOHUGEPAGE) && defined(MADV_HUGEPAGE)
+    // REQ-019-26. Advise before first touch. Compaction can interrupt both queues.
+    // Linux madvise(2) hints may fail. The original mapping still holds every row.
+    const std::vector<DeviceSlot>& devices = runner.m_devices;
+    const bool ordinary                    = !devices.empty() && ordinaryPlePages(devices.size(), runner.m_tensorParallel, devices.front().backend->info().kernelProfile, devices.back().backend->info().kernelProfile);
+    (void)::madvise(ptr, pleBytes, ordinary ? MADV_NOHUGEPAGE : MADV_HUGEPAGE);
+#elif defined(MADV_HUGEPAGE)
     (void)::madvise(ptr, pleBytes, MADV_HUGEPAGE);
 #endif
 #ifdef MADV_DONTDUMP
     (void)::madvise(ptr, pleBytes, MADV_DONTDUMP);
 #endif
-    populatePleAnonStripes(*runner.m_model, ref.shardIndex, ref.data, static_cast<std::byte*>(ptr));
+    if (!readWeightStripes(*runner.m_model, ref, std::span<std::byte>(static_cast<std::byte*>(ptr), pleBytes))) {
+        (void)::munmap(ptr, pleBytes);
+        return false;
+    }
     runner.m_model->releaseTensorPages(ref);
     (void)::mprotect(ptr, pleBytes, PROT_READ);
     runner.m_pleAnonPtr      = ptr;
@@ -196,15 +234,15 @@ auto RunnerInitOps::bindPleTable(Qwen4ExpModelRunner& runner) -> ApiVoid
     if (!ref) {
         return { };
     }
-    runner.m_pleShardIndex     = ref->shardIndex;
-    const bool isZfs           = runner.m_model->isShardZfs(ref->shardIndex);
-    const std::size_t availMem = (isZfs && (runner.m_options.pleIoMode == PleIoMode::Auto)) ? queryHostEffectiveMemAvailableBytes(true) : 0U;
-    runner.m_activePleIoMode   = resolvePleIoMode(runner.m_options.pleIoMode, isZfs, ref->data.size(), availMem);
-    runner.m_pleUsePread       = (runner.m_activePleIoMode == PleIoMode::Pread);
+    runner.m_pleShardIndex = ref->shardIndex;
     return { };
 }
 
-/// @brief Finalises the PLE table backing (anonymous THP RAM, `pread()`, or `mmap`) after GPU upload (`REQ-019-02`).
+/// @brief Select the embedding backing after device uploads finish.
+/// @details `REQ-019-29` uses a fresh memory sample before allocating the GGUF v3 table.
+/// @param[in,out] runner Owner of the table and optional token copy.
+/// @throws None (noexcept).
+/// @satisfies REQ-019-29
 auto RunnerInitOps::finalizePleTable(Qwen4ExpModelRunner& runner) noexcept -> void
 {
     if (runner.m_pleTable.data == nullptr) {
@@ -215,16 +253,31 @@ auto RunnerInitOps::finalizePleTable(Qwen4ExpModelRunner& runner) noexcept -> vo
         return;
     }
     const bool isZfs = runner.m_model->isShardZfs(ref->shardIndex);
+    // REQ-019-29. The upload can consume the headroom observed when binding the tensor.
+    const PleIoMode requested   = runner.m_options.pleIoMode;
+    const std::size_t available = (isZfs && (requested == PleIoMode::Auto)) ? queryHostAvailableBytes() : 0U;
+    runner.m_activePleIoMode    = resolvePleIoMode(requested, isZfs, ref->data.size(), available);
     if (runner.m_activePleIoMode == PleIoMode::Ram) {
         if (materializePleToAnonRam(runner, *ref)) {
             cacheTokenEmbeddings(runner);
             return;
         }
         runner.m_activePleIoMode = isZfs ? PleIoMode::Pread : PleIoMode::Mmap;
-        runner.m_pleUsePread     = (runner.m_activePleIoMode == PleIoMode::Pread);
     }
+    runner.m_pleUsePread = runner.m_activePleIoMode == PleIoMode::Pread;
     if (runner.m_pleUsePread) {
         runner.m_model->releaseTensorPages(*ref);
+        if (requested == PleIoMode::Auto) {
+            // REQ-019-25. The smaller token table has its own independent reserve check.
+            cacheTokenEmbeddings(runner);
+            // REQ-019-30. Cold random reads can block each token. Keep storage local to startup.
+            if (isZfs) {
+                warmEmbeddingCache(ref->data.size(), queryHostAvailableBytes, [&](std::size_t offset, std::span<std::byte> dst) noexcept {
+                    const gguf::TensorRef slice { ref->info, ref->data.subspan(offset, dst.size()), ref->shardIndex };
+                    return readWeightStripes(*runner.m_model, slice, dst);
+                });
+            }
+        }
     } else if (ref->shardIndex > 0U) {
         runner.m_model->adviseShardRandom(ref->shardIndex);
     } else {

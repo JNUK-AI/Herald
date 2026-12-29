@@ -168,6 +168,7 @@ Bind to all interfaces, require a Bearer token, and allow a browser origin via C
 | `--max-context <n>` | `2048` | Set maximum KV context length (`64..262144`). |
 | `--kv-cache-type <fmt>` | `f16` | Store active KV cache as `f16`, `q8_0`, `q4_0`, or `f32`. |
 | `--prefix-cache-slots <n>` | `4` | Cache up to `n` prefix snapshots (`0` disables). |
+| `--ple-io <mode>` | `auto` | Select Qwen4 per-layer embedding storage with `auto`, `ram`, `mmap` or `pread`. |
 | `--ubatch <n>` | `512` | Set prefill microbatch size (`64..2048`). |
 | `--enable-thinking` | off | Enable thinking mode by default. |
 | `--spec-type <mode>` | `off` | Set `off`, `pld`, `sam`, `prompt-lookup`, `ngram-simple`, or `ngram-map-k`. |
@@ -175,6 +176,11 @@ Bind to all interfaces, require a Bearer token, and allow a browser origin via C
 | `--log-requests` | on | Emit compact JSON access logs (`--no-log-requests` disables). |
 
 Run `./build/herald --help` to list every supported flag and value range.
+
+On OpenZFS, `--ple-io auto` checks available host memory after weight uploads.
+If two table copies and a reserve of 8589934592 bytes exceed available memory, Herald uses positional reads.
+Other file systems use mapped rows in automatic mode. Explicit modes override this decision.
+Check the loaded model line for the selected mode. See `benchmarks/QWEN4_WEIGHT_LOADING.md` for startup measurements.
 
 ## Architecture, Verification & Contributing
 

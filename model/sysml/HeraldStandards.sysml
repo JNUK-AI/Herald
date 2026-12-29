@@ -105,6 +105,14 @@ package HeraldStandards {
         :>> uri = "https://www.iso.org/standard/83626.html";
     }
 
+    item LinuxPageAdvice : NormativeSpecification {
+        doc /* Linux memory advice for anonymous mappings with transparent huge pages. */
+        :>> identifier = "Linux madvise";
+        :>> title = "Linux madvise(2)";
+        :>> version = "Linux 3.0";
+        :>> uri = "https://man7.org/linux/man-pages/man2/madvise.2.html";
+    }
+
     item POSIX_2024_Interface : NormativeSpecification {
         doc /* IEEE Std 1003.1-2024 (POSIX.1-2024) system interfaces covering sockets, mmap, and dlopen. */
         :>> identifier = "POSIX.1-2024";

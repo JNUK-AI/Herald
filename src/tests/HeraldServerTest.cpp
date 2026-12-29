@@ -3587,6 +3587,159 @@ void testPenaltyHistory()
     expect(ctx.uniqueSeenIds == std::vector<std::uint32_t> { 2, 1 }, "preserve distinct tokens in generation order");
 }
 
+/// @brief Verify bounded read-ahead, early stops and reuse across a short tail.
+/// @details `REQ-019-30` protects runtime memory even when headroom falls after the first read.
+/// @throws None (terminates the test process on failure).
+/// @satisfies REQ-019-30
+void testEmbeddingReadAhead()
+{
+    using Ops                       = herald::runner::RunnerInitOps;
+    constexpr std::size_t block     = 32ULL * 1024ULL * 1024ULL;
+    constexpr std::size_t threshold = 10ULL * 1024ULL * 1024ULL * 1024ULL + 2U * block;
+    std::size_t freeBytes           = threshold - 1U;
+    const auto available            = [&]() noexcept { return freeBytes; };
+    std::size_t calls               = 0U;
+    const std::byte* base           = nullptr;
+    const auto read                 = [&](std::size_t offset, std::span<std::byte> dst) noexcept {
+        expect(offset == calls * block, "visit each embedding block once");
+        expect(dst.size() == (calls == 0U ? block : 3U), "bound the last read");
+        if (calls == 0U) {
+            base = dst.data();
+        }
+        expect(base == dst.data(), "reuse one host buffer");
+        ++calls;
+        return true;
+    };
+    Ops::warmEmbeddingCache(block + 3U, available, read);
+    expect(calls == 0U, "skip read-ahead below the threshold");
+    freeBytes = threshold;
+    Ops::warmEmbeddingCache(0U, available, read);
+    Ops::warmEmbeddingCache(block + 3U, available, read);
+    expect(calls == 2U, "read the exact tail at the threshold");
+    calls = 0U;
+    Ops::warmEmbeddingCache(block + 3U, available, [&](std::size_t offset, std::span<std::byte> dst) noexcept {
+        freeBytes = 0U;
+        return read(offset, dst);
+    });
+    expect(calls == 1U, "recheck memory before continuing");
+    freeBytes = threshold;
+    calls     = 0U;
+    Ops::warmEmbeddingCache(block + 3U, available, [&](std::size_t, std::span<std::byte>) noexcept {
+        ++calls;
+        return false;
+    });
+    expect(calls == 1U, "stop after read failure");
+}
+
+/// @brief Exercise positional reads on a real GGUF v3 range crossing two stripe boundaries.
+/// @details `REQ-019-27` and `REQ-019-28` preserve all bytes, including the final scalar.
+/// @throws std::bad_alloc if test data allocation fails.
+/// @satisfies REQ-019-28
+void testFileWeightStripes()
+{
+    using Ops                   = herald::runner::RunnerInitOps;
+    constexpr std::size_t count = 2U * 1024U * 1024U + 1U;
+    std::vector<std::byte> file;
+    appendLe<std::uint32_t>(file, 0x46554747U);
+    appendLe<std::uint32_t>(file, 3U);
+    appendLe<std::uint64_t>(file, 1U);
+    appendLe<std::uint64_t>(file, 0U);
+    appendGgufStr(file, "weight");
+    appendLe<std::uint32_t>(file, 1U);
+    appendLe<std::uint64_t>(file, count);
+    appendLe<std::uint32_t>(file, 0U);
+    appendLe<std::uint64_t>(file, 0U);
+    const std::size_t offset = (file.size() + 31U) & ~std::size_t { 31U };
+    file.resize(offset + count * sizeof(float));
+    for (std::size_t i = offset; i < file.size(); ++i) {
+        file[i] = static_cast<std::byte>(i % 251U);
+    }
+    char path[]  = "/tmp/herald-weight-XXXXXX";
+    const int fd = ::mkstemp(path);
+    expect(fd >= 0, "create private weight fixture");
+    const ssize_t written                                          = ::write(fd, file.data(), file.size());
+    const std::expected<gguf::ShardedModel, gguf::ErrorCode> model = gguf::ShardedModel::open(path);
+    (void)::close(fd);
+    (void)::unlink(path);
+    expect(written == static_cast<ssize_t>(file.size()) && model.has_value(), "open weight fixture");
+    const std::optional<gguf::TensorRef> ref = model->findTensor("weight");
+    expect(ref && (ref->data.size() == file.size() - offset), "validate file extent");
+    const std::unique_ptr<const std::byte[]> staged = Ops::stageExpertWeight(ref->data.size(), std::numeric_limits<std::size_t>::max(), [&](std::span<std::byte> dst) noexcept {
+        return Ops::readWeightStripes(*model, *ref, dst);
+    });
+    expect(staged && std::equal(file.begin() + static_cast<std::ptrdiff_t>(offset), file.end(), staged.get()), "reassemble file bytes in source order");
+}
+
+/// @brief Check parallel mapped fallback, a short final stripe and extent rejection.
+/// @details `REQ-019-28` keeps the entire destination inside the supplied range.
+/// @throws std::bad_alloc if the synthetic model or test vectors cannot be allocated.
+/// @satisfies REQ-019-28
+void testWeightStripes()
+{
+    using Ops                                                      = herald::runner::RunnerInitOps;
+    const std::vector<std::byte> bytes                             = buildSyntheticQwen35Gguf();
+    const std::expected<gguf::ShardedModel, gguf::ErrorCode> model = gguf::ShardedModel::fromSingleBuffer(bytes);
+    expect(model.has_value(), "in-memory model for mapped fallback");
+    constexpr std::size_t stripe = 4U * 1024U * 1024U;
+    std::vector<std::byte> input(2U * stripe + 3U, std::byte { 0x81 });
+    input[stripe - 1U] = std::byte { 0x42 };
+    input[stripe]      = std::byte { 0xff };
+    input.back()       = std::byte { 0x34 };
+    std::vector<std::byte> output(input.size() + 2U);
+    const gguf::TensorRef ref { .data = input };
+    expect(!Ops::readWeightStripes(*model, ref, output), "reject oversized destination");
+    expect(!Ops::readWeightStripes(*model, ref, std::span(output).first(input.size() - 1U)), "reject undersized destination");
+    expect(Ops::readWeightStripes(*model, ref, std::span(output).subspan(1U, input.size())), "complete striped read");
+    expect(output.front() == std::byte { } && output.back() == std::byte { }, "preserve both sentinels");
+    expect(std::equal(input.begin(), input.end(), output.begin() + 1), "join all readers before publication");
+}
+
+/// @brief Verify exact expert uploads and rejection of incomplete reads.
+/// @details `REQ-019-27` retains the original source below the host reserve.
+/// @throws None (terminates the test process on failure).
+/// @satisfies REQ-019-27
+void testExpertWeightStaging()
+{
+    using Ops                     = herald::runner::RunnerInitOps;
+    constexpr std::size_t reserve = 8ULL * 1024ULL * 1024ULL * 1024ULL;
+    constexpr std::size_t limit   = 256ULL * 1024ULL * 1024ULL;
+    constexpr std::array<std::byte, 3> expected { std::byte { 0x80 }, std::byte { 0 }, std::byte { 0xff } };
+    std::size_t calls = 0;
+    const auto read   = [&](std::span<std::byte> out) noexcept {
+        ++calls;
+        expect(out.size() == expected.size(), "exact unaligned tensor extent");
+        std::copy(expected.begin(), expected.end(), out.begin());
+        return true;
+    };
+    expect(!Ops::stageExpertWeight(0, reserve, read), "skip empty tensor");
+    expect(!Ops::stageExpertWeight(limit + 1U, reserve + limit + 1U, read), "bound staging allocation");
+    expect(!Ops::stageExpertWeight(expected.size(), reserve + expected.size() - 1U, read), "protect host reserve");
+    expect(calls == 0U, "reject ineligible weights before reading");
+    const std::unique_ptr<const std::byte[]> data = Ops::stageExpertWeight(expected.size(), reserve + expected.size(), read);
+    expect(data && (calls == 1U) && std::equal(expected.begin(), expected.end(), data.get()), "preserve encoded bytes");
+    const auto partial = [](std::span<std::byte> out) noexcept {
+        out.front() = std::byte { 0x42 };
+        return false;
+    };
+    expect(!Ops::stageExpertWeight(expected.size(), reserve + expected.size(), partial), "never publish partial bytes");
+}
+
+/// @brief Check page advice eligibility for each device topology.
+/// @details `REQ-019-26` limits the policy to two pipelined gfx1200 devices.
+/// @throws None (terminates the test process on failure).
+/// @satisfies REQ-019-26
+void testPipelinePageAdvice()
+{
+    using Ops                      = herald::runner::RunnerInitOps;
+    constexpr std::string_view gpu = "amd/gfx1200";
+    expect(Ops::ordinaryPlePages(2U, false, gpu, gpu), "ordinary pages for the profiled pipeline");
+    expect(!Ops::ordinaryPlePages(1U, false, gpu, gpu), "retain single device policy");
+    expect(!Ops::ordinaryPlePages(3U, false, gpu, gpu), "retain wider pipeline policy");
+    expect(!Ops::ordinaryPlePages(2U, true, gpu, gpu), "retain tensor parallel policy");
+    expect(!Ops::ordinaryPlePages(2U, false, "", gpu), "check the first profile");
+    expect(!Ops::ordinaryPlePages(2U, false, gpu, ""), "check the last profile");
+}
+
 /// @brief Check encoded token storage at the host budget boundary.
 /// @details `REQ-019-25` keeps the GGUF v3 encoding intact after the mapping changes.
 /// @throws None (terminates the test process on failure).
@@ -4400,6 +4553,12 @@ void testPleIoModeDecision()
 
     expect(resolvePleIoMode(PleIoMode::Auto, false, ple10G, mem14G) == PleIoMode::Mmap, "auto on non-ZFS keeps mmap");
     expect(resolvePleIoMode(PleIoMode::Auto, true, ple10G, mem30G) == PleIoMode::Ram, "auto on ZFS with 30 GiB picks anonymous ram");
+    // REQ-019-29. A second copy can enter the file cache while the private table is populated.
+    constexpr std::size_t threshold = 2U * ple10G + herald::runner::kPleMmapHeadroomBytes;
+    expect(resolvePleIoMode(PleIoMode::Auto, true, ple10G, threshold) == PleIoMode::Ram, "allow both copies at the reserve boundary");
+    expect(resolvePleIoMode(PleIoMode::Auto, true, ple10G, threshold - 1U) == PleIoMode::Pread, "preserve the final byte of headroom");
+    expect(resolvePleIoMode(PleIoMode::Auto, true, maxSize, maxSize) == PleIoMode::Pread, "avoid doubling a maximum length");
+    expect(resolvePleIoMode(PleIoMode::Ram, true, ple10G, 0U) == PleIoMode::Ram, "honour an explicit RAM request");
     expect(resolvePleIoMode(PleIoMode::Auto, true, ple10G, mem14G) == PleIoMode::Pread, "auto on ZFS with 14 GiB picks pread");
     expect(resolvePleIoMode(PleIoMode::Auto, true, ple10G, 0ULL) == PleIoMode::Pread, "auto on ZFS with unknown RAM picks pread");
     expect(resolvePleIoMode(PleIoMode::Auto, true, maxSize - 1ULL, mem30G) == PleIoMode::Pread, "auto handles headroom overflow via pread");
@@ -5164,6 +5323,11 @@ int main()
     testQwen4ExpSpillPlacement();
     testPenaltyHistory();
     testPartitionCandidates();
+    testEmbeddingReadAhead();
+    testFileWeightStripes();
+    testWeightStripes();
+    testExpertWeightStaging();
+    testPipelinePageAdvice();
     testTokenEmbeddingStorage();
     testVocabularyBalance();
     testBoundarySubmission();

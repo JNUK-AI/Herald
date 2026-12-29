@@ -300,15 +300,33 @@ auto RunnerInitOps::releaseOptBuf(compute::Backend& devB, const std::expected<Bu
     }
 }
 
-/// @brief Uploads MoE triplet and router weights into already-allocated buffers (`REQ-019-01`).
-auto RunnerInitOps::uploadMoeTriplet(
-    compute::Backend& devB,
-    const std::array<BufId, 3>& ids,
-    const std::array<std::span<const std::byte>, 3>& datas,
-    LayerWeights& layer) noexcept -> bool
+/// @brief Upload three expert tensors and their router weights in order.
+/// @details `REQ-019-27` retains one complete source until each synchronous upload returns.
+/// @param[in,out] devB Destination backend.
+/// @param[in] ids Allocated gate, up and down buffers.
+/// @param[in] refs Validated GGUF v3 tensor ranges in destination order.
+/// @param[in,out] layer Owner of the router weights and device identifiers.
+/// @param[in] model Owner of the tensor mappings and shard descriptors.
+/// @return True when every upload succeeds.
+/// @throws None (noexcept).
+/// @satisfies REQ-019-27
+bool RunnerInitOps::uploadMoeTriplet(compute::Backend& devB, const std::array<BufId, 3>& ids, const std::array<gguf::TensorRef, 3>& refs, LayerWeights& layer, const gguf::ShardedModel& model) noexcept
 {
-    return devB.upload(ids[0], datas[0]).has_value() && devB.upload(ids[1], datas[1]).has_value() && devB.upload(ids[2], datas[2]).has_value()
-        && uploadF32VecOn(devB, layer.routerWeight, layer.routerWeightDev.id)
+    for (std::size_t i = 0; i < refs.size(); ++i) {
+        const gguf::TensorRef& ref = refs[i];
+        std::unique_ptr<const std::byte[]> storage;
+        // REQ-019-27. A mapped OpenZFS upload can fault once per page during the pinned copy.
+        if ((devB.info().kernelProfile == "amd/gfx1200") && model.isShardZfs(ref.shardIndex)) {
+            storage = stageExpertWeight(ref.data.size(), queryHostAvailableBytes(), [&](std::span<std::byte> destination) noexcept {
+                return readWeightStripes(model, ref, destination);
+            });
+        }
+        const std::span<const std::byte> source = storage ? std::span<const std::byte>(storage.get(), ref.data.size()) : ref.data;
+        if (!devB.upload(ids[i], source)) {
+            return false;
+        }
+    }
+    return uploadF32VecOn(devB, layer.routerWeight, layer.routerWeightDev.id)
         && uploadF32VecOn(devB, layer.sharedGateWeight, layer.sharedGateWeightDev.id);
 }
 
@@ -354,7 +372,7 @@ auto RunnerInitOps::tryLoadPinnedMoe(
     const std::expected<BufId, compute::ErrorCode> rmId = devB.allocate(remapHost.size() * sizeof(std::int32_t));
     const bool uploaded                                 = gId.has_value() && uId.has_value() && dId.has_value() && rmId.has_value()
         && devB.upload(*rmId, std::as_bytes(std::span(remapHost))).has_value()
-        && uploadMoeTriplet(devB, { *gId, *uId, *dId }, { gRef.data, uRef.data, dRef.data }, layer);
+        && uploadMoeTriplet(devB, { *gId, *uId, *dId }, { gRef, uRef, dRef }, layer, model);
     if (uploaded) {
         layer.expertRemapDev.value = rmId->value;
         commitMoeDescriptors(layer, c, { *gId, *uId, *dId }, true);
@@ -401,7 +419,7 @@ auto RunnerInitOps::tryLoadDeviceMoe(
     const std::expected<BufId, compute::ErrorCode> uId = devB.allocate(uRef.data.size());
     const std::expected<BufId, compute::ErrorCode> dId = devB.allocate(dRef.data.size());
     const bool ok                                      = gId.has_value() && uId.has_value() && dId.has_value()
-        && uploadMoeTriplet(devB, { *gId, *uId, *dId }, { gRef.data, uRef.data, dRef.data }, layer);
+        && uploadMoeTriplet(devB, { *gId, *uId, *dId }, { gRef, uRef, dRef }, layer, args.model);
     if (ok) {
         commitMoeDescriptors(layer, args.cfg, { *gId, *uId, *dId }, false);
         releaseMoePages(args.model, gRef, uRef, dRef);

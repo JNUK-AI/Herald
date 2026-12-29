@@ -677,7 +677,7 @@ private:
     std::unique_ptr<const std::byte[]> m_tokenStorage; ///< Optional host copy of encoded GGUF v3 token rows (`REQ-019-25`).
     HostTensor m_tokEmbd; ///< Token rows backed by the shard or `m_tokenStorage`.
     HostTensor m_pleTable; ///< Shard-2 `per_layer_token_embd.weight`.
-    void* m_pleAnonPtr { nullptr }; ///< Anonymous THP RAM mapping when `m_activePleIoMode == PleIoMode::Ram`.
+    void* m_pleAnonPtr { nullptr }; ///< Anonymous RAM mapping when `m_activePleIoMode == PleIoMode::Ram`.
     std::size_t m_pleAnonBytes { 0 }; ///< Byte size of `m_pleAnonPtr`.
     std::size_t m_pleShardIndex { 0 }; ///< Shard index owning `m_pleTable`.
     PleIoMode m_activePleIoMode { PleIoMode::Mmap }; ///< Resolved PLE table I/O mode (`REQ-019-02`).
