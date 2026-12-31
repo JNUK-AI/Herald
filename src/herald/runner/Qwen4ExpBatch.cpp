@@ -33,8 +33,9 @@ std::expected<void, herald::types::APIError> Qwen4ExpModelRunner::ensureBatchBuf
     }
     const BatchOps::BatchBufDims dims = BatchOps::computeBatchDims(*this);
     const bool needsMoeUp             = BatchOps::deviceNeedsBatchMoeUp(*this, dev);
+    const bool needsFusedQkvGate      = BatchOps::deviceNeedsFusedQkvGate(*this, dev);
     if (!BatchOps::allocCoreBatchBufs(m_config, dev, dims, needsMoeUp)
-        || !BatchOps::allocLayerBatchBufs(dev, dims)
+        || !BatchOps::allocLayerBatchBufs(dev, dims, needsFusedQkvGate)
         || !BatchOps::allocAuxBatchBufs(*this, dev, dims, needsPle)) {
         return std::unexpected(detail::runnerError("Failed to allocate batched prefill scratch buffers", "alloc_failed"));
     }
@@ -190,7 +191,8 @@ std::expected<void, herald::types::APIError> Qwen4ExpModelRunner::preparePleEmbe
         return { };
     }
     outEmb.resize(batch * pleTotalDim);
-    const PleSources sources = m_pleUsePread ? planPleReuse(priorHistory, tokens, m_config.pleNgramSize, m_config.pleEosTokenId) : PleSources { };
+    // REQ-019-32, REQ-019-39: deduplicate identical n-gram contexts across ram, mmap, and pread modes.
+    const PleSources sources = (batch >= 2U) ? planPleReuse(priorHistory, tokens, m_config.pleNgramSize, m_config.pleEosTokenId) : PleSources { };
     std::atomic<bool> failed { false };
     std::expected<void, herald::types::APIError> firstErr;
     const std::function<void(std::size_t)> fillRow = [&](std::size_t t) {
@@ -367,22 +369,28 @@ std::expected<void, herald::types::APIError> Qwen4ExpModelRunner::runPrefillLaye
     const std::size_t batch = args.tokens.size();
     const std::size_t hcDim = static_cast<std::size_t>(m_config.hcCount) * m_config.hiddenDim;
     DeviceSlot& dev         = m_devices[args.devIdx];
+    // REQ-019-38: kick off async SDMA prefetch for the first cold layer before embed, residual upload, and PLE gather.
+    BatchOps::BatchLayerCtx ctx { .tokens = args.tokens, .prior = args.priorHistory, .startPos = args.startPos, .prePle = args.layerEnd, .layerEnd = args.layerEnd, .allowStagedMoe = true, .normReady = false, .prefetch = { } };
+    BatchOps::scheduleNextColdPrefetch(*this, dev, { args.layerBegin, args.layerEnd }, batch, ctx.prefetch);
     if (args.isFirstStage) {
         const std::expected<void, herald::types::APIError> em = BatchOps::embedInto(*this, args.tokens, args.hostResidual);
         if (!em) {
+            BatchOps::releaseColdPrefetch(*dev.backend, ctx.prefetch);
             return em;
         }
     }
     const std::expected<void, herald::types::APIError> up2 = detail::wrapCompute(m_devices[args.devIdx].backend->upload(dev.bufBatchResHc, std::as_bytes(args.hostResidual.subspan(0, batch * hcDim))));
     if (!up2) {
+        BatchOps::releaseColdPrefetch(*dev.backend, ctx.prefetch);
         return up2;
     }
     const std::size_t prePle                               = args.isFirstStage ? BatchOps::findPreUploadPle(m_layers, { args.layerBegin, args.layerEnd }, args.devIdx) : args.layerEnd;
     const std::expected<void, herald::types::APIError> pu2 = BatchOps::preUploadPleIfUnique(*this, dev, args.tokens, args.priorHistory, prePle);
     if (!pu2) {
+        BatchOps::releaseColdPrefetch(*dev.backend, ctx.prefetch);
         return pu2;
     }
-    BatchOps::BatchLayerCtx ctx { .tokens = args.tokens, .prior = args.priorHistory, .startPos = args.startPos, .prePle = prePle, .layerEnd = args.layerEnd, .allowStagedMoe = false, .normReady = false };
+    ctx.prePle                                            = prePle;
     const std::expected<void, herald::types::APIError> lp = BatchOps::runBatchLayerLoop(*this, args.layerBegin, ctx, dev);
     if (!lp) {
         return lp;

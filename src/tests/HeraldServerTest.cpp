@@ -1,4 +1,5 @@
 // REQ-001-01, REQ-002-01, REQ-003-01, REQ-004-01, REQ-005-01, REQ-006-01, REQ-007-02, REQ-009, REQ-010, REQ-011, REQ-021-01.
+#include "../herald/runner/BatchOps.hpp"
 #include "../herald/runner/DecodeOps.hpp"
 #include "../herald/runner/ForwardOps.hpp"
 #include "../herald/runner/Qwen4ExpBatchUtils.hpp"
@@ -2421,6 +2422,9 @@ struct SyntheticQwen4Opts {
     bool withMtp { false }; ///< Include synthetic multi-token prediction (`blk.2`) layer.
     bool withQsa { false }; ///< Include synthetic QSA sparse attention indexer tensors.
     bool bf16Projections { false }; ///< Encode 2D projection tensors as BF16 to match GSQ-RCO models.
+    bool unfusedProjections { false }; ///< Emit split `hc_*_down`/`hc_*_inject`, `attn_qkv`/`attn_gate`, and `ssm_beta`/`ssm_alpha`.
+    std::uint32_t expFf { 8 }; ///< Expert intermediate dimension (e.g. `128` for `Q2_0` TP=2 alignment).
+    gguf::TensorType downExpsType { gguf::TensorType::F32 }; ///< Optional small-block type (`Q2_0` or `IQ4_NL`) for `ffn_down_exps.weight`.
 };
 
 /// @brief Builds a minimal valid synthetic `qwen4exp` GGUF v3 image for unit testing (`REQ-019-01`, `REQ-019-06`).
@@ -2453,7 +2457,7 @@ std::vector<std::byte> buildSyntheticQwen4ExpGguf(const SyntheticQwen4Opts& opts
     const std::uint32_t convDim         = 2 * keyDim + valDim;
     constexpr std::uint32_t experts     = 2;
     constexpr std::uint32_t expertsUsed = 1;
-    constexpr std::uint32_t expFf       = 8;
+    const std::uint32_t expFf           = opts.expFf;
     constexpr std::uint32_t vocab       = 8;
 
     struct TensorSpec {
@@ -2481,6 +2485,15 @@ std::vector<std::byte> buildSyntheticQwen4ExpGguf(const SyntheticQwen4Opts& opts
             for (std::uint64_t k = 0; k < count; ++k) {
                 std::memcpy(raw.data() + k * sizeof(std::uint16_t), &bf16, sizeof(bf16));
             }
+        } else if ((type == gguf::TensorType::Q2_0) || (type == gguf::TensorType::IQ4_NL)) {
+            const std::uint64_t blkElems = (type == gguf::TensorType::Q2_0) ? gguf::q20BlockElements : gguf::iq4NlBlockElements;
+            const std::uint64_t blkBytes = (type == gguf::TensorType::Q2_0) ? gguf::q20BlockBytes : gguf::iq4NlBlockBytes;
+            const std::uint64_t nBlocks  = count / blkElems;
+            const std::uint16_t dF16     = gguf::float32ToFp16(fillVal);
+            raw.resize(nBlocks * blkBytes, std::byte { 0x99 });
+            for (std::uint64_t b = 0; b < nBlocks; ++b) {
+                std::memcpy(raw.data() + b * blkBytes, &dF16, sizeof(dF16));
+            }
         } else {
             std::vector<float> vals(count, fillVal);
             raw.resize(count * sizeof(float));
@@ -2507,15 +2520,32 @@ std::vector<std::byte> buildSyntheticQwen4ExpGguf(const SyntheticQwen4Opts& opts
     for (std::uint32_t i = 0; i < layers; ++i) {
         const std::string pfx = "blk." + std::to_string(i) + ".";
         addTensor(pfx + "hc_attn_norm.weight", { hidden }, 1.0F);
-        addTensor(pfx + "hc_attn_down_inject.weight", { hcDim, hcLo + hc }, 0.02F);
+        if (opts.unfusedProjections) {
+            addTensor(pfx + "hc_attn_down.weight", { hcDim, hcLo }, 0.02F, gguf::TensorType::BF16);
+            addTensor(pfx + "hc_attn_inject.weight", { hcDim, hc }, 0.02F, gguf::TensorType::BF16);
+        } else {
+            addTensor(pfx + "hc_attn_down_inject.weight", { hcDim, hcLo + hc }, 0.02F);
+        }
         addTensor(pfx + "hc_attn_up.weight", { hcLo, hcDim }, 0.02F);
         addTensor(pfx + "hc_ffn_norm.weight", { hidden }, 1.0F);
-        addTensor(pfx + "hc_ffn_down_inject.weight", { hcDim, hcLo + hc }, 0.02F);
+        if (opts.unfusedProjections) {
+            addTensor(pfx + "hc_ffn_down.weight", { hcDim, hcLo }, 0.02F, gguf::TensorType::BF16);
+            addTensor(pfx + "hc_ffn_inject.weight", { hcDim, hc }, 0.02F, gguf::TensorType::BF16);
+        } else {
+            addTensor(pfx + "hc_ffn_down_inject.weight", { hcDim, hcLo + hc }, 0.02F);
+        }
         addTensor(pfx + "hc_ffn_up.weight", { hcLo, hcDim }, 0.02F);
 
         if (i == 0) {
-            addTensor(pfx + "attn_qkv_gate.weight", { hidden, convDim + valDim }, 0.01F, projType);
-            addTensor(pfx + "ssm_beta_alpha.weight", { hidden, ssmRank * 2 }, 0.01F, projType);
+            if (opts.unfusedProjections) {
+                addTensor(pfx + "attn_qkv.weight", { hidden, convDim }, 0.01F, projType);
+                addTensor(pfx + "attn_gate.weight", { hidden, valDim }, 0.01F, projType);
+                addTensor(pfx + "ssm_beta.weight", { hidden, ssmRank }, 0.01F, gguf::TensorType::BF16);
+                addTensor(pfx + "ssm_alpha.weight", { hidden, ssmRank }, 0.01F, gguf::TensorType::BF16);
+            } else {
+                addTensor(pfx + "attn_qkv_gate.weight", { hidden, convDim + valDim }, 0.01F, projType);
+                addTensor(pfx + "ssm_beta_alpha.weight", { hidden, ssmRank * 2 }, 0.01F, projType);
+            }
             addTensor(pfx + "ssm_conv1d.weight", { ssmConv, convDim }, 0.05F);
             addTensor(pfx + "ssm_dt.bias", { ssmRank }, 0.0F);
             addTensor(pfx + "ssm_a", { ssmRank }, -0.5F);
@@ -2548,7 +2578,7 @@ std::vector<std::byte> buildSyntheticQwen4ExpGguf(const SyntheticQwen4Opts& opts
         addTensor(pfx + "ffn_gate_inp_shexp.weight", { hidden }, 0.05F);
         addTensor(pfx + "ffn_gate_exps.weight", { hidden, expFf, experts }, 0.02F);
         addTensor(pfx + "ffn_up_exps.weight", { hidden, expFf, experts }, 0.02F);
-        addTensor(pfx + "ffn_down_exps.weight", { expFf, hidden, experts }, 0.02F);
+        addTensor(pfx + "ffn_down_exps.weight", { expFf, hidden, experts }, 0.02F, opts.downExpsType);
         addTensor(pfx + "ffn_gate_shexp.weight", { hidden, expFf }, 0.02F);
         addTensor(pfx + "ffn_up_shexp.weight", { hidden, expFf }, 0.02F);
         addTensor(pfx + "ffn_down_shexp.weight", { expFf, hidden }, 0.02F);
@@ -3481,6 +3511,124 @@ void testPipelineLayerPlacementOverflow()
         expect(used[0] <= budgets[0] && used[1] <= budgets[1],
             "overflow-branch usage stays within free-VRAM budgets");
     }
+}
+
+/// @brief Verifies asymmetric dual-GPU PCIe spill keeps slow-PCIe stage VRAM-resident (`REQ-019-36`).
+/// @throws None (aborts via `expect` on assertion failure).
+/// @satisfies REQ-019-36
+void testAsymmetricPcieSpillPlacement()
+{
+    constexpr std::size_t miB = 1024ULL * 1024ULL;
+    constexpr std::size_t giB = 1024ULL * miB;
+    const std::vector<std::size_t> budgets { 12ULL * giB, 15ULL * giB };
+    const std::vector<double> pcieBw { 31.5, 3.9 };
+    const std::vector<std::size_t> dense(48, 72ULL * miB);
+    std::vector<std::size_t> moe(48, 500ULL * miB);
+    moe[2] = 370ULL * miB;
+    moe[7] = 370ULL * miB;
+    const std::vector<bool> moeSupported(48, true);
+    const std::size_t outputBytes = 574ULL * miB;
+    const auto plan               = herald::runner::planPipelineLayerPlacement(herald::runner::PipelinePlacementInput {
+        .deviceBudgets      = budgets,
+        .denseBytes         = dense,
+        .moeBytes           = moe,
+        .moeSupported       = &moeSupported,
+        .outputBytes        = outputBytes,
+        .targetGpuMoeLayers = 48,
+        .explicitMoeCount   = false,
+        .devicePcieBwGBps   = pcieBw });
+    expect(plan.outputDeviceIdx == 1U, "asymmetric spill keeps output on stage 1");
+    std::size_t stage1Spilled = 0U;
+    std::size_t stage0Spilled = 0U;
+    std::size_t used0         = 0U;
+    for (std::size_t i = 0U; i < 48U; ++i) {
+        if (plan.layerDevice[i] == 1U) {
+            stage1Spilled += plan.wantMoeOnDevice[i] ? 0U : 1U;
+        } else {
+            stage0Spilled += plan.wantMoeOnDevice[i] ? 0U : 1U;
+            used0 += dense[i] + (plan.wantMoeOnDevice[i] ? moe[i] : 0U);
+        }
+    }
+    expect(stage1Spilled == 0U, "slow-PCIe stage 1 has zero spilled MoE layers");
+    expect((stage0Spilled > 0U) && (!plan.wantMoeOnDevice[2]) && (!plan.wantMoeOnDevice[7]),
+        "smallest MoE layers spill on fast-PCIe stage 0");
+    expect((used0 + (320ULL * miB)) <= budgets[0],
+        "spilling stage 0 reserves 320 MiB VRAM for async cold staging");
+}
+
+/// @brief Verifies tiered grouped MoE dispatch matches resident execution across dedup and WMMA sizes (`REQ-019-37`).
+/// @throws None (aborts via `expect` on assertion failure).
+/// @satisfies REQ-019-37
+void testTieredGroupedMoePrefill()
+{
+    compute::CpuBackend cpu;
+    constexpr std::size_t numExperts = 8;
+    constexpr std::size_t rows       = 64;
+    constexpr std::size_t cols       = 256;
+    constexpr std::size_t topK       = 2;
+    const std::vector<std::int32_t> coldRemap { -1, -2, -3, -4, -5, -6, -7, -8 };
+    const std::size_t wBytes = numExperts * rows * (cols / 256) * sizeof(gguf::BlockQ4K);
+    std::vector<std::byte> weights(wBytes);
+    for (std::size_t i = 0; i < wBytes; ++i) {
+        weights[i] = static_cast<std::byte>((i * 29U + 7U) & 0xFFU);
+    }
+    for (std::size_t off = 0; off < wBytes; off += sizeof(gguf::BlockQ4K)) {
+        const std::uint16_t d    = 0x3800U;
+        const std::uint16_t dmin = 0x2C00U;
+        std::memcpy(weights.data() + off, &d, sizeof(d));
+        std::memcpy(weights.data() + off + 2U, &dmin, sizeof(dmin));
+    }
+    auto wBuf  = *cpu.allocate(wBytes);
+    auto rmBuf = *cpu.allocate(coldRemap.size() * sizeof(std::int32_t));
+    expect(cpu.upload(wBuf, weights).has_value()
+            && cpu.upload(rmBuf, std::as_bytes(std::span(coldRemap))).has_value(),
+        "upload tiered grouped prefill test weights");
+    for (const std::size_t batch : { std::size_t { 4 }, std::size_t { 32 } }) {
+        const std::size_t active = batch * topK;
+        std::vector<float> x(batch * cols);
+        std::vector<std::uint32_t> ids(active);
+        for (std::size_t i = 0; i < x.size(); ++i) {
+            x[i] = 0.05F * std::sin(static_cast<float>(i) * 0.11F);
+        }
+        for (std::size_t k = 0; k < active; ++k) {
+            ids[k] = static_cast<std::uint32_t>(k % numExperts);
+        }
+        auto xBuf   = *cpu.allocate(x.size() * sizeof(float));
+        auto idBuf  = *cpu.allocate(active * sizeof(std::uint32_t));
+        auto offBuf = *cpu.allocate((numExperts + 1) * sizeof(std::uint32_t));
+        auto slBuf  = *cpu.allocate(active * sizeof(std::uint32_t));
+        auto refOut = *cpu.allocate(active * rows * sizeof(float));
+        auto trOut  = *cpu.allocate(active * rows * sizeof(float));
+        expect(cpu.upload(xBuf, std::as_bytes(std::span(x))).has_value()
+                && cpu.upload(idBuf, std::as_bytes(std::span(ids))).has_value()
+                && cpu.moeBuildExpertSchedule(offBuf, slBuf, idBuf, active, numExperts).has_value(),
+            "upload tiered grouped prefill inputs");
+        expect(cpu.moeGroupedFusedSwiGlu({ refOut, wBuf, wBuf, gguf::TensorType::Q4_K, xBuf, idBuf, offBuf, slBuf, rows, cols, numExperts, active, topK }).has_value()
+                && cpu.moeGroupedFusedSwiGlu({ trOut, wBuf, wBuf, gguf::TensorType::Q4_K, xBuf, idBuf, offBuf, slBuf, rows, cols, numExperts, active, topK, wBuf, wBuf, rmBuf }).has_value(),
+            "tiered grouped SwiGLU dispatch ok");
+        std::vector<float> ref(active * rows);
+        std::vector<float> got(active * rows);
+        expect(cpu.download(refOut, std::as_writable_bytes(std::span(ref))).has_value()
+                && cpu.download(trOut, std::as_writable_bytes(std::span(got))).has_value(),
+            "download tiered grouped SwiGLU outputs");
+        for (std::size_t i = 0; i < ref.size(); ++i) {
+            expect(std::fabs(ref[i] - got[i]) <= 1e-6F, "tiered grouped SwiGLU parity");
+        }
+        expect(cpu.moeGroupedMatMul({ refOut, wBuf, gguf::TensorType::Q4_K, xBuf, idBuf, offBuf, slBuf, rows, cols, numExperts, active, topK }).has_value()
+                && cpu.moeGroupedMatMul({ trOut, wBuf, gguf::TensorType::Q4_K, xBuf, idBuf, offBuf, slBuf, rows, cols, numExperts, active, topK, wBuf, rmBuf }).has_value(),
+            "tiered grouped matmul dispatch ok");
+        expect(cpu.download(refOut, std::as_writable_bytes(std::span(ref))).has_value()
+                && cpu.download(trOut, std::as_writable_bytes(std::span(got))).has_value(),
+            "download tiered grouped matmul outputs");
+        for (std::size_t i = 0; i < ref.size(); ++i) {
+            expect(std::fabs(ref[i] - got[i]) <= 1e-6F, "tiered grouped matmul parity");
+        }
+        for (const compute::BufferId id : { xBuf, idBuf, offBuf, slBuf, refOut, trOut }) {
+            (void)cpu.free(id);
+        }
+    }
+    (void)cpu.free(wBuf);
+    (void)cpu.free(rmBuf);
 }
 
 /// @brief Check independent ring growth and reject a failed expert transfer.
@@ -5335,6 +5483,369 @@ void testBufferedToolCallKeepAliveDisconnect()
     serverThread.join();
 }
 
+/// @brief Generates greedy token text for a synthetic Qwen4Exp fixture (`REQ-019-33`, `REQ-019-34`).
+/// @param[in] gguf Synthetic GGUF bytes.
+/// @param[in] opts Runner options.
+/// @param[in] tp Attach two CPU backends when `true`.
+/// @return Generated text vector (one entry per non-final event).
+/// @throws std::bad_alloc if vector allocation fails.
+/// @satisfies REQ-019-34
+std::vector<std::string> runQwen4Fixture(
+    const std::vector<std::byte>& gguf,
+    const herald::runner::Qwen4ExpRunnerOptions& opts,
+    bool tp)
+{
+    auto b0 = std::make_shared<compute::CpuBackend>();
+    auto b1 = std::make_shared<compute::CpuBackend>();
+    std::vector<std::shared_ptr<compute::Backend>> devs { b0 };
+    if (tp) {
+        devs.push_back(b1);
+    }
+    auto runner = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(gguf, devs, opts);
+    expect(runner.has_value(), "load Qwen4Exp fixture runner");
+    herald::types::ChatCompletionRequest req;
+    req.messages.push_back(herald::types::ChatMessage { .role = herald::types::MessageRole::User, .content = "hi hi hi hi hi", .toolCalls = { } });
+    req.maxTokens   = 4;
+    req.temperature = 0.0;
+    const auto out  = (*runner)->generate(req);
+    expect(out.has_value(), "generate Qwen4Exp fixture output");
+    std::vector<std::string> texts;
+    for (const auto& ev : out->events) {
+        if (!ev.isFinal) {
+            texts.push_back(ev.text);
+        }
+    }
+    runner->reset();
+    expect((b0->liveBufferCount() == 0U) && (b1->liveBufferCount() == 0U), "fixture frees all buffers");
+    return texts;
+}
+
+/// @brief Tests directory model path resolution (`REQ-023-05`).
+/// @throws None (aborts via `expect` on failure).
+/// @satisfies REQ-023-05
+void testResolveModelDirCases()
+{
+    namespace fs       = std::filesystem;
+    const fs::path tmp = fs::temp_directory_path() / ("herald_dir_test_" + std::to_string(::getpid()));
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    const fs::path iqDir = tmp / "IQ1_M";
+    fs::create_directories(iqDir, ec);
+    const auto touch = [](const fs::path& p) {
+        std::ofstream ofs(p, std::ios::binary);
+        ofs << "gguf";
+    };
+    touch(tmp / "mmproj-Qwen3.8-BF16.gguf");
+    const fs::path shard1 = iqDir / "model-00001-of-00002.gguf";
+    touch(shard1);
+    touch(iqDir / "model-00002-of-00002.gguf");
+    const auto rRoot = herald::runner::resolveModelPath(tmp.string());
+    const auto rSub  = herald::runner::resolveModelPath(iqDir.string());
+    expect(rRoot.has_value() && (*rRoot == shard1.string()), "resolveModelPath root skips mmproj and shard2");
+    expect(rSub.has_value() && (*rSub == shard1.string()), "resolveModelPath subdir picks shard1");
+    const fs::path q4Dir = tmp / "Q4_K_M";
+    fs::create_directories(q4Dir, ec);
+    touch(q4Dir / "model-00001-of-00002.gguf");
+    expect(!herald::runner::resolveModelPath(tmp.string()).has_value(), "resolveModelPath rejects ambiguous quants");
+    const fs::path emptyDir = tmp / "empty";
+    fs::create_directories(emptyDir, ec);
+    expect(!herald::runner::resolveModelPath(emptyDir.string()).has_value(), "resolveModelPath rejects empty dir");
+    fs::remove_all(tmp, ec);
+}
+
+/// @brief Tests directory resolution, unfused Qwen4Exp parity, and small-block MoE experts (`REQ-019-33`, `REQ-019-34`, `REQ-019-35`, `REQ-023-05`).
+/// @throws None (aborts via `expect` on failure).
+/// @satisfies REQ-023-05
+void testModelDirAndUnfusedQwen4Exp()
+{
+    testResolveModelDirCases();
+
+    herald::runner::Qwen4ExpRunnerOptions base;
+    base.maxContextTokens = 128;
+    base.enableThinking   = false;
+    base.maxPrefillBatch  = 16;
+    base.gpuMoeLayers     = 2;
+    base.moeThreads       = 1;
+    base.prefixCacheSlots = 0;
+    base.enableMtp        = false;
+
+    const auto fusedGguf   = buildSyntheticQwen4ExpGguf(SyntheticQwen4Opts { .qHeads = 4U, .kvHeads = 2U, .ssmRank = 4U });
+    const auto unfusedGguf = buildSyntheticQwen4ExpGguf(SyntheticQwen4Opts { .qHeads = 4U, .kvHeads = 2U, .ssmRank = 4U, .unfusedProjections = true });
+    auto tpOpts            = base;
+    tpOpts.tensorParallel  = true;
+    auto specOpts          = tpOpts;
+    specOpts.specConfig    = speculative::NgramConfig { .kind = speculative::NgramKind::Sam, .n = 2, .m = 8, .minHits = 1, .specK = 4 };
+
+    const auto fusedPp   = runQwen4Fixture(fusedGguf, base, false);
+    const auto unfusedPp = runQwen4Fixture(unfusedGguf, base, false);
+    const auto fusedTp   = runQwen4Fixture(fusedGguf, tpOpts, true);
+    const auto unfusedTp = runQwen4Fixture(unfusedGguf, tpOpts, true);
+    const auto specTp    = runQwen4Fixture(unfusedGguf, specOpts, true);
+    expect(fusedPp == unfusedPp, "unfused PP matches fused PP");
+    expect(fusedTp == unfusedTp, "unfused TP matches fused TP");
+    expect(unfusedTp == specTp, "unfused TP speculative verify matches greedy baseline");
+
+    const auto q2Gguf    = buildSyntheticQwen4ExpGguf(SyntheticQwen4Opts { .qHeads = 4U, .kvHeads = 2U, .ssmRank = 4U, .unfusedProjections = true, .expFf = 128U, .downExpsType = gguf::TensorType::Q2_0 });
+    const auto iq4nlGguf = buildSyntheticQwen4ExpGguf(SyntheticQwen4Opts { .qHeads = 4U, .kvHeads = 2U, .ssmRank = 4U, .unfusedProjections = true, .expFf = 128U, .downExpsType = gguf::TensorType::IQ4_NL });
+    expect(runQwen4Fixture(q2Gguf, base, false) == runQwen4Fixture(q2Gguf, tpOpts, true), "Q2_0 TP matches PP");
+    expect(runQwen4Fixture(iq4nlGguf, base, false) == runQwen4Fixture(iq4nlGguf, tpOpts, true), "IQ4_NL TP matches PP");
+}
+
+/// @cond INTERNAL
+/// @brief Mock compute backend composing `CpuBackend` to simulate an OpenCL device with configurable free VRAM (`REQ-019-38`, `REQ-019-39`).
+/// @satisfies REQ-019-38
+class ColdMoeMockBackend final : public compute::Backend {
+public:
+    /// @brief Constructs the mock with configurable free VRAM bytes.
+    /// @param[in] freeBytes Reported free VRAM capacity in bytes.
+    /// @throws None (noexcept).
+    explicit ColdMoeMockBackend(std::size_t freeBytes) noexcept
+        : m_freeBytes(freeBytes)
+    {
+        m_info.kind          = compute::BackendKind::OpenCL;
+        m_info.name          = "mock-opencl-gfx1200";
+        m_info.kernelProfile = "amd/gfx1200";
+    }
+
+    /// @brief Returns synthetic OpenCL backend metadata.
+    /// @return Const reference to `BackendInfo`.
+    /// @throws None (noexcept).
+    [[nodiscard]] const compute::BackendInfo& info() const noexcept override { return m_info; }
+
+    /// @brief Returns synthetic VRAM topology with configured free headroom.
+    /// @return Populated `DeviceTopologyInfo`.
+    /// @throws None (noexcept).
+    [[nodiscard]] compute::DeviceTopologyInfo deviceTopology() const noexcept override
+    {
+        compute::DeviceTopologyInfo topo;
+        topo.totalMemBytes = 16ULL * 1024ULL * 1024ULL * 1024ULL;
+        topo.freeMemBytes  = m_freeBytes;
+        return topo;
+    }
+
+    [[nodiscard]] std::expected<compute::BufferId, compute::ErrorCode> allocate(std::size_t byteSize) override { return m_cpu.allocate(byteSize); }
+    [[nodiscard]] std::expected<void, compute::ErrorCode> free(compute::BufferId id) noexcept override { return m_cpu.free(id); }
+    [[nodiscard]] std::expected<std::size_t, compute::ErrorCode> bufferSize(compute::BufferId id) const noexcept override { return m_cpu.bufferSize(id); }
+    [[nodiscard]] std::expected<void, compute::ErrorCode> upload(compute::BufferId dst, std::span<const std::byte> src, std::size_t dstOffset) noexcept override { return m_cpu.upload(dst, src, dstOffset); }
+    [[nodiscard]] std::expected<void, compute::ErrorCode> download(compute::BufferId src, std::span<std::byte> dst, std::size_t srcOffset) const noexcept override { return m_cpu.download(src, dst, srcOffset); }
+    [[nodiscard]] std::expected<void, compute::ErrorCode> copyBuffer(compute::BufferId dst, compute::BufferId src, std::size_t byteSize, std::size_t dstOffset, std::size_t srcOffset) noexcept override { return m_cpu.copyBuffer(dst, src, byteSize, dstOffset, srcOffset); }
+
+    /// @brief Records a synthetic compute fence.
+    /// @return Monotonic `FenceId`.
+    /// @throws None (noexcept).
+    [[nodiscard]] std::expected<compute::FenceId, compute::ErrorCode> recordComputeFence() noexcept override
+    {
+        ++m_liveFences;
+        return compute::FenceId { m_nextFence++ };
+    }
+
+    /// @brief Performs synchronous copy while tracking async transfer fence lifecycle.
+    /// @param[in] params Transfer copy parameters.
+    /// @return Synthetic transfer `FenceId`.
+    /// @throws None (noexcept).
+    [[nodiscard]] std::expected<compute::FenceId, compute::ErrorCode> copyBufferAsyncOnTransferQueue(
+        const compute::CopyBufferAsyncOnTransferQueueParams& params) noexcept override
+    {
+        const std::expected<void, compute::ErrorCode> ok = copyBuffer(params.dst, params.src, params.byteSize, params.dstOffset, params.srcOffset);
+        if (!ok.has_value()) {
+            return std::unexpected(ok.error());
+        }
+        ++m_asyncCopies;
+        ++m_liveFences;
+        return compute::FenceId { m_nextFence++ };
+    }
+
+    /// @brief Releases a synthetic fence handle.
+    /// @param[in] fence Fence handle to release.
+    /// @throws None (noexcept).
+    void releaseFence(compute::FenceId fence) noexcept override
+    {
+        if ((fence != compute::invalidFenceId) && (m_liveFences > 0U)) {
+            --m_liveFences;
+        }
+    }
+
+    /// @brief Returns live buffer count tracked by the underlying CPU backend.
+    /// @return Count of live buffers.
+    /// @throws None (noexcept).
+    [[nodiscard]] std::size_t liveBufferCount() const noexcept { return m_cpu.liveBufferCount(); }
+
+    /// @brief Returns total live unreleased synthetic fences.
+    /// @return Count of active fences.
+    /// @throws None (noexcept).
+    [[nodiscard]] std::size_t liveFences() const noexcept { return m_liveFences; }
+
+    /// @brief Returns total async copies issued.
+    /// @return Count of async transfers.
+    /// @throws None (noexcept).
+    [[nodiscard]] std::size_t asyncCopies() const noexcept { return m_asyncCopies; }
+
+    /// @brief Updates synthetic free VRAM headroom.
+    /// @param[in] freeBytes New free VRAM value in bytes.
+    /// @throws None (noexcept).
+    void setFreeBytes(std::size_t freeBytes) noexcept { m_freeBytes = freeBytes; }
+
+private:
+    using Err = std::expected<void, compute::ErrorCode>;
+    using Buf = compute::BufferId;
+    static Err unsupported() noexcept { return std::unexpected(compute::ErrorCode::NotSupported); }
+
+public:
+    Err add(Buf, Buf, Buf, std::size_t) noexcept override { return unsupported(); }
+    Err rmsNorm(Buf, Buf, Buf, std::size_t, float) noexcept override { return unsupported(); }
+    Err siluMul(Buf, Buf, Buf, std::size_t) noexcept override { return unsupported(); }
+    Err softmax(Buf, Buf, std::size_t) noexcept override { return unsupported(); }
+    Err rope(const compute::RopeParams&) noexcept override { return unsupported(); }
+    Err matVecF32(Buf, Buf, Buf, std::size_t, std::size_t) noexcept override { return unsupported(); }
+    Err matVecQ4K(Buf, Buf, Buf, std::size_t, std::size_t) noexcept override { return unsupported(); }
+    Err matVecQ5K(Buf, Buf, Buf, std::size_t, std::size_t) noexcept override { return unsupported(); }
+    Err matVecQ6K(Buf, Buf, Buf, std::size_t, std::size_t) noexcept override { return unsupported(); }
+    Err gatedDeltaNetStep(const compute::GatedDeltaNetStepParams&) noexcept override { return unsupported(); }
+    Err gqaAttention(const compute::GqaAttentionParams&) override { return unsupported(); }
+    Err headRmsNorm(const compute::HeadRmsNormParams&) noexcept override { return unsupported(); }
+    Err sigmoidMul(Buf, Buf, Buf, std::size_t) noexcept override { return unsupported(); }
+    Err kvCacheAppend(const compute::KvCacheAppendParams&) noexcept override { return unsupported(); }
+    Err causalConv1dSilu(const compute::CausalConv1dSiluParams&) noexcept override { return unsupported(); }
+    Err deltaNetPrepare(const compute::DeltaNetPrepareParams&) noexcept override { return unsupported(); }
+    Err gatedRmsNormSilu(const compute::GatedRmsNormSiluParams&) noexcept override { return unsupported(); }
+    Err addRmsNorm(const compute::AddRmsNormParams&) noexcept override { return unsupported(); }
+    Err fusedSwiGluQ4K(const compute::FusedSwiGluParams&) noexcept override { return unsupported(); }
+    Err embeddingLookupF32(Buf, Buf, std::size_t, std::size_t, std::size_t) noexcept override { return unsupported(); }
+    Err embeddingLookupQ4K(Buf, Buf, std::size_t, std::size_t, std::size_t) noexcept override { return unsupported(); }
+    Err embeddingLookupQ5K(Buf, Buf, std::size_t, std::size_t, std::size_t) noexcept override { return unsupported(); }
+    Err embeddingLookupQ6K(Buf, Buf, std::size_t, std::size_t, std::size_t) noexcept override { return unsupported(); }
+    Err argmax(Buf, Buf, Buf, std::size_t) noexcept override { return unsupported(); }
+    Err filterLogitsAbove(const compute::FilterLogitsAboveParams&) noexcept override { return unsupported(); }
+    Err applyTokenPenalties(const compute::ApplyTokenPenaltiesParams&) noexcept override { return unsupported(); }
+    Err topKSelect(Buf, Buf, Buf, std::size_t, std::size_t) noexcept override { return unsupported(); }
+    Err copyFloatSlice(Buf, Buf, std::size_t, std::size_t) noexcept override { return unsupported(); }
+    Err matMatF32(const compute::MatMatParams&) noexcept override { return unsupported(); }
+    Err matMatQ4K(const compute::MatMatParams&) noexcept override { return unsupported(); }
+    Err matMatQ5K(const compute::MatMatParams&) noexcept override { return unsupported(); }
+    Err matMatQ6K(const compute::MatMatParams&) noexcept override { return unsupported(); }
+    Err embeddingLookupBatchF32(const compute::EmbeddingBatchParams&) noexcept override { return unsupported(); }
+    Err embeddingLookupBatchQ4K(const compute::EmbeddingBatchParams&) noexcept override { return unsupported(); }
+    Err embeddingLookupBatchQ5K(const compute::EmbeddingBatchParams&) noexcept override { return unsupported(); }
+    Err embeddingLookupBatchQ6K(const compute::EmbeddingBatchParams&) noexcept override { return unsupported(); }
+    Err rmsNormBatch(const compute::RmsNormBatchParams&) noexcept override { return unsupported(); }
+    Err addRmsNormBatch(const compute::AddRmsNormBatchParams&) noexcept override { return unsupported(); }
+    Err ropeBatch(const compute::RopeBatchParams&) noexcept override { return unsupported(); }
+    Err kvCacheAppendBatch(const compute::KvCacheAppendBatchParams&) noexcept override { return unsupported(); }
+    Err causalConv1dSiluBatch(const compute::CausalConv1dSiluBatchParams&) noexcept override { return unsupported(); }
+    Err deltaNetPrepareBatch(const compute::DeltaNetPrepareBatchParams&) noexcept override { return unsupported(); }
+    Err gatedDeltaNetBatch(const compute::GatedDeltaNetBatchParams&) noexcept override { return unsupported(); }
+    Err matVecQ80(Buf, Buf, Buf, std::size_t, std::size_t) noexcept override { return unsupported(); }
+    Err matMatQ80(const compute::MatMatParams&) noexcept override { return unsupported(); }
+    Err causalConv1dSiluBatchSnap(const compute::CausalConv1dSiluBatchSnapParams&) noexcept override { return unsupported(); }
+    Err gatedDeltaNetBatchSnap(const compute::GatedDeltaNetBatchSnapParams&) noexcept override { return unsupported(); }
+    Err gqaAttentionBatch(const compute::GqaAttentionBatchParams&) override { return unsupported(); }
+    Err copyFloatSliceBatch(const compute::CopyFloatSliceBatchParams&) noexcept override { return unsupported(); }
+    Err groupedRmsNorm(const compute::GroupedRmsNormParams&) noexcept override { return unsupported(); }
+    Err hcActivateLo(Buf, std::size_t, std::size_t, std::size_t, Buf) noexcept override { return unsupported(); }
+    Err hcCombineStreams(const compute::HcCombineStreamsParams&) noexcept override { return unsupported(); }
+    Err hcResidualInject(const compute::HcResidualInjectParams&) noexcept override { return unsupported(); }
+    Err hcResidualInjectAndNorm(const compute::HcResidualInjectAndNormParams&) noexcept override { return unsupported(); }
+    Err moeTopKRouter(const compute::MoeTopKRouterParams&) noexcept override { return unsupported(); }
+    Err moeMatVec(const compute::MoeMatVecParams&) noexcept override { return unsupported(); }
+    Err moeWeightedCombine(const compute::MoeWeightedCombineParams&) noexcept override { return unsupported(); }
+    Err moeFusedSwiGlu(const compute::MoeFusedSwiGluParams&) noexcept override { return unsupported(); }
+    Err moeBuildExpertSchedule(Buf, Buf, Buf, std::size_t, std::size_t) noexcept override { return unsupported(); }
+    Err moeGroupedFusedSwiGlu(const compute::MoeGroupedFusedSwiGluParams&) noexcept override { return unsupported(); }
+    Err moeGroupedMatMul(const compute::MoeGroupedMatMulParams&) noexcept override { return unsupported(); }
+    Err flush() noexcept override { return { }; }
+    Err f32ToF16(Buf, Buf, std::size_t) noexcept override { return unsupported(); }
+    Err f16ToF32(Buf, Buf, std::size_t) noexcept override { return unsupported(); }
+    Err headRmsNormRope(const compute::HeadRmsNormRopeParams&) noexcept override { return unsupported(); }
+    Err splitInterleaved(Buf, Buf, Buf, std::size_t, std::size_t) noexcept override { return unsupported(); }
+    Err kNormRopeKvStore(const compute::KNormRopeKvStoreParams&) noexcept override { return unsupported(); }
+    Err mtpConcatHc(const compute::MtpConcatHcParams&) noexcept override { return unsupported(); }
+    Err qsaAppendAndPoolKeys(const compute::QsaAppendAndPoolKeysParams&) noexcept override { return unsupported(); }
+    Err qsaScoreAndSelectTopK(const compute::QsaScoreAndSelectTopKParams&) noexcept override { return unsupported(); }
+    Err gqaAttentionSparse(const compute::GqaAttentionSparseParams&) override { return unsupported(); }
+    Err gqaAttentionBatchSparse(const compute::GqaAttentionBatchSparseParams&) override { return unsupported(); }
+
+private:
+    compute::CpuBackend m_cpu; ///< Backing host allocator and buffer table.
+    compute::BackendInfo m_info; ///< Synthetic OpenCL backend info.
+    std::size_t m_freeBytes { 0 }; ///< Reported free VRAM bytes.
+    std::uint64_t m_nextFence { 1 }; ///< Monotonic synthetic fence counter.
+    std::size_t m_liveFences { 0 }; ///< Count of unreleased fences.
+    std::size_t m_asyncCopies { 0 }; ///< Count of async SDMA copies.
+};
+/// @endcond
+
+/// @brief Verifies Wave 2 prefill optimisations: chunk sizing, PLE reuse, cold slot staging, and FP16 conversion (`REQ-019-38`, `REQ-019-39`).
+/// @throws None (aborts via `expect` on assertion failure).
+/// @satisfies REQ-019-38
+/// @satisfies REQ-019-39
+void testWave2PrefillOptimisations()
+{
+    expect(herald::runner::computePipeChunkLen(272U, 512U, false) == 128U, "VRAM-resident 272-tok chunk preserves quarter split");
+    expect(herald::runner::computePipeChunkLen(992U, 512U, false) == 256U, "VRAM-resident 992-tok chunk preserves quarter split");
+    expect(herald::runner::computePipeChunkLen(272U, 512U, true) == 512U, "cold-MoE 272-tok chunk avoids micro-splitting");
+    expect(herald::runner::computePipeChunkLen(992U, 512U, true) == 512U, "cold-MoE 992-tok chunk uses maxChunk");
+
+    const std::array<std::uint32_t, 5> toks { 10U, 20U, 10U, 20U, 30U };
+    const herald::runner::PleSources reused = herald::runner::planPleReuse({ }, toks, 2U, 0U);
+    expect(reused[3] == 2U, "PLE reuse deduplicates repeated n-gram context");
+
+    const std::shared_ptr<ColdMoeMockBackend> mock = std::make_shared<ColdMoeMockBackend>(900ULL * 1024ULL * 1024ULL);
+    herald::runner::BatchOps::DeviceSlot dev;
+    dev.backend = mock;
+    herald::runner::BatchOps::LayerWeights coldLayer;
+    coldLayer.moeOnDevice     = true;
+    coldLayer.coldExpertCount = 256U;
+    coldLayer.vramExpertCount = 0U;
+    expect(herald::runner::BatchOps::canStageColdMoe(dev, coldLayer, 64U), "cold staging activates at batch 64");
+    expect(!herald::runner::BatchOps::canStageColdMoe(dev, coldLayer, 32U), "cold staging skips small batch 32");
+
+    const std::array<std::size_t, 3> slotSizes { 64U * 1024U, 64U * 1024U, 64U * 1024U };
+    coldLayer.downExps.type = gguf::TensorType::Q4_K;
+    bool stageDown          = false;
+    expect(herald::runner::BatchOps::ensureSingleColdSlot(dev, coldLayer, slotSizes, stageDown) && stageDown, "single cold Q4_K slot stages full triplet in 900 MiB free VRAM");
+    const std::expected<compute::BufferId, compute::ErrorCode> srcBuf = mock->allocate(64U * 1024U);
+    expect(srcBuf.has_value(), "allocate mock host expert buffer");
+    herald::runner::BatchOps::ColdMoePrefetch pf;
+    const std::expected<compute::FenceId, compute::ErrorCode> rf = mock->recordComputeFence();
+    expect(rf.has_value(), "record mock compute fence");
+    pf.readyFence                                                = *rf;
+    const std::expected<compute::FenceId, compute::ErrorCode> cf = mock->copyBufferAsyncOnTransferQueue({ .dst = dev.stageGate[0], .src = *srcBuf, .dstOffset = 0U, .srcOffset = 0U, .byteSize = 64U * 1024U, .waitComputeFence = pf.readyFence });
+    expect(cf.has_value(), "async SDMA copy mock succeeds");
+    pf.copyFences[0] = *cf;
+    herald::runner::BatchOps::releaseColdPrefetch(*mock, pf);
+    expect((mock->liveFences() == 0U) && (mock->asyncCopies() == 1U), "releaseColdPrefetch releases all fences");
+
+    mock->setFreeBytes(684ULL * 1024ULL * 1024ULL);
+    coldLayer.downExps.type = gguf::TensorType::Q2_0;
+    const std::array<std::size_t, 3> qwen38Sizes { 128ULL * 1024ULL * 1024ULL, 128ULL * 1024ULL * 1024ULL, 112ULL * 1024ULL * 1024ULL };
+    expect(herald::runner::BatchOps::ensureSingleColdSlot(dev, coldLayer, qwen38Sizes, stageDown) && (!stageDown), "Qwen3.8 Q2_0 cold layer stages gate+up only at 684 MiB free VRAM");
+
+    herald::runner::detail::releaseComputeBufferId(*mock, dev.stageGate[0]);
+    herald::runner::detail::releaseComputeBufferId(*mock, dev.stageUp[0]);
+    herald::runner::detail::releaseComputeBufferId(*mock, dev.stageDown[0]);
+    mock->setFreeBytes(360ULL * 1024ULL * 1024ULL);
+    expect(herald::runner::BatchOps::ensureSingleColdSlot(dev, coldLayer, qwen38Sizes, stageDown) && (!stageDown), "Qwen3.8 Q2_0 cold layer stages gate+up only under tight 360 MiB headroom");
+
+    mock->setFreeBytes(128ULL * 1024ULL * 1024ULL);
+    const std::array<std::size_t, 3> bigSizes { 256ULL * 1024ULL * 1024ULL, 256ULL * 1024ULL * 1024ULL, 128ULL * 1024ULL * 1024ULL };
+    expect(!herald::runner::BatchOps::ensureSingleColdSlot(dev, coldLayer, bigSizes, stageDown), "oversized cold slot respects gate+up VRAM reserve");
+    herald::runner::detail::releaseComputeBufferId(*mock, *srcBuf);
+    for (const compute::BufferId id : { dev.stageGate[0], dev.stageUp[0], dev.stageDown[0] }) {
+        herald::runner::detail::releaseComputeBufferId(*mock, id);
+    }
+
+    gguf::TensorInfo iqInfo { };
+    iqInfo.type           = gguf::TensorType::IQ4_NL;
+    iqInfo.dimensionCount = 2U;
+    iqInfo.dimensions     = { 32U, 4U, 1U, 1U };
+    const gguf::TensorRef iqRef { &iqInfo, { }, 0U };
+    expect(herald::runner::RunnerInitOps::canUploadAsF16(*mock, iqRef, false), "non-native 2D IQ4_NL converts to FP16 on device");
+    expect(!herald::runner::RunnerInitOps::canUploadAsF16(*mock, iqRef, true), "forceF32 blocks FP16 conversion");
+    compute::CpuBackend cpu;
+    expect(!herald::runner::RunnerInitOps::canUploadAsF16(cpu, iqRef, false), "CPU backend retains F32 conversion");
+    expect(mock->liveBufferCount() == 0U, "no mock buffers leaked");
+}
+
 /// @brief Entry point for Herald core server end-to-end tests (`REQ-001-01`..`REQ-021-01`).
 /// @return `EXIT_SUCCESS` when all assertions pass.
 /// @throws None (aborts via `expect` on assertion failure).
@@ -5359,6 +5870,8 @@ int main()
     testHttpTransportErgonomics();
     testOperationalTelemetry();
     testPipelineLayerPlacementOverflow();
+    testAsymmetricPcieSpillPlacement();
+    testTieredGroupedMoePrefill();
     testStrictDecode();
     testQwen4ExpSyntheticForward();
     testQwen4ExpMtpEquivalence();
@@ -5394,6 +5907,8 @@ int main()
     testQwen4ExpDefaultMaxTokensCap();
     testQwen4ExpShutdownCancelActiveDecode();
     testBufferedToolCallKeepAliveDisconnect();
+    testModelDirAndUnfusedQwen4Exp();
+    testWave2PrefillOptimisations();
     testLiveQwen35PioneerIfAvailable();
     std::cout << "herald_tests PASSED\n";
     return EXIT_SUCCESS;

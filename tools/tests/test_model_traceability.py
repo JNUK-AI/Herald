@@ -106,7 +106,7 @@ def test_all_requirements_linked_to_normative_standards():
         r"\brequirement\s+def\s+<'([^']+)'>\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s*:>\s*[A-Za-z_][A-Za-z0-9_]*)?\s*\{",
     )
     assert len(req_blocks) >= 11
-    assert len(catalog) == 24
+    assert len(catalog) == 25
     assert dep_map["Qwen4PipelinePageAdvice"] == {"LinuxPageAdvice"}
 
     used_standards: set[str] = set()

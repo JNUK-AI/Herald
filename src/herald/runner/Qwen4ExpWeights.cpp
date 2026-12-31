@@ -56,19 +56,33 @@ auto RunnerInitOps::isNativeQuant(gguf::TensorType t) noexcept -> bool
         || (t == gguf::TensorType::Q5_K) || (t == gguf::TensorType::Q6_K) || (t == gguf::TensorType::IQ4_XS);
 }
 
-/// @brief Returns `true` when `t` is supported by GPU MoE kernels (`REQ-019-01`).
+/// @brief Returns `true` when `t` is supported by GPU MoE kernels (`REQ-019-35`).
+/// @satisfies REQ-019-35
 auto RunnerInitOps::isGpuMoeSupportedType(gguf::TensorType t) noexcept -> bool
 {
-    return (t == gguf::TensorType::F32) || (t == gguf::TensorType::Q4_K) || (t == gguf::TensorType::Q5_K)
-        || (t == gguf::TensorType::Q6_K) || (t == gguf::TensorType::Q8_0) || (t == gguf::TensorType::IQ4_XS)
-        || (t == gguf::TensorType::IQ2_XXS) || (t == gguf::TensorType::IQ2_XS) || (t == gguf::TensorType::IQ2_S)
-        || (t == gguf::TensorType::IQ3_XXS) || (t == gguf::TensorType::IQ3_S) || (t == gguf::TensorType::IQ1_M);
+    static constexpr std::array<gguf::TensorType, 14> supported {
+        gguf::TensorType::F32,
+        gguf::TensorType::Q4_K,
+        gguf::TensorType::Q5_K,
+        gguf::TensorType::Q6_K,
+        gguf::TensorType::Q8_0,
+        gguf::TensorType::IQ4_XS,
+        gguf::TensorType::IQ4_NL,
+        gguf::TensorType::Q2_0,
+        gguf::TensorType::IQ2_XXS,
+        gguf::TensorType::IQ2_XS,
+        gguf::TensorType::IQ2_S,
+        gguf::TensorType::IQ3_XXS,
+        gguf::TensorType::IQ3_S,
+        gguf::TensorType::IQ1_M,
+    };
+    return std::find(supported.begin(), supported.end(), t) != supported.end();
 }
 
-/// @brief Returns the element block size of `t` for TP column alignment checks (`REQ-008`, `REQ-019-01`).
+/// @brief Returns the element block size of `t` for TP column alignment checks (`REQ-008`, `REQ-019-35`).
 auto RunnerInitOps::quantBlockSize(gguf::TensorType t) noexcept -> std::size_t
 {
-    static constexpr std::array<std::pair<gguf::TensorType, std::size_t>, 23> table { {
+    static constexpr std::array<std::pair<gguf::TensorType, std::size_t>, 24> table { {
         { gguf::TensorType::Q2_K, 256 },
         { gguf::TensorType::Q3_K, 256 },
         { gguf::TensorType::Q4_K, 256 },
@@ -82,6 +96,7 @@ auto RunnerInitOps::quantBlockSize(gguf::TensorType t) noexcept -> std::size_t
         { gguf::TensorType::IQ3_XXS, 256 },
         { gguf::TensorType::IQ3_S, 256 },
         { gguf::TensorType::IQ1_M, 256 },
+        { gguf::TensorType::Q2_0, 64 },
         { gguf::TensorType::Q4_0, 32 },
         { gguf::TensorType::Q4_1, 32 },
         { gguf::TensorType::Q5_0, 32 },
@@ -238,6 +253,54 @@ auto RunnerInitOps::bindPleTable(Qwen4ExpModelRunner& runner) -> ApiVoid
     return { };
 }
 
+namespace {
+
+    /// @brief Warms the file cache backing a PLE embedding tensor using bounded striped reads (`REQ-019-30`).
+    /// @param[in] model Loaded sharded GGUF v3 model.
+    /// @param[in] ref Validated PLE embedding tensor reference.
+    /// @throws None (noexcept).
+    /// @satisfies REQ-019-30
+    void warmPleShardCache(const gguf::ShardedModel& model, const gguf::TensorRef& ref) noexcept
+    {
+        RunnerInitOps::warmEmbeddingCache(ref.data.size(), queryHostAvailableBytes, [&](std::size_t offset, std::span<std::byte> dst) noexcept {
+            const gguf::TensorRef slice { ref.info, ref.data.subspan(offset, dst.size()), ref.shardIndex };
+            return RunnerInitOps::readWeightStripes(model, slice, dst);
+        });
+    }
+
+    /// @brief Warms a large non-ZFS mapped PLE shard before applying random-access advice (`REQ-019-39`).
+    /// @param[in,out] model Loaded sharded GGUF v3 model.
+    /// @param[in] ref Validated PLE embedding tensor reference.
+    /// @param[in] isAuto True when `pleIoMode` is `Auto`.
+    /// @param[in] isZfs True when `ref` resides on OpenZFS.
+    /// @throws None (noexcept).
+    /// @satisfies REQ-019-39
+    void adviseAndWarmMappedPle(gguf::ShardedModel& model, const gguf::TensorRef& ref, bool isAuto, bool isZfs) noexcept
+    {
+        constexpr std::size_t kMinWarmMmapBytes = 64ULL * 1024ULL * 1024ULL;
+        if (isAuto && (!isZfs) && (ref.data.size() >= kMinWarmMmapBytes)) {
+            warmPleShardCache(model, ref);
+        }
+        model.adviseShardRandom(ref.shardIndex);
+    }
+
+    /// @brief Releases file pages and optionally warms ZFS read-ahead for a `pread()` PLE table (`REQ-019-30`).
+    /// @param[in] model Loaded sharded GGUF v3 model.
+    /// @param[in] ref Validated PLE embedding tensor reference.
+    /// @param[in] isAuto True when `pleIoMode` is `Auto`.
+    /// @param[in] isZfs True when `ref` resides on OpenZFS.
+    /// @throws None (noexcept).
+    /// @satisfies REQ-019-30
+    void releaseAndWarmPreadPle(const gguf::ShardedModel& model, const gguf::TensorRef& ref, bool isAuto, bool isZfs) noexcept
+    {
+        model.releaseTensorPages(ref);
+        if (isAuto && isZfs) {
+            warmPleShardCache(model, ref);
+        }
+    }
+
+} // namespace
+
 /// @brief Select the embedding backing after device uploads finish.
 /// @details `REQ-019-29` uses a fresh memory sample before allocating the GGUF v3 table.
 /// @param[in,out] runner Owner of the table and optional token copy.
@@ -252,10 +315,10 @@ auto RunnerInitOps::finalizePleTable(Qwen4ExpModelRunner& runner) noexcept -> vo
     if (!ref) {
         return;
     }
-    const bool isZfs = runner.m_model->isShardZfs(ref->shardIndex);
-    // REQ-019-29. The upload can consume the headroom observed when binding the tensor.
+    const bool isZfs            = runner.m_model->isShardZfs(ref->shardIndex);
     const PleIoMode requested   = runner.m_options.pleIoMode;
-    const std::size_t available = (isZfs && (requested == PleIoMode::Auto)) ? queryHostAvailableBytes() : 0U;
+    const bool isAuto           = (requested == PleIoMode::Auto);
+    const std::size_t available = (isZfs && isAuto) ? queryHostAvailableBytes() : 0U;
     runner.m_activePleIoMode    = resolvePleIoMode(requested, isZfs, ref->data.size(), available);
     if (runner.m_activePleIoMode == PleIoMode::Ram) {
         if (materializePleToAnonRam(runner, *ref)) {
@@ -264,22 +327,16 @@ auto RunnerInitOps::finalizePleTable(Qwen4ExpModelRunner& runner) noexcept -> vo
         }
         runner.m_activePleIoMode = isZfs ? PleIoMode::Pread : PleIoMode::Mmap;
     }
-    runner.m_pleUsePread = runner.m_activePleIoMode == PleIoMode::Pread;
+    runner.m_pleUsePread = (runner.m_activePleIoMode == PleIoMode::Pread);
     if (runner.m_pleUsePread) {
-        runner.m_model->releaseTensorPages(*ref);
-        if (requested == PleIoMode::Auto) {
+        if (isAuto) {
             // REQ-019-25. The smaller token table has its own independent reserve check.
             cacheTokenEmbeddings(runner);
-            // REQ-019-30. Cold random reads can block each token. Keep storage local to startup.
-            if (isZfs) {
-                warmEmbeddingCache(ref->data.size(), queryHostAvailableBytes, [&](std::size_t offset, std::span<std::byte> dst) noexcept {
-                    const gguf::TensorRef slice { ref->info, ref->data.subspan(offset, dst.size()), ref->shardIndex };
-                    return readWeightStripes(*runner.m_model, slice, dst);
-                });
-            }
         }
+        releaseAndWarmPreadPle(*runner.m_model, *ref, isAuto, isZfs);
     } else if (ref->shardIndex > 0U) {
-        runner.m_model->adviseShardRandom(ref->shardIndex);
+        // REQ-019-30, REQ-019-39: warm large non-ZFS mmap PLE shards before MADV_RANDOM suppresses read-ahead.
+        adviseAndWarmMappedPle(*runner.m_model, *ref, isAuto, isZfs);
     } else {
         // Shard 0 stays mapped sequentially for resident metadata and embeddings.
     }
@@ -311,7 +368,9 @@ auto RunnerInitOps::tensorDeviceBytes(const gguf::ShardedModel& model, std::stri
     if (!forceF32 && (isNativeQuant(t) || (t == gguf::TensorType::F16) || (t == gguf::TensorType::BF16))) {
         return ref->data.size();
     }
-    return static_cast<std::size_t>(ref->info->elementCount()) * sizeof(float);
+    // REQ-019-39: budget non-native 2D dense matrices as FP16 on device backends.
+    const std::size_t elemBytes = (!forceF32 && (ref->info->dimensionCount >= 2U)) ? sizeof(std::uint16_t) : sizeof(float);
+    return static_cast<std::size_t>(ref->info->elementCount()) * elemBytes;
 }
 
 /// @brief Allocates a float32 device buffer (`REQ-019-01`).
@@ -403,12 +462,12 @@ auto RunnerInitOps::uploadDeviceDequantF32(
     return { };
 }
 
-/// @brief Returns `true` when `ref` can be uploaded directly as 2D F16 (`REQ-008`, `REQ-019-01`).
+/// @brief Returns `true` when `ref` can be uploaded directly as 2D F16 (`REQ-008`, `REQ-019-01`, `REQ-019-39`).
+/// @satisfies REQ-019-39
 auto RunnerInitOps::canUploadAsF16(const compute::Backend& backend, const gguf::TensorRef& ref, bool forceF32) noexcept -> bool
 {
-    return !forceF32 && (backend.info().kind != compute::BackendKind::CpuReference)
-        && (ref.info->dimensionCount >= 2)
-        && ((ref.info->type == gguf::TensorType::F16) || (ref.info->type == gguf::TensorType::BF16));
+    return (!forceF32) && (backend.info().kind != compute::BackendKind::CpuReference)
+        && (ref.info->dimensionCount >= 2U);
 }
 
 /// @brief Uploads tensor `name` onto `backend`, keeping native quants and 2D F16 (`REQ-008`, `REQ-019-01`).
@@ -443,6 +502,104 @@ auto RunnerInitOps::uploadDeviceOn(
     return result;
 }
 
+/// @brief Returns device byte footprint of `fusedName` or the sum of its split pair (`REQ-019-01`).
+auto RunnerInitOps::fusedOrPairBytes(
+    const gguf::ShardedModel& model,
+    std::string_view fusedName,
+    std::pair<std::string_view, std::string_view> splitNames) noexcept -> std::size_t
+{
+    const std::size_t fused = tensorDeviceBytes(model, fusedName);
+    if (fused > 0U) {
+        return fused;
+    }
+    return tensorDeviceBytes(model, splitNames.first) + tensorDeviceBytes(model, splitNames.second);
+}
+
+namespace {
+
+    /// @brief Uploads a merged host float matrix as `F16` on GPU backends or `F32` on CPU (`REQ-019-01`, `REQ-019-33`).
+    /// @param[in,out] backend Destination compute backend.
+    /// @param[in] merged Concatenated float elements in row-major order.
+    /// @param[in] isGpu True when uploading to a non-CPU backend.
+    /// @return Device buffer handle on success or `APIError`.
+    /// @throws std::bad_alloc if temporary FP16 conversion allocation fails.
+    [[nodiscard]] ApiBuf uploadMergedFloatRowsOn(
+        compute::Backend& backend,
+        const std::vector<float>& merged,
+        bool isGpu)
+    {
+        if (!isGpu) {
+            return RunnerInitOps::uploadBytesOn(backend, std::as_bytes(std::span(merged)));
+        }
+        std::vector<std::uint16_t> f16(merged.size());
+        for (std::size_t i = 0; i < merged.size(); ++i) {
+            f16[i] = gguf::float32ToFp16(merged[i]);
+        }
+        return RunnerInitOps::uploadBytesOn(backend, std::as_bytes(std::span(f16)));
+    }
+
+    /// @brief Validates and dequantises a split tensor pair into one concatenated float buffer (`REQ-019-33`).
+    /// @param[in] top Upper matrix tensor reference.
+    /// @param[in] bot Lower matrix tensor reference.
+    /// @param[in] fusedName Logical fused tensor name used in diagnostic messages.
+    /// @return Concatenated float elements with `{ rows, cols }`, or `APIError`.
+    /// @throws std::bad_alloc if temporary float storage allocation fails.
+    [[nodiscard]] std::expected<std::pair<std::vector<float>, std::pair<std::size_t, std::size_t>>, herald::types::APIError> dequantSplitPair(
+        const gguf::TensorRef& top,
+        const gguf::TensorRef& bot,
+        std::string_view fusedName)
+    {
+        const std::size_t cols = static_cast<std::size_t>(top.info->dimensions[0]);
+        if ((cols == 0U) || (bot.info->dimensions[0] != cols)) {
+            return std::unexpected(detail::runnerError("Mismatched column count in split tensor pair: " + std::string(fusedName), "invalid_tensor"));
+        }
+        const std::size_t topRows  = (top.info->dimensionCount >= 2U) ? static_cast<std::size_t>(top.info->dimensions[1]) : 1U;
+        const std::size_t botRows  = (bot.info->dimensionCount >= 2U) ? static_cast<std::size_t>(bot.info->dimensions[1]) : 1U;
+        const std::size_t topElems = topRows * cols;
+        const std::size_t botElems = botRows * cols;
+        std::vector<float> merged(topElems + botElems);
+        if ((!detail::dequantizeRow(top.data.data(), top.info->type, topElems, merged.data()))
+            || (!detail::dequantizeRow(bot.data.data(), bot.info->type, botElems, merged.data() + topElems))) {
+            return std::unexpected(detail::runnerError("Unsupported split tensor type: " + std::string(fusedName), "unsupported_type"));
+        }
+        return std::pair { std::move(merged), std::pair { topRows + botRows, cols } };
+    }
+
+} // namespace
+
+/// @brief Uploads a fused tensor when present, or row-concatenates a split pair as `F16`/`F32` (`REQ-019-01`).
+auto RunnerInitOps::uploadFusedOrRowPairOn(
+    compute::Backend& backend,
+    const gguf::ShardedModel& model,
+    std::string_view fusedName,
+    std::pair<std::string_view, std::string_view> splitNames,
+    DeviceWeight& out) -> ApiVoid
+{
+    if (model.findTensor(fusedName).has_value()) {
+        return uploadDeviceOn(backend, model, fusedName, out);
+    }
+    const std::optional<gguf::TensorRef> top = model.findTensor(splitNames.first);
+    const std::optional<gguf::TensorRef> bot = model.findTensor(splitNames.second);
+    if ((!top.has_value()) || (!bot.has_value())) {
+        return std::unexpected(detail::runnerError("Missing fused tensor and split fallback: " + std::string(fusedName), "missing_tensor"));
+    }
+    const std::expected<std::pair<std::vector<float>, std::pair<std::size_t, std::size_t>>, herald::types::APIError> merged = dequantSplitPair(*top, *bot, fusedName);
+    if (!merged.has_value()) {
+        return std::unexpected(merged.error());
+    }
+    const bool isGpu = (backend.info().kind != compute::BackendKind::CpuReference);
+    const ApiBuf id  = uploadMergedFloatRowsOn(backend, merged->first, isGpu);
+    if (!id.has_value()) {
+        return std::unexpected(id.error());
+    }
+    out = DeviceWeight { .id = *id, .type = isGpu ? gguf::TensorType::F16 : gguf::TensorType::F32, .rows = merged->second.first, .cols = merged->second.second };
+    if (isGpu) {
+        model.releaseTensorPages(*top);
+        model.releaseTensorPages(*bot);
+    }
+    return { };
+}
+
 /// @brief Checks whether tensor triplet supports GPU MoE offload (`REQ-008`, `REQ-019-01`).
 auto RunnerInitOps::hasSupportedMoeRefs(const gguf::ShardedModel& model, const std::string& pfx) noexcept -> bool
 {
@@ -465,10 +622,10 @@ auto RunnerInitOps::measureDenseLayerBytes(
 {
     const std::string pfx = "blk." + std::to_string(i) + ".";
     std::size_t d         = tensorDeviceBytes(model, pfx + "hc_attn_norm.weight", true)
-        + tensorDeviceBytes(model, pfx + "hc_attn_down_inject.weight")
+        + fusedOrPairBytes(model, pfx + "hc_attn_down_inject.weight", { pfx + "hc_attn_down.weight", pfx + "hc_attn_inject.weight" })
         + tensorDeviceBytes(model, pfx + "hc_attn_up.weight")
         + tensorDeviceBytes(model, pfx + "hc_ffn_norm.weight", true)
-        + tensorDeviceBytes(model, pfx + "hc_ffn_down_inject.weight")
+        + fusedOrPairBytes(model, pfx + "hc_ffn_down_inject.weight", { pfx + "hc_ffn_down.weight", pfx + "hc_ffn_inject.weight" })
         + tensorDeviceBytes(model, pfx + "hc_ffn_up.weight")
         + tensorDeviceBytes(model, pfx + "ffn_gate_shexp.weight")
         + tensorDeviceBytes(model, pfx + "ffn_up_shexp.weight")
@@ -477,8 +634,8 @@ auto RunnerInitOps::measureDenseLayerBytes(
         d += tensorDeviceBytes(model, pfx + "ple_key.weight") + tensorDeviceBytes(model, pfx + "ple_value.weight");
     }
     if (c.recurrentLayers[i]) {
-        return d + tensorDeviceBytes(model, pfx + "attn_qkv_gate.weight")
-            + tensorDeviceBytes(model, pfx + "ssm_beta_alpha.weight")
+        return d + fusedOrPairBytes(model, pfx + "attn_qkv_gate.weight", { pfx + "attn_qkv.weight", pfx + "attn_gate.weight" })
+            + fusedOrPairBytes(model, pfx + "ssm_beta_alpha.weight", { pfx + "ssm_beta.weight", pfx + "ssm_alpha.weight" })
             + tensorDeviceBytes(model, pfx + "ssm_conv1d.weight", true)
             + tensorDeviceBytes(model, pfx + "ssm_dt.bias", true)
             + tensorDeviceBytes(model, pfx + "ssm_a", true)
@@ -487,13 +644,17 @@ auto RunnerInitOps::measureDenseLayerBytes(
             + dims.convDim * (c.ssmConvKernel - 1) * sizeof(float)
             + static_cast<std::size_t>(c.ssmTimeStepRank) * c.ssmStateSize * c.ssmStateSize * sizeof(float);
     }
+    // REQ-019-36: With dynamic KV growth active, reserve 16K tokens upfront rather than maxContextTokens.
+    const std::size_t kvBudgetTokens = opts.kvGrow
+        ? std::min<std::size_t>(opts.maxContextTokens, std::max<std::size_t>(opts.kvGrowStep, 16384U))
+        : opts.maxContextTokens;
     return d + tensorDeviceBytes(model, pfx + "attn_q.weight")
         + tensorDeviceBytes(model, pfx + "attn_k.weight")
         + tensorDeviceBytes(model, pfx + "attn_v.weight")
         + tensorDeviceBytes(model, pfx + "attn_output.weight")
         + tensorDeviceBytes(model, pfx + "attn_q_norm.weight", true)
         + tensorDeviceBytes(model, pfx + "attn_k_norm.weight", true)
-        + 2ULL * opts.maxContextTokens * dims.kvRowBytes
+        + 2ULL * kvBudgetTokens * dims.kvRowBytes
         + measureTpQsaBytes(model, c, opts, i);
 }
 

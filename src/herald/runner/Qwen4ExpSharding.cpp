@@ -192,8 +192,9 @@ auto RunnerInitOps::uploadDeltaNetQkvGateShardOn(
     return uploadPackedShardMatrix(*runner.m_devices[rank].backend, ref->info->type, packed, { outRows, cols }, out);
 }
 
-/// @brief Uploads a cyclically sharded DeltaNet `ssm_beta_alpha` tensor (`REQ-008`, `REQ-019-01`, `REQ-019-06`).
-auto RunnerInitOps::uploadDeltaNetBetaAlphaShardOn(
+/// @brief Uploads a cyclically sharded DeltaNet `attn_qkv` tensor (`REQ-008`, `REQ-019-33`).
+/// @satisfies REQ-019-33
+auto RunnerInitOps::uploadDeltaNetQkvShardOn(
     const Qwen4ExpModelRunner& runner,
     const TpShapes& sh,
     std::string_view name,
@@ -205,6 +206,132 @@ auto RunnerInitOps::uploadDeltaNetBetaAlphaShardOn(
         return std::unexpected(detail::runnerError("Missing tensor: " + std::string(name), "missing_tensor"));
     }
     const Qwen4ExpConfig& c                                    = runner.m_config;
+    const std::size_t cols                                     = static_cast<std::size_t>(ref->info->dimensions[0]);
+    const std::expected<std::uint64_t, gguf::ErrorCode> rowOpt = gguf::computeTensorByteSize(ref->info->type, std::array<std::uint64_t, 1> { cols });
+    if (!rowOpt) {
+        return std::unexpected(detail::runnerError("Unsupported DeltaNet attn_qkv type for TP", "unsupported_type"));
+    }
+    const std::size_t rowB       = static_cast<std::size_t>(*rowOpt);
+    const std::size_t fullKeyDim = static_cast<std::size_t>(c.ssmGroupCount) * c.ssmStateSize;
+    std::vector<std::byte> packed(sh.localConvDim * rowB);
+    std::size_t dstR = 0;
+    std::memcpy(packed.data(), ref->data.data() + rank * sh.localKeyDim * rowB, sh.localKeyDim * rowB);
+    dstR += sh.localKeyDim;
+    std::memcpy(packed.data() + dstR * rowB, ref->data.data() + (fullKeyDim + rank * sh.localKeyDim) * rowB, sh.localKeyDim * rowB);
+    dstR += sh.localKeyDim;
+    for (std::size_t rep = 0; rep < sh.ssmRatio; ++rep) {
+        const std::size_t src = fullKeyDim * 2 + (rep * c.ssmGroupCount + rank * sh.localSsmG) * c.ssmStateSize;
+        std::memcpy(packed.data() + dstR * rowB, ref->data.data() + src * rowB, sh.localKeyDim * rowB);
+        dstR += sh.localKeyDim;
+    }
+    return uploadPackedShardMatrix(*runner.m_devices[rank].backend, ref->info->type, packed, { sh.localConvDim, cols }, out);
+}
+
+/// @brief Uploads a cyclically sharded DeltaNet `attn_gate` tensor (`REQ-008`, `REQ-019-33`).
+/// @satisfies REQ-019-33
+auto RunnerInitOps::uploadDeltaNetGateShardOn(
+    const Qwen4ExpModelRunner& runner,
+    const TpShapes& sh,
+    std::string_view name,
+    std::size_t rank,
+    DeviceWeight& out) -> ApiVoid
+{
+    const std::optional<gguf::TensorRef> ref = runner.m_model->findTensor(name);
+    if (!ref) {
+        return std::unexpected(detail::runnerError("Missing tensor: " + std::string(name), "missing_tensor"));
+    }
+    const Qwen4ExpConfig& c                                    = runner.m_config;
+    const std::size_t cols                                     = static_cast<std::size_t>(ref->info->dimensions[0]);
+    const std::expected<std::uint64_t, gguf::ErrorCode> rowOpt = gguf::computeTensorByteSize(ref->info->type, std::array<std::uint64_t, 1> { cols });
+    if (!rowOpt) {
+        return std::unexpected(detail::runnerError("Unsupported DeltaNet attn_gate type for TP", "unsupported_type"));
+    }
+    const std::size_t rowB = static_cast<std::size_t>(*rowOpt);
+    std::vector<std::byte> packed(sh.localValDim * rowB);
+    std::size_t dstR = 0;
+    for (std::size_t rep = 0; rep < sh.ssmRatio; ++rep) {
+        const std::size_t src = (rep * c.ssmGroupCount + rank * sh.localSsmG) * c.ssmStateSize;
+        std::memcpy(packed.data() + dstR * rowB, ref->data.data() + src * rowB, sh.localKeyDim * rowB);
+        dstR += sh.localKeyDim;
+    }
+    return uploadPackedShardMatrix(*runner.m_devices[rank].backend, ref->info->type, packed, { sh.localValDim, cols }, out);
+}
+
+namespace {
+
+    /// @brief Context bundle for `uploadSplitBetaAlphaShardOn` (`CC-002`).
+    struct SplitBetaAlphaCtx {
+        const gguf::ShardedModel& model; ///< Owning sharded GGUF model.
+        compute::Backend& backend; ///< Target rank compute backend.
+        const Qwen4ExpConfig& cfg; ///< Model configuration.
+        const RunnerInitOps::TpShapes& sh; ///< Per-rank TP shapes.
+    };
+
+    /// @brief Uploads a cyclically sharded split `ssm_beta` + `ssm_alpha` pair (`REQ-008`, `REQ-019-33`).
+    /// @param[in] ctx Model, backend, config, and TP shape bundle.
+    /// @param[in] pfxAndRank Pair `{layerPrefix, rankIndex}`.
+    /// @param[out] out Destination `DeviceWeight`.
+    /// @return Success or pre-commit `APIError`.
+    /// @throws std::bad_alloc if staging allocation fails.
+    [[nodiscard]] ApiVoid uploadSplitBetaAlphaShardOn(
+        const SplitBetaAlphaCtx& ctx,
+        std::pair<std::string_view, std::size_t> pfxAndRank,
+        RunnerInitOps::DeviceWeight& out)
+    {
+        const std::string pfx(pfxAndRank.first);
+        const std::size_t rank                    = pfxAndRank.second;
+        const std::optional<gguf::TensorRef> bRef = ctx.model.findTensor(pfx + "ssm_beta.weight");
+        const std::optional<gguf::TensorRef> aRef = ctx.model.findTensor(pfx + "ssm_alpha.weight");
+        if (!bRef || !aRef || (bRef->info->dimensions[0] != aRef->info->dimensions[0])) {
+            return std::unexpected(detail::runnerError("Missing split ssm_beta/ssm_alpha tensors for " + pfx, "missing_tensor"));
+        }
+        const std::size_t cols = static_cast<std::size_t>(bRef->info->dimensions[0]);
+        std::vector<float> bFull(static_cast<std::size_t>(ctx.cfg.ssmTimeStepRank) * cols);
+        std::vector<float> aFull(static_cast<std::size_t>(ctx.cfg.ssmTimeStepRank) * cols);
+        if (!detail::dequantizeRow(bRef->data.data(), bRef->info->type, bFull.size(), bFull.data())
+            || !detail::dequantizeRow(aRef->data.data(), aRef->info->type, aFull.size(), aFull.data())) {
+            return std::unexpected(detail::runnerError("Unsupported split ssm_beta/ssm_alpha type", "unsupported_type"));
+        }
+        std::vector<float> packed(ctx.sh.localSsmV * 2 * cols);
+        std::size_t dstR = 0;
+        for (std::size_t rep = 0; rep < ctx.sh.ssmRatio; ++rep) {
+            const std::size_t src = (rep * ctx.cfg.ssmGroupCount + rank * ctx.sh.localSsmG) * cols;
+            std::memcpy(packed.data() + dstR * cols, bFull.data() + src, ctx.sh.localSsmG * cols * sizeof(float));
+            dstR += ctx.sh.localSsmG;
+        }
+        for (std::size_t rep = 0; rep < ctx.sh.ssmRatio; ++rep) {
+            const std::size_t src = (rep * ctx.cfg.ssmGroupCount + rank * ctx.sh.localSsmG) * cols;
+            std::memcpy(packed.data() + dstR * cols, aFull.data() + src, ctx.sh.localSsmG * cols * sizeof(float));
+            dstR += ctx.sh.localSsmG;
+        }
+        if (ctx.backend.info().kind == compute::BackendKind::CpuReference) {
+            return RunnerInitOps::uploadPackedShardMatrix(ctx.backend, gguf::TensorType::F32, std::as_bytes(std::span(packed)), { ctx.sh.localSsmV * 2, cols }, out);
+        }
+        std::vector<std::uint16_t> f16(packed.size());
+        for (std::size_t i = 0; i < packed.size(); ++i) {
+            f16[i] = gguf::float32ToFp16(packed[i]);
+        }
+        return RunnerInitOps::uploadPackedShardMatrix(ctx.backend, gguf::TensorType::F16, std::as_bytes(std::span(f16)), { ctx.sh.localSsmV * 2, cols }, out);
+    }
+
+} // namespace
+
+/// @brief Uploads a cyclically sharded DeltaNet `ssm_beta_alpha` or split `ssm_beta`/`ssm_alpha` pair (`REQ-008`, `REQ-019-33`).
+/// @satisfies REQ-019-33
+auto RunnerInitOps::uploadDeltaNetBetaAlphaShardOn(
+    const Qwen4ExpModelRunner& runner,
+    const TpShapes& sh,
+    std::string_view name,
+    std::size_t rank,
+    DeviceWeight& out) -> ApiVoid
+{
+    const std::optional<gguf::TensorRef> ref = runner.m_model->findTensor(name);
+    const Qwen4ExpConfig& c                  = runner.m_config;
+    if (!ref) {
+        const std::size_t dotPos = name.rfind("ssm_beta_alpha.weight");
+        const std::string pfx    = (dotPos != std::string_view::npos) ? std::string(name.substr(0, dotPos)) : std::string { };
+        return uploadSplitBetaAlphaShardOn(SplitBetaAlphaCtx { *runner.m_model, *runner.m_devices[rank].backend, c, sh }, { pfx, rank }, out);
+    }
     const std::size_t cols                                     = static_cast<std::size_t>(ref->info->dimensions[0]);
     const std::expected<std::uint64_t, gguf::ErrorCode> rowOpt = gguf::computeTensorByteSize(ref->info->type, std::array<std::uint64_t, 1> { cols });
     if (!rowOpt) {

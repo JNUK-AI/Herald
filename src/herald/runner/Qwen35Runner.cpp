@@ -31,7 +31,11 @@ Qwen35ModelRunner::~Qwen35ModelRunner() noexcept
 
 std::expected<void, herald::types::APIError> Qwen35ModelRunner::initializeFromFile(std::string_view path)
 {
-    std::expected<gguf::MappedFile, gguf::ErrorCode> mapped = gguf::MappedFile::openReadOnly(path);
+    const std::expected<std::string, herald::types::APIError> resolved = resolveModelPath(path);
+    if (!resolved) {
+        return std::unexpected(resolved.error());
+    }
+    std::expected<gguf::MappedFile, gguf::ErrorCode> mapped = gguf::MappedFile::openReadOnly(*resolved);
     if (!mapped) {
         return std::unexpected(runnerError(std::string(gguf::describeError(mapped.error())), "model_load_failed"));
     }

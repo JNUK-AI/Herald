@@ -1,4 +1,4 @@
-// REQ-019-01, REQ-004-01, REQ-008, REQ-009, REQ-014-01, REQ-021-02.
+// REQ-019-01, REQ-019-37, REQ-004-01, REQ-008, REQ-009, REQ-014-01, REQ-021-02.
 #include "RunnerInitOps.hpp"
 
 namespace herald::runner {
@@ -20,10 +20,10 @@ auto RunnerInitOps::computeSinglePpDeviceBudget(
     const std::size_t dispOff              = primaryMulti ? (2600ULL * 1024ULL * 1024ULL) : 0ULL;
     const std::size_t fallbackFree         = totalGlobalMem - std::min(totalGlobalMem, dispOff);
     const std::size_t baseFree             = (topo.freeMemBytes > 0U) ? topo.freeMemBytes : fallbackFree;
-    // Reserve extra VRAM headroom on any device already carrying display/external allocations
-    // regardless of enumeration index (REQ-008, REQ-019-01).
+    // Reserve modest extra VRAM headroom on devices already carrying display/external allocations;
+    // topo.freeMemBytes already excludes live display allocations (REQ-008, REQ-019-01, REQ-019-36).
     const bool hasExternalVramUse  = (topo.freeMemBytes > 0U) && ((topo.freeMemBytes * 10ULL) < (totalGlobalMem * 9ULL));
-    const std::size_t dispHeadroom = hasExternalVramUse ? (1536ULL * 1024ULL * 1024ULL) : 0ULL;
+    const std::size_t dispHeadroom = hasExternalVramUse ? (384ULL * 1024ULL * 1024ULL) : 0ULL;
     const std::size_t reserve      = baseReserve + dispHeadroom;
     return baseFree - std::min(baseFree, reserve);
 }
@@ -41,15 +41,17 @@ auto RunnerInitOps::computePpDeviceBudgets(
     for (const bool rec : c.recurrentLayers) {
         qsaLayers += rec ? std::size_t { 0 } : std::size_t { 1 };
     }
-    const std::size_t batchCap         = std::clamp<std::size_t>(std::max(runner.m_options.maxPrefillBatch, Qwen4ExpModelRunner::kMaxSpecBatch), 1U, Qwen4ExpModelRunner::kMaxPrefillBatch);
-    const std::size_t batchScratchEst  = batchCap * 640ULL * 1024ULL;
+    const std::size_t batchCap = std::clamp<std::size_t>(std::max(runner.m_options.maxPrefillBatch, Qwen4ExpModelRunner::kMaxSpecBatch), 1U, Qwen4ExpModelRunner::kMaxPrefillBatch);
+    // REQ-019-36: match actual ~395 MiB ensureBatchBuffers footprint at batchCap = 512 (784 KiB/tok).
+    const std::size_t batchScratchEst  = batchCap * 784ULL * 1024ULL;
     const std::size_t recLayers        = (c.numLayers > qsaLayers) ? (c.numLayers - qsaLayers) : 0U;
     const std::size_t specSnapPerLayer = (Qwen4ExpModelRunner::kMaxSpecBatch - 1U) * static_cast<std::size_t>(c.ssmTimeStepRank) * c.ssmStateSize * c.ssmStateSize * sizeof(float);
     // REQ-019-01: only speculative verification allocates rollback snapshots.
     // Keep the KV, scratch and display margins independent of this decision.
     const bool verifyDrafts       = runner.m_options.enableMtp || !runner.m_options.dflashModelPath.empty() || runner.m_options.specConfig.enabled();
     const std::size_t specReserve = verifyDrafts ? ((recLayers + numDevices - 1U) / numDevices) * specSnapPerLayer : 0U;
-    const std::size_t baseReserve = (1024ULL * 1024ULL * 1024ULL) + batchScratchEst + specReserve;
+    // REQ-019-37: 384 MiB base reserve balances dual-GPU stage packing while dispHeadroom protects display GPUs.
+    const std::size_t baseReserve = (384ULL * 1024ULL * 1024ULL) + batchScratchEst + specReserve;
     for (std::size_t d = 0; d < numDevices; ++d) {
         budget[d] = computeSinglePpDeviceBudget(*runner.m_devices[d].backend, d, numDevices, baseReserve);
         totalBudget += budget[d];
@@ -224,7 +226,8 @@ auto RunnerInitOps::loadPpOutputWeights(Qwen4ExpModelRunner& runner, const Model
     return dims.hasAnyPle ? bindPleTable(runner) : ApiVoid { };
 }
 
-/// @brief Uploads PP DeltaNet recurrent weights and allocates state buffers (`REQ-019-01`).
+/// @brief Uploads PP DeltaNet recurrent weights supporting fused or split pairs (`REQ-019-33`).
+/// @satisfies REQ-019-33
 auto RunnerInitOps::loadPpRecurrentWeights(
     compute::Backend& devB,
     const gguf::ShardedModel& model,
@@ -233,9 +236,27 @@ auto RunnerInitOps::loadPpRecurrentWeights(
     LayerWeights& layer) -> ApiVoid
 {
     const std::string& pfx = *ctx.second;
-    const std::array<std::tuple<const char*, DeviceWeight*, bool>, 7> specs { {
-        { "attn_qkv_gate.weight", &layer.attnQkvGate, false },
-        { "ssm_beta_alpha.weight", &layer.ssmBetaAlpha, false },
+    const ApiVoid qkvOk    = model.findTensor(pfx + "attn_qkv_gate.weight").has_value()
+        ? uploadDeviceOn(devB, model, pfx + "attn_qkv_gate.weight", layer.attnQkvGate, false)
+        : ApiVoid { };
+    if (!qkvOk.has_value()) {
+        return qkvOk;
+    }
+    if (layer.attnQkvGate.id == compute::invalidBufferId) {
+        const ApiVoid okQ = uploadDeviceOn(devB, model, pfx + "attn_qkv.weight", layer.attnQkv, false);
+        if (!okQ.has_value()) {
+            return okQ;
+        }
+        const ApiVoid okG = uploadDeviceOn(devB, model, pfx + "attn_gate.weight", layer.attnGate, false);
+        if (!okG.has_value()) {
+            return okG;
+        }
+    }
+    const ApiVoid baOk = uploadFusedOrRowPairOn(devB, model, pfx + "ssm_beta_alpha.weight", { pfx + "ssm_beta.weight", pfx + "ssm_alpha.weight" }, layer.ssmBetaAlpha);
+    if (!baOk.has_value()) {
+        return baOk;
+    }
+    const std::array<std::tuple<const char*, DeviceWeight*, bool>, 5> specs { {
         { "ssm_conv1d.weight", &layer.ssmConv1d, true },
         { "ssm_dt.bias", &layer.ssmDtBias, true },
         { "ssm_a", &layer.ssmA, true },
@@ -315,8 +336,8 @@ bool RunnerInitOps::uploadMoeTriplet(compute::Backend& devB, const std::array<Bu
     for (std::size_t i = 0; i < refs.size(); ++i) {
         const gguf::TensorRef& ref = refs[i];
         std::unique_ptr<const std::byte[]> storage;
-        // REQ-019-27. A mapped OpenZFS upload can fault once per page during the pinned copy.
-        if ((devB.info().kernelProfile == "amd/gfx1200") && model.isShardZfs(ref.shardIndex)) {
+        // REQ-019-27, REQ-019-36: bounded 8-thread pread() staging avoids single-threaded mmap faults during upload.
+        if (devB.info().kernelProfile == "amd/gfx1200") {
             storage = stageExpertWeight(ref.data.size(), queryHostAvailableBytes(), [&](std::span<std::byte> destination) noexcept {
                 return readWeightStripes(model, ref, destination);
             });

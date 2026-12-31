@@ -333,15 +333,18 @@ struct SamplingSettings {
     return onToken(tev);
 }
 
-/// @brief Computes micro-chunk size for 2-GPU pipelined prefill (`REQ-008`, `REQ-019-07`).
+/// @brief Computes micro-chunk size for 2-GPU pipelined prefill (`REQ-008`, `REQ-019-07`, `REQ-019-38`).
 /// @param[in] spanLen Contiguous prompt span length.
 /// @param[in] maxChunk Maximum configured chunk size.
+/// @param[in] hasColdMoe True when any layer holds cold host-pinned experts.
 /// @return 64-aligned chunk size in `[min(128, maxChunk), maxChunk]`.
 /// @throws None (noexcept).
 /// @satisfies REQ-019-05
-[[nodiscard]] inline std::size_t computePipeChunkLen(std::size_t spanLen, std::size_t maxChunk) noexcept
+/// @satisfies REQ-019-38
+[[nodiscard]] inline std::size_t computePipeChunkLen(std::size_t spanLen, std::size_t maxChunk, bool hasColdMoe = false) noexcept
 {
-    if (spanLen > maxChunk * 2) {
+    // REQ-019-38: keep max-size chunks when cold host-pinned experts incur PCIe staging cost per chunk.
+    if (hasColdMoe || (spanLen > maxChunk * 2)) {
         return maxChunk;
     }
     const std::size_t alignedQuarter = (((spanLen + 3) / 4) + 63) & ~std::size_t { 63 };

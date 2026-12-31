@@ -1,4 +1,4 @@
-// REQ-019-05, REQ-008, REQ-019-01.
+// REQ-019-05, REQ-019-37, REQ-008, REQ-019-01.
 #include "BatchOps.hpp"
 
 namespace herald::runner {
@@ -84,12 +84,32 @@ auto BatchOps::allocCoreBatchBufs(const Qwen4ExpConfig& c, DeviceSlot& dev, cons
     return allocF32Table(*dev.backend, specs) && (!needsMoeUp || allocF32IfInvalid(*dev.backend, b * topK * d.effExpFfn, dev.bufBatchMoeUp));
 }
 
-/// @brief Allocates recurrent and full-attention batch scratch buffers (`REQ-019-05`).
-auto BatchOps::allocLayerBatchBufs(DeviceSlot& dev, const BatchBufDims& d) noexcept -> bool
+/// @brief Returns `true` when any recurrent layer on `dev` uses a fused `attn_qkv_gate` matrix (`REQ-019-39`).
+/// @satisfies REQ-019-39
+auto BatchOps::deviceNeedsFusedQkvGate(const Qwen4ExpModelRunner& runner, const DeviceSlot& dev) noexcept -> bool
+{
+    if (runner.m_tensorParallel) {
+        return std::any_of(runner.m_layers.begin(), runner.m_layers.end(), [&](const LayerWeights& layer) noexcept {
+            if (!layer.isRecurrent) {
+                return false;
+            }
+            return std::any_of(layer.shards.begin(), layer.shards.end(), [&](const Qwen4ExpModelRunner::LayerShard& sh) noexcept {
+                return (&runner.m_devices[sh.deviceIdx] == &dev) && (sh.attnQkvGate.id != compute::invalidBufferId);
+            });
+        });
+    }
+    return std::any_of(runner.m_layers.begin(), runner.m_layers.end(), [&](const LayerWeights& layer) noexcept {
+        return layer.isRecurrent && (&runner.m_devices[layer.deviceIdx] == &dev) && (layer.attnQkvGate.id != compute::invalidBufferId);
+    });
+}
+
+/// @brief Allocates recurrent and full-attention batch scratch buffers (`REQ-019-05`, `REQ-019-39`).
+auto BatchOps::allocLayerBatchBufs(DeviceSlot& dev, const BatchBufDims& d, bool needsFusedQkvGate) noexcept -> bool
 {
     const std::size_t b = d.batchCap;
-    const std::array<std::pair<std::size_t, compute::BufferId*>, 15> specs { {
-        { b * (d.convDim + d.valDim), &dev.bufBatchQkvGate },
+    const std::array<std::pair<std::size_t, compute::BufferId*>, 16> specs { {
+        { b * d.convDim, &dev.bufBatchQkv },
+        { b * d.valDim, &dev.bufBatchZGate },
         { b * d.effSsmV * 2, &dev.bufBatchBetaAlpha },
         { b * d.convDim, &dev.bufBatchConvOut },
         { b * d.valDim, &dev.bufBatchGdnQ },
@@ -105,7 +125,9 @@ auto BatchOps::allocLayerBatchBufs(DeviceSlot& dev, const BatchBufDims& d) noexc
         { b * d.kvDim, &dev.bufBatchV },
         { b * d.qDim, &dev.bufBatchAttnOut },
     } };
-    return allocF32Table(*dev.backend, specs);
+    // REQ-019-39: skip the 32 MiB fused QKV-gate scratch buffer on unfused models such as Qwen3.8.
+    return allocF32Table(*dev.backend, specs)
+        && (!needsFusedQkvGate || allocF32IfInvalid(*dev.backend, b * (d.convDim + d.valDim), dev.bufBatchQkvGate));
 }
 
 /// @brief Allocates routing index byte buffers for batched MoE (`REQ-019-05`).
@@ -232,7 +254,8 @@ auto BatchOps::applyPleBatchHostStep(
     std::memcpy(layer.pleConvHistory.data() + (histLen - 1) * hcDim, runner.m_hPleConvIn.data(), hcDim * sizeof(float));
 }
 
-/// @brief Runs GPU grouped routed MoE projections (`batch >= 2 && !useTiered`) (`REQ-019-05`).
+/// @brief Runs GPU grouped routed MoE projections including tiered/pinned layers (`batch >= 2`) (`REQ-019-05`, `REQ-019-37`).
+/// @satisfies REQ-019-37
 auto BatchOps::runMoeGroupedDevice(
     const Qwen4ExpConfig& c,
     DeviceSlot& dev,
@@ -244,16 +267,16 @@ auto BatchOps::runMoeGroupedDevice(
         return s;
     }
     if (supportsFusedMoeSwiGluBatch(layer.gateExps.type, layer.upExps.type)) {
-        const std::expected<void, herald::types::APIError> f = detail::wrapCompute(dev.backend->moeGroupedFusedSwiGlu({ dev.bufBatchMoeGate, layer.gateExpsDev, layer.upExpsDev, layer.gateExps.type, dev.bufBatchMixed, dev.bufBatchExpIds, dev.bufBatchExpOffsets, dev.bufBatchSortedSlots, c.expertFfnDim, c.hiddenDim, c.expertCount, active, c.expertUsedCount }));
+        const std::expected<void, herald::types::APIError> f = detail::wrapCompute(dev.backend->moeGroupedFusedSwiGlu({ dev.bufBatchMoeGate, layer.gateExpsDev, layer.upExpsDev, layer.gateExps.type, dev.bufBatchMixed, dev.bufBatchExpIds, dev.bufBatchExpOffsets, dev.bufBatchSortedSlots, c.expertFfnDim, c.hiddenDim, c.expertCount, active, c.expertUsedCount, layer.gateExpsHost, layer.upExpsHost, layer.expertRemapDev }));
         if (!f) {
             return f;
         }
     } else {
-        const std::expected<void, herald::types::APIError> g = detail::wrapCompute(dev.backend->moeGroupedMatMul({ dev.bufBatchMoeGate, layer.gateExpsDev, layer.gateExps.type, dev.bufBatchMixed, dev.bufBatchExpIds, dev.bufBatchExpOffsets, dev.bufBatchSortedSlots, c.expertFfnDim, c.hiddenDim, c.expertCount, active, c.expertUsedCount }));
+        const std::expected<void, herald::types::APIError> g = detail::wrapCompute(dev.backend->moeGroupedMatMul({ dev.bufBatchMoeGate, layer.gateExpsDev, layer.gateExps.type, dev.bufBatchMixed, dev.bufBatchExpIds, dev.bufBatchExpOffsets, dev.bufBatchSortedSlots, c.expertFfnDim, c.hiddenDim, c.expertCount, active, c.expertUsedCount, layer.gateExpsHost, layer.expertRemapDev }));
         if (!g) {
             return g;
         }
-        const std::expected<void, herald::types::APIError> u = detail::wrapCompute(dev.backend->moeGroupedMatMul({ dev.bufBatchMoeUp, layer.upExpsDev, layer.upExps.type, dev.bufBatchMixed, dev.bufBatchExpIds, dev.bufBatchExpOffsets, dev.bufBatchSortedSlots, c.expertFfnDim, c.hiddenDim, c.expertCount, active, c.expertUsedCount }));
+        const std::expected<void, herald::types::APIError> u = detail::wrapCompute(dev.backend->moeGroupedMatMul({ dev.bufBatchMoeUp, layer.upExpsDev, layer.upExps.type, dev.bufBatchMixed, dev.bufBatchExpIds, dev.bufBatchExpOffsets, dev.bufBatchSortedSlots, c.expertFfnDim, c.hiddenDim, c.expertCount, active, c.expertUsedCount, layer.upExpsHost, layer.expertRemapDev }));
         if (!u) {
             return u;
         }
@@ -262,7 +285,7 @@ auto BatchOps::runMoeGroupedDevice(
             return sm;
         }
     }
-    return detail::wrapCompute(dev.backend->moeGroupedMatMul({ dev.bufBatchMoeOut, layer.downExpsDev, layer.downExps.type, dev.bufBatchMoeGate, dev.bufBatchExpIds, dev.bufBatchExpOffsets, dev.bufBatchSortedSlots, c.hiddenDim, c.expertFfnDim, c.expertCount, active, 1 }));
+    return detail::wrapCompute(dev.backend->moeGroupedMatMul({ dev.bufBatchMoeOut, layer.downExpsDev, layer.downExps.type, dev.bufBatchMoeGate, dev.bufBatchExpIds, dev.bufBatchExpOffsets, dev.bufBatchSortedSlots, c.hiddenDim, c.expertFfnDim, c.expertCount, active, 1, layer.downExpsHost, layer.expertRemapDev }));
 }
 
 /// @brief Runs GPU tiered or non-grouped routed MoE projections (`REQ-019-05`).
@@ -327,8 +350,9 @@ auto BatchOps::runMoeBatchDevice(
     if (!tk2) {
         return tk2;
     }
+    // REQ-019-37: keep expert-grouped CSR scheduling active across tiered and host-pinned layers for prefill batches.
     const bool useTiered                                  = (layer.expertRemapDev != compute::invalidBufferId);
-    const bool useGrouped                                 = (batch >= 2U) && !useTiered;
+    const bool useGrouped                                 = (batch >= 2U);
     const std::expected<void, herald::types::APIError> ex = useGrouped
         ? runMoeGroupedDevice(c, dev, layer, active)
         : runMoeDirectDevice(c, dev, layer, active, useTiered);
@@ -437,9 +461,20 @@ auto BatchOps::projectBatchRecurrent(
     const LayerWeights& layer,
     std::size_t batch) noexcept -> std::expected<void, herald::types::APIError>
 {
-    const std::expected<void, herald::types::APIError> ok1 = runner.matMat(dev, dev.bufBatchQkvGate, layer.attnQkvGate, dev.bufBatchMixed, batch);
-    if (!ok1) {
-        return ok1;
+    if (layer.attnQkvGate.id != compute::invalidBufferId) {
+        const std::expected<void, herald::types::APIError> ok1 = runner.matMat(dev, dev.bufBatchQkvGate, layer.attnQkvGate, dev.bufBatchMixed, batch);
+        if (!ok1) {
+            return ok1;
+        }
+    } else {
+        const std::expected<void, herald::types::APIError> okQ = runner.matMat(dev, dev.bufBatchQkv, layer.attnQkv, dev.bufBatchMixed, batch);
+        if (!okQ) {
+            return okQ;
+        }
+        const std::expected<void, herald::types::APIError> okG = runner.matMat(dev, dev.bufBatchZGate, layer.attnGate, dev.bufBatchMixed, batch);
+        if (!okG) {
+            return okG;
+        }
     }
     return runner.matMat(dev, dev.bufBatchBetaAlpha, layer.ssmBetaAlpha, dev.bufBatchMixed, batch);
 }
@@ -454,13 +489,18 @@ auto BatchOps::runBatchRecurrent(
     const Qwen4ExpConfig& c                                 = runner.m_config;
     const std::size_t valDim                                = static_cast<std::size_t>(c.ssmTimeStepRank) * c.ssmStateSize;
     const std::size_t convDim                               = static_cast<std::size_t>(c.ssmGroupCount) * c.ssmStateSize * 2 + valDim;
-    const std::size_t qkvGateStride                         = convDim + valDim;
+    const bool fusedQkv                                     = (layer.attnQkvGate.id != compute::invalidBufferId);
+    const std::size_t qkvGateStride                         = fusedQkv ? (convDim + valDim) : 0U;
+    const compute::BufferId qkvBuf                          = fusedQkv ? dev.bufBatchQkvGate : dev.bufBatchQkv;
+    const compute::BufferId gateBuf                         = fusedQkv ? dev.bufBatchQkvGate : dev.bufBatchZGate;
+    const std::size_t gateOff                               = fusedQkv ? convDim : 0U;
+    const std::size_t gateHeadsPerTok                       = fusedQkv ? static_cast<std::size_t>(c.ssmTimeStepRank) : 0U;
     const std::expected<void, herald::types::APIError> proj = projectBatchRecurrent(runner, dev, layer, batch);
     if (!proj) {
         return proj;
     }
     // REQ-019-05: strided views eliminate four copyFloatSliceBatch launches per DeltaNet layer.
-    const std::expected<void, herald::types::APIError> ok5 = detail::wrapCompute(dev.backend->causalConv1dSiluBatch({ dev.bufBatchConvOut, layer.convState, dev.bufBatchQkvGate, layer.ssmConv1d.id, convDim, c.ssmConvKernel, batch, qkvGateStride, 0 }));
+    const std::expected<void, herald::types::APIError> ok5 = detail::wrapCompute(dev.backend->causalConv1dSiluBatch({ dev.bufBatchConvOut, layer.convState, qkvBuf, layer.ssmConv1d.id, convDim, c.ssmConvKernel, batch, qkvGateStride, 0 }));
     if (!ok5) {
         return ok5;
     }
@@ -472,7 +512,7 @@ auto BatchOps::runBatchRecurrent(
     if (!ok3) {
         return ok3;
     }
-    const std::expected<void, herald::types::APIError> ok2 = detail::wrapCompute(dev.backend->headRmsNormSigmoidMul({ dev.bufBatchGdnOut, dev.bufBatchGdnOut, dev.bufBatchQkvGate, layer.ssmNorm.id, batch * c.ssmTimeStepRank, c.ssmStateSize, c.rmsEps, convDim, qkvGateStride, c.ssmTimeStepRank }));
+    const std::expected<void, herald::types::APIError> ok2 = detail::wrapCompute(dev.backend->headRmsNormSigmoidMul({ dev.bufBatchGdnOut, dev.bufBatchGdnOut, gateBuf, layer.ssmNorm.id, batch * c.ssmTimeStepRank, c.ssmStateSize, c.rmsEps, gateOff, qkvGateStride, gateHeadsPerTok }));
     if (!ok2) {
         return ok2;
     }

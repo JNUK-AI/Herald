@@ -25,6 +25,7 @@ struct ForwardOps {
     static void dispatchHostExperts(Qwen4ExpModelRunner& runner, const LayerWeights& layer, const TopKIds& topIds, std::size_t topK, DimPair dims) noexcept;
     [[nodiscard]] static std::expected<void, herald::types::APIError> combineHostMoeAndShared(Qwen4ExpModelRunner& runner, DeviceSlot& dev, const LayerWeights& layer, const std::array<float, 16>& topWeights, std::size_t topK) noexcept;
     [[nodiscard]] static std::size_t findPreUploadedPleLayer(const std::vector<LayerWeights>& layers, std::size_t curDev) noexcept;
+    [[nodiscard]] static std::expected<void, herald::types::APIError> projectSingleRecurrent(const Qwen4ExpModelRunner& runner, DeviceSlot& dev, LayerWeights& layer, std::size_t convDim) noexcept;
     [[nodiscard]] static std::expected<void, herald::types::APIError> runRecurrentSublayer(const Qwen4ExpModelRunner& runner, DeviceSlot& dev, LayerWeights& layer) noexcept;
     [[nodiscard]] static std::expected<void, herald::types::APIError> runAttentionCore(const Qwen4ExpModelRunner& runner, DeviceSlot& dev, LayerWeights& layer, std::size_t position, float attnScale) noexcept;
     [[nodiscard]] static std::expected<void, herald::types::APIError> runAttentionSublayer(const Qwen4ExpModelRunner& runner, DeviceSlot& dev, LayerWeights& layer, std::size_t position, float attnScale) noexcept;

@@ -45,8 +45,9 @@ struct BatchOps {
         });
     }
     [[nodiscard]] static bool deviceNeedsBatchMoeUp(const Qwen4ExpModelRunner& runner, const DeviceSlot& dev) noexcept;
+    [[nodiscard]] static bool deviceNeedsFusedQkvGate(const Qwen4ExpModelRunner& runner, const DeviceSlot& dev) noexcept;
     [[nodiscard]] static bool allocCoreBatchBufs(const Qwen4ExpConfig& c, DeviceSlot& dev, const BatchBufDims& d, bool needsMoeUp) noexcept;
-    [[nodiscard]] static bool allocLayerBatchBufs(DeviceSlot& dev, const BatchBufDims& d) noexcept;
+    [[nodiscard]] static bool allocLayerBatchBufs(DeviceSlot& dev, const BatchBufDims& d, bool needsFusedQkvGate) noexcept;
     [[nodiscard]] static bool allocBatchIndexBufs(const Qwen4ExpConfig& c, compute::Backend& bk, DeviceSlot& dev, std::size_t b) noexcept;
     [[nodiscard]] static bool allocAuxBatchBufs(const Qwen4ExpModelRunner& runner, DeviceSlot& dev, const BatchBufDims& d, bool needsPle) noexcept;
     [[nodiscard]] static bool allocPleBatchBufs(const Qwen4ExpConfig& c, compute::Backend& bk, DeviceSlot& dev, const BatchBufDims& d) noexcept;
@@ -67,9 +68,25 @@ struct BatchOps {
     [[nodiscard]] static std::expected<void, herald::types::APIError> runBatchRecurrent(const Qwen4ExpModelRunner& runner, DeviceSlot& dev, LayerWeights& layer, std::size_t batch) noexcept;
     [[nodiscard]] static std::expected<void, herald::types::APIError> runBatchAttnCore(const Qwen4ExpModelRunner& runner, DeviceSlot& dev, LayerWeights& layer, PosBatch posBatch) noexcept;
     [[nodiscard]] static std::expected<void, herald::types::APIError> runBatchAttention(const Qwen4ExpModelRunner& runner, DeviceSlot& dev, LayerWeights& layer, PosBatch posBatch) noexcept;
+    /// @brief Tracks one in-flight asynchronous SDMA lookahead copy of a cold MoE layer (`REQ-019-38`).
+    /// @satisfies REQ-019-38
+    struct ColdMoePrefetch {
+        std::size_t stagedLayer { std::numeric_limits<std::size_t>::max() }; ///< Layer index being prefetched into slot 0, or `max()`.
+        std::array<compute::FenceId, 3> copyFences { compute::invalidFenceId, compute::invalidFenceId, compute::invalidFenceId }; ///< Gate, up, and optional down SDMA transfer fences.
+        compute::FenceId readyFence { compute::invalidFenceId }; ///< Compute fence gating overwrite of slot 0.
+        bool stageDown { false }; ///< True when `stageDown[0]` is staged alongside gate and up.
+    };
+
+    /// @brief Releases all active fences stored in `pf` and resets `stagedLayer` (`REQ-019-38`).
+    static void releaseColdPrefetch(compute::Backend& bk, ColdMoePrefetch& pf) noexcept;
+    [[nodiscard]] static bool queryColdTripletSizes(const compute::Backend& bk, const LayerWeights& layer, std::array<std::size_t, 3>& outSizes) noexcept;
+    [[nodiscard]] static std::array<std::size_t, 3> maxColdSlotSizes(const Qwen4ExpModelRunner& runner, const DeviceSlot& dev, const std::array<std::size_t, 3>& minSizes) noexcept;
+    [[nodiscard]] static std::expected<void, herald::types::APIError> runWithSlot0Experts(Qwen4ExpModelRunner& runner, DeviceSlot& dev, LayerWeights& layer, std::size_t batch, bool stageDown);
+    static void scheduleNextColdPrefetch(Qwen4ExpModelRunner& runner, DeviceSlot& dev, DimPair range, std::size_t batch, ColdMoePrefetch& pf) noexcept;
     [[nodiscard]] static bool canStageColdMoe(const DeviceSlot& dev, const LayerWeights& layer, std::size_t batch) noexcept;
-    [[nodiscard]] static std::expected<bool, herald::types::APIError> tryRunStagedColdMoe(Qwen4ExpModelRunner& runner, DeviceSlot& dev, LayerWeights& layer, DimPair ilBatch);
-    [[nodiscard]] static std::expected<void, herald::types::APIError> dispatchStagedMoeSwap(Qwen4ExpModelRunner& runner, DeviceSlot& dev, LayerWeights& layer, const std::array<std::size_t, 3>& sizes, DimPair ilBatch);
+    [[nodiscard]] static bool ensureSingleColdSlot(DeviceSlot& dev, const LayerWeights& layer, const std::array<std::size_t, 3>& sizes, bool& outStageDown) noexcept;
+    static void prefetchNextColdMoe(Qwen4ExpModelRunner& runner, DeviceSlot& dev, DimPair range, std::size_t batch, ColdMoePrefetch& pf) noexcept;
+    [[nodiscard]] static std::expected<void, herald::types::APIError> dispatchStagedMoeSwap(Qwen4ExpModelRunner& runner, DeviceSlot& dev, LayerWeights& layer, const std::array<std::size_t, 3>& sizes, std::pair<std::size_t, bool> batchAndDown);
     [[nodiscard]] static std::size_t findPreUploadPle(const std::vector<LayerWeights>& layers, DimPair range, std::size_t targetDev) noexcept;
 
     /// @brief Bundled arguments for `runBatchPleIfPresent` (`REQ-019-05`, `CC-002`).
@@ -89,7 +106,9 @@ struct BatchOps {
         std::size_t layerEnd { 0 };
         bool allowStagedMoe { false };
         bool normReady { false };
+        ColdMoePrefetch prefetch { };
     };
+    [[nodiscard]] static std::expected<bool, herald::types::APIError> consumeOrStageColdMoe(Qwen4ExpModelRunner& runner, DeviceSlot& dev, LayerWeights& layer, DimPair ilBatch, BatchLayerCtx& ctx);
     [[nodiscard]] static std::expected<void, herald::types::APIError> runOneBatchLayer(Qwen4ExpModelRunner& runner, std::size_t il, BatchLayerCtx& ctx);
     [[nodiscard]] static std::expected<void, herald::types::APIError> runBatchLayerFfnAndFuse(Qwen4ExpModelRunner& runner, DeviceSlot& dev, std::size_t il, BatchLayerCtx& ctx);
     [[nodiscard]] static std::expected<void, herald::types::APIError> carryBatchMtpState(Qwen4ExpModelRunner& runner, DeviceSlot& outDev, std::span<const std::uint32_t> tokens, std::size_t startPos);

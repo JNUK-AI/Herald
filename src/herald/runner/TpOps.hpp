@@ -36,6 +36,7 @@ struct TpOps {
     [[nodiscard]] static std::expected<void, herald::types::APIError> runBatchMoeSingle(const Qwen4ExpModelRunner& runner, DeviceSlot& dev, const LayerWeights& layer, const LayerShard& shard, std::size_t active) noexcept;
     [[nodiscard]] static std::expected<void, herald::types::APIError> runBatchMoeDispatch(const Qwen4ExpModelRunner& runner, DeviceSlot& dev, const LayerWeights& layer, const LayerShard& shard, std::size_t batch) noexcept;
     [[nodiscard]] static std::expected<void, herald::types::APIError> broadcastHostResidual(Qwen4ExpModelRunner& runner, const std::vector<float>& hostBuf, bool isBatch, std::size_t skipRank = std::numeric_limits<std::size_t>::max());
+    [[nodiscard]] static std::expected<void, herald::types::APIError> projectSingleRecurrentRank(const Qwen4ExpModelRunner& runner, DeviceSlot& dev, LayerShard& sh, std::size_t localConvDim) noexcept;
     [[nodiscard]] static std::expected<void, herald::types::APIError> runRecurrentRank(const Qwen4ExpModelRunner& runner, DeviceSlot& dev, LayerShard& sh) noexcept;
     [[nodiscard]] static std::expected<void, herald::types::APIError> runAttentionCoreRank(const Qwen4ExpModelRunner& runner, DeviceSlot& dev, LayerShard& sh, std::size_t position, float attnScale) noexcept;
     [[nodiscard]] static std::expected<void, herald::types::APIError> runAttentionRank(const Qwen4ExpModelRunner& runner, DeviceSlot& dev, LayerShard& sh, std::size_t position, float attnScale) noexcept;

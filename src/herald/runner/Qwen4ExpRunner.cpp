@@ -217,9 +217,13 @@ auto RunnerInitOps::initializePipelineParallel(
         ? std::min<std::size_t>(*runner.m_options.gpuMoeLayers, c.numLayers)
         : ((totalBudget > 0) ? c.numLayers : 0);
     const std::size_t auxOutReserve       = computePpAuxOutputReserve(runner);
-    const PipelineLayerPlan plan          = planPipelineLayerPlacement(PipelinePlacementInput {
-        budget, fp.denseBytes, fp.moeBytes, &fp.moeSupported, fp.outputBytes + auxOutReserve, targetMoe, runner.m_options.gpuMoeLayers.has_value() });
-    runner.m_outputDeviceIdx              = plan.outputDeviceIdx;
+    std::vector<double> pcieBw(runner.m_devices.size(), 0.0);
+    for (std::size_t d = 0U; d < runner.m_devices.size(); ++d) {
+        pcieBw[d] = runner.m_devices[d].backend->deviceTopology().estPcieBandwidthGBps;
+    }
+    const PipelineLayerPlan plan = planPipelineLayerPlacement(PipelinePlacementInput {
+        budget, fp.denseBytes, fp.moeBytes, &fp.moeSupported, fp.outputBytes + auxOutReserve, targetMoe, runner.m_options.gpuMoeLayers.has_value(), pcieBw });
+    runner.m_outputDeviceIdx     = plan.outputDeviceIdx;
     runner.m_devices.front().tailLogits.resize(peerVocabularyRows(runner, plan, fp, budget.front()));
     const ApiVoid out = loadPpOutputWeights(runner, dims);
     if (!out) {
@@ -371,6 +375,22 @@ RunnerTelemetry Qwen4ExpModelRunner::telemetrySnapshot() const noexcept
         .specDraftsAcceptedTotal = m_specDraftsAcceptedTotal.load(std::memory_order_relaxed),
         .specDraftsExaminedTotal = m_specDraftsExaminedTotal.load(std::memory_order_relaxed)
     };
+}
+
+std::expected<std::unique_ptr<Qwen4ExpModelRunner>, herald::types::APIError> Qwen4ExpModelRunner::loadFromFile(
+    std::string_view firstShardPath,
+    std::vector<std::shared_ptr<compute::Backend>> backends,
+    Qwen4ExpRunnerOptions options)
+{
+    const std::expected<std::string, herald::types::APIError> resolved = resolveModelPath(firstShardPath);
+    if (!resolved) {
+        return std::unexpected(resolved.error());
+    }
+    std::expected<gguf::ShardedModel, gguf::ErrorCode> sharded = gguf::ShardedModel::open(*resolved);
+    if (!sharded) {
+        return std::unexpected(detail::runnerError(std::string(gguf::describeError(sharded.error())), "gguf_load_failed"));
+    }
+    return initialize(std::make_unique<gguf::ShardedModel>(std::move(*sharded)), std::move(backends), std::move(options));
 }
 
 } // namespace herald::runner

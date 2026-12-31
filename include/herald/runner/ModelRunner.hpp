@@ -307,4 +307,14 @@ private:
     std::optional<gguf::FileView> m_ggufView { }; ///< Parsed GGUF v3 view over `m_mappedFile`.
 };
 
+/// @brief Resolves a GGUF model file or directory path to its primary GGUF shard (`REQ-023-05`).
+/// @details Passes non-directory paths through unchanged. For directories, scans top-level entries
+///          and immediate subdirectories for `.gguf` files while excluding `mmproj*` projector
+///          sidecars and secondary shards (`-00002-of-*`, etc.).
+/// @param[in] inputPath File or directory path supplied by the user or CLI.
+/// @return Resolved primary GGUF path on success, or pre-commit `APIError` when none or multiple match.
+/// @throws std::bad_alloc if path collection fails.
+/// @satisfies REQ-023-05
+[[nodiscard]] std::expected<std::string, herald::types::APIError> resolveModelPath(std::string_view inputPath);
+
 } // namespace herald::runner

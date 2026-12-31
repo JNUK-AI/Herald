@@ -1937,7 +1937,7 @@ package HeraldVerification {
             subsystem = "app";
             status = "runtime";
             targetPhase = "Phase 1";
-            component = "src/herald/app/main.cpp, src/herald/app/CommandLine.hpp, src/herald/app/CommandLine.cpp";
+            component = "src/herald/app/main.cpp, src/herald/app/CommandLine.hpp, src/herald/app/CommandLine.cpp, include/herald/runner/ModelRunner.hpp, src/herald/runner/ModelRunner.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "";
@@ -2817,6 +2817,182 @@ package HeraldVerification {
         subject server : InferenceServer;
         objective {
             verify req021_06 : DFlashProjection;
+        }
+    }
+
+    verification def VerifyREQ019_33_Qwen4UnfusedProjections {
+        doc /* Exercise Qwen4UnfusedProjections through runner tests. */
+        @VerificationTrace {
+            requirementId = "REQ-019-33";
+            parentRequirementId = "REQ-019";
+            subsystem = "runner";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "src/herald/runner/Qwen4ExpPipeline.cpp, src/herald/runner/Qwen4ExpSharding.cpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "model/tla/PrefixCacheSync.tla";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+            testCategories = "unit";
+            testTargets = "unit_ctest";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req019_33 : Qwen4UnfusedProjections;
+        }
+    }
+
+    verification def VerifyREQ019_34_Qwen4SplitRecurrentExecution {
+        doc /* Exercise Qwen4SplitRecurrentExecution through runner tests. */
+        @VerificationTrace {
+            requirementId = "REQ-019-34";
+            parentRequirementId = "REQ-019";
+            subsystem = "runner";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "src/herald/runner/Qwen4ExpForward.cpp, src/herald/runner/Qwen4ExpVerify.cpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "model/tla/PrefixCacheSync.tla";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+            testCategories = "unit";
+            testTargets = "unit_ctest";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req019_34 : Qwen4SplitRecurrentExecution;
+        }
+    }
+
+    verification def VerifyREQ019_35_Qwen4SmallBlockExperts {
+        doc /* Exercise Qwen4SmallBlockExperts through runner tests. */
+        @VerificationTrace {
+            requirementId = "REQ-019-35";
+            parentRequirementId = "REQ-019";
+            subsystem = "runner";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "src/herald/runner/Qwen4ExpQuant.cpp, src/herald/runner/Qwen4ExpWeights.cpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "model/tla/PrefixCacheSync.tla";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+            testCategories = "unit";
+            testTargets = "unit_ctest";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req019_35 : Qwen4SmallBlockExperts;
+        }
+    }
+
+    verification def VerifyREQ019_36_Qwen4AsymmetricPciePlacement {
+        doc /* Exercise Qwen4AsymmetricPciePlacement through placement and performance tests. */
+        @VerificationTrace {
+            requirementId = "REQ-019-36";
+            parentRequirementId = "REQ-019";
+            subsystem = "runner";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "include/herald/runner/Qwen4ExpConfig.hpp, src/herald/runner/Qwen4ExpPlacement.cpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "model/tla/PrefixCacheSync.tla";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+            testCategories = "unit, performance";
+            testTargets = "unit_ctest, perf_budget";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req019_36 : Qwen4AsymmetricPciePlacement;
+        }
+    }
+
+    verification def VerifyREQ019_37_Qwen4TieredGroupedPrefill {
+        doc /* Exercise Qwen4TieredGroupedPrefill through unit and performance tests. */
+        @VerificationTrace {
+            requirementId = "REQ-019-37";
+            parentRequirementId = "REQ-019";
+            subsystem = "runner";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "src/herald/runner/Qwen4ExpBatchBuffers.cpp, src/herald/runner/Qwen4ExpPipeline.cpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "model/tla/PrefixCacheSync.tla";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+            testCategories = "unit, performance";
+            testTargets = "unit_ctest, perf_budget";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req019_37 : Qwen4TieredGroupedPrefill;
+        }
+    }
+
+    verification def VerifyREQ019_38_Qwen4AsyncColdExpertPrefetch {
+        doc /* Exercise Qwen4AsyncColdExpertPrefetch through unit and performance tests. */
+        @VerificationTrace {
+            requirementId = "REQ-019-38";
+            parentRequirementId = "REQ-019";
+            subsystem = "runner";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "src/herald/runner/Qwen4ExpBatchLayers.cpp, src/herald/runner/Qwen4ExpDecodeUtils.hpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "model/tla/PrefixCacheSync.tla";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+            testCategories = "unit, performance";
+            testTargets = "unit_ctest, perf_budget";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req019_38 : Qwen4AsyncColdExpertPrefetch;
+        }
+    }
+
+    verification def VerifyREQ019_39_Qwen4HalfPrecisionDenseFallback {
+        doc /* Exercise Qwen4HalfPrecisionDenseFallback through unit and performance tests. */
+        @VerificationTrace {
+            requirementId = "REQ-019-39";
+            parentRequirementId = "REQ-019";
+            subsystem = "runner";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "src/herald/runner/Qwen4ExpWeights.cpp, src/herald/runner/Qwen4ExpBatch.cpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "model/tla/PrefixCacheSync.tla";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+            testCategories = "unit, performance";
+            testTargets = "unit_ctest, perf_budget";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req019_39 : Qwen4HalfPrecisionDenseFallback;
+        }
+    }
+
+    verification def VerifyREQ023_05_StartupModelDirectory {
+        doc /* Exercise StartupModelDirectory through runner tests. */
+        @VerificationTrace {
+            requirementId = "REQ-023-05";
+            parentRequirementId = "REQ-023";
+            subsystem = "runner";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "include/herald/runner/ModelRunner.hpp, src/herald/runner/ModelRunner.cpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "model/tla/HeraldServer.tla";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+            testCategories = "unit";
+            testTargets = "unit_ctest";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req023_05 : StartupModelDirectory;
         }
     }
 }

@@ -143,8 +143,18 @@ void logBackends(std::string_view arch, const std::vector<std::shared_ptr<comput
     }
     std::vector<compute::DeviceTopologyInfo> topos;
     topos.reserve(backends.size());
+    std::size_t totalVram = 0U;
     for (const std::shared_ptr<compute::Backend>& b : backends) {
-        topos.push_back(b->deviceTopology());
+        const compute::DeviceTopologyInfo topo = b->deviceTopology();
+        totalVram += (topo.freeMemBytes > 0U) ? topo.freeMemBytes : b->deviceGlobalMemBytes();
+        topos.push_back(topo);
+    }
+    if (opts.modelPath.has_value() && (totalVram > 0U)) {
+        std::error_code ec;
+        const std::uintmax_t shardBytes = std::filesystem::file_size(*opts.modelPath, ec);
+        if (!ec && (static_cast<long double>(shardBytes) > static_cast<long double>(totalVram) * 0.82L)) {
+            return false;
+        }
     }
     return herald::runner::shouldUseAutoTensorParallel(topos, !opts.dflashModelPath.empty());
 }
@@ -287,25 +297,34 @@ void installSignalHandler(int signum, void (*const handler)(int)) noexcept
 [[nodiscard]] int runServer(const CliOptions& opts)
 {
     installSignalHandler(SIGPIPE, SIG_IGN);
-    herald::runner::DeterministicModelRunner deterministicRunner(4, "Hello from Herald.", opts.maxQueued, opts.queueTimeoutMs);
+    CliOptions resolvedOpts = opts;
+    if (opts.modelPath.has_value()) {
+        const std::expected<std::string, herald::types::APIError> resolved = herald::runner::resolveModelPath(*opts.modelPath);
+        if (!resolved) {
+            std::cerr << "Failed to resolve model path: " << resolved.error().message << '\n';
+            return EXIT_FAILURE;
+        }
+        resolvedOpts.modelPath = *resolved;
+    }
+    herald::runner::DeterministicModelRunner deterministicRunner(4, "Hello from Herald.", resolvedOpts.maxQueued, resolvedOpts.queueTimeoutMs);
     std::unique_ptr<herald::runner::Qwen35ModelRunner> qwenRunner;
     std::unique_ptr<herald::runner::Qwen4ExpModelRunner> qwen4Runner;
     herald::runner::ModelRunner* activeRunner = &deterministicRunner;
-    if (opts.modelPath.has_value()) {
-        activeRunner = loadConfiguredRunner(opts, qwenRunner, qwen4Runner);
+    if (resolvedOpts.modelPath.has_value()) {
+        activeRunner = loadConfiguredRunner(resolvedOpts, qwenRunner, qwen4Runner);
         if (activeRunner == nullptr) {
             return EXIT_FAILURE;
         }
     }
     herald::server::ServerConfig config;
-    config.bearerToken = opts.apiKey;
-    config.corsOrigin  = opts.corsOrigin;
-    config.logRequests = opts.logRequests;
+    config.bearerToken = resolvedOpts.apiKey;
+    config.corsOrigin  = resolvedOpts.corsOrigin;
+    config.logRequests = resolvedOpts.logRequests;
     config.logErrors   = true;
-    config.modelId     = (opts.modelId.has_value() && !opts.modelId->empty()) ? *opts.modelId
-                                                                              : (opts.modelPath.has_value() ? std::filesystem::path(*opts.modelPath).stem().string() : std::string("herald-deterministic"));
+    config.modelId     = (resolvedOpts.modelId.has_value() && !resolvedOpts.modelId->empty()) ? *resolvedOpts.modelId
+                                                                                              : (resolvedOpts.modelPath.has_value() ? std::filesystem::path(*resolvedOpts.modelPath).stem().string() : std::string("herald-deterministic"));
     herald::server::InferenceServer server(*activeRunner, std::move(config));
-    herald::server::TcpServerConfig tcpCfg { .host = opts.host, .port = opts.port, .maxConnections = opts.maxConnections, .readTimeoutMs = opts.readTimeoutMs, .maxKeepAliveRequests = opts.maxKeepAliveRequests, .keepAliveTimeoutMs = opts.keepAliveTimeoutMs };
+    herald::server::TcpServerConfig tcpCfg { .host = resolvedOpts.host, .port = resolvedOpts.port, .maxConnections = resolvedOpts.maxConnections, .readTimeoutMs = resolvedOpts.readTimeoutMs, .maxKeepAliveRequests = resolvedOpts.maxKeepAliveRequests, .keepAliveTimeoutMs = resolvedOpts.keepAliveTimeoutMs };
     std::expected<std::unique_ptr<herald::server::TcpServer>, std::string> tcpServer = herald::server::TcpServer::bind(server, std::move(tcpCfg));
     if (!tcpServer.has_value()) {
         std::cerr << tcpServer.error() << '\n';

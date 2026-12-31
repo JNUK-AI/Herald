@@ -21,6 +21,8 @@ struct SpecOps {
     /// @brief Shared projection bundle for PP/TP speculative recurrent verification (`REQ-020-02`).
     struct VerifyRecurrentWeights {
         const DeviceWeight* attnQkvGate { nullptr };
+        const DeviceWeight* attnQkv { nullptr };
+        const DeviceWeight* attnGate { nullptr };
         const DeviceWeight* ssmBetaAlpha { nullptr };
         std::size_t ssmG { 0 };
         std::size_t ssmV { 0 };

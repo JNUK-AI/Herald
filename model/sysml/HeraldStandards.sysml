@@ -224,4 +224,12 @@ package HeraldStandards {
         :>> version = "2.0";
         :>> uri = "https://huggingface.co/RadixArk";
     }
+
+    item Qwen38_Flash_Next_GSQ_RCO_Model : NormativeSpecification {
+        doc /* Qwen3.8-Flash-Next-GSQ-RCO-Coder sharded GGUF v3 architecture with unfused Hyper-Connection and recurrent projections plus Q2_0 and IQ4_NL routed experts. */
+        :>> identifier = "Qwen3.8-Flash-Next-GSQ-RCO-Coder";
+        :>> title = "Qwen3.8-Flash-Next-GSQ-RCO-Coder Sharded GGUF v3 Architecture";
+        :>> version = "IQ1_M";
+        :>> uri = "https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF";
+    }
 }

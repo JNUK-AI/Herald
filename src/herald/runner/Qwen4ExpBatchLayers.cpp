@@ -44,67 +44,324 @@ auto BatchOps::runBatchAttention(
     return runner.matMat(dev, dev.bufBatchBlockOut, layer.attnOutput, dev.bufBatchAttnOut, posBatch.second);
 }
 
-/// @brief Returns `true` when cold-only MoE staging is eligible for `layer` (`REQ-019-05`).
+/// @brief Releases any active transfer or compute fences stored in `pf` (`REQ-019-38`).
+/// @satisfies REQ-019-38
+auto BatchOps::releaseColdPrefetch(compute::Backend& bk, ColdMoePrefetch& pf) noexcept -> void
+{
+    for (compute::FenceId& fence : pf.copyFences) {
+        if (fence != compute::invalidFenceId) {
+            bk.releaseFence(fence);
+            fence = compute::invalidFenceId;
+        }
+    }
+    if (pf.readyFence != compute::invalidFenceId) {
+        bk.releaseFence(pf.readyFence);
+        pf.readyFence = compute::invalidFenceId;
+    }
+    pf.stagedLayer = std::numeric_limits<std::size_t>::max();
+    pf.stageDown   = false;
+}
+
+/// @brief Returns `true` when cold-only MoE staging is eligible for `layer` (`REQ-019-05`, `REQ-019-38`).
+/// @satisfies REQ-019-38
 auto BatchOps::canStageColdMoe(const DeviceSlot& dev, const LayerWeights& layer, std::size_t batch) noexcept -> bool
 {
-    return (batch >= 32) && layer.moeOnDevice && (layer.coldExpertCount > 0)
-        && (layer.vramExpertCount == 0) && (dev.backend->info().kind != compute::BackendKind::CpuReference);
+    return (batch >= 64U) && layer.moeOnDevice && (layer.coldExpertCount > 0U)
+        && (layer.vramExpertCount == 0U) && (dev.backend->info().kind != compute::BackendKind::CpuReference);
 }
 
-/// @brief Stage cold experts after checking each ring slot (`REQ-019-16`).
-auto BatchOps::tryRunStagedColdMoe(
-    Qwen4ExpModelRunner& runner,
-    DeviceSlot& dev,
-    LayerWeights& layer,
-    DimPair ilBatch) -> std::expected<bool, herald::types::APIError>
-{
-    if (!canStageColdMoe(dev, layer, ilBatch.second)) {
-        return false;
-    }
-    const std::expected<std::size_t, compute::ErrorCode> gB = dev.backend->bufferSize(layer.gateExpsHost);
-    const std::expected<std::size_t, compute::ErrorCode> uB = dev.backend->bufferSize(layer.upExpsHost);
-    const std::expected<std::size_t, compute::ErrorCode> dB = dev.backend->bufferSize(layer.downExpsHost);
-    if (!gB.has_value() || !uB.has_value() || !dB.has_value()) {
-        return false;
-    }
-    const std::size_t ri = ilBatch.first & 1U;
-    ensureStagingSlot(*dev.backend, dev.stageGate[ri], *gB);
-    ensureStagingSlot(*dev.backend, dev.stageUp[ri], *uB);
-    ensureStagingSlot(*dev.backend, dev.stageDown[ri], *dB);
-    const bool ready = (dev.stageGate[ri] != compute::invalidBufferId) && (dev.stageUp[ri] != compute::invalidBufferId) && (dev.stageDown[ri] != compute::invalidBufferId);
-    if (!ready) {
-        return false;
-    }
-    const std::expected<void, herald::types::APIError> res = dispatchStagedMoeSwap(runner, dev, layer, { *gB, *uB, *dB }, ilBatch);
-    return res.has_value() ? std::expected<bool, herald::types::APIError>(true) : std::unexpected(res.error());
-}
+namespace {
 
-/// @brief Copies cold experts into ring slot, runs `runMoeFfnBatch`, and restores handles (`REQ-019-05`).
-auto BatchOps::dispatchStagedMoeSwap(
-    Qwen4ExpModelRunner& runner,
+    /// @brief Computes saturating positive growth bytes (`need - cur`, or `0`).
+    /// @param[in] need Required byte capacity.
+    /// @param[in] cur Current allocated byte capacity.
+    /// @return Additional bytes needed.
+    /// @throws None (noexcept).
+    /// @satisfies REQ-019-38
+    [[nodiscard]] std::size_t growthBytes(std::size_t need, std::size_t cur) noexcept
+    {
+        return (need > cur) ? (need - cur) : 0U;
+    }
+
+    /// @brief Waits on and releases any partially submitted transfer fences (`REQ-019-38`).
+    /// @param[in,out] bk Owning compute backend.
+    /// @param[in] fences Transfer fence triplet to drain.
+    /// @throws None (noexcept).
+    /// @satisfies REQ-019-38
+    void drainTransferFences(compute::Backend& bk, const std::array<compute::FenceId, 3>& fences) noexcept
+    {
+        for (const compute::FenceId fence : fences) {
+            if (fence != compute::invalidFenceId) {
+                (void)bk.waitFence(fence);
+                bk.releaseFence(fence);
+            }
+        }
+    }
+
+    /// @brief Enqueues async SDMA copies for `count` cold buffers (`2` gate+up or `3` full triplet) (`REQ-019-38`).
+    /// @param[in,out] bk Owning compute backend.
+    /// @param[in] dstSlots Destination VRAM staging slots.
+    /// @param[in] srcHost Source host-pinned expert buffers.
+    /// @param[in] sizes Packed byte sizes for each buffer.
+    /// @param[in] gateAndCount `{ gateFence, copyCount }`.
+    /// @return Populated fence array on success, or `std::nullopt` after draining partial copies.
+    /// @throws None (noexcept).
+    /// @satisfies REQ-019-38
+    [[nodiscard]] std::optional<std::array<compute::FenceId, 3>> enqueueAsyncColdCopies(
+        compute::Backend& bk,
+        const std::array<compute::BufferId, 3>& dstSlots,
+        const std::array<compute::BufferId, 3>& srcHost,
+        const std::array<std::size_t, 3>& sizes,
+        std::pair<compute::FenceId, std::size_t> gateAndCount) noexcept
+    {
+        std::array<compute::FenceId, 3> fences { compute::invalidFenceId, compute::invalidFenceId, compute::invalidFenceId };
+        for (std::size_t i = 0U; i < gateAndCount.second; ++i) {
+            const std::expected<compute::FenceId, compute::ErrorCode> f = bk.copyBufferAsyncOnTransferQueue(
+                { .dst = dstSlots[i], .src = srcHost[i], .dstOffset = 0U, .srcOffset = 0U, .byteSize = sizes[i], .waitComputeFence = gateAndCount.first });
+            if ((!f.has_value()) || (*f == compute::invalidFenceId)) {
+                drainTransferFences(bk, fences);
+                return std::nullopt;
+            }
+            fences[i] = *f;
+        }
+        return fences;
+    }
+
+} // namespace
+
+/// @brief Ensures single-slot cold MoE staging buffers fit within live VRAM headroom (`REQ-019-16`, `REQ-019-38`).
+/// @details Keeps `Q2_0` down matrices on contiguous zero-copy PCIe (~24.6 GB/s) or degrades to
+///          gate+up-only staging when full triplet staging would breach the 384 MiB reserve.
+/// @satisfies REQ-019-38
+auto BatchOps::ensureSingleColdSlot(
     DeviceSlot& dev,
-    LayerWeights& layer,
+    const LayerWeights& layer,
     const std::array<std::size_t, 3>& sizes,
-    DimPair ilBatch) -> std::expected<void, herald::types::APIError>
+    bool& outStageDown) noexcept -> bool
 {
-    const std::size_t ri = ilBatch.first & 1U;
-    // REQ-019-16. Never publish stale or partially copied weights to an expert kernel.
-    const std::expected<void, compute::ErrorCode> copied = copyStagedExperts(*dev.backend, { dev.stageGate[ri], dev.stageUp[ri], dev.stageDown[ri] },
-        { layer.gateExpsHost, layer.upExpsHost, layer.downExpsHost }, sizes);
-    if (!copied) {
-        return detail::wrapCompute(copied);
+    compute::Backend& bk       = *dev.backend;
+    const std::size_t curGu    = bk.bufferSize(dev.stageGate[0]).value_or(0U) + bk.bufferSize(dev.stageUp[0]).value_or(0U);
+    const std::size_t curDn    = bk.bufferSize(dev.stageDown[0]).value_or(0U);
+    const std::size_t needGu   = sizes[0] + sizes[1];
+    const std::size_t extraGu  = growthBytes(needGu, curGu);
+    const std::size_t extraAll = growthBytes(needGu + sizes[2], curGu + curDn);
+    const std::size_t freeVram = bk.deviceTopology().freeMemBytes;
+    // REQ-019-38: leave 384 MiB headroom for full triplet staging, or 96 MiB for gate+up-only staging.
+    constexpr std::size_t kFullReserveBytes = 384ULL * 1024ULL * 1024ULL;
+    constexpr std::size_t kGuReserveBytes   = 96ULL * 1024ULL * 1024ULL;
+    const bool downFits                     = (freeVram == 0U) || (freeVram >= (extraAll + kFullReserveBytes));
+    bool wantDown                           = (layer.downExps.type != gguf::TensorType::Q2_0) && downFits;
+    if ((!wantDown) && (freeVram > 0U) && (freeVram < (extraGu + kGuReserveBytes))) {
+        outStageDown = false;
+        return false;
     }
+    ensureStagingSlot(bk, dev.stageGate[0], sizes[0]);
+    ensureStagingSlot(bk, dev.stageUp[0], sizes[1]);
+    if (wantDown) {
+        ensureStagingSlot(bk, dev.stageDown[0], sizes[2]);
+        if (dev.stageDown[0] == compute::invalidBufferId) {
+            wantDown = false;
+        }
+    }
+    outStageDown = wantDown;
+    return (dev.stageGate[0] != compute::invalidBufferId) && (dev.stageUp[0] != compute::invalidBufferId);
+}
+
+/// @brief Resolves packed byte sizes for a cold-pinned expert triplet (`REQ-019-16`, `REQ-019-38`).
+/// @satisfies REQ-019-38
+auto BatchOps::queryColdTripletSizes(
+    const compute::Backend& bk,
+    const LayerWeights& layer,
+    std::array<std::size_t, 3>& outSizes) noexcept -> bool
+{
+    const std::expected<std::size_t, compute::ErrorCode> gB = bk.bufferSize(layer.gateExpsHost);
+    const std::expected<std::size_t, compute::ErrorCode> uB = bk.bufferSize(layer.upExpsHost);
+    const std::expected<std::size_t, compute::ErrorCode> dB = bk.bufferSize(layer.downExpsHost);
+    if ((!gB.has_value()) || (!uB.has_value()) || (!dB.has_value())) {
+        return false;
+    }
+    outSizes = { *gB, *uB, *dB };
+    return true;
+}
+
+/// @brief Computes maximum `[gate, up, down]` byte sizes across all cold MoE layers on `dev` (`REQ-019-38`).
+/// @satisfies REQ-019-38
+auto BatchOps::maxColdSlotSizes(
+    const Qwen4ExpModelRunner& runner,
+    const DeviceSlot& dev,
+    const std::array<std::size_t, 3>& minSizes) noexcept -> std::array<std::size_t, 3>
+{
+    std::array<std::size_t, 3> maxSizes = minSizes;
+    for (const LayerWeights& cand : runner.m_layers) {
+        std::array<std::size_t, 3> candSizes { };
+        if ((&runner.m_devices[cand.deviceIdx] == &dev) && (cand.vramExpertCount == 0U)
+            && (cand.coldExpertCount > 0U) && queryColdTripletSizes(*dev.backend, cand, candSizes)) {
+            maxSizes[0] = std::max(maxSizes[0], candSizes[0]);
+            maxSizes[1] = std::max(maxSizes[1], candSizes[1]);
+            maxSizes[2] = std::max(maxSizes[2], candSizes[2]);
+        }
+    }
+    return maxSizes;
+}
+
+/// @brief Runs `runMoeFfnBatch` with single-slot staged VRAM handles installed (`REQ-019-16`, `REQ-019-38`).
+/// @satisfies REQ-019-38
+auto BatchOps::runWithSlot0Experts(
+    Qwen4ExpModelRunner& runner,
+    DeviceSlot& dev,
+    LayerWeights& layer,
+    std::size_t batch,
+    bool stageDown) -> std::expected<void, herald::types::APIError>
+{
     const std::array<compute::BufferId, 4> orig { layer.gateExpsDev, layer.upExpsDev, layer.downExpsDev, layer.expertRemapDev };
-    layer.gateExpsDev.value                                   = dev.stageGate[ri].value;
-    layer.upExpsDev.value                                     = dev.stageUp[ri].value;
-    layer.downExpsDev.value                                   = dev.stageDown[ri].value;
+    layer.gateExpsDev.value = dev.stageGate[0].value;
+    layer.upExpsDev.value   = dev.stageUp[0].value;
+    if (stageDown) {
+        layer.downExpsDev.value = dev.stageDown[0].value;
+    }
+    // REQ-019-38: clearing expertRemapDev uses direct contiguous indexing for both VRAM SwiGLU and zero-copy Q2_0 down.
     layer.expertRemapDev.value                                = compute::invalidBufferId.value;
-    const std::expected<void, herald::types::APIError> moeRes = runner.runMoeFfnBatch(dev, layer, ilBatch.second);
+    const std::expected<void, herald::types::APIError> moeRes = runner.runMoeFfnBatch(dev, layer, batch);
     layer.gateExpsDev.value                                   = orig[0].value;
     layer.upExpsDev.value                                     = orig[1].value;
     layer.downExpsDev.value                                   = orig[2].value;
     layer.expertRemapDev.value                                = orig[3].value;
     return moeRes;
+}
+
+/// @brief Records a compute fence and starts async prefetch for the next cold layer on `dev` (`REQ-019-38`).
+/// @satisfies REQ-019-38
+auto BatchOps::scheduleNextColdPrefetch(
+    Qwen4ExpModelRunner& runner,
+    DeviceSlot& dev,
+    DimPair range,
+    std::size_t batch,
+    ColdMoePrefetch& pf) noexcept -> void
+{
+    const std::expected<compute::FenceId, compute::ErrorCode> fence = dev.backend->recordComputeFence();
+    if ((!fence.has_value()) || (*fence == compute::invalidFenceId)) {
+        return;
+    }
+    pf.readyFence = *fence;
+    prefetchNextColdMoe(runner, dev, range, batch, pf);
+}
+
+/// @brief Enqueues async SDMA copies for the next eligible cold MoE layer into slot 0 (`REQ-019-38`).
+/// @satisfies REQ-019-38
+auto BatchOps::prefetchNextColdMoe(
+    Qwen4ExpModelRunner& runner,
+    DeviceSlot& dev,
+    DimPair range,
+    std::size_t batch,
+    ColdMoePrefetch& pf) noexcept -> void
+{
+    if (pf.readyFence == compute::invalidFenceId) {
+        return;
+    }
+    const compute::FenceId gateFence = pf.readyFence;
+    pf.readyFence                    = compute::invalidFenceId;
+    std::size_t target               = range.second;
+    for (std::size_t k = range.first; k < range.second; ++k) {
+        const LayerWeights& cand = runner.m_layers[k];
+        if ((&runner.m_devices[cand.deviceIdx] == &dev) && canStageColdMoe(dev, cand, batch)) {
+            target = k;
+            break;
+        }
+    }
+    std::array<std::size_t, 3> sizes { };
+    bool stageDown = false;
+    if ((target >= range.second) || (!queryColdTripletSizes(*dev.backend, runner.m_layers[target], sizes)) || (!ensureSingleColdSlot(dev, runner.m_layers[target], maxColdSlotSizes(runner, dev, sizes), stageDown))) {
+        dev.backend->releaseFence(gateFence);
+        return;
+    }
+    const LayerWeights& layer = runner.m_layers[target];
+    const std::array<compute::BufferId, 3> dstSlots { dev.stageGate[0], dev.stageUp[0], dev.stageDown[0] };
+    const std::array<compute::BufferId, 3> srcHost { layer.gateExpsHost, layer.upExpsHost, layer.downExpsHost };
+    const std::size_t copyCount = stageDown ? 3U : 2U;
+    const std::optional<std::array<compute::FenceId, 3>> fences
+        = enqueueAsyncColdCopies(*dev.backend, dstSlots, srcHost, sizes, { gateFence, copyCount });
+    dev.backend->releaseFence(gateFence);
+    if (!fences.has_value()) {
+        return;
+    }
+    pf.stagedLayer = target;
+    pf.copyFences  = *fences;
+    pf.stageDown   = stageDown;
+}
+
+/// @brief Consumes an async-prefetched cold MoE layer or stages it synchronously into slot 0 (`REQ-019-16`, `REQ-019-38`).
+/// @satisfies REQ-019-38
+auto BatchOps::consumeOrStageColdMoe(
+    Qwen4ExpModelRunner& runner,
+    DeviceSlot& dev,
+    LayerWeights& layer,
+    DimPair ilBatch,
+    BatchLayerCtx& ctx) -> std::expected<bool, herald::types::APIError>
+{
+    if (ctx.prefetch.stagedLayer == ilBatch.first) {
+        const bool stageDown = ctx.prefetch.stageDown;
+        for (const compute::FenceId f : ctx.prefetch.copyFences) {
+            if (f == compute::invalidFenceId) {
+                continue;
+            }
+            const std::expected<void, compute::ErrorCode> w = dev.backend->enqueueComputeWait(f);
+            if (!w.has_value()) {
+                releaseColdPrefetch(*dev.backend, ctx.prefetch);
+                return std::unexpected(detail::wrapCompute(w).error());
+            }
+        }
+        releaseColdPrefetch(*dev.backend, ctx.prefetch);
+        const std::expected<void, herald::types::APIError> moeRes = runWithSlot0Experts(runner, dev, layer, ilBatch.second, stageDown);
+        if (!moeRes.has_value()) {
+            return std::unexpected(moeRes.error());
+        }
+        scheduleNextColdPrefetch(runner, dev, { ilBatch.first + 1U, ctx.layerEnd }, ilBatch.second, ctx.prefetch);
+        return true;
+    }
+    if (!canStageColdMoe(dev, layer, ilBatch.second)) {
+        return false;
+    }
+    std::array<std::size_t, 3> sizes { };
+    bool stageDown = false;
+    if ((!queryColdTripletSizes(*dev.backend, layer, sizes)) || (!ensureSingleColdSlot(dev, layer, maxColdSlotSizes(runner, dev, sizes), stageDown))) {
+        return false;
+    }
+    releaseColdPrefetch(*dev.backend, ctx.prefetch);
+    const std::expected<void, herald::types::APIError> res = dispatchStagedMoeSwap(runner, dev, layer, sizes, { ilBatch.second, stageDown });
+    if (!res.has_value()) {
+        return std::unexpected(res.error());
+    }
+    scheduleNextColdPrefetch(runner, dev, { ilBatch.first + 1U, ctx.layerEnd }, ilBatch.second, ctx.prefetch);
+    return true;
+}
+
+/// @brief Copies cold experts into slot 0, runs `runMoeFfnBatch`, and restores handles (`REQ-019-05`, `REQ-019-38`).
+/// @satisfies REQ-019-38
+auto BatchOps::dispatchStagedMoeSwap(
+    Qwen4ExpModelRunner& runner,
+    DeviceSlot& dev,
+    LayerWeights& layer,
+    const std::array<std::size_t, 3>& sizes,
+    std::pair<std::size_t, bool> batchAndDown) -> std::expected<void, herald::types::APIError>
+{
+    // REQ-019-16. Never publish stale or partially copied weights to an expert kernel.
+    if (batchAndDown.second) {
+        const std::expected<void, compute::ErrorCode> copied = copyStagedExperts(*dev.backend, { dev.stageGate[0], dev.stageUp[0], dev.stageDown[0] },
+            { layer.gateExpsHost, layer.upExpsHost, layer.downExpsHost }, sizes);
+        if (!copied) {
+            return detail::wrapCompute(copied);
+        }
+    } else {
+        const std::array<compute::BufferId, 2> slots { dev.stageGate[0], dev.stageUp[0] };
+        const std::array<compute::BufferId, 2> weights { layer.gateExpsHost, layer.upExpsHost };
+        for (std::size_t i = 0U; i < 2U; ++i) {
+            const std::expected<void, compute::ErrorCode> copied = dev.backend->copyBuffer(slots[i], weights[i], sizes[i]);
+            if (!copied) {
+                return detail::wrapCompute(copied);
+            }
+        }
+    }
+    return runWithSlot0Experts(runner, dev, layer, batchAndDown.first, batchAndDown.second);
 }
 
 /// @brief Finds the unique PLE layer in `[begin, end)` eligible for pre-upload (`REQ-019-05`).
@@ -205,7 +462,7 @@ auto BatchOps::runBatchLayerFfnAndFuse(
     }
     bool moeDone = false;
     if (ctx.allowStagedMoe) {
-        const std::expected<bool, herald::types::APIError> st = tryRunStagedColdMoe(runner, dev, layer, { il, batch });
+        const std::expected<bool, herald::types::APIError> st = consumeOrStageColdMoe(runner, dev, layer, { il, batch }, ctx);
         if (!st) {
             return std::unexpected(st.error());
         }
@@ -431,10 +688,12 @@ auto BatchOps::runAllBatchLayers(
     std::size_t curDev,
     std::size_t prePle) -> std::expected<std::size_t, herald::types::APIError>
 {
-    BatchLayerCtx ctx { .tokens = tokens, .prior = runner.m_tokHistory, .startPos = startPos, .prePle = prePle, .layerEnd = runner.m_layers.size(), .allowStagedMoe = true, .normReady = false };
+    BatchLayerCtx ctx { .tokens = tokens, .prior = runner.m_tokHistory, .startPos = startPos, .prePle = prePle, .layerEnd = runner.m_layers.size(), .allowStagedMoe = true, .normReady = false, .prefetch = { } };
+    scheduleNextColdPrefetch(runner, runner.m_devices[curDev], { 0U, ctx.layerEnd }, tokens.size(), ctx.prefetch);
     std::size_t onCur = 0;
     for (std::size_t il = 0; il < runner.m_layers.size(); ++il) {
         if (runner.m_layers[il].deviceIdx != curDev) {
+            releaseColdPrefetch(*runner.m_devices[curDev].backend, ctx.prefetch);
             const std::expected<void, herald::types::APIError> h = handoffBatchDevice(runner, curDev, runner.m_layers[il].deviceIdx);
             if (!h) {
                 return std::unexpected(h.error());
@@ -442,9 +701,11 @@ auto BatchOps::runAllBatchLayers(
             curDev        = runner.m_layers[il].deviceIdx;
             ctx.normReady = false;
             onCur         = 0;
+            scheduleNextColdPrefetch(runner, runner.m_devices[curDev], { il, ctx.layerEnd }, tokens.size(), ctx.prefetch);
         }
         const std::expected<void, herald::types::APIError> st = runOneBatchLayer(runner, il, ctx);
         if (!st) {
+            releaseColdPrefetch(*runner.m_devices[curDev].backend, ctx.prefetch);
             return std::unexpected(st.error());
         }
         if ((onCur == 0) || ((onCur % 4) == 0)) {
@@ -452,6 +713,7 @@ auto BatchOps::runAllBatchLayers(
         }
         ++onCur;
     }
+    releaseColdPrefetch(*runner.m_devices[curDev].backend, ctx.prefetch);
     return curDev;
 }
 
@@ -491,22 +753,27 @@ auto BatchOps::prepareAndRunBatchLayers(
     return *finalDev;
 }
 
-/// @brief Executes a single-device contiguous layer range loop (`REQ-019-05`).
+/// @brief Executes a single-device contiguous layer range loop (`REQ-019-05`, `REQ-019-38`).
 auto BatchOps::runBatchLayerLoop(
     Qwen4ExpModelRunner& runner,
     std::size_t layerBegin,
     BatchLayerCtx& ctx,
     DeviceSlot& dev) -> std::expected<void, herald::types::APIError>
 {
+    if (ctx.allowStagedMoe && (ctx.prefetch.stagedLayer >= ctx.layerEnd)) {
+        scheduleNextColdPrefetch(runner, dev, { layerBegin, ctx.layerEnd }, ctx.tokens.size(), ctx.prefetch);
+    }
     for (std::size_t il = layerBegin; il < ctx.layerEnd; ++il) {
         const std::expected<void, herald::types::APIError> st = runOneBatchLayer(runner, il, ctx);
         if (!st) {
+            releaseColdPrefetch(*dev.backend, ctx.prefetch);
             return st;
         }
         if ((il == layerBegin) || (((il - layerBegin) % 4) == 0)) {
             (void)dev.backend->flush();
         }
     }
+    releaseColdPrefetch(*dev.backend, ctx.prefetch);
     return { };
 }
 /// @endcond

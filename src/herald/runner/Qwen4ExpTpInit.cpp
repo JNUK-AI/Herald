@@ -201,10 +201,11 @@ auto RunnerInitOps::allocAllTpScratch(Qwen4ExpModelRunner& runner, const TpShape
     }
     resizeHostBuffers(runner, sh.hcDim, sh.pleTotalDim, sh.hasAnyPle);
     const std::size_t batchCap = std::clamp<std::size_t>(runner.m_options.maxPrefillBatch, 1U, Qwen4ExpModelRunner::kMaxPrefillBatch);
+    const std::size_t redScale = (sh.tp == 2U) ? 2U : 1U;
     runner.m_hTpPartials.assign(sh.tp, std::vector<float>(batchCap * runner.m_config.hiddenDim));
     runner.m_hTpPartialsF16.assign(sh.tp, std::vector<std::uint16_t>(batchCap * runner.m_config.hiddenDim));
-    runner.m_hTpReduced.assign(batchCap * runner.m_config.hiddenDim, 0.0F);
-    runner.m_hTpReducedF16.assign(batchCap * runner.m_config.hiddenDim, 0U);
+    runner.m_hTpReduced.assign(redScale * batchCap * runner.m_config.hiddenDim, 0.0F);
+    runner.m_hTpReducedF16.assign(redScale * batchCap * runner.m_config.hiddenDim, 0U);
     runner.m_tpResults.assign(sh.tp, ApiVoid { });
     return { };
 }
@@ -240,18 +241,18 @@ auto RunnerInitOps::measureTpDenseLayerBytes(
                                    + tensorDeviceBytes(model, pfx + "ffn_down_shexp.weight"))
         / sh.tp;
     std::size_t total = tensorDeviceBytes(model, pfx + "hc_attn_norm.weight", true)
-        + tensorDeviceBytes(model, pfx + "hc_attn_down_inject.weight")
+        + fusedOrPairBytes(model, pfx + "hc_attn_down_inject.weight", { pfx + "hc_attn_down.weight", pfx + "hc_attn_inject.weight" })
         + tensorDeviceBytes(model, pfx + "hc_attn_up.weight")
         + tensorDeviceBytes(model, pfx + "hc_ffn_norm.weight", true)
-        + tensorDeviceBytes(model, pfx + "hc_ffn_down_inject.weight")
+        + fusedOrPairBytes(model, pfx + "hc_ffn_down_inject.weight", { pfx + "hc_ffn_down.weight", pfx + "hc_ffn_inject.weight" })
         + tensorDeviceBytes(model, pfx + "hc_ffn_up.weight")
         + shSexp;
     if (c.pleLayers[i]) {
         total += measureTpPleBytes(model, c, sh, pfx);
     }
     if (c.recurrentLayers[i]) {
-        const std::size_t shRec = (tensorDeviceBytes(model, pfx + "attn_qkv_gate.weight")
-                                      + tensorDeviceBytes(model, pfx + "ssm_beta_alpha.weight")
+        const std::size_t shRec = (fusedOrPairBytes(model, pfx + "attn_qkv_gate.weight", { pfx + "attn_qkv.weight", pfx + "attn_gate.weight" })
+                                      + fusedOrPairBytes(model, pfx + "ssm_beta_alpha.weight", { pfx + "ssm_beta.weight", pfx + "ssm_alpha.weight" })
                                       + tensorDeviceBytes(model, pfx + "ssm_conv1d.weight", true)
                                       + tensorDeviceBytes(model, pfx + "ssm_dt.bias", true)
                                       + tensorDeviceBytes(model, pfx + "ssm_a", true)

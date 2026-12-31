@@ -1616,6 +1616,86 @@ package HeraldRequirements {
         subject multi_arch : MultiArchModelProfile;
     }
 
+    requirement def <'REQ-019-33'> Qwen4UnfusedProjections :> MultiArchitectureGGUFRequirement {
+        doc /* The runner shall load unfused Qwen4 Hyper-Connection, recurrent, and gate tensors when fused matrices are absent. */
+        @NormativeRef {
+            spec_name = "Qwen3.8-Flash-Next-GSQ-RCO-Coder";
+            clause = "Unfused Hyper-Connection and recurrent projection tensors";
+            uri = "https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF";
+        }
+        subject multi_arch : MultiArchModelProfile;
+    }
+
+    requirement def <'REQ-019-34'> Qwen4SplitRecurrentExecution :> MultiArchitectureGGUFRequirement {
+        doc /* The runner shall execute separate Qwen4 recurrent query-key-value and gate projections across decode, prefill, and verification. */
+        @NormativeRef {
+            spec_name = "Qwen3.8-Flash-Next-GSQ-RCO-Coder";
+            clause = "Separate mixed-quantisation DeltaNet query-key-value and gate projections";
+            uri = "https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF";
+        }
+        subject multi_arch : MultiArchModelProfile;
+    }
+
+    requirement def <'REQ-019-35'> Qwen4SmallBlockExperts :> MultiArchitectureGGUFRequirement {
+        doc /* The runner shall evaluate Qwen4 routed expert projections encoded in small-block GGUF quantisation formats. */
+        @NormativeRef {
+            spec_name = "Qwen3.8-Flash-Next-GSQ-RCO-Coder";
+            clause = "Q2_0 and IQ4_NL routed expert down projections";
+            uri = "https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF";
+        }
+        subject multi_arch : MultiArchModelProfile;
+    }
+
+    requirement def <'REQ-019-36'> Qwen4AsymmetricPciePlacement :> MultiArchitectureGGUFRequirement {
+        doc /* The runner shall place spilled host-pinned expert layers on higher-bandwidth PCIe stages when asymmetric links exist. */
+        @NormativeRef {
+            spec_name = "Qwen3.8-Flash-Next-GSQ-RCO-Coder";
+            clause = "Asymmetric multi-GPU PCIe expert spill placement and dynamic KV budget";
+            uri = "https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF";
+        }
+        subject multi_arch : MultiArchModelProfile;
+    }
+
+    requirement def <'REQ-019-37'> Qwen4TieredGroupedPrefill :> MultiArchitectureGGUFRequirement {
+        doc /* The runner shall execute CSR-grouped prefill projections across host-pinned and tiered Qwen4 routed experts. */
+        @NormativeRef {
+            spec_name = "Qwen3.8-Flash-Next-GSQ-RCO-Coder";
+            clause = "CSR-grouped prefill over host-pinned and tiered Sparse MoE layers";
+            uri = "https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF";
+        }
+        subject multi_arch : MultiArchModelProfile;
+    }
+
+    requirement def <'REQ-019-38'> Qwen4AsyncColdExpertPrefetch :> MultiArchitectureGGUFRequirement {
+        doc /* The runner shall stage cold host-pinned Qwen4 expert layers into device memory across pipelined prefill batches. */
+        @NormativeRef {
+            spec_name = "Qwen3.8-Flash-Next-GSQ-RCO-Coder";
+            clause = "Asynchronous SDMA staging for host-pinned Sparse MoE prefill";
+            uri = "https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF";
+        }
+        subject multi_arch : MultiArchModelProfile;
+    }
+
+    requirement def <'REQ-019-39'> Qwen4HalfPrecisionDenseFallback :> MultiArchitectureGGUFRequirement {
+        doc /* The runner shall convert non-native two-dimensional Qwen4 dense matrices to half precision on device backends. */
+        @NormativeRef {
+            spec_name = "Qwen3.8-Flash-Next-GSQ-RCO-Coder";
+            clause = "Half-precision dense matrix conversion for FP16 WMMA execution";
+            uri = "https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF";
+        }
+        subject multi_arch : MultiArchModelProfile;
+    }
+
+    requirement def <'REQ-023-05'> StartupModelDirectory :> ServerStartup {
+        doc /* The server shall resolve a model directory path to its primary GGUF shard while excluding projector sidecars. */
+        @NormativeRef {
+            spec_name = "POSIX.1-2024";
+            clause = "Directory traversal and pathname resolution";
+            uri = "https://pubs.opengroup.org/onlinepubs/9799919799/";
+        }
+        subject platform : TargetPlatformProfile;
+    }
+
     requirement def <'REQ-019-25'> Qwen4TokenEmbeddingResidency :> MultiArchitectureGGUFRequirement {
         doc /* The runner shall preserve encoded token rows when copying eligible ZFS embeddings to available host memory or retaining mapped storage. */
         @NormativeRef {
@@ -1849,6 +1929,14 @@ package HeraldRequirements {
     dependency req019_24_standards from Qwen4BoundarySubmission to Khronos_OpenCL_Spec;
     dependency req019_31_standards from Qwen4EmbeddingOverlap to Khronos_OpenCL_Spec;
     dependency req019_32_standards from Qwen4EmbeddingReuse to Qwen4_35B_A3B_Model;
+    dependency req019_33_standards from Qwen4UnfusedProjections to Qwen38_Flash_Next_GSQ_RCO_Model;
+    dependency req019_34_standards from Qwen4SplitRecurrentExecution to Qwen38_Flash_Next_GSQ_RCO_Model;
+    dependency req019_35_standards from Qwen4SmallBlockExperts to Qwen38_Flash_Next_GSQ_RCO_Model, GGUF_v3_Spec;
+    dependency req019_36_standards from Qwen4AsymmetricPciePlacement to Qwen38_Flash_Next_GSQ_RCO_Model, Khronos_OpenCL_Spec;
+    dependency req019_37_standards from Qwen4TieredGroupedPrefill to Qwen38_Flash_Next_GSQ_RCO_Model, Khronos_OpenCL_Spec;
+    dependency req019_38_standards from Qwen4AsyncColdExpertPrefetch to Qwen38_Flash_Next_GSQ_RCO_Model, Khronos_OpenCL_Spec;
+    dependency req019_39_standards from Qwen4HalfPrecisionDenseFallback to Qwen38_Flash_Next_GSQ_RCO_Model, GGUF_v3_Spec;
+    dependency req023_05_standards from StartupModelDirectory to POSIX_2024_Interface, GGUF_v3_Spec;
     dependency req019_25_standards from Qwen4TokenEmbeddingResidency to GGUF_v3_Spec;
     dependency req019_26_standards from Qwen4PipelinePageAdvice to LinuxPageAdvice;
     dependency req019_27_standards from Qwen4WeightStaging to POSIX_2024_Interface, GGUF_v3_Spec;

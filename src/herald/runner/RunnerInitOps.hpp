@@ -176,6 +176,8 @@ struct RunnerInitOps {
     [[nodiscard]] static ApiVoid uploadDeviceDequantF32(compute::Backend& backend, const gguf::TensorRef& ref, std::string_view name, DeviceWeight& out);
     [[nodiscard]] static bool canUploadAsF16(const compute::Backend& backend, const gguf::TensorRef& ref, bool forceF32) noexcept;
     [[nodiscard]] static ApiVoid uploadDeviceOn(compute::Backend& backend, const gguf::ShardedModel& model, std::string_view name, DeviceWeight& out, bool forceF32 = false);
+    [[nodiscard]] static std::size_t fusedOrPairBytes(const gguf::ShardedModel& model, std::string_view fusedName, std::pair<std::string_view, std::string_view> splitNames) noexcept;
+    [[nodiscard]] static ApiVoid uploadFusedOrRowPairOn(compute::Backend& backend, const gguf::ShardedModel& model, std::string_view fusedName, std::pair<std::string_view, std::string_view> splitNames, DeviceWeight& out);
     [[nodiscard]] static bool hasSupportedMoeRefs(const gguf::ShardedModel& model, const std::string& pfx) noexcept;
     [[nodiscard]] static std::size_t measureDenseLayerBytes(const gguf::ShardedModel& model, const Qwen4ExpConfig& c, const ModelDims& dims, const Qwen4ExpRunnerOptions& opts, std::uint32_t i) noexcept;
     [[nodiscard]] static LayerFootprints measureLayerFootprints(const gguf::ShardedModel& model, const Qwen4ExpConfig& c, const ModelDims& dims, const Qwen4ExpRunnerOptions& opts);
@@ -187,6 +189,9 @@ struct RunnerInitOps {
     [[nodiscard]] static ApiVoid uploadRowSliceOn(compute::Backend& backend, const gguf::ShardedModel& model, std::string_view name, const SliceRange& range, DeviceWeight& out);
     [[nodiscard]] static ApiVoid uploadColSliceOn(compute::Backend& backend, const gguf::ShardedModel& model, std::string_view name, const SliceRange& range, DeviceWeight& out);
     [[nodiscard]] static ApiVoid uploadDeltaNetQkvGateShardOn(const Qwen4ExpModelRunner& runner, const TpShapes& sh, std::string_view name, std::size_t rank, DeviceWeight& out);
+    [[nodiscard]] static ApiVoid uploadDeltaNetQkvShardOn(const Qwen4ExpModelRunner& runner, const TpShapes& sh, std::string_view name, std::size_t rank, DeviceWeight& out);
+    [[nodiscard]] static ApiVoid uploadDeltaNetGateShardOn(const Qwen4ExpModelRunner& runner, const TpShapes& sh, std::string_view name, std::size_t rank, DeviceWeight& out);
+    [[nodiscard]] static ApiVoid uploadTpQkvOrSplit(const Qwen4ExpModelRunner& runner, const TpShapes& sh, const std::string& pfx, std::size_t rank, LayerShard& target);
     [[nodiscard]] static ApiVoid uploadDeltaNetBetaAlphaShardOn(const Qwen4ExpModelRunner& runner, const TpShapes& sh, std::string_view name, std::size_t rank, DeviceWeight& out);
     [[nodiscard]] static ApiVoid uploadDeltaNetConv1dShardOn(const Qwen4ExpModelRunner& runner, const TpShapes& sh, std::string_view name, std::size_t rank, DeviceWeight& out);
     [[nodiscard]] static ApiVoid uploadDeltaNetVecShardOn(const Qwen4ExpModelRunner& runner, const TpShapes& sh, std::string_view name, std::size_t rank, DeviceWeight& out);
@@ -250,7 +255,7 @@ struct RunnerInitOps {
             return std::unexpected(detail::runnerError("Failed to upload hc_attn_norm.weight", "upload_failed"));
         }
         target.hcAttnNormElems = hostNorms.hcAttnNorm.size();
-        const ApiVoid ok3      = uploadDeviceOn(devB, model, pfx + "hc_attn_down_inject.weight", target.hcAttnDownInject);
+        const ApiVoid ok3      = uploadFusedOrRowPairOn(devB, model, pfx + "hc_attn_down_inject.weight", { pfx + "hc_attn_down.weight", pfx + "hc_attn_inject.weight" }, target.hcAttnDownInject);
         if (!ok3) {
             return ok3;
         }
@@ -262,7 +267,7 @@ struct RunnerInitOps {
             return std::unexpected(detail::runnerError("Failed to upload hc_ffn_norm.weight", "upload_failed"));
         }
         target.hcFfnNormElems = hostNorms.hcFfnNorm.size();
-        const ApiVoid ok      = uploadDeviceOn(devB, model, pfx + "hc_ffn_down_inject.weight", target.hcFfnDownInject);
+        const ApiVoid ok      = uploadFusedOrRowPairOn(devB, model, pfx + "hc_ffn_down_inject.weight", { pfx + "hc_ffn_down.weight", pfx + "hc_ffn_inject.weight" }, target.hcFfnDownInject);
         if (!ok) {
             return ok;
         }

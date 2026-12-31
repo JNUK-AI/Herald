@@ -56,7 +56,9 @@ protected:
         std::size_t hcFfnNormElems { 0 }; ///< Element count of `hcFfnNormDev`.
         DeviceWeight hcFfnDownInject; ///< Replicated `hc_ffn_down_inject`.
         DeviceWeight hcFfnUp; ///< Replicated `hc_ffn_up`.
-        DeviceWeight attnQkvGate; ///< Sharded DeltaNet `[Q_loc, K_loc, V_cyc, Z_cyc]`.
+        DeviceWeight attnQkvGate; ///< Fused sharded DeltaNet `[Q_loc, K_loc, V_cyc, Z_cyc]`.
+        DeviceWeight attnQkv; ///< Unfused sharded DeltaNet `[Q_loc, K_loc, V_cyc]` (`REQ-019-33`).
+        DeviceWeight attnGate; ///< Unfused sharded DeltaNet `[Z_cyc]` (`REQ-019-33`).
         DeviceWeight ssmBetaAlpha; ///< Sharded DeltaNet `[beta_cyc, alpha_cyc]`.
         DeviceWeight ssmConv1d; ///< Sharded DeltaNet conv1d weights `[localConvDim * kernel]`.
         DeviceWeight ssmDtBias; ///< Sharded DeltaNet `dt_bias [localValHeads]`.
@@ -136,6 +138,8 @@ protected:
 
         // Recurrent Gated DeltaNet weights & state.
         DeviceWeight attnQkvGate; ///< Fused `[qkv + z, hiddenDim]`.
+        DeviceWeight attnQkv; ///< Unfused `[qkv, hiddenDim]` when `attn_qkv_gate.weight` is absent (`REQ-019-33`).
+        DeviceWeight attnGate; ///< Unfused `[z, hiddenDim]` when `attn_qkv_gate.weight` is absent (`REQ-019-33`).
         DeviceWeight ssmBetaAlpha; ///< Fused `[2 * numVHeads, hiddenDim]`.
         DeviceWeight ssmConv1d; ///< Causal conv1d weights.
         DeviceWeight ssmDtBias; ///< Per-head softplus bias.

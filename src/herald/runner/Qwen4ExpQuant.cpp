@@ -187,9 +187,20 @@ namespace {
         }
     }
 
+    /// @brief Dequantises `Q2_0`, `Q8_0`, `IQ4_NL`, `IQ4_XS`, `Q4_K`, `Q5_K`, and `Q6_K` rows (`REQ-019-35`).
+    /// @param[in] src Source bytes.
+    /// @param[in] type Quantised block format.
+    /// @param[in] count Element count.
+    /// @param[out] out Destination float buffer.
+    /// @return `true` if handled.
+    /// @throws None (noexcept).
+    /// @satisfies REQ-019-35
     [[nodiscard]] bool dequantizeQuantRow(const std::byte* src, gguf::TensorType type, std::size_t count, float* out) noexcept
     {
         switch (type) {
+        case gguf::TensorType::Q2_0:
+            dequantizeBlocks<gguf::BlockQ20, gguf::q20BlockElements>(src, count, gguf::q20BlockBytes, out, gguf::dequantizeQ20);
+            return true;
         case gguf::TensorType::Q8_0:
             dequantizeBlocks<gguf::BlockQ80, gguf::q80BlockElements>(src, count, gguf::q80BlockBytes, out, gguf::dequantizeQ80);
             return true;

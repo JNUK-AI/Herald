@@ -174,7 +174,10 @@ auto DecodeOps::advancePrefillSpan(
 {
     const std::size_t cur       = curSpanEnd.first;
     const std::size_t spanEnd   = curSpanEnd.second;
-    const std::size_t pipeChunk = computePipeChunkLen(spanEnd - cur, maxChunk);
+    const bool hasColdMoe       = std::any_of(runner.m_layers.begin(), runner.m_layers.end(), [](const LayerWeights& layer) noexcept {
+        return layer.moeOnDevice && (layer.coldExpertCount > 0U);
+    });
+    const std::size_t pipeChunk = computePipeChunkLen(spanEnd - cur, maxChunk, hasColdMoe);
     if (pipe.first && ((spanEnd - cur) >= 256) && ((spanEnd - cur) > pipeChunk)) {
         const std::expected<void, herald::types::APIError> pr = run2GpuPipeSpan(runner, ctx, { cur, spanEnd }, { pipe.second, pipeChunk });
         if (!pr.has_value()) {

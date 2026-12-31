@@ -3,7 +3,9 @@
 #include "herald/types/ToolCalling.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
+#include <filesystem>
 #include <sstream>
 #include <utility>
 
@@ -370,6 +372,114 @@ std::expected<ModelRunner::GenerationOutput, herald::types::APIError> Determinis
     }
     output.usage = *usage;
     return output;
+}
+
+namespace {
+
+    /// @brief Returns lowercase ASCII copy of `text` (`REQ-023-05`).
+    /// @param[in] text Input filename view.
+    /// @return Lowercase string.
+    /// @throws std::bad_alloc if string allocation fails.
+    [[nodiscard]] std::string toLowerAscii(std::string_view text)
+    {
+        std::string out(text);
+        for (char& ch : out) {
+            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        }
+        return out;
+    }
+
+    /// @brief Reports whether a lowercase GGUF filename is a secondary split shard (`REQ-023-05`).
+    /// @param[in] lower Lowercase filename without directory prefix.
+    /// @return `true` when filename ends with `-NNNNN-of-MMMMM.gguf` and `NNNNN != 00001`.
+    /// @throws None (noexcept).
+    [[nodiscard]] bool isSecondaryShardName(std::string_view lower) noexcept
+    {
+        const std::size_t ofPos = lower.rfind("-of-");
+        if ((ofPos == std::string_view::npos) || (ofPos < 6U)) {
+            return false;
+        }
+        const std::string_view idx = lower.substr(ofPos - 5U, 5U);
+        if (lower[ofPos - 6U] != '-') {
+            return false;
+        }
+        for (const char ch : idx) {
+            if ((ch < '0') || (ch > '9')) {
+                return false;
+            }
+        }
+        return idx != "00001";
+    }
+
+    /// @brief Collects primary `.gguf` model files directly inside `dir` (`REQ-023-05`).
+    /// @param[in] dir Directory to scan non-recursively.
+    /// @param[out] out Vector receiving sorted primary shard paths.
+    /// @throws std::bad_alloc if path allocation fails.
+    void collectPrimaryGgufInDir(const std::filesystem::path& dir, std::vector<std::string>& out)
+    {
+        std::error_code ec;
+        for (const std::filesystem::directory_entry& entry : std::filesystem::directory_iterator(dir, ec)) {
+            if ((ec.value() != 0) || (!entry.is_regular_file(ec))) {
+                continue;
+            }
+            const std::string lower = toLowerAscii(entry.path().filename().string());
+            if (!lower.ends_with(".gguf")) {
+                continue;
+            }
+            if (lower.starts_with("mmproj") || (lower.find("-mmproj") != std::string::npos) || isSecondaryShardName(lower)) {
+                continue;
+            }
+            out.push_back(entry.path().string());
+        }
+        std::sort(out.begin(), out.end());
+    }
+
+    /// @brief Picks a unique primary model path from `candidates`, or returns a descriptive error (`REQ-023-05`).
+    /// @param[in] candidates Sorted matching primary GGUF paths.
+    /// @return Unique path on success, or pre-commit `APIError`.
+    /// @throws std::bad_alloc if error message allocation fails.
+    [[nodiscard]] std::expected<std::string, herald::types::APIError> pickUniqueModel(
+        const std::vector<std::string>& candidates)
+    {
+        if (candidates.size() == 1U) {
+            return candidates.front();
+        }
+        if (candidates.empty()) {
+            return std::unexpected(herald::types::makeApiError(http::StatusCode::InternalServerError, "No primary GGUF model found in directory", "server_error", "model_not_found"));
+        }
+        return std::unexpected(herald::types::makeApiError(http::StatusCode::InternalServerError, "Multiple GGUF models found in directory; specify a quantisation subdirectory or file", "server_error", "ambiguous_model_path"));
+    }
+
+} // namespace
+
+/// @satisfies REQ-023-05
+std::expected<std::string, herald::types::APIError> resolveModelPath(std::string_view inputPath)
+{
+    if (inputPath.empty()) {
+        return std::unexpected(herald::types::makeApiError(http::StatusCode::InternalServerError, "Model path is empty", "server_error", "invalid_model_path"));
+    }
+    const std::filesystem::path root(inputPath);
+    std::error_code ec;
+    if ((!std::filesystem::is_directory(root, ec)) || (ec.value() != 0)) {
+        return std::string(inputPath);
+    }
+    std::vector<std::string> candidates;
+    collectPrimaryGgufInDir(root, candidates);
+    if (!candidates.empty()) {
+        return pickUniqueModel(candidates);
+    }
+    std::vector<std::filesystem::path> subdirs;
+    for (const std::filesystem::directory_entry& entry : std::filesystem::directory_iterator(root, ec)) {
+        if ((ec.value() == 0) && entry.is_directory(ec)) {
+            subdirs.push_back(entry.path());
+        }
+    }
+    std::sort(subdirs.begin(), subdirs.end());
+    for (const std::filesystem::path& sub : subdirs) {
+        collectPrimaryGgufInDir(sub, candidates);
+    }
+    std::sort(candidates.begin(), candidates.end());
+    return pickUniqueModel(candidates);
 }
 
 } // namespace herald::runner

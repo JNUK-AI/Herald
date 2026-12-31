@@ -132,6 +132,25 @@ auto RunnerInitOps::loadTpOutputShards(Qwen4ExpModelRunner& runner, const TpShap
     return { };
 }
 
+/// @brief Uploads fused `attn_qkv_gate` or split `attn_qkv`+`attn_gate` shards for one TP rank (`REQ-019-33`).
+/// @satisfies REQ-019-33
+auto RunnerInitOps::uploadTpQkvOrSplit(
+    const Qwen4ExpModelRunner& runner,
+    const TpShapes& sh,
+    const std::string& pfx,
+    std::size_t rank,
+    LayerShard& target) -> ApiVoid
+{
+    if (runner.m_model->findTensor(pfx + "attn_qkv_gate.weight").has_value()) {
+        return uploadDeltaNetQkvGateShardOn(runner, sh, pfx + "attn_qkv_gate.weight", rank, target.attnQkvGate);
+    }
+    const ApiVoid okQ = uploadDeltaNetQkvShardOn(runner, sh, pfx + "attn_qkv.weight", rank, target.attnQkv);
+    if (!okQ) {
+        return okQ;
+    }
+    return uploadDeltaNetGateShardOn(runner, sh, pfx + "attn_gate.weight", rank, target.attnGate);
+}
+
 /// @brief Uploads sharded DeltaNet weights and allocates state buffers for one TP rank (`REQ-008`, `REQ-019-01`).
 auto RunnerInitOps::loadTpDeltaNetShard(
     Qwen4ExpModelRunner& runner,
@@ -141,7 +160,7 @@ auto RunnerInitOps::loadTpDeltaNetShard(
     LayerShard& target) -> ApiVoid
 {
     compute::Backend& devB = *runner.m_devices[rank].backend;
-    const ApiVoid ok7      = uploadDeltaNetQkvGateShardOn(runner, sh, pfx + "attn_qkv_gate.weight", rank, target.attnQkvGate);
+    const ApiVoid ok7      = uploadTpQkvOrSplit(runner, sh, pfx, rank, target);
     if (!ok7) {
         return ok7;
     }
@@ -332,7 +351,11 @@ auto RunnerInitOps::releaseTpUploadedLayerPages(
     dropOne("ffn_down_shexp.weight");
     if (isRecurrent) {
         dropOne("attn_qkv_gate.weight");
+        dropOne("attn_qkv.weight");
+        dropOne("attn_gate.weight");
         dropOne("ssm_beta_alpha.weight");
+        dropOne("ssm_beta.weight");
+        dropOne("ssm_alpha.weight");
         dropOne("ssm_out.weight");
     } else {
         dropOne("attn_q.weight");

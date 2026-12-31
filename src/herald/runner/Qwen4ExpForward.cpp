@@ -40,7 +40,40 @@ auto ForwardOps::projectVocabulary(Qwen4ExpModelRunner& runner) -> std::expected
     return runner.matVec(peer, peer.bufLogits, peer.vocabularyTail, peer.bufMixed);
 }
 
-/// @brief Runs single-token recurrent Gated DeltaNet sublayer (`REQ-019-04`).
+/// @brief Projects fused or split DeltaNet inputs and runs causal conv1d SiLU (`REQ-019-34`).
+/// @satisfies REQ-019-34
+auto ForwardOps::projectSingleRecurrent(
+    const Qwen4ExpModelRunner& runner,
+    DeviceSlot& dev,
+    LayerWeights& layer,
+    std::size_t convDim) noexcept -> std::expected<void, herald::types::APIError>
+{
+    const bool fusedQkv = (layer.attnQkvGate.id != compute::invalidBufferId);
+    if (fusedQkv) {
+        const std::expected<void, herald::types::APIError> ok = runner.matVec(dev, dev.bufQkvGate, layer.attnQkvGate, dev.bufMixed);
+        if (!ok) {
+            return ok;
+        }
+    } else {
+        const std::expected<void, herald::types::APIError> okQ = runner.matVec(dev, dev.bufQkv, layer.attnQkv, dev.bufMixed);
+        if (!okQ) {
+            return okQ;
+        }
+        const std::expected<void, herald::types::APIError> okG = runner.matVec(dev, dev.bufZGate, layer.attnGate, dev.bufMixed);
+        if (!okG) {
+            return okG;
+        }
+    }
+    const std::expected<void, herald::types::APIError> okB = runner.matVec(dev, dev.bufBetaAlpha, layer.ssmBetaAlpha, dev.bufMixed);
+    if (!okB) {
+        return okB;
+    }
+    const compute::BufferId qkvBuf = fusedQkv ? dev.bufQkvGate : dev.bufQkv;
+    return detail::wrapCompute(dev.backend->causalConv1dSilu({ dev.bufConvOut, layer.convState, qkvBuf, layer.ssmConv1d.id, convDim, runner.m_config.ssmConvKernel }));
+}
+
+/// @brief Runs single-token recurrent Gated DeltaNet sublayer (`REQ-019-04`, `REQ-019-34`).
+/// @satisfies REQ-019-34
 auto ForwardOps::runRecurrentSublayer(
     const Qwen4ExpModelRunner& runner,
     DeviceSlot& dev,
@@ -50,18 +83,13 @@ auto ForwardOps::runRecurrentSublayer(
     const std::size_t keyDim                               = static_cast<std::size_t>(c.ssmGroupCount) * c.ssmStateSize;
     const std::size_t valDim                               = static_cast<std::size_t>(c.ssmTimeStepRank) * c.ssmStateSize;
     const std::size_t convDim                              = keyDim * 2 + valDim;
-    const std::expected<void, herald::types::APIError> ok7 = runner.matVec(dev, dev.bufQkvGate, layer.attnQkvGate, dev.bufMixed);
-    if (!ok7) {
-        return ok7;
-    }
-    const std::expected<void, herald::types::APIError> ok6 = runner.matVec(dev, dev.bufBetaAlpha, layer.ssmBetaAlpha, dev.bufMixed);
-    if (!ok6) {
-        return ok6;
-    }
-    const std::expected<void, herald::types::APIError> ok5 = detail::wrapCompute(dev.backend->causalConv1dSilu({ dev.bufConvOut, layer.convState, dev.bufQkvGate, layer.ssmConv1d.id, convDim, c.ssmConvKernel }));
+    const std::expected<void, herald::types::APIError> ok5 = projectSingleRecurrent(runner, dev, layer, convDim);
     if (!ok5) {
         return ok5;
     }
+    const bool fusedQkv                                    = (layer.attnQkvGate.id != compute::invalidBufferId);
+    const compute::BufferId gateBuf                        = fusedQkv ? dev.bufQkvGate : dev.bufZGate;
+    const std::size_t gateOff                              = fusedQkv ? convDim : 0U;
     const std::expected<void, herald::types::APIError> ok4 = detail::wrapCompute(dev.backend->deltaNetPrepare({ dev.bufGdnQ, dev.bufGdnK, dev.bufGdnV, dev.bufDecay, dev.bufBeta, dev.bufConvOut, dev.bufBetaAlpha, dev.bufBetaAlpha, layer.ssmDtBias.id, layer.ssmA.id, c.ssmGroupCount, c.ssmTimeStepRank, c.ssmStateSize, c.rmsEps, c.ssmTimeStepRank }));
     if (!ok4) {
         return ok4;
@@ -70,7 +98,7 @@ auto ForwardOps::runRecurrentSublayer(
     if (!ok3) {
         return ok3;
     }
-    const std::expected<void, herald::types::APIError> ok2 = detail::wrapCompute(dev.backend->headRmsNormSigmoidMul({ dev.bufGdnOut, dev.bufGdnOut, dev.bufQkvGate, layer.ssmNorm.id, c.ssmTimeStepRank, c.ssmStateSize, c.rmsEps, convDim }));
+    const std::expected<void, herald::types::APIError> ok2 = detail::wrapCompute(dev.backend->headRmsNormSigmoidMul({ dev.bufGdnOut, dev.bufGdnOut, gateBuf, layer.ssmNorm.id, c.ssmTimeStepRank, c.ssmStateSize, c.rmsEps, gateOff }));
     if (!ok2) {
         return ok2;
     }

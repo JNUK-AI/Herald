@@ -53,39 +53,57 @@ auto SpecOps::transferBatchResidual(
     return detail::wrapCompute(runner.m_devices[dstDev].backend->upload(runner.m_devices[dstDev].bufBatchResHc, std::as_bytes(std::span(runner.m_hBatchResHc))));
 }
 
-/// @brief Runs QKV/beta/alpha projections for verify recurrent step (`REQ-020-02`).
+/// @brief Runs QKV/beta/alpha projections for verify recurrent step (`REQ-020-02`, `REQ-019-34`).
+/// @satisfies REQ-019-34
 auto SpecOps::projectVerifyRecurrent(
     const Qwen4ExpModelRunner& runner,
     DeviceSlot& dev,
     const VerifyRecurrentWeights& w,
     std::size_t batch) noexcept -> std::expected<void, herald::types::APIError>
 {
-    const std::expected<void, herald::types::APIError> ok1 = runner.matMat(dev, dev.bufBatchQkvGate, *w.attnQkvGate, dev.bufBatchMixed, batch);
-    if (!ok1.has_value()) {
-        return ok1;
+    if (w.attnQkvGate->id != compute::invalidBufferId) {
+        const std::expected<void, herald::types::APIError> ok1 = runner.matMat(dev, dev.bufBatchQkvGate, *w.attnQkvGate, dev.bufBatchMixed, batch);
+        if (!ok1.has_value()) {
+            return ok1;
+        }
+    } else {
+        const std::expected<void, herald::types::APIError> okQ = runner.matMat(dev, dev.bufBatchQkv, *w.attnQkv, dev.bufBatchMixed, batch);
+        if (!okQ.has_value()) {
+            return okQ;
+        }
+        const std::expected<void, herald::types::APIError> okG = runner.matMat(dev, dev.bufBatchZGate, *w.attnGate, dev.bufBatchMixed, batch);
+        if (!okG.has_value()) {
+            return okG;
+        }
     }
     return runner.matMat(dev, dev.bufBatchBetaAlpha, *w.ssmBetaAlpha, dev.bufBatchMixed, batch);
 }
 
-/// @brief Runs batched speculative recurrent step capturing snapshots (`REQ-020-02`).
+/// @brief Runs batched speculative recurrent step capturing snapshots (`REQ-020-02`, `REQ-019-34`).
+/// @satisfies REQ-019-34
 auto SpecOps::runVerifyRecurrentPp(
     const Qwen4ExpModelRunner& runner,
     DeviceSlot& dev,
     LayerWeights& layer,
     std::size_t batch) noexcept -> std::expected<void, herald::types::APIError>
 {
-    const Qwen4ExpConfig& c   = runner.m_config;
-    const std::size_t valDim  = static_cast<std::size_t>(c.ssmTimeStepRank) * c.ssmStateSize;
-    const std::size_t convDim = static_cast<std::size_t>(c.ssmGroupCount) * c.ssmStateSize * 2 + valDim;
-    const std::size_t stride  = convDim + valDim;
+    const Qwen4ExpConfig& c         = runner.m_config;
+    const std::size_t valDim        = static_cast<std::size_t>(c.ssmTimeStepRank) * c.ssmStateSize;
+    const std::size_t convDim       = static_cast<std::size_t>(c.ssmGroupCount) * c.ssmStateSize * 2 + valDim;
+    const bool fusedQkv             = (layer.attnQkvGate.id != compute::invalidBufferId);
+    const std::size_t stride        = fusedQkv ? (convDim + valDim) : 0U;
+    const compute::BufferId qkvBuf  = fusedQkv ? dev.bufBatchQkvGate : dev.bufBatchQkv;
+    const compute::BufferId gateBuf = fusedQkv ? dev.bufBatchQkvGate : dev.bufBatchZGate;
+    const std::size_t gateOff       = fusedQkv ? convDim : 0U;
+    const std::size_t gateHpt       = fusedQkv ? static_cast<std::size_t>(c.ssmTimeStepRank) : 0U;
     const std::span<const compute::BufferId> convSnaps(layer.convStateSnaps.data(), batch - 1);
     const std::span<const compute::BufferId> ssmSnaps(layer.ssmStateSnaps.data(), batch - 1);
-    const VerifyRecurrentWeights rw { &layer.attnQkvGate, &layer.ssmBetaAlpha, c.ssmGroupCount, c.ssmTimeStepRank };
+    const VerifyRecurrentWeights rw { &layer.attnQkvGate, &layer.attnQkv, &layer.attnGate, &layer.ssmBetaAlpha, c.ssmGroupCount, c.ssmTimeStepRank };
     const std::expected<void, herald::types::APIError> proj = projectVerifyRecurrent(runner, dev, rw, batch);
     if (!proj.has_value()) {
         return proj;
     }
-    const std::expected<void, herald::types::APIError> ok5 = detail::wrapCompute(dev.backend->causalConv1dSiluBatchSnap({ dev.bufBatchConvOut, layer.convState, dev.bufBatchQkvGate, layer.ssmConv1d.id, convSnaps, convDim, c.ssmConvKernel, batch, stride, 0 }));
+    const std::expected<void, herald::types::APIError> ok5 = detail::wrapCompute(dev.backend->causalConv1dSiluBatchSnap({ dev.bufBatchConvOut, layer.convState, qkvBuf, layer.ssmConv1d.id, convSnaps, convDim, c.ssmConvKernel, batch, stride, 0 }));
     if (!ok5.has_value()) {
         return ok5;
     }
@@ -97,7 +115,7 @@ auto SpecOps::runVerifyRecurrentPp(
     if (!ok3.has_value()) {
         return ok3;
     }
-    const std::expected<void, herald::types::APIError> ok2 = detail::wrapCompute(dev.backend->headRmsNormSigmoidMul({ dev.bufBatchGdnOut, dev.bufBatchGdnOut, dev.bufBatchQkvGate, layer.ssmNorm.id, batch * c.ssmTimeStepRank, c.ssmStateSize, c.rmsEps, convDim, stride, c.ssmTimeStepRank }));
+    const std::expected<void, herald::types::APIError> ok2 = detail::wrapCompute(dev.backend->headRmsNormSigmoidMul({ dev.bufBatchGdnOut, dev.bufBatchGdnOut, gateBuf, layer.ssmNorm.id, batch * c.ssmTimeStepRank, c.ssmStateSize, c.rmsEps, gateOff, stride, gateHpt }));
     if (!ok2.has_value()) {
         return ok2;
     }
@@ -201,18 +219,23 @@ auto SpecOps::runVerifyRecurrentTp(
     LayerShard& sh,
     std::size_t batch) noexcept -> std::expected<void, herald::types::APIError>
 {
-    const Qwen4ExpConfig& c        = runner.m_config;
-    const std::size_t localValDim  = runner.m_tpLocalSsmV * c.ssmStateSize;
-    const std::size_t localConvDim = runner.m_tpLocalSsmG * c.ssmStateSize * 2 + localValDim;
-    const std::size_t stride       = localConvDim + localValDim;
+    const Qwen4ExpConfig& c         = runner.m_config;
+    const std::size_t localValDim   = runner.m_tpLocalSsmV * c.ssmStateSize;
+    const std::size_t localConvDim  = runner.m_tpLocalSsmG * c.ssmStateSize * 2 + localValDim;
+    const bool fusedQkv             = (sh.attnQkvGate.id != compute::invalidBufferId);
+    const std::size_t stride        = fusedQkv ? (localConvDim + localValDim) : 0U;
+    const compute::BufferId qkvBuf  = fusedQkv ? dev.bufBatchQkvGate : dev.bufBatchQkv;
+    const compute::BufferId gateBuf = fusedQkv ? dev.bufBatchQkvGate : dev.bufBatchZGate;
+    const std::size_t gateOff       = fusedQkv ? localConvDim : 0U;
+    const std::size_t gateHpt       = fusedQkv ? runner.m_tpLocalSsmV : 0U;
     const std::span<const compute::BufferId> convSnaps(sh.convStateSnaps.data(), batch - 1);
     const std::span<const compute::BufferId> ssmSnaps(sh.ssmStateSnaps.data(), batch - 1);
-    const VerifyRecurrentWeights rw { &sh.attnQkvGate, &sh.ssmBetaAlpha, runner.m_tpLocalSsmG, runner.m_tpLocalSsmV };
+    const VerifyRecurrentWeights rw { &sh.attnQkvGate, &sh.attnQkv, &sh.attnGate, &sh.ssmBetaAlpha, runner.m_tpLocalSsmG, runner.m_tpLocalSsmV };
     const std::expected<void, herald::types::APIError> proj = projectVerifyRecurrent(runner, dev, rw, batch);
     if (!proj.has_value()) {
         return proj;
     }
-    const std::expected<void, herald::types::APIError> ok5 = detail::wrapCompute(dev.backend->causalConv1dSiluBatchSnap({ dev.bufBatchConvOut, sh.convState, dev.bufBatchQkvGate, sh.ssmConv1d.id, convSnaps, localConvDim, c.ssmConvKernel, batch, stride, 0 }));
+    const std::expected<void, herald::types::APIError> ok5 = detail::wrapCompute(dev.backend->causalConv1dSiluBatchSnap({ dev.bufBatchConvOut, sh.convState, qkvBuf, sh.ssmConv1d.id, convSnaps, localConvDim, c.ssmConvKernel, batch, stride, 0 }));
     if (!ok5.has_value()) {
         return ok5;
     }
@@ -224,7 +247,7 @@ auto SpecOps::runVerifyRecurrentTp(
     if (!ok3.has_value()) {
         return ok3;
     }
-    const std::expected<void, herald::types::APIError> ok2 = detail::wrapCompute(dev.backend->headRmsNormSigmoidMul({ dev.bufBatchGdnOut, dev.bufBatchGdnOut, dev.bufBatchQkvGate, sh.ssmNorm.id, batch * runner.m_tpLocalSsmV, c.ssmStateSize, c.rmsEps, localConvDim, stride, runner.m_tpLocalSsmV }));
+    const std::expected<void, herald::types::APIError> ok2 = detail::wrapCompute(dev.backend->headRmsNormSigmoidMul({ dev.bufBatchGdnOut, dev.bufBatchGdnOut, gateBuf, sh.ssmNorm.id, batch * runner.m_tpLocalSsmV, c.ssmStateSize, c.rmsEps, gateOff, stride, gateHpt }));
     if (!ok2.has_value()) {
         return ok2;
     }
@@ -422,17 +445,18 @@ auto SpecOps::useVerifyFp16AllReduce(const Qwen4ExpModelRunner& runner, std::siz
 /// @brief Ensures persistent TP verify staging vectors hold at least `count` elements (`REQ-019-06`, `REQ-020-02`).
 auto SpecOps::ensureVerifyTpStaging(Qwen4ExpModelRunner& runner, std::size_t count, bool useF16) -> void
 {
+    const std::size_t redCount = (runner.m_tpSize == 2U) ? (2U * count) : count;
     if (useF16) {
         for (std::size_t r = 0U; r < runner.m_tpSize; ++r) {
             runner.m_hTpPartialsF16[r].resize(std::max(runner.m_hTpPartialsF16[r].size(), count));
         }
-        runner.m_hTpReducedF16.resize(std::max(runner.m_hTpReducedF16.size(), count));
+        runner.m_hTpReducedF16.resize(std::max(runner.m_hTpReducedF16.size(), redCount));
         return;
     }
     for (std::size_t r = 0U; r < runner.m_tpSize; ++r) {
         runner.m_hTpPartials[r].resize(std::max(runner.m_hTpPartials[r].size(), count));
     }
-    runner.m_hTpReduced.resize(std::max(runner.m_hTpReduced.size(), count));
+    runner.m_hTpReduced.resize(std::max(runner.m_hTpReduced.size(), redCount));
 }
 
 /// @brief Downloads one rank's verify `bufBatchBlockOut` partial into host staging (`REQ-019-06`, `REQ-020-02`).
@@ -471,14 +495,14 @@ auto SpecOps::uploadVerifyReducedAsync(
     if (runner.m_tpSize == 2U) {
         const std::size_t peer = 1U - rank;
         if (useF16) {
-            const std::expected<void, herald::types::APIError> u = detail::wrapCompute(dev.backend->uploadAsync(dev.bufBatchAllReduceF16, std::as_bytes(std::span(runner.m_hTpPartialsF16[peer].data(), count))));
+            const std::expected<void, herald::types::APIError> u = detail::wrapCompute(dev.backend->uploadAsync(dev.bufBatchAllReduceF16, std::as_bytes(std::span(runner.m_hTpReducedF16.data() + (peer * count), count))));
             if (!u) {
                 return u;
             }
             const std::expected<void, herald::types::APIError> c = detail::wrapCompute(dev.backend->f16ToF32(dev.bufBatchMixed, dev.bufBatchAllReduceF16, count));
             return c ? detail::wrapCompute(dev.backend->add(dev.bufBatchBlockOut, dev.bufBatchBlockOut, dev.bufBatchMixed, count)) : c;
         }
-        const std::expected<void, herald::types::APIError> u = detail::wrapCompute(dev.backend->uploadAsync(dev.bufBatchMixed, std::as_bytes(std::span(runner.m_hTpPartials[peer].data(), count))));
+        const std::expected<void, herald::types::APIError> u = detail::wrapCompute(dev.backend->uploadAsync(dev.bufBatchMixed, std::as_bytes(std::span(runner.m_hTpReduced.data() + (peer * count), count))));
         return u ? detail::wrapCompute(dev.backend->add(dev.bufBatchBlockOut, dev.bufBatchBlockOut, dev.bufBatchMixed, count)) : u;
     }
     if (useF16) {
@@ -495,6 +519,15 @@ auto SpecOps::uploadVerifyReducedAsync(
 auto SpecOps::reduceVerifyPartials(Qwen4ExpModelRunner& runner, std::size_t count, bool useF16) noexcept -> void
 {
     if (runner.m_tpSize == 2U) {
+        // REQ-019-06, REQ-020-02: snapshot 2-rank partials between barriers so rank r cannot overwrite
+        // m_hTpPartials[r] while peer (1 - r) is still uploading the prior partial.
+        if (useF16) {
+            std::memcpy(runner.m_hTpReducedF16.data(), runner.m_hTpPartialsF16[0].data(), count * sizeof(std::uint16_t));
+            std::memcpy(runner.m_hTpReducedF16.data() + count, runner.m_hTpPartialsF16[1].data(), count * sizeof(std::uint16_t));
+        } else {
+            std::memcpy(runner.m_hTpReduced.data(), runner.m_hTpPartials[0].data(), count * sizeof(float));
+            std::memcpy(runner.m_hTpReduced.data() + count, runner.m_hTpPartials[1].data(), count * sizeof(float));
+        }
         return;
     }
     if (useF16) {

@@ -347,7 +347,130 @@ namespace {
         plan.outputDeviceIdx = plan.layerDevice.back();
     }
 
-    /// @brief Partitions dense layers proportionally and fills MoE per device when VRAM overflows (`REQ-008`, `REQ-019-01`).
+    /// @brief Returns `true` when stage 0 has at least double stage 1's PCIe bandwidth (`REQ-019-36`).
+    /// @param[in] input Placement budgets and optional PCIe link estimates.
+    /// @return `true` for an asymmetric dual-GPU pipeline requiring stage-0 expert spilling.
+    /// @throws None (noexcept).
+    /// @satisfies REQ-019-36
+    [[nodiscard]] bool isAsymmetricTwoGpuPcie(const PipelinePlacementInput& input) noexcept
+    {
+        return (input.deviceBudgets.size() == 2U)
+            && (input.devicePcieBwGBps.size() == 2U)
+            && (input.devicePcieBwGBps[1] > 0.0)
+            && (input.devicePcieBwGBps[0] >= (2.0 * input.devicePcieBwGBps[1]));
+    }
+
+    /// @brief Assigns largest MoE layers to stage-0 VRAM so only smallest experts spill (`REQ-019-36`).
+    /// @param[in] input Placement inputs and budgets.
+    /// @param[in,out] plan Output plan receiving stage-0 `wantMoeOnDevice` flags.
+    /// @param[in] splitIdx First layer index assigned to stage 1.
+    /// @param[in] moeOn1 Count of MoE layers already placed on stage 1.
+    /// @throws std::bad_alloc if sorting index vector fails to allocate.
+    /// @satisfies REQ-019-36
+    void assignFastStageExperts(
+        const PipelinePlacementInput& input,
+        PipelineLayerPlan& plan,
+        std::size_t splitIdx,
+        std::size_t moeOn1)
+    {
+        const std::vector<bool>& moeSupported = *input.moeSupported;
+        std::size_t used0                     = 0U;
+        std::size_t allMoe0                   = 0U;
+        std::vector<std::size_t> candidates;
+        candidates.reserve(splitIdx);
+        for (std::size_t i = 0U; i < splitIdx; ++i) {
+            used0 += input.denseBytes[i];
+            if (moeSupported[i]) {
+                candidates.push_back(i);
+                allMoe0 += input.moeBytes[i];
+            }
+        }
+        // REQ-019-36, REQ-019-38: when stage 0 spills >= 1 MoE layer to host-pinned RAM,
+        // reserve 320 MiB VRAM for single-slot gate+up SDMA staging so one extra resident
+        // layer never starves async staging across all remaining spilled layers.
+        constexpr std::size_t kColdStagingReserve = 320ULL * 1024ULL * 1024ULL;
+        constexpr std::size_t kMinReserveBudget   = 1024ULL * 1024ULL * 1024ULL;
+        const bool allFit                         = ((moeOn1 + candidates.size()) <= input.targetGpuMoeLayers)
+            && ((used0 + allMoe0) <= input.deviceBudgets[0]);
+        const std::size_t effBudget0 = ((!allFit) && (input.deviceBudgets[0] >= kMinReserveBudget))
+            ? (input.deviceBudgets[0] - kColdStagingReserve)
+            : input.deviceBudgets[0];
+        std::sort(candidates.begin(), candidates.end(), [&](std::size_t lhs, std::size_t rhs) noexcept {
+            return (input.moeBytes[lhs] != input.moeBytes[rhs]) ? (input.moeBytes[lhs] > input.moeBytes[rhs]) : (lhs < rhs);
+        });
+        std::size_t moeTotal = moeOn1;
+        for (const std::size_t idx : candidates) {
+            if (moeTotal >= input.targetGpuMoeLayers) {
+                break;
+            }
+            if ((used0 + input.moeBytes[idx]) <= effBudget0) {
+                plan.wantMoeOnDevice[idx] = true;
+                used0 += input.moeBytes[idx];
+                ++moeTotal;
+            }
+        }
+    }
+
+    /// @brief Finds the earliest layer suffix fitting in stage-1 VRAM with 100% resident experts (`REQ-019-36`).
+    /// @param[in] input Placement budgets and footprints.
+    /// @param[out] moeOn1 Count of MoE layers assigned to stage 1.
+    /// @return First layer index assigned to stage 1.
+    /// @throws None (noexcept).
+    /// @satisfies REQ-019-36
+    [[nodiscard]] std::size_t findAsymmetricSplitIndex(const PipelinePlacementInput& input, std::size_t& moeOn1) noexcept
+    {
+        const std::size_t numLayers           = input.denseBytes.size();
+        const std::vector<bool>& moeSupported = *input.moeSupported;
+        const std::size_t cap1                = (input.deviceBudgets[1] > input.outputBytes) ? (input.deviceBudgets[1] - input.outputBytes) : 0U;
+        std::size_t used1                     = 0U;
+        std::size_t splitIdx                  = numLayers;
+        moeOn1                                = 0U;
+        while (splitIdx > 1U) {
+            const std::size_t idx  = splitIdx - 1U;
+            const bool supported   = moeSupported[idx];
+            const bool canMoe      = supported && (moeOn1 < input.targetGpuMoeLayers);
+            const std::size_t need = input.denseBytes[idx] + input.moeBytes[idx];
+            if ((!canMoe) || ((used1 + need) > cap1)) {
+                break;
+            }
+            used1 += need;
+            ++moeOn1;
+            splitIdx = idx;
+        }
+        return splitIdx;
+    }
+
+    /// @brief Keeps slow-PCIe stage 100% VRAM-resident and spills smallest experts on stage 0 (`REQ-019-36`).
+    /// @param[in] input Placement budgets, footprints, and PCIe link bandwidths.
+    /// @param[in,out] plan Output plan populated on success.
+    /// @return `true` when asymmetric placement succeeded, `false` to use proportional fallback.
+    /// @throws std::bad_alloc if candidate sorting vector fails to allocate.
+    /// @satisfies REQ-019-36
+    [[nodiscard]] bool tryPlanAsymmetricPcieSpill(const PipelinePlacementInput& input, PipelineLayerPlan& plan)
+    {
+        if (!isAsymmetricTwoGpuPcie(input)) {
+            return false;
+        }
+        const std::size_t numLayers = input.denseBytes.size();
+        std::size_t moeOn1          = 0U;
+        const std::size_t splitIdx  = findAsymmetricSplitIndex(input, moeOn1);
+        std::size_t dense0          = 0U;
+        for (std::size_t i = 0U; i < splitIdx; ++i) {
+            dense0 += input.denseBytes[i];
+        }
+        if ((splitIdx == 0U) || (splitIdx >= numLayers) || (dense0 > input.deviceBudgets[0])) {
+            return false;
+        }
+        for (std::size_t i = 0U; i < numLayers; ++i) {
+            plan.layerDevice[i]     = (i < splitIdx) ? 0U : 1U;
+            plan.wantMoeOnDevice[i] = (i >= splitIdx);
+        }
+        plan.outputDeviceIdx = 1U;
+        assignFastStageExperts(input, plan, splitIdx, moeOn1);
+        return true;
+    }
+
+    /// @brief Partitions dense layers proportionally and fills MoE per device when VRAM overflows (`REQ-008`, `REQ-019-01`, `REQ-019-36`).
     /// @param[in] input Placement inputs.
     /// @param[in,out] plan Output plan.
     /// @param[in] totalBudget Sum of device budgets.
@@ -359,6 +482,9 @@ namespace {
         std::size_t totalBudget,
         std::size_t totalDense)
     {
+        if (tryPlanAsymmetricPcieSpill(input, plan)) {
+            return;
+        }
         const std::size_t numDevices          = input.deviceBudgets.size();
         const std::vector<bool>& moeSupported = *input.moeSupported;
         std::vector<std::size_t> used(numDevices, 0);

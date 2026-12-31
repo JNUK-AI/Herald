@@ -269,6 +269,7 @@ struct PipelinePlacementInput {
     std::size_t outputBytes { 0 }; ///< Output norm and LM head byte footprint placed on `outputDeviceIdx`.
     std::size_t targetGpuMoeLayers { 0 }; ///< Maximum number of trunk layers requested for GPU MoE offload.
     bool explicitMoeCount { false }; ///< If `true`, honours `targetGpuMoeLayers` on single-GPU even past budget.
+    std::span<const double> devicePcieBwGBps { }; ///< Optional estimated PCIe bandwidth per device slot in GB/s (`REQ-019-36`).
 };
 
 /// @brief Computes an overflow-safe pipeline-parallel layer placement across devices (`REQ-008`, `REQ-019-01`).

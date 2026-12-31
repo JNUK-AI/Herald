@@ -20,6 +20,8 @@ auto RunnerInitOps::releaseShardHcAndAttn(compute::Backend& b, LayerShard& sh) n
     freeBuf(b, sh.hcFfnDownInject.id);
     freeBuf(b, sh.hcFfnUp.id);
     freeBuf(b, sh.attnQkvGate.id);
+    freeBuf(b, sh.attnQkv.id);
+    freeBuf(b, sh.attnGate.id);
     freeBuf(b, sh.ssmBetaAlpha.id);
     freeBuf(b, sh.ssmConv1d.id);
     freeBuf(b, sh.ssmDtBias.id);
@@ -81,6 +83,8 @@ auto RunnerInitOps::releaseLayerHcAndAttn(compute::Backend& b, LayerWeights& lay
     freeBuf(b, layer.pleConvRingDev);
     freeBuf(b, layer.pleConvRingPrevDev);
     freeBuf(b, layer.attnQkvGate.id);
+    freeBuf(b, layer.attnQkv.id);
+    freeBuf(b, layer.attnGate.id);
     freeBuf(b, layer.ssmBetaAlpha.id);
     freeBuf(b, layer.ssmConv1d.id);
     freeBuf(b, layer.ssmDtBias.id);

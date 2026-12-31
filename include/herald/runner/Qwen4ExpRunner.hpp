@@ -34,14 +34,7 @@ public:
     [[nodiscard]] static std::expected<std::unique_ptr<Qwen4ExpModelRunner>, herald::types::APIError> loadFromFile(
         std::string_view firstShardPath,
         std::vector<std::shared_ptr<compute::Backend>> backends,
-        Qwen4ExpRunnerOptions options = { })
-    {
-        std::expected<gguf::ShardedModel, gguf::ErrorCode> sharded = gguf::ShardedModel::open(firstShardPath);
-        if (!sharded) {
-            return std::unexpected(detail::runnerError(std::string(gguf::describeError(sharded.error())), "gguf_load_failed"));
-        }
-        return initialize(std::make_unique<gguf::ShardedModel>(std::move(*sharded)), std::move(backends), std::move(options));
-    }
+        Qwen4ExpRunnerOptions options = { });
 
     /// @brief Loads a `qwen4exp` model from a single in-memory GGUF v3 buffer on one backend (used by synthetic tests).
     /// @param[in] buffer Read-only GGUF v3 byte span kept alive by the caller.
