@@ -2974,6 +2974,50 @@ package HeraldVerification {
         }
     }
 
+    verification def VerifyREQ019_40_Qwen4HalfPrecisionHyperCombine {
+        doc /* Exercise Qwen4HalfPrecisionHyperCombine through unit and performance tests. */
+        @VerificationTrace {
+            requirementId = "REQ-019-40";
+            parentRequirementId = "REQ-019";
+            subsystem = "runner";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "src/herald/runner/Qwen4ExpForward.cpp, src/herald/runner/Qwen4ExpBatch.cpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "model/tla/PrefixCacheSync.tla";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+            testCategories = "unit, performance";
+            testTargets = "unit_ctest, perf_budget";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req019_40 : Qwen4HalfPrecisionHyperCombine;
+        }
+    }
+
+    verification def VerifyREQ019_41_Qwen4StageZeroSpillPeerReserve {
+        doc /* Exercise Qwen4StageZeroSpillPeerReserve through unit and performance tests. */
+        @VerificationTrace {
+            requirementId = "REQ-019-41";
+            parentRequirementId = "REQ-019";
+            subsystem = "runner";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "src/herald/runner/Qwen4ExpPipeline.cpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "model/tla/PrefixCacheSync.tla";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+            testCategories = "unit, performance";
+            testTargets = "unit_ctest, perf_budget";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req019_41 : Qwen4StageZeroSpillPeerReserve;
+        }
+    }
+
     verification def VerifyREQ023_05_StartupModelDirectory {
         doc /* Exercise StartupModelDirectory through runner tests. */
         @VerificationTrace {

@@ -3,6 +3,63 @@
 
 namespace herald::runner {
 
+namespace {
+
+    /// @brief Attempts fused `F16` hyper-connection up-projection and stream combination (`REQ-019-40`).
+    /// @param[in,out] backend Compute backend owning the batch hyper-connection buffers.
+    /// @param[in] upType Tensor type of the hyper-connection up-projection weight.
+    /// @param[in] params Dimensions and buffer IDs for `hcUpCombine`.
+    /// @return `true` on fused completion, `false` when skipped or `NotSupported`, or an `APIError`.
+    /// @throws None (noexcept).
+    /// @satisfies REQ-019-40
+    [[nodiscard]] std::expected<bool, herald::types::APIError> tryHcUpCombineBatchF16(
+        compute::Backend& backend,
+        gguf::TensorType upType,
+        const compute::HcUpCombineParams& params) noexcept
+    {
+        if ((params.batch >= 16U) || (upType != gguf::TensorType::F16)) {
+            return false;
+        }
+        const std::expected<void, compute::ErrorCode> fr = backend.hcUpCombine(params);
+        if (fr.has_value()) {
+            return true;
+        }
+        if (fr.error() == compute::ErrorCode::NotSupported) {
+            return false;
+        }
+        return std::unexpected(detail::wrapCompute(fr).error());
+    }
+
+    /// @brief Attempts fused `Q8_0` hyper-connection up-projection and stream combination (`REQ-019-05`).
+    /// @param[in,out] backend Compute backend owning the batch hyper-connection buffers.
+    /// @param[in] upType Tensor type of the hyper-connection up-projection weight.
+    /// @param[in] params Dimensions and buffer IDs for `hcUpCombineQ80`.
+    /// @return `true` on fused completion, `false` when skipped or `NotSupported`, or an `APIError`.
+    /// @throws None (noexcept).
+    /// @satisfies REQ-019-05
+    [[nodiscard]] std::expected<bool, herald::types::APIError> tryHcUpCombineBatchQ80(
+        compute::Backend& backend,
+        gguf::TensorType upType,
+        const compute::HcUpCombineQ80Params& params) noexcept
+    {
+        // REQ-019-05: the gfx1200 fused kernel rereads all up weights per token.
+        // From 16 rows the Q8_0 WMMA path can reuse each tile across tokens.
+        const bool useTiled = (params.batch >= 16U) && ((params.loDim % 64U) == 0U) && (backend.info().kernelProfile == "amd/gfx1200");
+        if (useTiled || (upType != gguf::TensorType::Q8_0) || ((params.loDim % 32U) != 0U)) {
+            return false;
+        }
+        const std::expected<void, compute::ErrorCode> fr = backend.hcUpCombineQ80(params);
+        if (fr.has_value()) {
+            return true;
+        }
+        if (fr.error() == compute::ErrorCode::NotSupported) {
+            return false;
+        }
+        return std::unexpected(detail::wrapCompute(fr).error());
+    }
+
+} // namespace
+
 std::expected<void, herald::types::APIError> Qwen4ExpModelRunner::matMat(
     DeviceSlot& dev,
     compute::BufferId dst,
@@ -53,22 +110,26 @@ std::expected<void, herald::types::APIError> Qwen4ExpModelRunner::runHcMixPostNo
     if (!ok2) {
         return ok2;
     }
-    // REQ-019-05: the gfx1200 fused kernel rereads all up weights per token.
-    // From 16 rows the Q8_0 WMMA path can reuse each tile across tokens.
-    const bool useTiled = (batch >= 16U) && ((m_config.hcLowRank % 64U) == 0U) && (dev.backend->info().kernelProfile == "amd/gfx1200");
-    if (!useTiled && (up.type == gguf::TensorType::Q8_0) && ((m_config.hcLowRank % 32U) == 0U)) {
-        const std::expected<void, compute::ErrorCode> fr = dev.backend->hcUpCombineQ80(
-            { dev.bufBatchMixed, dev.bufBatchHcIn, up.id, dev.bufBatchHcLo, m_config.hcCount, m_config.hiddenDim, m_config.hcLowRank, batch });
-        if (fr.has_value()) {
-            return { };
-        }
-        if (fr.error() != compute::ErrorCode::NotSupported) {
-            return detail::wrapCompute(fr);
-        }
+    const std::expected<bool, herald::types::APIError> q80Fused = tryHcUpCombineBatchQ80(
+        *dev.backend, up.type, { dev.bufBatchMixed, dev.bufBatchHcIn, up.id, dev.bufBatchHcLo, m_config.hcCount, m_config.hiddenDim, m_config.hcLowRank, batch });
+    if (!q80Fused) {
+        return std::unexpected(q80Fused.error());
+    }
+    if (*q80Fused) {
+        return { };
     }
     const std::expected<void, herald::types::APIError> act2 = detail::wrapCompute(dev.backend->hcActivateLo(dev.bufBatchHcLo, m_config.hcLowRank, m_config.hcCount, batch, dev.bufBatchHcLoOnly));
     if (!act2) {
         return act2;
+    }
+    // REQ-019-40: small-batch FP16 hyper-connection fusion avoids re-materialising gates before combine.
+    const std::expected<bool, herald::types::APIError> f16Fused = tryHcUpCombineBatchF16(
+        *dev.backend, up.type, { dev.bufBatchMixed, dev.bufBatchHcIn, up.id, dev.bufBatchHcLoOnly, m_config.hcCount, m_config.hiddenDim, m_config.hcLowRank, m_config.hcLowRank, batch });
+    if (!f16Fused) {
+        return std::unexpected(f16Fused.error());
+    }
+    if (*f16Fused) {
+        return { };
     }
     const std::expected<void, herald::types::APIError> u = matMat(dev, dev.bufBatchHcGate, up, dev.bufBatchHcLoOnly, batch);
     if (!u) {

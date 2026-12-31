@@ -5612,6 +5612,11 @@ public:
     /// @throws None (noexcept).
     [[nodiscard]] const compute::BackendInfo& info() const noexcept override { return m_info; }
 
+    /// @brief Returns synthetic global VRAM capacity matching `deviceTopology()`.
+    /// @return Total device global memory in bytes (`16 GiB`).
+    /// @throws None (noexcept).
+    [[nodiscard]] std::size_t deviceGlobalMemBytes() const noexcept override { return 16ULL * 1024ULL * 1024ULL * 1024ULL; }
+
     /// @brief Returns synthetic VRAM topology with configured free headroom.
     /// @return Populated `DeviceTopologyInfo`.
     /// @throws None (noexcept).
@@ -5846,6 +5851,180 @@ void testWave2PrefillOptimisations()
     expect(mock->liveBufferCount() == 0U, "no mock buffers leaked");
 }
 
+/// @brief Verifies in-place `hcActivateLo` + `hcUpCombine` parity and trailing inject scaling (`REQ-019-40`).
+/// @param[in,out] cpu Reference CPU backend.
+/// @param[in] loInject Raw `[loDim + hc]` input vector.
+/// @param[in] bufs Pair of `{bRes, bUpF16}` device buffers.
+/// @param[in] ref Expected combined hidden output.
+/// @throws None (aborts via `expect` on assertion failure).
+/// @satisfies REQ-019-40
+void checkHalfPrecisionHyperCombineInPlace(
+    compute::CpuBackend& cpu,
+    const std::vector<float>& loInject,
+    std::pair<compute::BufferId, compute::BufferId> bufs,
+    const std::vector<float>& ref)
+{
+    constexpr std::size_t hc       = 4U;
+    constexpr std::size_t h        = 16U;
+    constexpr std::size_t loDim    = 8U;
+    const compute::BufferId bLoRef = *cpu.allocate(loInject.size() * sizeof(float));
+    const compute::BufferId bLoRaw = *cpu.allocate(loInject.size() * sizeof(float));
+    const compute::BufferId bFused = *cpu.allocate(h * sizeof(float));
+    expect(cpu.upload(bLoRef, std::as_bytes(std::span<const float>(loInject))).has_value(), "upload ref loInject");
+    expect(cpu.upload(bLoRaw, std::as_bytes(std::span<const float>(loInject))).has_value(), "upload raw loInject");
+    expect(cpu.hcActivateLo(bLoRef, loDim, hc, 1U).has_value(), "reference hcActivateLo");
+    expect(cpu.hcUpCombine({ bFused, bufs.first, bufs.second, bLoRaw, hc, h, loDim, loDim + hc, 1U, true }).has_value(), "fused in-place hcUpCombine");
+    std::vector<float> fused(h, 0.0F);
+    expect(cpu.download(bFused, std::as_writable_bytes(std::span<float>(fused))).has_value(), "download fused in-place");
+    for (std::size_t i = 0U; i < ref.size(); ++i) {
+        expect(std::fabs(ref[i] - fused[i]) < 1e-4F, "in-place hcUpCombine matches unfused path");
+    }
+    std::vector<float> loRef(loInject.size(), 0.0F);
+    std::vector<float> loInPlace(loInject.size(), 0.0F);
+    expect(cpu.download(bLoRef, std::as_writable_bytes(std::span<float>(loRef))).has_value(), "download activated lo");
+    expect(cpu.download(bLoRaw, std::as_writable_bytes(std::span<float>(loInPlace))).has_value(), "download in-place lo");
+    for (std::size_t s = 0U; s < hc; ++s) {
+        expect(std::fabs(loRef[loDim + s] - loInPlace[loDim + s]) < 1e-5F, "trailing inject scalars scaled by 1/hc");
+    }
+    for (const compute::BufferId id : { bLoRef, bLoRaw, bFused }) {
+        herald::runner::detail::releaseComputeBufferId(cpu, id);
+    }
+}
+
+/// @brief Checks one batch size for fused FP16 hyper-connection combine parity (`REQ-019-40`).
+/// @param[in] batch Token count (`1` for inline `lo`, `> 1` for compact `loOnly`).
+/// @param[in] loStride Stride of `loInject` in floats.
+/// @throws None (aborts via `expect` on assertion failure).
+/// @satisfies REQ-019-40
+void checkHalfPrecisionHyperCombineBatch(std::size_t batch, std::size_t loStride)
+{
+    compute::CpuBackend cpu;
+    constexpr std::size_t hc    = 4U;
+    constexpr std::size_t h     = 16U;
+    constexpr std::size_t loDim = 8U;
+    std::vector<float> resHc(batch * hc * h, 0.0F);
+    std::vector<float> loInject(batch * loStride, 0.0F);
+    std::vector<float> upF32(hc * h * loDim, 0.0F);
+    for (std::size_t i = 0U; i < resHc.size(); ++i) {
+        resHc[i] = static_cast<float>(static_cast<int>(i % 13U) - 6) * 0.25F;
+    }
+    for (std::size_t i = 0U; i < loInject.size(); ++i) {
+        loInject[i] = static_cast<float>(static_cast<int>(i % 9U) - 4) * 0.125F;
+    }
+    for (std::size_t i = 0U; i < upF32.size(); ++i) {
+        upF32[i] = static_cast<float>(static_cast<int>(i % 7U) - 3) * 0.125F;
+    }
+    const compute::BufferId bRes    = *cpu.allocate(resHc.size() * sizeof(float));
+    const compute::BufferId bLo     = *cpu.allocate(loInject.size() * sizeof(float));
+    const compute::BufferId bLoOnly = *cpu.allocate(batch * loDim * sizeof(float));
+    const compute::BufferId bUpF32  = *cpu.allocate(upF32.size() * sizeof(float));
+    const compute::BufferId bUpF16  = *cpu.allocate(upF32.size() * sizeof(std::uint16_t));
+    const compute::BufferId bGate   = *cpu.allocate(batch * hc * h * sizeof(float));
+    const compute::BufferId bRef    = *cpu.allocate(batch * h * sizeof(float));
+    const compute::BufferId bFused  = *cpu.allocate(batch * h * sizeof(float));
+    expect(cpu.upload(bRes, std::as_bytes(std::span<const float>(resHc))).has_value(), "upload resHc");
+    expect(cpu.upload(bLo, std::as_bytes(std::span<const float>(loInject))).has_value(), "upload loInject");
+    expect(cpu.upload(bUpF32, std::as_bytes(std::span<const float>(upF32))).has_value(), "upload upF32");
+    expect(cpu.f32ToF16(bUpF16, bUpF32, upF32.size()).has_value(), "convert up weights to F16");
+    const compute::BufferId actDst = (batch == 1U) ? compute::invalidBufferId : bLoOnly;
+    expect(cpu.hcActivateLo(bLo, loDim, hc, batch, actDst).has_value(), "hcActivateLo succeeds");
+    const compute::BufferId loSrc = (batch == 1U) ? bLo : bLoOnly;
+    const std::size_t fusedStride = (batch == 1U) ? (loDim + hc) : loDim;
+    expect(cpu.matMatF32({ bGate, bUpF32, loSrc, hc * h, loDim, batch }).has_value(), "unfused matMatF32");
+    expect(cpu.hcCombineStreams({ bRef, bRes, bGate, hc, h, batch }).has_value(), "unfused hcCombineStreams");
+    expect(cpu.hcUpCombine({ bFused, bRes, bUpF16, loSrc, hc, h, loDim, fusedStride, batch }).has_value(), "fused hcUpCombine");
+    std::vector<float> ref(batch * h, 0.0F);
+    std::vector<float> fused(batch * h, 0.0F);
+    expect(cpu.download(bRef, std::as_writable_bytes(std::span<float>(ref))).has_value(), "download ref");
+    expect(cpu.download(bFused, std::as_writable_bytes(std::span<float>(fused))).has_value(), "download fused");
+    for (std::size_t i = 0U; i < ref.size(); ++i) {
+        expect(std::fabs(ref[i] - fused[i]) < 1e-4F, "fused FP16 hcUpCombine matches unfused path");
+    }
+    if (batch == 1U) {
+        checkHalfPrecisionHyperCombineInPlace(cpu, loInject, { bRes, bUpF16 }, ref);
+    }
+    for (const compute::BufferId id : { bRes, bLo, bLoOnly, bUpF32, bUpF16, bGate, bRef, bFused }) {
+        herald::runner::detail::releaseComputeBufferId(cpu, id);
+    }
+}
+
+/// @brief Verifies fused FP16 hyper-connection combine parity at `batch = 1` and `batch = 4` and fallback (`REQ-019-40`).
+/// @throws None (aborts via `expect` on assertion failure).
+/// @satisfies REQ-019-40
+void testHalfPrecisionHyperCombine()
+{
+    checkHalfPrecisionHyperCombineBatch(1U, 12U);
+    checkHalfPrecisionHyperCombineBatch(4U, 12U);
+    ColdMoeMockBackend mock(900ULL * 1024ULL * 1024ULL);
+    const std::expected<void, compute::ErrorCode> res = mock.hcUpCombine({ compute::invalidBufferId, compute::invalidBufferId, compute::invalidBufferId, compute::invalidBufferId, 4U, 16U, 8U, 8U, 1U });
+    expect(!res.has_value() && (res.error() == compute::ErrorCode::NotSupported), "mock signals NotSupported for fallback");
+}
+
+/// @brief Verifies `computePpDeviceBudgets` deducts recurrent snapshots plus `384 MiB` on stage 0 (`REQ-019-41`).
+/// @throws None (aborts via `expect` on assertion failure).
+/// @satisfies REQ-019-41
+void checkStageZeroSpecReserve()
+{
+    constexpr std::size_t miB                    = 1024ULL * 1024ULL;
+    const std::vector<std::byte> ggufBytes       = buildSyntheticQwen4ExpGguf();
+    const std::shared_ptr<ColdMoeMockBackend> m0 = std::make_shared<ColdMoeMockBackend>(13ULL * 1024ULL * miB);
+    const std::shared_ptr<ColdMoeMockBackend> m1 = std::make_shared<ColdMoeMockBackend>(16ULL * 1024ULL * miB);
+    herald::runner::Qwen4ExpRunnerOptions optsOff;
+    optsOff.maxConcurrent                                                                             = 1U;
+    optsOff.maxContextTokens                                                                          = 128U;
+    optsOff.enableMtp                                                                                 = false;
+    herald::runner::Qwen4ExpRunnerOptions optsSam                                                     = optsOff;
+    optsSam.specConfig                                                                                = speculative::NgramConfig { .kind = speculative::NgramKind::Sam, .n = 2U, .m = 8U, .minHits = 1U, .specK = 4U };
+    std::expected<std::unique_ptr<herald::runner::Qwen4ExpModelRunner>, herald::types::APIError> rOff = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(
+        ggufBytes, std::vector<std::shared_ptr<compute::Backend>> { m0, m1 }, optsOff);
+    expect(rOff.has_value(), "load synthetic qwen4exp on mock pair without spec");
+    std::size_t totalOff                                                                              = 0U;
+    const std::vector<std::size_t> bOff                                                               = herald::runner::RunnerInitOps::computePpDeviceBudgets(**rOff, totalOff);
+    std::expected<std::unique_ptr<herald::runner::Qwen4ExpModelRunner>, herald::types::APIError> rSam = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(
+        ggufBytes, std::vector<std::shared_ptr<compute::Backend>> { m0, m1 }, optsSam);
+    expect(rSam.has_value(), "load synthetic qwen4exp on mock pair with SAM spec");
+    std::size_t totalSam                = 0U;
+    const std::vector<std::size_t> bSam = herald::runner::RunnerInitOps::computePpDeviceBudgets(**rSam, totalSam);
+    expect((bOff.size() == 2U) && (bSam.size() == 2U), "PP budget vector has 2 entries");
+    expect((bOff[1] > bSam[1]) && ((bOff[0] - bSam[0]) == ((bOff[1] - bSam[1]) + (384ULL * miB))),
+        "speculative verify deducts snapshots plus extra 384 MiB on stage 0 only");
+    expect(m0->liveBufferCount() > 0U, "active mock runners own buffers before reset");
+    rOff->reset();
+    rSam->reset();
+    expect((m0->liveBufferCount() == 0U) && (m1->liveBufferCount() == 0U), "no mock spec reserve buffers leaked");
+}
+
+/// @brief Verifies display headroom and 96 MiB gate+up cold staging reserve (`REQ-019-41`).
+/// @throws None (aborts via `expect` on assertion failure).
+/// @satisfies REQ-019-41
+void testWave2PlacementAndReserves()
+{
+    constexpr std::size_t miB                      = 1024ULL * 1024ULL;
+    const std::shared_ptr<ColdMoeMockBackend> mock = std::make_shared<ColdMoeMockBackend>(13ULL * 1024ULL * miB);
+    const std::size_t baseRes                      = 784ULL * miB;
+    const std::size_t budget                       = herald::runner::RunnerInitOps::computeSinglePpDeviceBudget(*mock, 0U, 2U, baseRes);
+    expect(budget == (13ULL * 1024ULL * miB - baseRes - 384ULL * miB), "display-bearing GPU reserves 384 MiB headroom");
+    mock->setFreeBytes(16ULL * 1024ULL * miB);
+    const std::size_t cleanBudget = herald::runner::RunnerInitOps::computeSinglePpDeviceBudget(*mock, 0U, 2U, baseRes);
+    expect(cleanBudget == (16ULL * 1024ULL * miB - baseRes), "full-VRAM GPU adds zero display headroom");
+
+    herald::runner::BatchOps::DeviceSlot dev;
+    dev.backend = mock;
+    herald::runner::BatchOps::LayerWeights q2Layer;
+    q2Layer.moeOnDevice     = true;
+    q2Layer.coldExpertCount = 256U;
+    q2Layer.downExps.type   = gguf::TensorType::Q2_0;
+    mock->setFreeBytes(360ULL * miB);
+    const std::array<std::size_t, 3> q2Sizes { 128ULL * miB, 128ULL * miB, 112ULL * miB };
+    bool stageDown = true;
+    expect(herald::runner::BatchOps::ensureSingleColdSlot(dev, q2Layer, q2Sizes, stageDown) && (!stageDown), "256 MiB Q2_0 gate+up stages inside 360 MiB free VRAM");
+    for (const compute::BufferId id : { dev.stageGate[0], dev.stageUp[0], dev.stageDown[0] }) {
+        herald::runner::detail::releaseComputeBufferId(*mock, id);
+    }
+    expect(mock->liveBufferCount() == 0U, "no Wave 2 reserve test buffers leaked");
+    checkStageZeroSpecReserve();
+}
+
 /// @brief Entry point for Herald core server end-to-end tests (`REQ-001-01`..`REQ-021-01`).
 /// @return `EXIT_SUCCESS` when all assertions pass.
 /// @throws None (aborts via `expect` on assertion failure).
@@ -5909,6 +6088,8 @@ int main()
     testBufferedToolCallKeepAliveDisconnect();
     testModelDirAndUnfusedQwen4Exp();
     testWave2PrefillOptimisations();
+    testHalfPrecisionHyperCombine();
+    testWave2PlacementAndReserves();
     testLiveQwen35PioneerIfAvailable();
     std::cout << "herald_tests PASSED\n";
     return EXIT_SUCCESS;

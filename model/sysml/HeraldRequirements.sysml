@@ -1686,6 +1686,36 @@ package HeraldRequirements {
         subject multi_arch : MultiArchModelProfile;
     }
 
+    requirement def <'REQ-019-40'> Qwen4HalfPrecisionHyperCombine :> MultiArchitectureGGUFRequirement {
+        doc /* The runner shall dispatch fused half-precision hyper-connection stream combination when supported by the backend. */
+        @NormativeRef {
+            spec_name = "Qwen3.8-Flash-Next-GSQ-RCO-Coder";
+            clause = "Fused FP16 hyper-connection up-projection and stream combination";
+            uri = "https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF";
+        }
+        @NormativeRef {
+            spec_name = "Khronos OpenCL Specification";
+            clause = "OpenCL 1.2 §5.8 Executing Kernels";
+            uri = "https://registry.khronos.org/OpenCL/specs/3.0-unified/html/OpenCL_API.html";
+        }
+        subject multi_arch : MultiArchModelProfile;
+    }
+
+    requirement def <'REQ-019-41'> Qwen4StageZeroSpillPeerReserve :> MultiArchitectureGGUFRequirement {
+        doc /* The runner shall preserve stage-zero cold-staging, speculative-snapshot, and KV-growth headroom during pipeline budgeting and peer-vocabulary partitioning. */
+        @NormativeRef {
+            spec_name = "Qwen3.8-Flash-Next-GSQ-RCO-Coder";
+            clause = "Stage-zero cold-expert staging, speculative-snapshot, and KV-growth reserve during pipeline budgeting and peer vocabulary partitioning";
+            uri = "https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF";
+        }
+        @NormativeRef {
+            spec_name = "Khronos OpenCL Specification";
+            clause = "OpenCL 1.2 §5.8 Executing Kernels";
+            uri = "https://registry.khronos.org/OpenCL/specs/3.0-unified/html/OpenCL_API.html";
+        }
+        subject multi_arch : MultiArchModelProfile;
+    }
+
     requirement def <'REQ-023-05'> StartupModelDirectory :> ServerStartup {
         doc /* The server shall resolve a model directory path to its primary GGUF shard while excluding projector sidecars. */
         @NormativeRef {
@@ -1936,6 +1966,8 @@ package HeraldRequirements {
     dependency req019_37_standards from Qwen4TieredGroupedPrefill to Qwen38_Flash_Next_GSQ_RCO_Model, Khronos_OpenCL_Spec;
     dependency req019_38_standards from Qwen4AsyncColdExpertPrefetch to Qwen38_Flash_Next_GSQ_RCO_Model, Khronos_OpenCL_Spec;
     dependency req019_39_standards from Qwen4HalfPrecisionDenseFallback to Qwen38_Flash_Next_GSQ_RCO_Model, GGUF_v3_Spec;
+    dependency req019_40_standards from Qwen4HalfPrecisionHyperCombine to Qwen38_Flash_Next_GSQ_RCO_Model, Khronos_OpenCL_Spec;
+    dependency req019_41_standards from Qwen4StageZeroSpillPeerReserve to Qwen38_Flash_Next_GSQ_RCO_Model, Khronos_OpenCL_Spec;
     dependency req023_05_standards from StartupModelDirectory to POSIX_2024_Interface, GGUF_v3_Spec;
     dependency req019_25_standards from Qwen4TokenEmbeddingResidency to GGUF_v3_Spec;
     dependency req019_26_standards from Qwen4PipelinePageAdvice to LinuxPageAdvice;

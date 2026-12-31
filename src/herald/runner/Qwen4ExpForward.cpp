@@ -3,6 +3,30 @@
 
 namespace herald::runner {
 
+namespace {
+
+    /// @brief Attempts fused `F16` hyper-connection up-projection and stream combination (`REQ-019-40`).
+    /// @param[in,out] backend Compute backend owning the hyper-connection buffers.
+    /// @param[in] params Dimensions and buffer IDs for `hcUpCombine`.
+    /// @return `true` on fused completion, `false` on `NotSupported`, or an `APIError`.
+    /// @throws None (noexcept).
+    /// @satisfies REQ-019-40
+    [[nodiscard]] std::expected<bool, herald::types::APIError> tryHcUpCombineF16(
+        compute::Backend& backend,
+        const compute::HcUpCombineParams& params) noexcept
+    {
+        const std::expected<void, compute::ErrorCode> fr = backend.hcUpCombine(params);
+        if (fr.has_value()) {
+            return true;
+        }
+        if (fr.error() == compute::ErrorCode::NotSupported) {
+            return false;
+        }
+        return std::unexpected(detail::wrapCompute(fr).error());
+    }
+
+} // namespace
+
 /// @cond INTERNAL
 /// @brief Overlap independent vocabulary projections on the two pipeline queues.
 /// @details REQ-019-15 preserves token order in disjoint buffers until the sampler selects its reduction.
@@ -514,6 +538,17 @@ std::expected<void, herald::types::APIError> Qwen4ExpModelRunner::runHcMixPostNo
         }
         if (fr.error() != compute::ErrorCode::NotSupported) {
             return detail::wrapCompute(fr);
+        }
+    }
+    if (up.type == gguf::TensorType::F16) {
+        // REQ-019-40: fuse hcActivateLo + FP16 up-projection + stream combination to eliminate 97 launches/token.
+        const std::expected<bool, herald::types::APIError> fused = tryHcUpCombineF16(
+            *dev.backend, { dev.bufMixed, dev.bufHcIn, up.id, dev.bufHcLo, hc, h, loDim, loDim + hc, 1U, true });
+        if (!fused) {
+            return std::unexpected(fused.error());
+        }
+        if (*fused) {
+            return { };
         }
     }
     const std::expected<void, herald::types::APIError> act2 = detail::wrapCompute(dev.backend->hcActivateLo(dev.bufHcLo, loDim, hc));

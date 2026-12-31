@@ -303,6 +303,8 @@ package HeraldBlocks {
         assert satisfy requirement req019_37 : Qwen4TieredGroupedPrefill by multi_arch_model;
         assert satisfy requirement req019_38 : Qwen4AsyncColdExpertPrefetch by multi_arch_model;
         assert satisfy requirement req019_39 : Qwen4HalfPrecisionDenseFallback by multi_arch_model;
+        assert satisfy requirement req019_40 : Qwen4HalfPrecisionHyperCombine by multi_arch_model;
+        assert satisfy requirement req019_41 : Qwen4StageZeroSpillPeerReserve by multi_arch_model;
         assert satisfy requirement req023_05 : StartupModelDirectory by model_runner.platform;
         assert satisfy requirement req019_25 : Qwen4TokenEmbeddingResidency by multi_arch_model;
         assert satisfy requirement req019_26 : Qwen4PipelinePageAdvice by multi_arch_model;

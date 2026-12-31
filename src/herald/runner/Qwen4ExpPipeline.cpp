@@ -45,7 +45,10 @@ auto RunnerInitOps::computePpDeviceBudgets(
     // REQ-019-36: match actual ~395 MiB ensureBatchBuffers footprint at batchCap = 512 (784 KiB/tok).
     const std::size_t batchScratchEst  = batchCap * 784ULL * 1024ULL;
     const std::size_t recLayers        = (c.numLayers > qsaLayers) ? (c.numLayers - qsaLayers) : 0U;
-    const std::size_t specSnapPerLayer = (Qwen4ExpModelRunner::kMaxSpecBatch - 1U) * static_cast<std::size_t>(c.ssmTimeStepRank) * c.ssmStateSize * c.ssmStateSize * sizeof(float);
+    const std::size_t convDim          = (static_cast<std::size_t>(c.ssmGroupCount) * 2U + c.ssmTimeStepRank) * c.ssmStateSize;
+    const std::size_t convBytes        = (c.ssmConvKernel > 1U) ? (convDim * static_cast<std::size_t>(c.ssmConvKernel - 1U) * sizeof(float)) : 0U;
+    const std::size_t ssmBytes         = static_cast<std::size_t>(c.ssmTimeStepRank) * c.ssmStateSize * c.ssmStateSize * sizeof(float);
+    const std::size_t specSnapPerLayer = (Qwen4ExpModelRunner::kMaxSpecBatch - 1U) * (convBytes + ssmBytes);
     // REQ-019-01: only speculative verification allocates rollback snapshots.
     // Keep the KV, scratch and display margins independent of this decision.
     const bool verifyDrafts       = runner.m_options.enableMtp || !runner.m_options.dflashModelPath.empty() || runner.m_options.specConfig.enabled();
@@ -53,7 +56,9 @@ auto RunnerInitOps::computePpDeviceBudgets(
     // REQ-019-37: 384 MiB base reserve balances dual-GPU stage packing while dispHeadroom protects display GPUs.
     const std::size_t baseReserve = (384ULL * 1024ULL * 1024ULL) + batchScratchEst + specReserve;
     for (std::size_t d = 0; d < numDevices; ++d) {
-        budget[d] = computeSinglePpDeviceBudget(*runner.m_devices[d].backend, d, numDevices, baseReserve);
+        // REQ-019-41: stage 0 holds extra recurrent layers plus cold-staging and AMDGPU GART/scanout pins during speculative verify.
+        const std::size_t stage0SpecMargin = (verifyDrafts && (d == 0U) && (numDevices > 1U)) ? (384ULL * 1024ULL * 1024ULL) : 0ULL;
+        budget[d]                          = computeSinglePpDeviceBudget(*runner.m_devices[d].backend, d, numDevices, baseReserve + stage0SpecMargin);
         totalBudget += budget[d];
     }
     return budget;
@@ -135,13 +140,24 @@ auto RunnerInitOps::peerVocabularyRows(const Qwen4ExpModelRunner& runner, const 
     if ((first.kernelProfile != "amd/gfx1200") || (last.kernelProfile != "amd/gfx1200")) {
         return 0;
     }
+    bool stage0SpillsMoe = false;
     for (std::size_t i = 0; i < plan.layerDevice.size(); ++i) {
         if (plan.layerDevice[i] == 0U) {
             budget -= std::min(budget, fp.denseBytes[i]);
             if (plan.wantMoeOnDevice[i]) {
                 budget -= std::min(budget, fp.moeBytes[i]);
+            } else {
+                if (fp.moeSupported[i]) {
+                    stage0SpillsMoe = true;
+                }
             }
         }
+    }
+    // REQ-019-41: preserve 512 MiB stage-0 cold-staging and KV-growth headroom so peer
+    // vocabulary partitioning never oversubscribes physical VRAM into host GTT.
+    if (stage0SpillsMoe) {
+        constexpr std::size_t kColdStagingAndKvReserve = 512ULL * 1024ULL * 1024ULL;
+        budget -= std::min(budget, kColdStagingAndKvReserve);
     }
     return planPeerRows(runner.m_config, *type, fp.outputBytes, budget);
 }
