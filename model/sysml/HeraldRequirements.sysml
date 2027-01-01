@@ -835,6 +835,21 @@ package HeraldRequirements {
         subject reasoning : ReasoningExtractionProfile;
     }
 
+    requirement def <'REQ-016-06'> ReasoningToolCallBoundary :> ReasoningContentExtractionRequirement {
+        doc /* The thinking parser shall end active think blocks at confirmed tool-call headers. */
+        @NormativeRef {
+            spec_name = "Qwen3.8-Flash-Next-GSQ-RCO-Coder";
+            clause = "<think> reasoning delineation before <tool_call><function=...> invocation";
+            uri = "https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF";
+        }
+        @NormativeRef {
+            spec_name = "OpenAI Chat Completions API";
+            clause = "messages[].reasoning_content, choices[].message.tool_calls";
+            uri = "https://platform.openai.com/docs/api-reference/chat";
+        }
+        subject reasoning : ReasoningExtractionProfile;
+    }
+
     requirement def <'REQ-017'> HttpTransportErgonomicsRequirement {
         doc /* The server shall support CORS preflight, chunked request decoding, and persistent keep-alive. */
         @NormativeRef {
@@ -1716,6 +1731,26 @@ package HeraldRequirements {
         subject multi_arch : MultiArchModelProfile;
     }
 
+    requirement def <'REQ-019-42'> Qwen4TemplateSelection :> MultiArchitectureGGUFRequirement {
+        doc /* The runner shall select the Qwen3.8 ChatML prompt format whenever model metadata declares user-wrapped tool responses. */
+        @NormativeRef {
+            spec_name = "Qwen3.8-Flash-Next-GSQ-RCO-Coder";
+            clause = "tokenizer.chat_template (<tool_response>, xhigh reasoning instructions, <think>\\n generation prompt)";
+            uri = "https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF";
+        }
+        subject multi_arch : MultiArchModelProfile;
+    }
+
+    requirement def <'REQ-019-43'> Qwen4TurnBoundaryCheckpoints :> MultiArchitectureGGUFRequirement {
+        doc /* The runner shall capture prefix snapshots at ChatML turn boundaries preceding the trailing assistant generation prompt. */
+        @NormativeRef {
+            spec_name = "Qwen3.8-Flash-Next-GSQ-RCO-Coder";
+            clause = "ChatML <im_start> turn boundary prefix snapshot retention across multi-turn prompts";
+            uri = "https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF";
+        }
+        subject multi_arch : MultiArchModelProfile;
+    }
+
     requirement def <'REQ-023-05'> StartupModelDirectory :> ServerStartup {
         doc /* The server shall resolve a model directory path to its primary GGUF shard while excluding projector sidecars. */
         @NormativeRef {
@@ -1877,12 +1912,13 @@ package HeraldRequirements {
     dependency req015_02_standards from StructuredOutputDecoding to RFC8259_JSON;
     dependency req015_03_standards from StructuredOutputCompletion to RFC8259_JSON;
 
-    dependency req016_standards from ReasoningContentExtractionRequirement to OpenAIChatCompletionsSpec, Qwen35_ModelSpec, Qwen4_35B_A3B_Model, JSONSchemaDraft07;
+    dependency req016_standards from ReasoningContentExtractionRequirement to OpenAIChatCompletionsSpec, Qwen35_ModelSpec, Qwen4_35B_A3B_Model, JSONSchemaDraft07, Qwen38_Flash_Next_GSQ_RCO_Model;
     dependency req016_01_standards from ReasoningThinkingParser to Qwen35_ModelSpec;
     dependency req016_02_standards from ReasoningSerialisation to OpenAIChatCompletionsSpec;
     dependency req016_03_standards from ReasoningServerAccumulation to JSONSchemaDraft07;
     dependency req016_04_standards from ReasoningQwen35Integration to Qwen35_ModelSpec;
     dependency req016_05_standards from ReasoningQwen4ExpIntegration to Qwen4_35B_A3B_Model;
+    dependency req016_06_standards from ReasoningToolCallBoundary to Qwen38_Flash_Next_GSQ_RCO_Model, OpenAIChatCompletionsSpec;
 
     dependency req017_standards from HttpTransportErgonomicsRequirement to RFC9112_HTTP11, RFC9110_HTTPSemantics;
     dependency req017_01_standards from HttpTransportTcpFraming to RFC9112_HTTP11;
@@ -1968,6 +2004,8 @@ package HeraldRequirements {
     dependency req019_39_standards from Qwen4HalfPrecisionDenseFallback to Qwen38_Flash_Next_GSQ_RCO_Model, GGUF_v3_Spec;
     dependency req019_40_standards from Qwen4HalfPrecisionHyperCombine to Qwen38_Flash_Next_GSQ_RCO_Model, Khronos_OpenCL_Spec;
     dependency req019_41_standards from Qwen4StageZeroSpillPeerReserve to Qwen38_Flash_Next_GSQ_RCO_Model, Khronos_OpenCL_Spec;
+    dependency req019_42_standards from Qwen4TemplateSelection to Qwen38_Flash_Next_GSQ_RCO_Model;
+    dependency req019_43_standards from Qwen4TurnBoundaryCheckpoints to Qwen38_Flash_Next_GSQ_RCO_Model;
     dependency req023_05_standards from StartupModelDirectory to POSIX_2024_Interface, GGUF_v3_Spec;
     dependency req019_25_standards from Qwen4TokenEmbeddingResidency to GGUF_v3_Spec;
     dependency req019_26_standards from Qwen4PipelinePageAdvice to LinuxPageAdvice;

@@ -714,11 +714,14 @@ private:
     std::vector<float> m_hBatchPleKey; ///< `[B, hcDim]`.
     std::vector<float> m_hBatchPleVal; ///< `[B, hiddenDim]`.
 
-    /// @brief Downloads, packs, and LRU-caches the current model state after `prefixTokens` (`REQ-019-01`).
+    /// @brief Downloads, packs, and LRU-caches the current model state after `prefixTokens` (`REQ-019-01`, `REQ-019-43`).
     /// @param[in] prefixTokens Exact prompt token prefix already processed into device/host state.
+    /// @param[in] isSystemCheckpoint When `true`, preserves this slot as a reusable system prefix while free slots remain.
     /// @return Empty expected on success, or `APIError`.
     /// @throws std::bad_alloc if snapshot buffers fail to allocate.
-    [[nodiscard]] std::expected<void, herald::types::APIError> capturePrefixSnapshot(std::span<const std::uint32_t> prefixTokens);
+    [[nodiscard]] std::expected<void, herald::types::APIError> capturePrefixSnapshot(
+        std::span<const std::uint32_t> prefixTokens,
+        bool isSystemCheckpoint = false);
 
     /// @brief Restores a cached `PrefixSnapshot` into device and host state (`REQ-019-01`).
     /// @param[in] snap Cached snapshot to restore.

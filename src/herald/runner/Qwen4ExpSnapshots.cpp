@@ -1,4 +1,4 @@
-// REQ-019-03, REQ-008, REQ-019-01, REQ-021-02.
+// REQ-019-03, REQ-008, REQ-019-01, REQ-021-02, REQ-019-43.
 #include "StateOps.hpp"
 
 namespace herald::runner {
@@ -376,20 +376,26 @@ auto StateOps::findSnapshotOrParentIdx(
     return { false, parentIdx };
 }
 
-/// @brief Returns `true` when `parent` should be extended in-place rather than copied (`REQ-019-03`).
+/// @brief Returns `true` when `parent` should be extended in-place rather than copied (`REQ-019-03`, `REQ-019-43`).
+/// @satisfies REQ-019-43
 auto StateOps::shouldExtendInPlace(
     bool hasParent,
     std::size_t parentLen,
     std::size_t cacheSize,
-    std::size_t cacheSlots) noexcept -> bool
+    std::size_t cacheSlots,
+    bool parentIsSystem) noexcept -> bool
 {
     if (!hasParent) {
+        return false;
+    }
+    // REQ-019-43: preserve a shared system+tools checkpoint while free cache slots remain.
+    if (parentIsSystem && (cacheSize < cacheSlots)) {
         return false;
     }
     return (parentLen >= 4096ULL) || ((cacheSize >= cacheSlots) && (parentLen >= 256ULL));
 }
 
-/// @brief Commits staged snapshot data in-place or as a new LRU entry (`REQ-019-03`).
+/// @brief Commits staged snapshot data in-place or as a new LRU entry (`REQ-019-03`, `REQ-019-43`).
 auto StateOps::commitSnapshot(
     Qwen4ExpModelRunner& runner,
     std::span<const std::uint32_t> prefixTokens,
@@ -399,8 +405,9 @@ auto StateOps::commitSnapshot(
 {
     if (extendInPlace && (parent != nullptr)) {
         parent->tokens.assign(prefixTokens.begin(), prefixTokens.end());
-        parent->lastUsedTick = ++runner.m_prefixCacheTick;
-        parent->tokHistory   = runner.m_tokHistory;
+        parent->lastUsedTick       = ++runner.m_prefixCacheTick;
+        parent->tokHistory         = runner.m_tokHistory;
+        parent->isSystemCheckpoint = parent->isSystemCheckpoint && staging.isSystemCheckpoint;
         parent->convStates.swap(staging.convStates);
         parent->ssmStates.swap(staging.ssmStates);
         runner.m_stagingConvScratch = std::move(staging.convStates);
@@ -415,14 +422,15 @@ auto StateOps::commitSnapshot(
     }
     PrefixSnapshot snap;
     snap.tokens.assign(prefixTokens.begin(), prefixTokens.end());
-    snap.lastUsedTick     = ++runner.m_prefixCacheTick;
-    snap.tokHistory       = runner.m_tokHistory;
-    snap.convStates       = std::move(staging.convStates);
-    snap.ssmStates        = std::move(staging.ssmStates);
-    snap.pleConvHistories = std::move(staging.pleHistories);
-    snap.qsaRawRings      = std::move(staging.qsaRawRings);
-    snap.mtpLastHidden    = std::move(staging.mtpLastHidden);
-    snap.dflashSnap       = std::move(staging.dflashSnap);
+    snap.lastUsedTick       = ++runner.m_prefixCacheTick;
+    snap.tokHistory         = runner.m_tokHistory;
+    snap.isSystemCheckpoint = staging.isSystemCheckpoint;
+    snap.convStates         = std::move(staging.convStates);
+    snap.ssmStates          = std::move(staging.ssmStates);
+    snap.pleConvHistories   = std::move(staging.pleHistories);
+    snap.qsaRawRings        = std::move(staging.qsaRawRings);
+    snap.mtpLastHidden      = std::move(staging.mtpLastHidden);
+    snap.dflashSnap         = std::move(staging.dflashSnap);
     populateSnapCaches(snap, parent, staging);
     snap.totalBytes = computeSnapBytes(snap);
     if (runner.m_prefixCache.size() >= runner.m_options.prefixCacheSlots) {

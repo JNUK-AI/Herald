@@ -477,20 +477,24 @@ std::expected<void, herald::types::APIError> Qwen4ExpModelRunner::flushDflashTap
     return m_dflash->injectTargetFeatures(outDev.bufDflashConcat, count, startPos);
 }
 
-std::expected<void, herald::types::APIError> Qwen4ExpModelRunner::capturePrefixSnapshot(std::span<const std::uint32_t> prefixTokens)
+std::expected<void, herald::types::APIError> Qwen4ExpModelRunner::capturePrefixSnapshot(
+    std::span<const std::uint32_t> prefixTokens,
+    bool isSystemCheckpoint)
 {
     if ((m_options.prefixCacheSlots == 0) || prefixTokens.empty()) {
         return { };
     }
     const std::pair<bool, std::size_t> hit = StateOps::findSnapshotOrParentIdx(*this, prefixTokens);
     if (hit.first) {
-        m_prefixCache[hit.second].lastUsedTick = ++m_prefixCacheTick;
+        m_prefixCache[hit.second].lastUsedTick       = ++m_prefixCacheTick;
+        m_prefixCache[hit.second].isSystemCheckpoint = std::max(m_prefixCache[hit.second].isSystemCheckpoint, isSystemCheckpoint);
         return { };
     }
     PrefixSnapshot* parent            = (hit.second < m_prefixCache.size()) ? &m_prefixCache[hit.second] : nullptr;
     const std::size_t parentLen       = (parent != nullptr) ? parent->tokens.size() : 0;
     const StateOps::SnapshotDims dims = StateOps::computeDims(*this, prefixTokens.size(), parentLen, parent != nullptr);
     StateOps::CaptureStaging staging;
+    staging.isSystemCheckpoint                              = isSystemCheckpoint;
     const std::expected<void, herald::types::APIError> trOk = StateOps::captureAllTrunkLayers(*this, dims, staging);
     if (!trOk) {
         StateOps::recycleCaptureScratch(*this, staging);
@@ -509,7 +513,8 @@ std::expected<void, herald::types::APIError> Qwen4ExpModelRunner::capturePrefixS
         }
         staging.dflashSnap.emplace(std::move(*dfSnap));
     }
-    const bool extendInPlace = StateOps::shouldExtendInPlace(parent != nullptr, parentLen, m_prefixCache.size(), m_options.prefixCacheSlots);
+    const bool parentIsSys   = (parent != nullptr) && parent->isSystemCheckpoint;
+    const bool extendInPlace = StateOps::shouldExtendInPlace(parent != nullptr, parentLen, m_prefixCache.size(), m_options.prefixCacheSlots, parentIsSys);
     StateOps::commitSnapshot(*this, prefixTokens, parent, extendInPlace, staging);
     std::size_t totalBytes = 0;
     for (const PrefixSnapshot& s : m_prefixCache) {

@@ -1,4 +1,4 @@
-// REQ-001-01, REQ-004-02, REQ-007-01, REQ-010.
+// REQ-001-01, REQ-004-02, REQ-007-01, REQ-010, REQ-016-06.
 #include "RequestRouting.hpp"
 #include "StrictSchema.hpp"
 
@@ -78,6 +78,28 @@ namespace {
         return { };
     }
 
+    /// @brief Parses optional `reasoning_content` on a history message (`REQ-016-06`).
+    /// @param[in] item Message JSON object.
+    /// @param[in,out] msg Destination chat message.
+    /// @return Empty expected on success, or `400` `APIError`.
+    /// @throws std::bad_alloc if copying reasoning text fails.
+    /// @satisfies REQ-016-06
+    [[nodiscard]] std::expected<void, herald::types::APIError> parseMessageReasoning(
+        const json::Value& item,
+        herald::types::ChatMessage& msg)
+    {
+        const json::Value* const rcNode = item.find("reasoning_content");
+        if ((rcNode == nullptr) || rcNode->isNull()) {
+            return { };
+        }
+        if (!rcNode->isString()) {
+            return std::unexpected(makeParamError("Message 'reasoning_content' must be a string or null", "invalid_type", "messages"));
+        }
+        msg.reasoningContent = rcNode->asString();
+        return { };
+    }
+
+    /// @brief Parses one validated message object into `ChatMessage` (`REQ-004-02`, `REQ-013-02`, `REQ-016-06`).
     /// @param[in] item Message JSON object.
     /// @return Parsed `ChatMessage` or `400` `APIError`.
     /// @throws std::bad_alloc if string or vector allocation fails.
@@ -97,6 +119,10 @@ namespace {
         const json::Value* const tcIdNode = item.find("tool_call_id");
         if ((tcIdNode != nullptr) && !tcIdNode->isNull()) {
             msg.toolCallId = tcIdNode->asString();
+        }
+        const std::expected<void, herald::types::APIError> rcOk = parseMessageReasoning(item, msg);
+        if (!rcOk) {
+            return std::unexpected(rcOk.error());
         }
         const std::expected<void, herald::types::APIError> tcsOk = parseMessageToolCalls(item, msg.toolCalls);
         if (!tcsOk) {

@@ -1,6 +1,6 @@
 #pragma once
 
-// REQ-006-01, REQ-009, REQ-013-01, REQ-016-01.
+// REQ-006-01, REQ-009, REQ-013-01, REQ-016-01, REQ-019-42.
 #include "herald/types/ToolCalling.hpp"
 
 #include "json/Parser.hpp"
@@ -201,18 +201,14 @@ inline void appendToolCallXml(const ToolCall& call, std::string& out)
     return 2;
 }
 
-/// @brief Appends Qwen3.5 tool-calling system preamble when tools are active (`REQ-013-01`).
+/// @brief Appends the shared Qwen `# Tools` XML directive body onto `out` (`REQ-019-42`).
 /// @param[in] request Chat completion request holding tools and tool choice.
-/// @param[in] mergedSystem Optional merged system text.
 /// @param[in,out] out Destination prompt string.
 /// @throws std::bad_alloc if string allocation fails.
-/// @satisfies REQ-013-04
-inline void appendQwen35ToolsSystem(
-    const ChatCompletionRequest& request,
-    std::string_view mergedSystem,
-    std::string& out)
+/// @satisfies REQ-019-42
+inline void appendQwenToolsDirectiveBody(const ChatCompletionRequest& request, std::string& out)
 {
-    out.append("<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>");
+    out.append("# Tools\n\nYou have access to the following functions:\n\n<tools>");
     for (const ToolDefinition& tool : request.tools) {
         out.push_back('\n');
         out.append(tool.rawJson);
@@ -238,6 +234,21 @@ inline void appendQwen35ToolsSystem(
         // Auto/none tool choice emits no extra mandatory-call directive.
     }
     out.append("</IMPORTANT>");
+}
+
+/// @brief Appends Qwen3.5 tool-calling system preamble when tools are active (`REQ-013-01`).
+/// @param[in] request Chat completion request holding tools and tool choice.
+/// @param[in] mergedSystem Optional merged system text.
+/// @param[in,out] out Destination prompt string.
+/// @throws std::bad_alloc if string allocation fails.
+/// @satisfies REQ-013-04
+inline void appendQwen35ToolsSystem(
+    const ChatCompletionRequest& request,
+    std::string_view mergedSystem,
+    std::string& out)
+{
+    out.append("<|im_start|>system\n");
+    appendQwenToolsDirectiveBody(request, out);
     if (!mergedSystem.empty()) {
         out.append("\n\n");
         out.append(mergedSystem);
@@ -254,6 +265,14 @@ inline void appendQwen35ToolsSystem(
 inline void appendQwen35AssistantMessage(const ChatMessage& msg, std::string_view content, std::string& out)
 {
     out.append("<|im_start|>assistant\n");
+    if (msg.reasoningContent.has_value()) {
+        const std::string_view trimmedReasoning = trimWs(*msg.reasoningContent);
+        if (!trimmedReasoning.empty()) {
+            out.append("<think>\n");
+            out.append(trimmedReasoning);
+            out.append("\n</think>\n\n");
+        }
+    }
     out.append(content);
     for (std::size_t tcIdx = 0; tcIdx < msg.toolCalls.size(); ++tcIdx) {
         if ((tcIdx == 0) && !content.empty()) {
@@ -401,6 +420,182 @@ inline void appendQwen4Message(const ChatMessage& msg, std::string& out)
         out.append("<|im_start|>tool\n");
         out.append(rawContent);
         out.append("\n<|im_end|>\n");
+    }
+}
+
+/// @brief Merges all leading system messages for Qwen3.8 ChatML prompts (`REQ-019-42`).
+/// @param[in] msgs Conversation messages.
+/// @param[out] mergedSystem Output newline-joined system text.
+/// @return Count of leading system messages consumed.
+/// @throws std::bad_alloc if string allocation fails.
+/// @satisfies REQ-019-42
+[[nodiscard]] inline std::size_t mergeAllLeadingSystem(
+    const std::vector<ChatMessage>& msgs,
+    std::string& mergedSystem)
+{
+    std::size_t count = 0;
+    while ((count < msgs.size()) && (msgs[count].role == MessageRole::System)) {
+        const std::string_view text = trimWs(msgs[count].content);
+        if (!text.empty()) {
+            if (!mergedSystem.empty()) {
+                mergedSystem.push_back('\n');
+            }
+            mergedSystem.append(text);
+        }
+        ++count;
+    }
+    return count;
+}
+
+/// @brief Resolves Qwen3.8 thinking enablement and system instruction text (`REQ-019-42`).
+/// @param[in] request Chat completion request.
+/// @param[in] enableThinking Default toggle when `reasoningEffort` is absent.
+/// @return Pair of `{startsInThinking, reasoningInstructionText}`.
+/// @throws None (noexcept).
+/// @satisfies REQ-019-42
+[[nodiscard]] inline std::pair<bool, std::string_view> resolveQwen38Thinking(
+    const ChatCompletionRequest& request,
+    bool enableThinking) noexcept
+{
+    static constexpr std::string_view xhighInst {
+        "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer."
+    };
+    static constexpr std::string_view lowInst {
+        "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration."
+    };
+    if (request.responseFormat.strict || (request.enableThinking.has_value() && !*request.enableThinking)) {
+        return { false, { } };
+    }
+    if (!request.reasoningEffort.has_value()) {
+        return enableThinking ? std::pair<bool, std::string_view> { true, xhighInst } : std::pair<bool, std::string_view> { false, { } };
+    }
+    const std::string_view effort = *request.reasoningEffort;
+    if ((effort == "off") || (effort == "none")) {
+        return { false, { } };
+    }
+    if ((effort == "low") || (effort == "minimal")) {
+        return { true, lowInst };
+    }
+    if (effort == "medium") {
+        return { true, { } };
+    }
+    return { true, xhighInst };
+}
+
+/// @brief Emits Qwen3.8's single merged `<|im_start|>system` turn (`REQ-019-42`).
+/// @param[in] request Chat completion request.
+/// @param[in] reasoningInst Optional reasoning effort instruction sentence.
+/// @param[in] mergedSystem Merged leading system text.
+/// @param[in] toolsActive `true` when tool definitions are injected.
+/// @param[in,out] out Destination prompt string.
+/// @throws std::bad_alloc if string allocation fails.
+/// @satisfies REQ-019-42
+inline void appendQwen38SystemTurn(
+    const ChatCompletionRequest& request,
+    std::string_view reasoningInst,
+    std::string_view mergedSystem,
+    bool toolsActive,
+    std::string& out)
+{
+    if (!toolsActive && reasoningInst.empty() && mergedSystem.empty()) {
+        return;
+    }
+    out.append("<|im_start|>system\n");
+    if (!reasoningInst.empty()) {
+        out.append(reasoningInst);
+        if (toolsActive || !mergedSystem.empty()) {
+            out.append("\n\n");
+        }
+    }
+    if (toolsActive) {
+        appendQwenToolsDirectiveBody(request, out);
+        if (!mergedSystem.empty()) {
+            out.append("\n\n");
+        }
+    }
+    out.append(mergedSystem);
+    out.append("<|im_end|>\n");
+}
+
+/// @brief Appends one Qwen3.8 assistant message with `<think>\n...\n</think>\n\n` and XML tool calls (`REQ-019-42`).
+/// @param[in] msg Assistant chat message.
+/// @param[in] rawContent Trimmed message text.
+/// @param[in,out] out Destination prompt string.
+/// @throws std::bad_alloc if string allocation fails.
+/// @satisfies REQ-019-42
+inline void appendQwen38AssistantMessage(const ChatMessage& msg, std::string_view rawContent, std::string& out)
+{
+    std::string_view reasoning;
+    std::string_view content = rawContent;
+    if (msg.reasoningContent.has_value()) {
+        reasoning = trimWs(*msg.reasoningContent);
+    } else {
+        const std::size_t closePos = content.find(closeThinkTag);
+        if (closePos != std::string_view::npos) {
+            std::string_view prefix   = content.substr(0, closePos);
+            const std::size_t openPos = prefix.rfind(openThinkTag);
+            if (openPos != std::string_view::npos) {
+                prefix.remove_prefix(openPos + openThinkTag.size());
+            }
+            reasoning = trimWs(prefix);
+            content   = trimWs(content.substr(closePos + closeThinkTag.size()));
+        }
+    }
+    out.append("<|im_start|>assistant\n<think>\n");
+    out.append(reasoning);
+    out.append("\n</think>\n\n");
+    out.append(content);
+    for (std::size_t tcIdx = 0; tcIdx < msg.toolCalls.size(); ++tcIdx) {
+        if ((tcIdx == 0) && !content.empty()) {
+            out.append("\n\n");
+        } else if (tcIdx > 0) {
+            out.push_back('\n');
+        } else {
+            // First tool call without prior assistant text needs no leading separator.
+        }
+        appendToolCallXml(msg.toolCalls[tcIdx], out);
+    }
+    out.append("<|im_end|>\n");
+}
+
+/// @brief Appends one Qwen3.8 conversation message using `<tool_response>` user turns (`REQ-019-42`).
+/// @param[in] msgs Full message slice.
+/// @param[in] idx Index of the message to render.
+/// @param[in] numSys Count of consumed leading system messages.
+/// @param[in,out] out Destination prompt string.
+/// @throws std::bad_alloc if string allocation fails.
+/// @satisfies REQ-019-42
+inline void appendQwen38Message(
+    const std::vector<ChatMessage>& msgs,
+    std::size_t idx,
+    std::size_t numSys,
+    std::string& out)
+{
+    const ChatMessage& msg = msgs[idx];
+    if (msg.role == MessageRole::System) {
+        return;
+    }
+    const std::string_view content = msg.contentIsNull ? std::string_view { } : trimWs(msg.content);
+    if (msg.role == MessageRole::User) {
+        out.append("<|im_start|>user\n");
+        out.append(content);
+        out.append("<|im_end|>\n");
+        return;
+    }
+    if (msg.role == MessageRole::Assistant) {
+        appendQwen38AssistantMessage(msg, content, out);
+        return;
+    }
+    if (msg.role == MessageRole::Tool) {
+        if (!((idx > numSys) && (msgs[idx - 1].role == MessageRole::Tool))) {
+            out.append("<|im_start|>user");
+        }
+        out.append("\n<tool_response>\n");
+        out.append(content);
+        out.append("\n</tool_response>");
+        if (!((idx + 1 < msgs.size()) && (msgs[idx + 1].role == MessageRole::Tool))) {
+            out.append("<|im_end|>\n");
+        }
     }
 }
 

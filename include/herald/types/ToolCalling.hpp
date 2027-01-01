@@ -34,6 +34,20 @@ struct FormattedChatPrompt {
     const ChatCompletionRequest& request,
     bool enableThinking);
 
+/// @brief Formats an OpenAI `ChatCompletionRequest` using Qwen3.8's native `chat_template` (`REQ-019-42`).
+/// @details Merges all leading system messages into one `<|im_start|>system` block, emits Qwen3.8's
+///          `xhigh`/`low` reasoning effort instructions and `# Tools` XML directive, replays
+///          assistant `<think>\n...\n</think>\n\n` blocks, wraps consecutive `role: "tool"` turns
+///          inside `<|im_start|>user\n<tool_response>...</tool_response>`, and opens
+///          `<|im_start|>assistant\n<think>\n` (or `<think>\n\n</think>\n\n` when thinking is off).
+/// @param[in] request Validated chat completion request.
+/// @param[in] enableThinking Leaves `<think>\n` open when `true`; closes empty block when `false`.
+/// @return `FormattedChatPrompt` with system and history checkpoint byte offsets.
+/// @throws std::bad_alloc if constructing prompt strings fails.
+[[nodiscard]] FormattedChatPrompt formatQwen38ChatPrompt(
+    const ChatCompletionRequest& request,
+    bool enableThinking);
+
 /// @brief Formats an OpenAI `ChatCompletionRequest` using Qwen4's native `chat_template` (`REQ-013-01`, `REQ-016-01`, `REQ-019-01`).
 /// @details Emits `<|im_start|>system\nReasoning effort is set to <effort>.` (plus `# Tools` and
 ///          `<tools>...</tools>` when tools are active), renders assistant history with
@@ -109,12 +123,15 @@ private:
 /// @satisfies REQ-016-01
 class StreamingThinkingParser {
 public:
-    /// @brief Constructs a streaming thinking-block parser (`REQ-016-01`).
+    /// @brief Constructs a streaming thinking-block parser (`REQ-016-01`, `REQ-016-06`).
     /// @param[in] startInThinking `true` when the prompt already opened `<think>\n`.
+    /// @param[in] closeOnToolCall `true` when active tools permit `<tool_call>` to close `<think>` implicitly.
     /// @throws None (noexcept).
-    explicit StreamingThinkingParser(bool startInThinking) noexcept
+    explicit StreamingThinkingParser(bool startInThinking, bool closeOnToolCall = false) noexcept
         : m_phase(startInThinking ? Phase::InThinking : Phase::DetectOpen)
         , m_thinkingEnded(false)
+        , m_closeOnToolCall(closeOnToolCall)
+        , m_closedByToolCall(false)
     {
     }
 
@@ -150,8 +167,10 @@ private:
     };
 
     Phase m_phase { Phase::Content }; ///< Current parser phase.
-    bool m_thinkingEnded { false }; ///< `true` once `</think>` has been matched.
-    std::string m_pending; ///< Partial tag prefix buffer (at most 7 bytes).
+    bool m_thinkingEnded { false }; ///< `true` once `</think>` or a confirmed tool header has closed reasoning.
+    bool m_closeOnToolCall { false }; ///< `true` when confirmed `<tool_call>` headers terminate active thinking (`REQ-016-06`).
+    bool m_closedByToolCall { false }; ///< `true` after implicit tool-call exit until any stray `</think>` is absorbed.
+    std::string m_pending; ///< Partial tag prefix buffer.
 };
 
 } // namespace herald::types

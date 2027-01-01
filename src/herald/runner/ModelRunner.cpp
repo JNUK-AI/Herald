@@ -96,7 +96,7 @@ namespace {
     {
         const std::uint64_t limit = request.maxTokens.value_or(static_cast<std::uint64_t>(fullTokens.size()));
         const bool toolsActive    = !request.tools.empty() && (request.toolChoiceMode != herald::types::ToolChoiceMode::None);
-        herald::types::StreamingThinkingParser thinkingParser(false);
+        herald::types::StreamingThinkingParser thinkingParser(false, toolsActive);
         std::optional<herald::types::StreamingToolCallParser> toolParser;
         if (toolsActive) {
             toolParser.emplace(request.tools, "det");

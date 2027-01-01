@@ -48,6 +48,8 @@ struct DecodeOps {
         std::string fullText;
         std::optional<std::chrono::steady_clock::time_point> decodeStart;
         std::size_t startPos { 0 };
+        std::size_t systemPrefixToks { 0 };
+        std::size_t historyPrefixToks { 0 };
         std::size_t pos { 0 };
         std::uint64_t maxNew { 0 };
         std::uint64_t prefillUs { 0 };
@@ -109,6 +111,9 @@ struct DecodeOps {
     [[nodiscard]] static std::expected<void, herald::types::APIError> joinAndCheckPipeStages(Qwen4ExpModelRunner& runner, std::thread& s1Thread, const std::expected<void, herald::types::APIError>& s1Res, const std::expected<void, herald::types::APIError>& s0Res);
     [[nodiscard]] static std::expected<void, herald::types::APIError> drive2GpuPipeChunks(Qwen4ExpModelRunner& runner, SessionCtx& ctx, const std::vector<PipeChunk>& chunks, std::pair<std::size_t, std::size_t> splitChunk);
     [[nodiscard]] static std::expected<std::size_t, herald::types::APIError> advancePrefillSpan(Qwen4ExpModelRunner& runner, SessionCtx& ctx, std::pair<bool, std::size_t> pipe, std::pair<std::size_t, std::size_t> curSpanEnd, std::size_t maxChunk);
+    [[nodiscard]] static std::size_t lookupBoundaryTokens(const Qwen4ExpModelRunner& runner, std::size_t charOffset) noexcept;
+    [[nodiscard]] static std::expected<void, herald::types::APIError> prefillToLimit(Qwen4ExpModelRunner& runner, SessionCtx& ctx, std::pair<bool, std::size_t> pipe, std::pair<std::size_t, std::size_t> curLimit, std::size_t maxChunk);
+    [[nodiscard]] static std::expected<std::size_t, herald::types::APIError> captureBoundaryIfNeeded(Qwen4ExpModelRunner& runner, SessionCtx& ctx, std::pair<bool, std::size_t> pipe, std::pair<std::size_t, std::size_t> curAndMax, std::pair<std::size_t, bool> boundaryAndSys);
     [[nodiscard]] static std::expected<void, herald::types::APIError> runPromptPrefill(Qwen4ExpModelRunner& runner, SessionCtx& ctx);
     [[nodiscard]] static std::expected<void, herald::types::APIError> runSinglePrefillChunk(Qwen4ExpModelRunner& runner, SessionCtx& ctx, std::size_t cur, std::size_t end);
 

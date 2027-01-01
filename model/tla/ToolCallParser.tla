@@ -14,10 +14,13 @@ EXTENDS Naturals, Sequences, TLC
 CONSTANT MaxSteps
 
 Modes == {"Outside", "InToolCall", "Flushed"}
+ThinkPhases == {"InThinking", "Content"}
 BufKinds == {"none", "prose", "markup_incomplete", "markup_complete"}
-EventKinds == {"content_text", "tool_call", "leaked_tool_markup"}
+EventKinds == {"reasoning_text", "content_text", "tool_call", "leaked_tool_markup", "leaked_tool_in_reasoning", "leaked_close_think"}
 
 VARIABLES
+    think_phase,
+    closed_by_tool,
     mode,
     buf_kind,
     emitted,
@@ -25,9 +28,11 @@ VARIABLES
     complete_blocks_closed,
     tool_calls_emitted
 
-vars == <<mode, buf_kind, emitted, steps, complete_blocks_closed, tool_calls_emitted>>
+vars == <<think_phase, closed_by_tool, mode, buf_kind, emitted, steps, complete_blocks_closed, tool_calls_emitted>>
 
 Init ==
+    /\ think_phase \in ThinkPhases
+    /\ closed_by_tool = FALSE
     /\ mode = "Outside"
     /\ buf_kind = "none"
     /\ emitted = <<>>
@@ -35,20 +40,58 @@ Init ==
     /\ complete_blocks_closed = 0
     /\ tool_calls_emitted = 0
 
+FeedReasoningText ==
+    /\ think_phase = "InThinking"
+    /\ mode = "Outside"
+    /\ steps < MaxSteps
+    /\ emitted' = Append(emitted, "reasoning_text")
+    /\ steps' = steps + 1
+    /\ UNCHANGED <<think_phase, closed_by_tool, mode, buf_kind, complete_blocks_closed, tool_calls_emitted>>
+
+FeedCloseThink ==
+    /\ think_phase = "InThinking"
+    /\ mode = "Outside"
+    /\ steps < MaxSteps
+    /\ think_phase' = "Content"
+    /\ steps' = steps + 1
+    /\ UNCHANGED <<closed_by_tool, mode, buf_kind, emitted, complete_blocks_closed, tool_calls_emitted>>
+
+FeedOpenToolFromThinking ==
+    /\ think_phase = "InThinking"
+    /\ mode = "Outside"
+    /\ steps < MaxSteps
+    /\ think_phase' = "Content"
+    /\ closed_by_tool' = TRUE
+    /\ mode' = "InToolCall"
+    /\ buf_kind' = "markup_incomplete"
+    /\ steps' = steps + 1
+    /\ UNCHANGED <<emitted, complete_blocks_closed, tool_calls_emitted>>
+
+FeedStrayCloseThink ==
+    /\ think_phase = "Content"
+    /\ mode = "Outside"
+    /\ closed_by_tool = TRUE
+    /\ steps < MaxSteps
+    /\ closed_by_tool' = FALSE
+    /\ steps' = steps + 1
+    /\ UNCHANGED <<think_phase, mode, buf_kind, emitted, complete_blocks_closed, tool_calls_emitted>>
+
 FeedPlainText ==
+    /\ think_phase = "Content"
     /\ mode = "Outside"
     /\ steps < MaxSteps
     /\ emitted' = Append(emitted, "content_text")
     /\ steps' = steps + 1
-    /\ UNCHANGED <<mode, buf_kind, complete_blocks_closed, tool_calls_emitted>>
+    /\ UNCHANGED <<think_phase, closed_by_tool, mode, buf_kind, complete_blocks_closed, tool_calls_emitted>>
 
 FeedOpenTool ==
+    /\ think_phase = "Content"
     /\ mode = "Outside"
     /\ steps < MaxSteps
     /\ mode' = "InToolCall"
     /\ buf_kind' = "none"
     /\ steps' = steps + 1
-    /\ UNCHANGED <<emitted, complete_blocks_closed, tool_calls_emitted>>
+    /\ UNCHANGED <<think_phase, closed_by_tool, emitted, complete_blocks_closed, tool_calls_emitted>>
 
 FeedToolProse ==
     /\ mode = "InToolCall"
@@ -56,7 +99,7 @@ FeedToolProse ==
     /\ steps < MaxSteps
     /\ buf_kind' = "prose"
     /\ steps' = steps + 1
-    /\ UNCHANGED <<mode, emitted, complete_blocks_closed, tool_calls_emitted>>
+    /\ UNCHANGED <<think_phase, closed_by_tool, mode, emitted, complete_blocks_closed, tool_calls_emitted>>
 
 FeedToolMarkupStart ==
     /\ mode = "InToolCall"
@@ -64,7 +107,7 @@ FeedToolMarkupStart ==
     /\ steps < MaxSteps
     /\ buf_kind' = "markup_incomplete"
     /\ steps' = steps + 1
-    /\ UNCHANGED <<mode, emitted, complete_blocks_closed, tool_calls_emitted>>
+    /\ UNCHANGED <<think_phase, closed_by_tool, mode, emitted, complete_blocks_closed, tool_calls_emitted>>
 
 FeedToolMarkupComplete ==
     /\ mode = "InToolCall"
@@ -72,7 +115,7 @@ FeedToolMarkupComplete ==
     /\ steps < MaxSteps
     /\ buf_kind' = "markup_complete"
     /\ steps' = steps + 1
-    /\ UNCHANGED <<mode, emitted, complete_blocks_closed, tool_calls_emitted>>
+    /\ UNCHANGED <<think_phase, closed_by_tool, mode, emitted, complete_blocks_closed, tool_calls_emitted>>
 
 (* Abandoned/restarted <tool_call><function= header before </function>. *)
 FeedAbandonedRestart ==
@@ -81,7 +124,7 @@ FeedAbandonedRestart ==
     /\ steps < MaxSteps
     /\ buf_kind' = "markup_incomplete"
     /\ steps' = steps + 1
-    /\ UNCHANGED <<mode, emitted, complete_blocks_closed, tool_calls_emitted>>
+    /\ UNCHANGED <<think_phase, closed_by_tool, mode, emitted, complete_blocks_closed, tool_calls_emitted>>
 
 (* Consecutive <tool_call><function= where the first block omitted </tool_call>. *)
 FeedConsecutiveOpenAfterComplete ==
@@ -93,7 +136,7 @@ FeedConsecutiveOpenAfterComplete ==
     /\ tool_calls_emitted' = tool_calls_emitted + 1
     /\ buf_kind' = "none"
     /\ steps' = steps + 1
-    /\ UNCHANGED <<mode>>
+    /\ UNCHANGED <<think_phase, closed_by_tool, mode>>
 
 FeedCloseTool ==
     /\ mode = "InToolCall"
@@ -109,6 +152,7 @@ FeedCloseTool ==
     /\ mode' = "Outside"
     /\ buf_kind' = "none"
     /\ steps' = steps + 1
+    /\ UNCHANGED <<think_phase, closed_by_tool>>
 
 FlushEOF ==
     /\ mode \in {"Outside", "InToolCall"}
@@ -122,13 +166,17 @@ FlushEOF ==
             ELSE /\ UNCHANGED <<emitted, complete_blocks_closed, tool_calls_emitted>>
     /\ mode' = "Flushed"
     /\ buf_kind' = "none"
-    /\ UNCHANGED <<steps>>
+    /\ UNCHANGED <<steps, think_phase, closed_by_tool>>
 
 StutterFlushed ==
     /\ mode = "Flushed"
     /\ UNCHANGED vars
 
 Next ==
+    \/ FeedReasoningText
+    \/ FeedCloseThink
+    \/ FeedOpenToolFromThinking
+    \/ FeedStrayCloseThink
     \/ FeedPlainText
     \/ FeedOpenTool
     \/ FeedToolProse
@@ -145,6 +193,8 @@ Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
 (* -------------------- Safety Invariants -------------------- *)
 
 TypeOK ==
+    /\ think_phase \in ThinkPhases
+    /\ closed_by_tool \in BOOLEAN
     /\ mode \in Modes
     /\ buf_kind \in BufKinds
     /\ \A i \in 1..Len(emitted) : emitted[i] \in EventKinds
@@ -153,7 +203,8 @@ TypeOK ==
     /\ tool_calls_emitted \in 0..MaxSteps
 
 NoToolMarkupLeakInv ==
-    \A i \in 1..Len(emitted) : emitted[i] /= "leaked_tool_markup"
+    \A i \in 1..Len(emitted) :
+        emitted[i] \notin {"leaked_tool_markup", "leaked_tool_in_reasoning", "leaked_close_think"}
 
 CompleteToolCallsRecoveredInv ==
     tool_calls_emitted = complete_blocks_closed

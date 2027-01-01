@@ -466,6 +466,7 @@ protected:
         std::vector<std::vector<std::byte>> qsaPoolCaches; ///< QSA `idxKPoolCache` bytes per QSA layer/shard (`REQ-019-01`).
         std::optional<DFlash2Drafter::Snapshot> dflashSnap; ///< Optional DFlash2 sliding-window KV snapshot (`REQ-021-02`).
         std::size_t totalBytes { 0 }; ///< Total resident host bytes for this snapshot.
+        bool isSystemCheckpoint { false }; ///< Prevents conversation extension from overwriting a cached system prefix (`REQ-019-43`).
     };
 
     /// @brief Character-to-token boundary marker at a ChatML `<|im_start|>` delimiter (`REQ-019-07`).

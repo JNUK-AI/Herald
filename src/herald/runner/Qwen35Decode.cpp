@@ -381,12 +381,13 @@ std::expected<herald::types::TokenUsage, herald::types::APIError> Qwen35ModelRun
 {
     std::lock_guard<std::mutex> lock(m_execMutex);
     const bool effectiveThinking                       = !request.responseFormat.strict && request.enableThinking.value_or(m_options.enableThinking);
+    const bool toolsActive                             = !request.tools.empty() && (request.toolChoiceMode != herald::types::ToolChoiceMode::None);
     const herald::types::FormattedChatPrompt formatted = herald::types::formatQwen35ChatPrompt(request, effectiveThinking);
     GenerateCtx ctx;
     ctx.request        = &request;
     ctx.onToken        = &onToken;
     ctx.promptIds      = m_tokenizer->encode(formatted.fullPrompt);
-    ctx.thinkingParser = herald::types::StreamingThinkingParser(formatted.startsInThinking);
+    ctx.thinkingParser = herald::types::StreamingThinkingParser(formatted.startsInThinking, toolsActive);
     if (isPromptLengthInvalid(ctx.promptIds.size(), m_options.maxContextTokens)) {
         return std::unexpected(herald::types::makeApiError(http::StatusCode::BadRequest, "Prompt token count exceeds configured context window", "invalid_request_error", "context_length_exceeded"));
     }

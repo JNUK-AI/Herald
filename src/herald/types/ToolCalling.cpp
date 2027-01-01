@@ -1,4 +1,4 @@
-// REQ-006-01, REQ-009, REQ-013-01, REQ-016-01.
+// REQ-006-01, REQ-009, REQ-013-01, REQ-016-01, REQ-016-06, REQ-019-42.
 #include "ChatTemplates.hpp"
 
 namespace herald::types {
@@ -295,6 +295,33 @@ FormattedChatPrompt formatQwen35ChatPrompt(const ChatCompletionRequest& request,
     return result;
 }
 
+/// @satisfies REQ-019-42
+FormattedChatPrompt formatQwen38ChatPrompt(const ChatCompletionRequest& request, bool enableThinking)
+{
+    FormattedChatPrompt result;
+    std::string& out = result.fullPrompt;
+    std::string mergedSystem;
+    const std::size_t numSys                         = mergeAllLeadingSystem(request.messages, mergedSystem);
+    const std::pair<bool, std::string_view> thinking = resolveQwen38Thinking(request, enableThinking);
+    const bool toolsActive                           = !request.tools.empty() && (request.toolChoiceMode != ToolChoiceMode::None);
+    if (!toolsActive && (request.responseFormat.type == ResponseFormatType::JsonSchema) && request.responseFormat.schemaJson.has_value()) {
+        if (!mergedSystem.empty()) {
+            mergedSystem.append("\n\n");
+        }
+        mergedSystem.append("Respond ONLY with valid JSON conforming to the following JSON Schema:\n");
+        mergedSystem.append(*request.responseFormat.schemaJson);
+    }
+    appendQwen38SystemTurn(request, thinking.second, mergedSystem, toolsActive, out);
+    result.systemPrefixChars = out.size();
+    for (std::size_t i = numSys; i < request.messages.size(); ++i) {
+        appendQwen38Message(request.messages, i, numSys, out);
+    }
+    result.historyPrefixChars = out.size();
+    result.startsInThinking   = thinking.first;
+    out.append(thinking.first ? "<|im_start|>assistant\n<think>\n" : "<|im_start|>assistant\n<think>\n\n</think>\n\n");
+    return result;
+}
+
 /// @satisfies REQ-013-01
 FormattedChatPrompt formatQwen4ChatPrompt(const ChatCompletionRequest& request, bool enableThinking)
 {
@@ -513,35 +540,136 @@ std::vector<TokenEvent> StreamingToolCallParser::flush()
 
 namespace {
 
-    /// @brief Advances `StreamingThinkingParser` out of `InThinking` when `</think>` appears (`REQ-016-03`).
-    /// @param[in] rem Remaining pending slice.
-    /// @param[in,out] pending Full pending buffer.
-    /// @param[in,out] cursor Cursor into `pending`.
-    /// @param[in,out] thinkingEnded Set to `true` when `</think>` is consumed.
-    /// @param[in,out] events Output token events.
-    /// @return `true` if `</think>` was found and caller should continue loop.
-    /// @throws std::bad_alloc if appending events fails.
-    [[nodiscard]] bool consumeInThinking(
-        std::string_view rem,
-        std::string& pending,
-        std::size_t& cursor,
-        bool& thinkingEnded,
-        std::vector<TokenEvent>& events)
+    /// @brief Result of scanning active reasoning text for an implicit `<tool_call>` start (`REQ-016-06`).
+    /// @satisfies REQ-016-06
+    enum class ToolBoundaryStatus : std::uint8_t {
+        None, ///< No confirmed or pending tool-call header present.
+        NeedMore, ///< `<tool_call>` was seen, but trailing bytes do not yet confirm or rule out a header.
+        Confirmed ///< `<tool_call>` is followed by `<function=` or `{`.
+    };
+
+    /// @brief Status and byte offset returned by `scanToolBoundaryInThinking` (`REQ-016-06`).
+    /// @satisfies REQ-016-06
+    struct ToolBoundaryHit {
+        ToolBoundaryStatus status { ToolBoundaryStatus::None }; ///< Match disposition.
+        std::size_t offset { 0 }; ///< Offset of `openToolTag` within the scanned slice.
+    };
+
+    /// @brief Finds a confirmed or pending `<tool_call>` header inside active thinking text (`REQ-016-06`).
+    /// @details Ignores prose occurrences such as `"<tool_call> tags"` so only `<tool_call><function=` or
+    ///          `<tool_call>{` exits `Phase::InThinking`.
+    /// @param[in] slice Unconsumed reasoning text slice.
+    /// @return `ToolBoundaryHit` describing whether to split, wait, or keep streaming reasoning.
+    /// @throws None (noexcept).
+    /// @satisfies REQ-016-06
+    [[nodiscard]] ToolBoundaryHit scanToolBoundaryInThinking(std::string_view slice) noexcept
     {
+        std::size_t pos = 0;
+        while (pos < slice.size()) {
+            const std::size_t hit = slice.find(openToolTag, pos);
+            if (hit == std::string_view::npos) {
+                return { };
+            }
+            std::size_t after = hit + openToolTag.size();
+            while ((after < slice.size()) && isAsciiWs(slice[after])) {
+                ++after;
+            }
+            const std::string_view tail = slice.substr(after);
+            if (tail.starts_with(fnOpenTag) || tail.starts_with('{')) {
+                return ToolBoundaryHit { .status = ToolBoundaryStatus::Confirmed, .offset = hit };
+            }
+            if (tail.empty() || ((tail.size() < fnOpenTag.size()) && fnOpenTag.starts_with(tail))) {
+                return ToolBoundaryHit { .status = ToolBoundaryStatus::NeedMore, .offset = hit };
+            }
+            pos = hit + openToolTag.size();
+        }
+        return { };
+    }
+
+    /// @brief Bundled mutable state for `stepThinkingPhase` (`REQ-016-02`, `REQ-016-06`, `CC-002`).
+    struct ThinkingStepState {
+        std::string& pending; ///< Buffered prefix awaiting tag resolution.
+        std::size_t& cursor; ///< Cursor offset into `pending`.
+        std::uint8_t& phaseCode; ///< Phase encoded as `0..4`.
+        bool& thinkingEnded; ///< Set to `true` when `</think>` or a confirmed tool header is consumed.
+        bool closeOnToolCall; ///< `true` when confirmed `<tool_call>` headers terminate thinking.
+        bool& closedByToolCall; ///< `true` after implicit exit until any stray `</think>` is absorbed.
+        std::vector<TokenEvent>& events; ///< Output token events.
+    };
+
+    /// @brief Advances `StreamingThinkingParser` out of `InThinking` on `</think>` or `<tool_call>` (`REQ-016-03`, `REQ-016-06`).
+    /// @param[in] rem Remaining pending slice.
+    /// @param[in,out] state Bundled parser state and output vector.
+    /// @return `true` if the parser exited `InThinking` and caller should continue looping.
+    /// @throws std::bad_alloc if appending events fails.
+    /// @satisfies REQ-016-06
+    [[nodiscard]] bool consumeInThinking(std::string_view rem, ThinkingStepState& state)
+    {
+        const std::size_t closePos = rem.find(closeThinkTag);
+        if (state.closeOnToolCall) {
+            const ToolBoundaryHit hit = scanToolBoundaryInThinking(rem);
+            if ((hit.status != ToolBoundaryStatus::None) && ((closePos == std::string_view::npos) || (hit.offset < closePos))) {
+                if (hit.offset > 0) {
+                    state.events.push_back(TokenEvent { .text = std::string(rem.substr(0, hit.offset)), .isReasoning = true });
+                }
+                if (hit.status == ToolBoundaryStatus::Confirmed) {
+                    state.cursor += hit.offset;
+                    state.thinkingEnded    = true;
+                    state.closedByToolCall = true;
+                    state.phaseCode        = 4U;
+                    return true;
+                }
+                state.pending.erase(0, state.cursor + hit.offset);
+                return false;
+            }
+        }
+        if (closePos != std::string_view::npos) {
+            if (closePos > 0) {
+                state.events.push_back(TokenEvent { .text = std::string(rem.substr(0, closePos)), .isReasoning = true });
+            }
+            state.cursor += closePos + closeThinkTag.size();
+            state.thinkingEnded = true;
+            state.phaseCode     = 3U;
+            return true;
+        }
+        const std::size_t thinkHold = trailingPrefixMatchLen(rem, closeThinkTag);
+        const std::size_t holdLen   = state.closeOnToolCall ? std::max(thinkHold, trailingPrefixMatchLen(rem, openToolTag)) : thinkHold;
+        const std::size_t emitLen   = rem.size() - holdLen;
+        if (emitLen > 0) {
+            state.events.push_back(TokenEvent { .text = std::string(rem.substr(0, emitLen)), .isReasoning = true });
+        }
+        state.pending.erase(0, state.cursor + emitLen);
+        return false;
+    }
+
+    /// @brief Emits content while absorbing a single stray `</think>` after implicit tool-call exit (`REQ-016-06`).
+    /// @param[in] rem Remaining pending slice.
+    /// @param[in,out] state Bundled parser state and output vector.
+    /// @return `true` if `</think>` was absorbed and caller should continue looping.
+    /// @throws std::bad_alloc if appending events fails.
+    /// @satisfies REQ-016-06
+    [[nodiscard]] bool consumeContentWithStrayClose(std::string_view rem, ThinkingStepState& state)
+    {
+        if (!state.closedByToolCall) {
+            state.events.push_back(TokenEvent { .text = std::string(rem), .isReasoning = false });
+            state.pending.clear();
+            return false;
+        }
         const std::size_t closePos = rem.find(closeThinkTag);
         if (closePos != std::string_view::npos) {
             if (closePos > 0) {
-                events.push_back(TokenEvent { .text = std::string(rem.substr(0, closePos)), .isReasoning = true });
+                state.events.push_back(TokenEvent { .text = std::string(rem.substr(0, closePos)), .isReasoning = false });
             }
-            cursor += closePos + closeThinkTag.size();
-            thinkingEnded = true;
+            state.cursor += closePos + closeThinkTag.size();
+            state.closedByToolCall = false;
+            state.phaseCode        = 3U;
             return true;
         }
         const std::size_t emitLen = rem.size() - trailingPrefixMatchLen(rem, closeThinkTag);
         if (emitLen > 0) {
-            events.push_back(TokenEvent { .text = std::string(rem.substr(0, emitLen)), .isReasoning = true });
+            state.events.push_back(TokenEvent { .text = std::string(rem.substr(0, emitLen)), .isReasoning = false });
         }
-        pending.erase(0, cursor + emitLen);
+        state.pending.erase(0, state.cursor + emitLen);
         return false;
     }
 
@@ -582,19 +710,7 @@ namespace {
         return cursor < pending.size();
     }
 
-    /// @brief Runs one state-machine step inside `StreamingThinkingParser::feed` (`REQ-016-03`).
-    /// @param[in] rem Remaining text view.
-    /// @param[in,out] pending Full pending buffer.
-    /// @brief Bundled mutable state for `stepThinkingPhase` (`REQ-016-02`, `CC-002`).
-    struct ThinkingStepState {
-        std::string& pending; ///< Buffered prefix awaiting tag resolution.
-        std::size_t& cursor; ///< Cursor offset into `pending`.
-        std::uint8_t& phaseCode; ///< Phase encoded as `0..4`.
-        bool& thinkingEnded; ///< Set to `true` when `</think>` is consumed.
-        std::vector<TokenEvent>& events; ///< Output token events.
-    };
-
-    /// @brief Advances one step of the streaming thinking parser state machine (`REQ-016-02`).
+    /// @brief Advances one step of the streaming thinking parser state machine (`REQ-016-02`, `REQ-016-06`).
     /// @param[in] rem Unconsumed suffix of `pending`.
     /// @param[in,out] state Bundled parser state and output vector.
     /// @return `true` to continue looping, `false` to return `events`.
@@ -610,11 +726,7 @@ namespace {
             return true;
         }
         if (static_cast<int>(state.phaseCode) == 2) {
-            if (!consumeInThinking(rem, state.pending, state.cursor, state.thinkingEnded, state.events)) {
-                return false;
-            }
-            state.phaseCode = 3U;
-            return true;
+            return consumeInThinking(rem, state);
         }
         if ((static_cast<int>(state.phaseCode) == 1) || (static_cast<int>(state.phaseCode) == 3)) {
             if (finishedEdgeWs(state.pending, state.cursor)) {
@@ -622,9 +734,7 @@ namespace {
             }
             return true;
         }
-        state.events.push_back(TokenEvent { .text = std::string(rem), .isReasoning = false });
-        state.pending.clear();
-        return false;
+        return consumeContentWithStrayClose(rem, state);
     }
 
 } // namespace
@@ -635,14 +745,14 @@ std::vector<TokenEvent> StreamingThinkingParser::feed(std::string_view piece)
     if (piece.empty()) {
         return events;
     }
-    if (m_phase == Phase::Content) {
+    if ((m_phase == Phase::Content) && !m_closedByToolCall) {
         events.push_back(TokenEvent { .text = std::string(piece), .isReasoning = false });
         return events;
     }
     m_pending.append(piece);
     std::size_t cursor     = 0;
     std::uint8_t phaseCode = static_cast<std::uint8_t>(m_phase);
-    ThinkingStepState stepState { m_pending, cursor, phaseCode, m_thinkingEnded, events };
+    ThinkingStepState stepState { m_pending, cursor, phaseCode, m_thinkingEnded, m_closeOnToolCall, m_closedByToolCall, events };
     while (cursor < m_pending.size()) {
         const std::string_view rem(m_pending.data() + cursor, m_pending.size() - cursor);
         const bool keepGoing = stepThinkingPhase(rem, stepState);
@@ -662,7 +772,12 @@ std::vector<TokenEvent> StreamingThinkingParser::flush()
         return events;
     }
     if (m_phase == Phase::InThinking) {
-        events.push_back(TokenEvent { .text = std::move(m_pending), .isReasoning = true });
+        const bool truncatedTool = m_closeOnToolCall && m_pending.starts_with(openToolTag);
+        if (truncatedTool) {
+            m_thinkingEnded = true;
+            m_phase         = Phase::Content;
+        }
+        events.push_back(TokenEvent { .text = std::move(m_pending), .isReasoning = !truncatedTool });
     } else if ((m_phase == Phase::DetectOpen) || (m_phase == Phase::Content)) {
         events.push_back(TokenEvent { .text = std::move(m_pending), .isReasoning = false });
     } else {

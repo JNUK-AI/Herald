@@ -27,6 +27,7 @@ struct StateOps {
         std::vector<float> mtpLastHidden;
         std::optional<DFlash2Drafter::Snapshot> dflashSnap;
         std::vector<float> ssmTmp;
+        bool isSystemCheckpoint { false };
     };
 
     /// @brief Dimensions controlling snapshot capture/restore (`REQ-019-03`).
@@ -73,7 +74,7 @@ struct StateOps {
     [[nodiscard]] static std::expected<void, herald::types::APIError> captureMtpState(Qwen4ExpModelRunner& runner, const SnapshotDims& dims, CaptureStaging& staging);
     [[nodiscard]] static std::size_t computeSnapBytes(const PrefixSnapshot& s) noexcept;
     [[nodiscard]] static std::pair<bool, std::size_t> findSnapshotOrParentIdx(const Qwen4ExpModelRunner& runner, std::span<const std::uint32_t> prefixTokens) noexcept;
-    [[nodiscard]] static bool shouldExtendInPlace(bool hasParent, std::size_t parentLen, std::size_t cacheSize, std::size_t cacheSlots) noexcept;
+    [[nodiscard]] static bool shouldExtendInPlace(bool hasParent, std::size_t parentLen, std::size_t cacheSize, std::size_t cacheSlots, bool parentIsSystem = false) noexcept;
 
     static void commitSnapshot(Qwen4ExpModelRunner& runner, std::span<const std::uint32_t> prefixTokens, PrefixSnapshot* parent, bool extendInPlace, CaptureStaging& staging);
 

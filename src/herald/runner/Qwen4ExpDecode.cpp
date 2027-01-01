@@ -19,8 +19,7 @@ auto DecodeOps::prepareDecodeSession(
         return std::unexpected(startPos.error());
     }
     ctx.startPos = *startPos;
-    // REQ-019-07: only the final snapshot needs a boundary. Avoid encoding
-    // the history again when a character offset falls inside a ChatML turn.
+    // REQ-019-43: system and history checkpoints are resolved from m_cachedPromptBoundaries without re-encoding.
     const std::expected<void, herald::types::APIError> pf = runPromptPrefill(runner, ctx);
     if (!pf) {
         return pf;
@@ -264,12 +263,18 @@ std::expected<herald::types::TokenUsage, herald::types::APIError> Qwen4ExpModelR
     const TokenCallback& onToken)
 {
     std::lock_guard<std::mutex> lock(m_execMutex);
-    const herald::types::FormattedChatPrompt formatted = herald::types::formatQwen4ChatPrompt(request, request.enableThinking.value_or(m_options.enableThinking));
+    const bool enableThinking                          = request.enableThinking.value_or(m_options.enableThinking);
+    const bool toolsActive                             = !request.tools.empty() && (request.toolChoiceMode != herald::types::ToolChoiceMode::None);
+    const herald::types::FormattedChatPrompt formatted = m_config.usesQwen38ChatTemplate
+        ? herald::types::formatQwen38ChatPrompt(request, enableThinking)
+        : herald::types::formatQwen4ChatPrompt(request, enableThinking);
     DecodeOps::SessionCtx ctx;
-    ctx.request     = &request;
-    ctx.onToken     = &onToken;
-    ctx.promptIds   = DecodeOps::encodePromptIncremental(*this, formatted.fullPrompt);
-    ctx.thinkParser = herald::types::StreamingThinkingParser(formatted.startsInThinking);
+    ctx.request           = &request;
+    ctx.onToken           = &onToken;
+    ctx.promptIds         = DecodeOps::encodePromptIncremental(*this, formatted.fullPrompt);
+    ctx.systemPrefixToks  = DecodeOps::lookupBoundaryTokens(*this, formatted.systemPrefixChars);
+    ctx.historyPrefixToks = DecodeOps::lookupBoundaryTokens(*this, formatted.historyPrefixChars);
+    ctx.thinkParser       = herald::types::StreamingThinkingParser(formatted.startsInThinking, toolsActive);
     if (ctx.promptIds.empty() || (ctx.promptIds.size() >= m_options.maxContextTokens)) {
         return std::unexpected(ctx.promptIds.empty() ? detail::runnerError("Encoded prompt is empty", "empty_prompt") : herald::types::makeApiError(http::StatusCode::BadRequest, "Prompt exceeds max context length", "invalid_request_error", "context_length_exceeded"));
     }

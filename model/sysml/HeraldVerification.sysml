@@ -1033,7 +1033,7 @@ package HeraldVerification {
             subsystem = "runner";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/types/ToolCalling.hpp, src/herald/types/ToolCalling.cpp, include/herald/protocol/ResponseSerializer.hpp, src/herald/protocol/ResponseSerializer.cpp, src/herald/server/InferenceServer.cpp, src/herald/runner/Qwen35Runner.cpp, src/herald/runner/Qwen4ExpRunner.cpp, src/herald/runner/Qwen4ExpDecode.cpp";
+            component = "include/herald/types/ToolCalling.hpp, src/herald/types/ToolCalling.cpp, include/herald/protocol/RequestHandler.hpp, src/herald/protocol/RequestHandler.cpp, include/herald/protocol/ResponseSerializer.hpp, src/herald/protocol/ResponseSerializer.cpp, src/herald/server/InferenceServer.cpp, src/herald/runner/Qwen35Runner.cpp, src/herald/runner/Qwen4ExpRunner.cpp, src/herald/runner/Qwen4ExpDecode.cpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/HeraldServer.tla";
@@ -1144,6 +1144,28 @@ package HeraldVerification {
             testTargets = "unit_ctest";
         }
         subject server : InferenceServer;
+    }
+
+    verification def VerifyREQ016_06_ReasoningToolCallBoundary {
+        doc /* Leaf trace for implicit tool-call think termination and request reasoning_content parsing. */
+        @VerificationTrace {
+            requirementId = "REQ-016-06";
+            parentRequirementId = "REQ-016";
+            subsystem = "runner";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "src/herald/types/ToolCalling.cpp, src/herald/protocol/RequestHandler.cpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "model/tla/ToolCallParser.tla";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+            testCategories = "unit, fuzz";
+            testTargets = "unit_ctest, fuzz_request";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req016_06 : ReasoningToolCallBoundary;
+        }
     }
 
     verification def VerifyREQ017_HttpTransportErgonomics {
@@ -1374,7 +1396,7 @@ package HeraldVerification {
             subsystem = "runner";
             status = "verified";
             targetPhase = "Phase 1";
-            component = "include/herald/runner/Qwen4ExpRunner.hpp, src/herald/runner/Qwen4ExpRunner.cpp, src/herald/runner/Qwen4ExpState.cpp, src/herald/runner/Qwen4ExpForward.cpp, src/herald/runner/Qwen4ExpBatch.cpp, src/herald/runner/Qwen4ExpTp.cpp, src/herald/runner/Qwen4ExpSpec.cpp, src/herald/runner/Qwen4ExpDecode.cpp, src/herald/app/main.cpp, include/herald/runner/Qwen4ExpTypes.hpp, include/herald/runner/Qwen4ExpConfig.hpp, src/herald/runner/Qwen4ExpTpCollectives.cpp, src/herald/runner/TpOps.hpp, src/herald/runner/Qwen4ExpTpUtils.hpp, src/herald/runner/Qwen4ExpSnapshots.cpp, src/herald/runner/StateOps.hpp, src/herald/runner/Qwen4ExpStateUtils.hpp, src/herald/runner/Qwen4ExpMtp.cpp, src/herald/runner/Qwen4ExpVerify.cpp, src/herald/runner/SpecOps.hpp, src/herald/runner/Qwen4ExpSpecUtils.hpp, src/herald/runner/Qwen4ExpExperts.cpp, src/herald/runner/ForwardOps.hpp, src/herald/runner/Qwen4ExpForwardUtils.hpp, src/herald/runner/Qwen4ExpBatchLayers.cpp, src/herald/runner/Qwen4ExpBatchBuffers.cpp, src/herald/runner/BatchOps.hpp, src/herald/runner/Qwen4ExpBatchUtils.hpp, src/herald/runner/Qwen4ExpSpecDecode.cpp, src/herald/runner/Qwen4ExpDraft.cpp, src/herald/runner/Qwen4ExpPrefill.cpp, src/herald/runner/Qwen4ExpSampling.cpp, src/herald/runner/DecodeOps.hpp, src/herald/runner/Qwen4ExpDecodeUtils.hpp, src/herald/runner/Qwen4ExpPipeline.cpp, src/herald/runner/Qwen4ExpTpInit.cpp, src/herald/runner/Qwen4ExpTpLayers.cpp, src/herald/runner/Qwen4ExpSharding.cpp, src/herald/runner/Qwen4ExpWeights.cpp, src/herald/runner/Qwen4ExpRelease.cpp, src/herald/runner/RunnerInitOps.hpp, src/herald/runner/Qwen4ExpRunnerUtils.hpp, src/herald/runner/Qwen4ExpExpertPool.cpp, src/herald/runner/Qwen4ExpPlacement.cpp, src/herald/runner/Qwen4ExpQuant.cpp";
+            component = "include/herald/runner/Qwen4ExpRunner.hpp, src/herald/runner/Qwen4ExpRunner.cpp, src/herald/runner/Qwen4ExpState.cpp, src/herald/runner/Qwen4ExpForward.cpp, src/herald/runner/Qwen4ExpBatch.cpp, src/herald/runner/Qwen4ExpTp.cpp, src/herald/runner/Qwen4ExpSpec.cpp, src/herald/runner/Qwen4ExpDecode.cpp, src/herald/app/main.cpp, include/herald/runner/Qwen4ExpTypes.hpp, include/herald/runner/Qwen4ExpConfig.hpp, src/herald/runner/Qwen4ExpTpCollectives.cpp, src/herald/runner/TpOps.hpp, src/herald/runner/Qwen4ExpTpUtils.hpp, src/herald/runner/Qwen4ExpSnapshots.cpp, src/herald/runner/StateOps.hpp, src/herald/runner/Qwen4ExpStateUtils.hpp, src/herald/runner/Qwen4ExpMtp.cpp, src/herald/runner/Qwen4ExpVerify.cpp, src/herald/runner/SpecOps.hpp, src/herald/runner/Qwen4ExpSpecUtils.hpp, src/herald/runner/Qwen4ExpExperts.cpp, src/herald/runner/ForwardOps.hpp, src/herald/runner/Qwen4ExpForwardUtils.hpp, src/herald/runner/Qwen4ExpBatchLayers.cpp, src/herald/runner/Qwen4ExpBatchBuffers.cpp, src/herald/runner/BatchOps.hpp, src/herald/runner/Qwen4ExpBatchUtils.hpp, src/herald/runner/Qwen4ExpSpecDecode.cpp, src/herald/runner/Qwen4ExpDraft.cpp, src/herald/runner/Qwen4ExpPrefill.cpp, src/herald/runner/Qwen4ExpSampling.cpp, src/herald/runner/DecodeOps.hpp, src/herald/runner/Qwen4ExpDecodeUtils.hpp, src/herald/runner/Qwen4ExpPipeline.cpp, src/herald/runner/Qwen4ExpTpInit.cpp, src/herald/runner/Qwen4ExpTpLayers.cpp, src/herald/runner/Qwen4ExpSharding.cpp, src/herald/runner/Qwen4ExpWeights.cpp, src/herald/runner/Qwen4ExpRelease.cpp, src/herald/runner/RunnerInitOps.hpp, src/herald/runner/Qwen4ExpRunnerUtils.hpp, src/herald/runner/Qwen4ExpExpertPool.cpp, src/herald/runner/Qwen4ExpPlacement.cpp, src/herald/runner/Qwen4ExpQuant.cpp, src/herald/types/ChatTemplates.hpp";
             smtProof = "";
             bmcProof = "";
             tlaModel = "model/tla/PrefixCacheSync.tla";
@@ -3015,6 +3037,50 @@ package HeraldVerification {
         subject server : InferenceServer;
         objective {
             verify req019_41 : Qwen4StageZeroSpillPeerReserve;
+        }
+    }
+
+    verification def VerifyREQ019_42_Qwen4TemplateSelection {
+        doc /* Exercise Qwen4TemplateSelection across Qwen3.8 and Qwen4 ChatML metadata profiles. */
+        @VerificationTrace {
+            requirementId = "REQ-019-42";
+            parentRequirementId = "REQ-019";
+            subsystem = "runner";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "src/herald/types/ChatTemplates.hpp, src/herald/runner/Qwen4ExpPlacement.cpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "model/tla/ToolCallParser.tla";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+            testCategories = "unit";
+            testTargets = "unit_ctest";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req019_42 : Qwen4TemplateSelection;
+        }
+    }
+
+    verification def VerifyREQ019_43_Qwen4TurnBoundaryCheckpoints {
+        doc /* Exercise Qwen4TurnBoundaryCheckpoints across multi-turn Qwen3.8 and shared-system prompts. */
+        @VerificationTrace {
+            requirementId = "REQ-019-43";
+            parentRequirementId = "REQ-019";
+            subsystem = "runner";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "src/herald/runner/Qwen4ExpPrefill.cpp, src/herald/runner/Qwen4ExpSnapshots.cpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "model/tla/PrefixCacheSync.tla";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+            testCategories = "unit";
+            testTargets = "unit_ctest";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req019_43 : Qwen4TurnBoundaryCheckpoints;
         }
     }
 

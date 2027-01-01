@@ -1,4 +1,4 @@
-// REQ-019-01, REQ-004-01, REQ-008, REQ-009, REQ-014-01, REQ-021-02.
+// REQ-019-01, REQ-004-01, REQ-008, REQ-009, REQ-014-01, REQ-021-02, REQ-019-42.
 #include "herald/runner/Qwen4ExpRunner.hpp"
 
 #include "compute/HostQuant.hpp"
@@ -239,7 +239,23 @@ namespace {
 
 } // namespace
 
-/// @brief Parses `qwen4exp.*` metadata hyperparameters from shard 0 (`REQ-019-01`).
+/// @brief Detects whether a `qwen4exp` GGUF uses Qwen3.8's `<tool_response>` ChatML format (`REQ-019-42`).
+/// @param[in] view Primary `gguf::FileView`.
+/// @return `true` when metadata selects `formatQwen38ChatPrompt`; `false` for native Qwen4 prompts.
+/// @throws None (noexcept).
+/// @satisfies REQ-019-42
+[[nodiscard]] bool detectQwen38ChatTemplate(const gguf::FileView& view) noexcept
+{
+    const std::optional<std::string_view> tmpl = view.getString("tokenizer.chat_template");
+    if (tmpl.has_value()) {
+        return (tmpl->find("<tool_response>") != std::string_view::npos)
+            && (tmpl->find("<|im_start|>tool") == std::string_view::npos);
+    }
+    const std::optional<std::string_view> pre = view.getString("tokenizer.ggml.pre");
+    return pre.has_value() && (*pre == "qwen35");
+}
+
+/// @brief Parses `qwen4exp.*` metadata hyperparameters from shard 0 (`REQ-019-01`, `REQ-019-42`).
 /// @param[in] view Primary `gguf::FileView`.
 /// @return Populated `Qwen4ExpConfig`, or `500` `APIError`.
 /// @throws std::bad_alloc if vector copies fail.
@@ -262,6 +278,7 @@ namespace {
             return std::unexpected(ple.error());
         }
     }
+    cfg->usesQwen38ChatTemplate = detectQwen38ChatTemplate(view);
     return cfg;
 }
 namespace {

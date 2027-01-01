@@ -1,4 +1,4 @@
-// REQ-019-07, REQ-005-04, REQ-013-05, REQ-016-05, REQ-018-05.
+// REQ-019-07, REQ-005-04, REQ-013-05, REQ-016-05, REQ-018-05, REQ-019-43.
 #include "DecodeOps.hpp"
 
 #include "StrictOutput.hpp"
@@ -194,7 +194,68 @@ auto DecodeOps::advancePrefillSpan(
     return ch.has_value() ? std::expected<std::size_t, herald::types::APIError>(end) : std::unexpected(ch.error());
 }
 
-/// @brief Runs prompt prefill as one unbroken span with a single end-of-prefill snapshot (`REQ-019-07`).
+/// @brief Resolves a ChatML byte boundary offset to its token count from cached boundaries (`REQ-019-43`).
+/// @satisfies REQ-019-43
+auto DecodeOps::lookupBoundaryTokens(const Qwen4ExpModelRunner& runner, std::size_t charOffset) noexcept -> std::size_t
+{
+    if (charOffset == 0U) {
+        return 0U;
+    }
+    for (const Qwen4ExpModelRunner::PromptTokenBoundary& b : runner.m_cachedPromptBoundaries) {
+        if (b.charOffset == charOffset) {
+            return b.tokenOffset;
+        }
+    }
+    return 0U;
+}
+
+/// @brief Prefills prompt tokens across `[curLimit.first, curLimit.second)` (`REQ-019-43`).
+/// @satisfies REQ-019-43
+auto DecodeOps::prefillToLimit(
+    Qwen4ExpModelRunner& runner,
+    SessionCtx& ctx,
+    std::pair<bool, std::size_t> pipe,
+    std::pair<std::size_t, std::size_t> curLimit,
+    std::size_t maxChunk) -> std::expected<void, herald::types::APIError>
+{
+    std::size_t cur = curLimit.first;
+    while (cur < curLimit.second) {
+        if (runner.m_shutdownRequested.load(std::memory_order_relaxed)) {
+            return std::unexpected(detail::runnerError("Generation aborted due to server shutdown", "server_shutdown"));
+        }
+        const std::expected<std::size_t, herald::types::APIError> nextCur = advancePrefillSpan(runner, ctx, pipe, { cur, curLimit.second }, maxChunk);
+        if (!nextCur.has_value()) {
+            return std::unexpected(nextCur.error());
+        }
+        cur = *nextCur;
+    }
+    return { };
+}
+
+/// @brief Prefills to `boundary` and captures a prefix snapshot when strictly inside the prompt (`REQ-019-43`).
+/// @satisfies REQ-019-43
+auto DecodeOps::captureBoundaryIfNeeded(
+    Qwen4ExpModelRunner& runner,
+    SessionCtx& ctx,
+    std::pair<bool, std::size_t> pipe,
+    std::pair<std::size_t, std::size_t> curAndMax,
+    std::pair<std::size_t, bool> boundaryAndSys) -> std::expected<std::size_t, herald::types::APIError>
+{
+    if ((boundaryAndSys.first <= curAndMax.first) || (boundaryAndSys.first >= ctx.promptIds.size())) {
+        return curAndMax.first;
+    }
+    const std::expected<void, herald::types::APIError> pf = prefillToLimit(runner, ctx, pipe, { curAndMax.first, boundaryAndSys.first }, curAndMax.second);
+    if (!pf.has_value()) {
+        return std::unexpected(pf.error());
+    }
+    const std::expected<void, herald::types::APIError> snap = runner.capturePrefixSnapshot(std::span<const std::uint32_t>(ctx.promptIds.data(), boundaryAndSys.first), boundaryAndSys.second);
+    if (!snap.has_value()) {
+        return std::unexpected(snap.error());
+    }
+    return boundaryAndSys.first;
+}
+
+/// @brief Runs prompt prefill capturing system, history, and optional final prefix snapshots (`REQ-019-07`, `REQ-019-43`).
 auto DecodeOps::runPromptPrefill(
     Qwen4ExpModelRunner& runner,
     SessionCtx& ctx) -> std::expected<void, herald::types::APIError>
@@ -203,17 +264,26 @@ auto DecodeOps::runPromptPrefill(
     const std::pair<bool, std::size_t> pipe = check2GpuPipeline(runner);
     const bool cacheOn                      = (runner.m_options.prefixCacheSlots > 0);
     std::size_t cur                         = ctx.startPos;
-    while (cur < ctx.promptIds.size()) {
-        if (runner.m_shutdownRequested.load(std::memory_order_relaxed)) {
-            return std::unexpected(detail::runnerError("Generation aborted due to server shutdown", "server_shutdown"));
+    if (cacheOn && (runner.m_options.prefixCacheSlots >= 2U)) {
+        const std::expected<std::size_t, herald::types::APIError> next = captureBoundaryIfNeeded(runner, ctx, pipe, { cur, maxChunk }, { ctx.systemPrefixToks, true });
+        if (!next.has_value()) {
+            return std::unexpected(next.error());
         }
-        const std::expected<std::size_t, herald::types::APIError> nextCur = advancePrefillSpan(runner, ctx, pipe, { cur, ctx.promptIds.size() }, maxChunk);
-        if (!nextCur.has_value()) {
-            return std::unexpected(nextCur.error());
-        }
-        cur = *nextCur;
+        cur = *next;
     }
-    return cacheOn ? runner.capturePrefixSnapshot(ctx.promptIds) : std::expected<void, herald::types::APIError> { };
+    if (cacheOn) {
+        const std::expected<std::size_t, herald::types::APIError> next = captureBoundaryIfNeeded(runner, ctx, pipe, { cur, maxChunk }, { ctx.historyPrefixToks, false });
+        if (!next.has_value()) {
+            return std::unexpected(next.error());
+        }
+        cur = *next;
+    }
+    const std::expected<void, herald::types::APIError> tail = prefillToLimit(runner, ctx, pipe, { cur, ctx.promptIds.size() }, maxChunk);
+    if (!tail.has_value()) {
+        return tail;
+    }
+    const bool captureEnd = cacheOn && ((ctx.historyPrefixToks == 0U) || (ctx.promptIds.size() > ctx.historyPrefixToks + 16U));
+    return captureEnd ? runner.capturePrefixSnapshot(ctx.promptIds, false) : std::expected<void, herald::types::APIError> { };
 }
 
 /// @brief Runs one standard prefill chunk `[cur, end)` and flushes DFlash tap (`REQ-019-07`).

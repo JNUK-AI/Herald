@@ -161,6 +161,7 @@ struct Qwen4ExpConfig {
     std::vector<std::uint64_t> pleMultipliers; ///< Hash multipliers `[pleNgramSize]`.
     std::vector<std::uint64_t> pleHeadOffsets; ///< Row offsets into `per_layer_token_embd.weight`.
     std::vector<std::uint64_t> pleHeadVocabSizes; ///< Per-head prime table sizes.
+    bool usesQwen38ChatTemplate { false }; ///< `true` when GGUF metadata selects Qwen3.8 `<tool_response>` ChatML (`REQ-019-42`).
 };
 
 /// @brief Host I/O strategy for the shard-2 PLE n-gram embedding table (`REQ-019-01`, `REQ-019-02`).

@@ -1878,6 +1878,280 @@ void testStructuredOutputs()
         "formatQwen35ChatPrompt injects JSON schema instruction");
 }
 
+/// @brief Verifies implicit `<tool_call>` think exit, stray `</think>` suppression, and request `reasoning_content` (`REQ-016-06`).
+/// @throws None (aborts via `expect` on assertion failure).
+/// @satisfies REQ-016-06
+void testToolCallReasoningBoundary()
+{
+    herald::types::ToolDefinition weatherDef;
+    weatherDef.type          = "function";
+    weatherDef.function.name = "get_weather";
+    weatherDef.function.parameterTypes.emplace("city", "string");
+    const std::vector<herald::types::ToolDefinition> weatherTools { weatherDef };
+
+    // 1. Implicit XML <tool_call> exit across split tokens when </think> is omitted.
+    {
+        herald::types::StreamingThinkingParser think(true, true);
+        herald::types::StreamingToolCallParser tool(weatherTools, "imp");
+        std::string reasoning;
+        std::string content;
+        std::vector<herald::types::ToolCall> calls;
+        auto drain = [&](const std::vector<herald::types::TokenEvent>& evs) {
+            for (const auto& ev : evs) {
+                if (ev.isReasoning) {
+                    reasoning.append(ev.text);
+                } else {
+                    for (const auto& te : tool.feed(ev.text)) {
+                        if (te.toolCall) {
+                            calls.push_back(*te.toolCall);
+                        } else {
+                            content.append(te.text);
+                        }
+                    }
+                }
+            }
+        };
+        for (const std::string_view piece : {
+                 "Step 1: inspect file.\n<tool",
+                 "_call>\n<func",
+                 "tion=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>" }) {
+            drain(think.feed(piece));
+        }
+        drain(think.flush());
+        for (const auto& te : tool.flush()) {
+            if (te.toolCall) {
+                calls.push_back(*te.toolCall);
+            } else {
+                content.append(te.text);
+            }
+        }
+        expect(reasoning == "Step 1: inspect file.\n", "implicit <tool_call> stops reasoning cleanly");
+        expect(calls.size() == 1 && calls[0].function.name == "get_weather", "implicit XML tool call recovered");
+        expect(json::parse(calls[0].function.arguments)->find("city")->asString() == "Paris", "implicit tool arg city == Paris");
+        expect(content.empty() && reasoning.find("<tool_call>") == std::string::npos, "no <tool_call> leaked into reasoning or content");
+    }
+
+    // 2. Immediate <tool_call> inside <think> plus trailing stray </think> absorbed.
+    {
+        herald::types::StreamingThinkingParser think(true, true);
+        herald::types::StreamingToolCallParser tool(weatherTools, "imm");
+        std::string reasoning;
+        std::string content;
+        std::vector<herald::types::ToolCall> calls;
+        auto drain = [&](const std::vector<herald::types::TokenEvent>& evs) {
+            for (const auto& ev : evs) {
+                if (ev.isReasoning) {
+                    reasoning.append(ev.text);
+                } else {
+                    for (const auto& te : tool.feed(ev.text)) {
+                        if (te.toolCall) {
+                            calls.push_back(*te.toolCall);
+                        } else {
+                            content.append(te.text);
+                        }
+                    }
+                }
+            }
+        };
+        drain(think.feed("<tool_call>\n<function=get_weather>\n<parameter=city>\nTokyo\n</parameter>\n</function>\n</tool_call>\n</th"));
+        drain(think.feed("ink>\n"));
+        drain(think.flush());
+        for (const auto& te : tool.flush()) {
+            if (te.toolCall) {
+                calls.push_back(*te.toolCall);
+            } else {
+                content.append(te.text);
+            }
+        }
+        expect(reasoning.empty(), "immediate <tool_call> emits empty reasoning");
+        expect(calls.size() == 1, "immediate <tool_call> parsed");
+        expect(content.find("</think>") == std::string::npos, "stray </think> after implicit tool call absorbed");
+    }
+
+    // 3. Literal "<tool_call>" prose inside <think> stays in reasoning.
+    {
+        herald::types::StreamingThinkingParser think(true, true);
+        herald::types::StreamingToolCallParser tool(weatherTools, "prose");
+        std::string reasoning;
+        std::vector<herald::types::ToolCall> calls;
+        auto drain = [&](const std::vector<herald::types::TokenEvent>& evs) {
+            for (const auto& ev : evs) {
+                if (ev.isReasoning) {
+                    reasoning.append(ev.text);
+                } else {
+                    for (const auto& te : tool.feed(ev.text)) {
+                        if (te.toolCall) {
+                            calls.push_back(*te.toolCall);
+                        }
+                    }
+                }
+            }
+        };
+        drain(think.feed("The prompt mentions <tool_call> tags for tools.\n</think>\n<tool_call>\n<function=get_weather>\n<parameter=city>\nRome\n</parameter>\n</function>\n</tool_call>"));
+        drain(think.flush());
+        for (const auto& te : tool.flush()) {
+            if (te.toolCall) {
+                calls.push_back(*te.toolCall);
+            }
+        }
+        expect(reasoning == "The prompt mentions <tool_call> tags for tools.\n", "prose <tool_call> stays in reasoning");
+        expect(calls.size() == 1 && json::parse(calls[0].function.arguments)->find("city")->asString() == "Rome", "subsequent real tool call parsed");
+    }
+
+    // 4. Truncated "<tool_call>\n<func" at EOF inside unclosed <think> is suppressed, never leaked.
+    {
+        herald::types::StreamingThinkingParser think(true, true);
+        herald::types::StreamingToolCallParser tool(weatherTools, "trunc_think");
+        std::string reasoning;
+        std::string content;
+        std::size_t calls = 0;
+        auto drain        = [&](const std::vector<herald::types::TokenEvent>& evs) {
+            for (const auto& ev : evs) {
+                if (ev.isReasoning) {
+                    reasoning.append(ev.text);
+                } else {
+                    for (const auto& te : tool.feed(ev.text)) {
+                        if (te.toolCall) {
+                            ++calls;
+                        } else {
+                            content.append(te.text);
+                        }
+                    }
+                }
+            }
+        };
+        drain(think.feed("Checking.\n<tool_call>\n<func"));
+        drain(think.flush());
+        for (const auto& te : tool.flush()) {
+            if (te.toolCall) {
+                ++calls;
+            } else {
+                content.append(te.text);
+            }
+        }
+        expect(calls == 0 && reasoning == "Checking.\n" && content.empty(), "truncated <tool_call> inside <think> never leaks");
+    }
+
+    // 5. End-to-end HTTP non-streaming & streaming with omitted </think> before <tool_call>.
+    {
+        const std::string reply = "<think>Need Paris weather.\n<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>";
+        herald::runner::DeterministicModelRunner runner(4, reply);
+        herald::server::InferenceServer server(runner);
+
+        const std::string toolsJson = R"([{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}])";
+        const auto ns               = server.handleRawRequest(makePostRequest(
+            R"({"model":"qwen3.8","messages":[{"role":"user","content":"weather?"}],"tools":)" + toolsJson + R"(,"tool_choice":"auto"})"));
+        expect(ns.status == http::StatusCode::Ok, "implicit HTTP non-stream returns 200 OK");
+        const auto nsJson = json::parse(extractBody(ns.wireBytes));
+        const auto& c0    = nsJson->find("choices")->asArray()[0];
+        const auto* msg   = c0.find("message");
+        expect(c0.find("finish_reason")->asString() == "tool_calls", "implicit HTTP non-stream finish_reason=tool_calls");
+        // DeterministicModelRunner splits on whitespace via std::istringstream, replacing '\n' with ' '.
+        expect(msg->find("reasoning_content")->asString() == "Need Paris weather. ", "implicit HTTP non-stream reasoning clean");
+        expect(msg->find("content")->isNull(), "implicit HTTP non-stream content is null");
+        expect(msg->find("tool_calls")->asArray().size() == 1, "implicit HTTP non-stream tool_calls emitted");
+
+        const auto st = server.handleRawRequest(makePostRequest(
+            R"({"model":"qwen3.8","messages":[{"role":"user","content":"weather?"}],"tools":)" + toolsJson + R"(,"tool_choice":"auto","stream":true})"));
+        expect(st.status == http::StatusCode::Ok && st.doneEmitted, "implicit HTTP stream returns 200 + [DONE]");
+        std::string stReasoning;
+        std::string stContent;
+        bool sawToolCall = false;
+        std::string finishReason;
+        const std::string_view body = extractBody(st.wireBytes);
+        std::size_t pos             = 0;
+        while (pos < body.size()) {
+            const std::size_t nl        = body.find('\n', pos);
+            const std::string_view line = (nl == std::string::npos) ? body.substr(pos) : body.substr(pos, nl - pos);
+            pos                         = (nl == std::string::npos) ? body.size() : nl + 1;
+            if (line.starts_with("data: ") && line != "data: [DONE]") {
+                const auto ev   = json::parse(line.substr(6));
+                const auto* chs = ev->find("choices");
+                if (chs == nullptr || chs->asArray().empty()) {
+                    continue;
+                }
+                const auto& ch = chs->asArray()[0];
+                if (const auto* fr = ch.find("finish_reason"); fr != nullptr && fr->isString()) {
+                    finishReason = fr->asString();
+                }
+                if (const auto* d = ch.find("delta")) {
+                    if (const auto* rc = d->find("reasoning_content")) {
+                        stReasoning.append(rc->asString());
+                    }
+                    if (const auto* c = d->find("content")) {
+                        stContent.append(c->asString());
+                    }
+                    if (const auto* tc = d->find("tool_calls"); tc != nullptr && !tc->asArray().empty()) {
+                        sawToolCall = true;
+                    }
+                }
+            }
+        }
+        expect(stReasoning == "Need Paris weather. ", "implicit HTTP stream reasoning clean");
+        expect(sawToolCall && finishReason == "tool_calls" && stContent.find("<tool_call>") == std::string::npos,
+            "implicit HTTP stream emits tool_calls without leaking XML");
+    }
+
+    // 6. RequestHandler parses incoming messages[].reasoning_content.
+    {
+        herald::protocol::RequestHandler handler;
+        const auto parsed = handler.parseJson(
+            R"({"model":"qwen3.8","messages":[{"role":"user","content":"weather?"},{"role":"assistant","content":"hi","reasoning_content":"greeting"}]})");
+        expect(parsed.has_value(), "reasoning_content request JSON valid");
+        const auto req = handler.validateParams(*parsed);
+        expect(req.has_value()
+                && req->messages[1].reasoningContent.has_value()
+                && *req->messages[1].reasoningContent == "greeting",
+            "RequestHandler preserves incoming messages[].reasoning_content");
+    }
+
+    // 7. formatQwen38ChatPrompt matches Qwen3.8's embedded Jinja template (REQ-019-42).
+    {
+        herald::types::ChatCompletionRequest q38;
+        q38.model = "qwen3.8";
+        q38.tools.push_back(herald::types::ToolDefinition {
+            .type     = "function",
+            .function = herald::types::ToolFunctionSpec { .name = "get_weather", .parameterTypes = { } },
+            .rawJson  = R"({"type":"function","function":{"name":"get_weather"}})" });
+        q38.messages.push_back(herald::types::ChatMessage { .role = herald::types::MessageRole::System, .content = "Sys 1." });
+        q38.messages.push_back(herald::types::ChatMessage { .role = herald::types::MessageRole::System, .content = "Sys 2." });
+        q38.messages.push_back(herald::types::ChatMessage { .role = herald::types::MessageRole::User, .content = "Weather?" });
+        herald::types::ChatMessage asst;
+        asst.role             = herald::types::MessageRole::Assistant;
+        asst.reasoningContent = "checking";
+        asst.content          = "";
+        asst.toolCalls.push_back(herald::types::ToolCall {
+            .id       = "c0",
+            .type     = "function",
+            .function = herald::types::ToolCallFunction { .name = "get_weather", .arguments = R"({"city":"Paris"})" } });
+        q38.messages.push_back(std::move(asst));
+        q38.messages.push_back(herald::types::ChatMessage { .role = herald::types::MessageRole::Tool, .content = "18C", .toolCallId = "c0" });
+
+        const auto pDefault = herald::types::formatQwen38ChatPrompt(q38, true);
+        expect(pDefault.startsInThinking
+                && pDefault.fullPrompt.find("<|im_start|>system\nReasoning effort is set to xhigh.") != std::string::npos
+                && pDefault.fullPrompt.find("Sys 1.\nSys 2.<|im_end|>\n") != std::string::npos
+                && pDefault.fullPrompt.find("<|im_start|>assistant\n<think>\nchecking\n</think>\n\n<tool_call>") != std::string::npos
+                && pDefault.fullPrompt.find("<|im_start|>user\n<tool_response>\n18C\n</tool_response><|im_end|>\n") != std::string::npos
+                && pDefault.fullPrompt.ends_with("<|im_start|>assistant\n<think>\n"),
+            "formatQwen38ChatPrompt matches Qwen3.8 default xhigh + <tool_response> + merged system");
+        q38.reasoningEffort = "high";
+        expect(herald::types::formatQwen38ChatPrompt(q38, false).fullPrompt.find("Reasoning effort is set to xhigh.") != std::string::npos,
+            "formatQwen38ChatPrompt maps high to xhigh");
+        q38.reasoningEffort = "low";
+        expect(herald::types::formatQwen38ChatPrompt(q38, true).fullPrompt.find("Keep your thinking brief") != std::string::npos,
+            "formatQwen38ChatPrompt emits low reasoning instruction");
+        q38.reasoningEffort = "medium";
+        const auto pMed     = herald::types::formatQwen38ChatPrompt(q38, true);
+        expect(pMed.startsInThinking && pMed.fullPrompt.find("Reasoning effort is set to") == std::string::npos,
+            "formatQwen38ChatPrompt omits effort sentence for medium");
+        q38.reasoningEffort = "off";
+        const auto pOff     = herald::types::formatQwen38ChatPrompt(q38, true);
+        expect(!pOff.startsInThinking && pOff.fullPrompt.ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n"),
+            "formatQwen38ChatPrompt closes think block when reasoning_effort=off");
+    }
+}
+
 /// @brief Verifies `StreamingThinkingParser`, `reasoning_content` serialization, and combined tool/multi-turn behavior (`REQ-016-01`).
 /// @throws None (aborts via `expect` on assertion failure).
 /// @satisfies REQ-016-01
@@ -1990,6 +2264,8 @@ void testReasoningContentExtraction()
         expect(msg->find("content")->isNull(), "tool call content stays null when only reasoning preceded tool");
         expect(msg->find("tool_calls")->asArray().size() == 1, "tool_calls parsed after </think>");
     }
+
+    testToolCallReasoningBoundary();
 }
 
 /// @brief Verifies CORS `OPTIONS` preflight, `Access-Control-Allow-*` headers, chunked requests, and HTTP/1.1 keep-alive (`REQ-017-01`).
@@ -2425,6 +2701,9 @@ struct SyntheticQwen4Opts {
     bool unfusedProjections { false }; ///< Emit split `hc_*_down`/`hc_*_inject`, `attn_qkv`/`attn_gate`, and `ssm_beta`/`ssm_alpha`.
     std::uint32_t expFf { 8 }; ///< Expert intermediate dimension (e.g. `128` for `Q2_0` TP=2 alignment).
     gguf::TensorType downExpsType { gguf::TensorType::F32 }; ///< Optional small-block type (`Q2_0` or `IQ4_NL`) for `ffn_down_exps.weight`.
+    std::string chatTemplate { }; ///< Optional `tokenizer.chat_template` metadata string (`REQ-019-42`).
+    std::string tokenizerPre { }; ///< Optional `tokenizer.ggml.pre` metadata string (`REQ-019-42`).
+    bool qwen38NewlineTokens { false }; ///< Emit `<think>`, `</think>`, `\n`, and merged `\n\n` BPE rule (`REQ-019-43`).
 };
 
 /// @brief Builds a minimal valid synthetic `qwen4exp` GGUF v3 image for unit testing (`REQ-019-01`, `REQ-019-06`).
@@ -2688,8 +2967,15 @@ std::vector<std::byte> buildSyntheticQwen4ExpGguf(const SyntheticQwen4Opts& opts
 
     if (opts.strictTokens) {
         tokens = { "h", "i", R"({"items":[{"ok":)", "true", "}]}", "<|im_start|>", "<|im_end|>", "x" };
+    } else if (opts.qwen38NewlineTokens) {
+        tokens = { "h", "i", "\xC4\x8A", "\xC4\x8A\xC4\x8A", "<|im_start|>", "<|im_end|>", "<think>", "</think>" };
+    } else {
+        // Default 8-token fixture vocabulary.
     }
-    std::uint64_t kvCount = 32U + (withQsa ? 4U : 0U);
+    std::uint64_t kvCount = 32U + (withQsa ? 4U : 0U)
+        + (opts.chatTemplate.empty() ? 0U : 1U)
+        + (opts.tokenizerPre.empty() ? 0U : 1U)
+        + (opts.qwen38NewlineTokens ? 2U : 0U);
     pushU32(0x46554747U); // "GGUF"
     pushU32(3U);
     pushU64(specs.size());
@@ -2733,6 +3019,16 @@ std::vector<std::byte> buildSyntheticQwen4ExpGguf(const SyntheticQwen4Opts& opts
     kvU64Arr("qwen4exp.ple.head_offsets", { 0ULL, 2ULL, 4ULL, 6ULL });
     kvU64Arr("qwen4exp.ple.head_vocab_sizes", { 2ULL, 2ULL, 2ULL, 2ULL });
     kvStrArr("tokenizer.ggml.tokens", tokens);
+    if (!opts.chatTemplate.empty()) {
+        kvStr("tokenizer.chat_template", opts.chatTemplate);
+    }
+    if (!opts.tokenizerPre.empty()) {
+        kvStr("tokenizer.ggml.pre", opts.tokenizerPre);
+    }
+    if (opts.qwen38NewlineTokens) {
+        kvI32Arr("tokenizer.ggml.token_type", { 1, 1, 1, 1, 3, 3, 4, 4 });
+        kvStrArr("tokenizer.ggml.merges", { "\xC4\x8A \xC4\x8A" });
+    }
 
     for (const auto& t : specs) {
         pushStr(t.name);
@@ -3208,6 +3504,21 @@ void testQwen4ExpSyntheticForward()
     expect(formattedOff.fullPrompt.find("Reasoning effort is set to off.") != std::string::npos
             && formattedOff.fullPrompt.ends_with("<|im_start|>assistant\n<think></think>"),
         "formatQwen4ChatPrompt closes think block when reasoning_effort=off");
+
+    // Verify metadata-driven Qwen3.8 vs Qwen4 ChatML template selection (REQ-019-42).
+    SyntheticQwen4Opts q38Opts;
+    q38Opts.chatTemplate = "{{ '<tool_response>' }}";
+    const auto q38Gguf   = buildSyntheticQwen4ExpGguf(q38Opts);
+    const auto q38Runner = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(q38Gguf, std::make_shared<compute::CpuBackend>());
+    expect(q38Runner.has_value() && (*q38Runner)->config().usesQwen38ChatTemplate,
+        "loadFromBuffer selects Qwen3.8 ChatML for <tool_response> template");
+
+    SyntheticQwen4Opts q4Opts;
+    q4Opts.chatTemplate = "{{ '<|im_start|>tool' }}";
+    const auto q4Gguf   = buildSyntheticQwen4ExpGguf(q4Opts);
+    const auto q4Runner = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(q4Gguf, std::make_shared<compute::CpuBackend>());
+    expect(q4Runner.has_value() && !(*q4Runner)->config().usesQwen38ChatTemplate,
+        "loadFromBuffer selects native Qwen4 ChatML for <|im_start|>tool template");
 }
 
 /// @brief Verifies native Qwen4 `blk.2` MTP speculative decoding parity across PP, TP=2, prefix cache, and stochastic mode (`REQ-019-01`).
@@ -4729,6 +5040,92 @@ void testQwen4ExpLongContextAndPrefixCacheOpts()
     }
 }
 
+/// @brief Verifies Qwen3.8 ChatML system/history prefix checkpoints across `\n` vs `\n\n` BPE merge (`REQ-019-43`).
+/// @throws None (aborts via `expect` on assertion failure).
+/// @satisfies REQ-019-43
+void testQwen38TurnBoundaryPrefixCache()
+{
+    auto extractMsgContent = [](const std::string& wireBytes) -> std::string {
+        const auto parsed = json::parse(extractBody(wireBytes));
+        expect(parsed.has_value(), "qwen38 cache response parses as JSON");
+        return parsed->find("choices")->asArray()[0].find("message")->find("content")->asString();
+    };
+    auto extractPromptAndCached = [](const std::string& wireBytes) -> std::pair<std::uint64_t, std::uint64_t> {
+        const auto parsed = json::parse(extractBody(wireBytes));
+        expect(parsed.has_value(), "qwen38 cache usage response parses as JSON");
+        const auto* usage    = parsed->find("usage");
+        const auto promptTok = static_cast<std::uint64_t>(usage->find("prompt_tokens")->asNumber());
+        const auto* details  = usage->find("prompt_tokens_details");
+        const auto cachedTok = details ? static_cast<std::uint64_t>(details->find("cached_tokens")->asNumber()) : 0ULL;
+        return { promptTok, cachedTok };
+    };
+
+    SyntheticQwen4Opts q38Opts;
+    q38Opts.chatTemplate        = "{{ '<tool_response>' }}";
+    q38Opts.qwen38NewlineTokens = true;
+    const auto ggufBytes        = buildSyntheticQwen4ExpGguf(q38Opts);
+
+    auto cpuCached = std::make_shared<compute::CpuBackend>();
+    herald::runner::Qwen4ExpRunnerOptions cachedOpts;
+    cachedOpts.maxConcurrent    = 1;
+    cachedOpts.maxContextTokens = 128;
+    cachedOpts.enableThinking   = true;
+    cachedOpts.enableMtp        = false;
+    cachedOpts.prefixCacheSlots = 4;
+    cachedOpts.kvGrow           = true;
+    cachedOpts.kvGrowStep       = 8;
+    cachedOpts.moeThreads       = 1;
+    auto cachedRunner           = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(ggufBytes, cpuCached, cachedOpts);
+    expect(cachedRunner.has_value() && (*cachedRunner)->config().usesQwen38ChatTemplate,
+        "load qwen38 synthetic runner for turn-boundary prefix cache test");
+    herald::server::InferenceServer cachedServer(**cachedRunner);
+
+    auto cpuCold                                   = std::make_shared<compute::CpuBackend>();
+    herald::runner::Qwen4ExpRunnerOptions coldOpts = cachedOpts;
+    coldOpts.prefixCacheSlots                      = 0;
+    auto coldRunner                                = herald::runner::Qwen4ExpModelRunner::loadFromBuffer(ggufBytes, cpuCold, coldOpts);
+    expect(coldRunner.has_value(), "load qwen38 cold baseline runner");
+    herald::server::InferenceServer coldServer(**coldRunner);
+
+    // Turn 1: cold miss captures system and history checkpoints before <think>\n.
+    const std::string turn1 = R"({"model":"qwen3.8","messages":[{"role":"system","content":"hi"},{"role":"user","content":"hi"}],"temperature":0.0,"max_tokens":3})";
+    const auto r1           = cachedServer.handleRawRequest(makePostRequest(turn1));
+    const auto c1           = coldServer.handleRawRequest(makePostRequest(turn1));
+    expect(r1.status == http::StatusCode::Ok && c1.status == http::StatusCode::Ok, "qwen38 turn1 HTTP 200");
+    const auto [p1, hit1] = extractPromptAndCached(r1.wireBytes);
+    expect(hit1 == 0 && p1 > 0, "qwen38 turn1 is cold miss");
+    expect((*cachedRunner)->telemetrySnapshot().prefixCacheEntries == 2U,
+        "qwen38 turn1 captures system and history checkpoints");
+
+    // Turn 2: omitted reasoning_content causes <think>\n\n</think>\n\n to merge \n\n into single token;
+    // must still hit Turn 1's history checkpoint with exact output parity.
+    const std::string turn2 = R"({"model":"qwen3.8","messages":[{"role":"system","content":"hi"},{"role":"user","content":"hi"},{"role":"assistant","content":"hi"},{"role":"user","content":"hi"}],"temperature":0.0,"max_tokens":3})";
+    const auto r2           = cachedServer.handleRawRequest(makePostRequest(turn2));
+    const auto c2           = coldServer.handleRawRequest(makePostRequest(turn2));
+    expect(r2.status == http::StatusCode::Ok && c2.status == http::StatusCode::Ok, "qwen38 turn2 HTTP 200");
+    expect(extractMsgContent(r2.wireBytes) == extractMsgContent(c2.wireBytes),
+        "qwen38 turn2 matches cold baseline verbatim");
+    const auto [p2, hit2] = extractPromptAndCached(r2.wireBytes);
+    expect(hit2 > 0 && hit2 < p2, "qwen38 turn2 hits history checkpoint despite \\n vs \\n\\n merge");
+    expect((*cachedRunner)->telemetrySnapshot().prefixCacheHits == 1U, "qwen38 turn2 records 1st hit");
+
+    // Turn 3: new conversation sharing only system prompt hits preserved system checkpoint.
+    const std::string turn3 = R"({"model":"qwen3.8","messages":[{"role":"system","content":"hi"},{"role":"user","content":"hiih"}],"temperature":0.0,"max_tokens":3})";
+    const auto r3           = cachedServer.handleRawRequest(makePostRequest(turn3));
+    const auto c3           = coldServer.handleRawRequest(makePostRequest(turn3));
+    expect(r3.status == http::StatusCode::Ok && c3.status == http::StatusCode::Ok, "qwen38 turn3 HTTP 200");
+    expect(extractMsgContent(r3.wireBytes) == extractMsgContent(c3.wireBytes),
+        "qwen38 turn3 matches cold baseline verbatim");
+    const auto [p3, hit3] = extractPromptAndCached(r3.wireBytes);
+    expect(hit3 > 0 && hit3 < hit2 && hit3 < p3, "qwen38 turn3 hits preserved system checkpoint");
+    expect((*cachedRunner)->telemetrySnapshot().prefixCacheHits == 2U, "qwen38 turn3 records 2nd hit");
+
+    cachedRunner->reset();
+    coldRunner->reset();
+    expect(cpuCached->liveBufferCount() == 0 && cpuCold->liveBufferCount() == 0,
+        "qwen38 turn-boundary prefix cache runners free all buffers");
+}
+
 /// @brief Verifies host-RAM-aware OpenZFS PLE I/O mode selection and anonymous RAM parity (`REQ-019-02`).
 /// @throws None (aborts via `expect` on assertion failure).
 /// @satisfies REQ-019-08
@@ -6072,6 +6469,7 @@ int main()
     testPartitionWinner();
     testQwen4ExpDualDevicePipelinedPrefill();
     testQwen4ExpLongContextAndPrefixCacheOpts();
+    testQwen38TurnBoundaryPrefixCache();
     testDFlash2SyntheticDraftAndParity();
     testDFlash2CompactionRopeParity();
     testPleIoModeDecision();

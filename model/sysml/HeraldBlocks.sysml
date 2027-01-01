@@ -249,6 +249,7 @@ package HeraldBlocks {
         assert satisfy requirement req015_02 : StructuredOutputDecoding by structured_outputs;
         assert satisfy requirement req015_03 : StructuredOutputCompletion by structured_outputs;
         assert satisfy requirement req016 : ReasoningContentExtractionRequirement by reasoning_extraction;
+        assert satisfy requirement req016_06 : ReasoningToolCallBoundary by reasoning_extraction;
         assert satisfy requirement req017 : HttpTransportErgonomicsRequirement by http_transport;
         assert satisfy requirement req018 : OperationalTelemetryRequirement by operational_telemetry;
         assert satisfy requirement req019_08 : Qwen4ExpStartupPlacement by multi_arch_model;
@@ -305,6 +306,8 @@ package HeraldBlocks {
         assert satisfy requirement req019_39 : Qwen4HalfPrecisionDenseFallback by multi_arch_model;
         assert satisfy requirement req019_40 : Qwen4HalfPrecisionHyperCombine by multi_arch_model;
         assert satisfy requirement req019_41 : Qwen4StageZeroSpillPeerReserve by multi_arch_model;
+        assert satisfy requirement req019_42 : Qwen4TemplateSelection by multi_arch_model;
+        assert satisfy requirement req019_43 : Qwen4TurnBoundaryCheckpoints by multi_arch_model;
         assert satisfy requirement req023_05 : StartupModelDirectory by model_runner.platform;
         assert satisfy requirement req019_25 : Qwen4TokenEmbeddingResidency by multi_arch_model;
         assert satisfy requirement req019_26 : Qwen4PipelinePageAdvice by multi_arch_model;
