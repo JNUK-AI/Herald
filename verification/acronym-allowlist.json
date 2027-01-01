@@ -37,7 +37,9 @@
     "HC",
     "NextN",
     "TTFT",
-    "TPS"
+    "TPS",
+    "L2",
+    "MRL"
   ],
   "protocols_and_hardware": [
     "SSE",

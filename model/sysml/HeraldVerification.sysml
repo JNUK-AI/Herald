@@ -3105,4 +3105,157 @@ package HeraldVerification {
             verify req023_05 : StartupModelDirectory;
         }
     }
+
+    verification def VerifyREQ025_EmbeddingsEndpoint {
+        doc /* Verify OpenAI-compatible POST /v1/embeddings endpoint and Qwen3-Embedding GGUF runner. */
+        @VerificationTrace {
+            requirementId = "REQ-025";
+            subsystem = "embeddings";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "include/herald/types/Types.hpp, src/herald/types/Schemas.cpp, include/herald/protocol/RequestHandler.hpp, src/herald/protocol/RequestHandler.cpp, src/herald/protocol/EmbeddingRequest.hpp, include/herald/protocol/ResponseSerializer.hpp, src/herald/protocol/ResponseSerializer.cpp, include/herald/server/InferenceServer.hpp, src/herald/server/InferenceServer.cpp, include/herald/runner/EmbeddingRunner.hpp, src/herald/runner/EmbeddingRunner.cpp, include/herald/runner/Qwen3EmbeddingRunner.hpp, src/herald/runner/Qwen3EmbeddingRunner.cpp, src/herald/runner/Qwen3EmbeddingForward.cpp, src/herald/app/CommandLine.cpp, src/herald/app/main.cpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "model/tla/HeraldServer.tla";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+            testCategories = "unit, integration, system";
+            testTargets = "unit_ctest, int_schemas, sys_e2e";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req025 : EmbeddingsEndpointRequirement;
+        }
+    }
+
+    verification def VerifyREQ025_01_EmbeddingsSchemaAndTypes {
+        doc /* Leaf trace for typed embedding contracts and Draft-07 JSON schemas. */
+        @VerificationTrace {
+            requirementId = "REQ-025-01";
+            parentRequirementId = "REQ-025";
+            subsystem = "serializer";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "include/herald/types/Types.hpp, src/herald/types/Schemas.cpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "model/tla/HeraldServer.tla";
+            runtimeTest = "tools/tests/test_schemas.py";
+            testCategories = "unit, integration";
+            testTargets = "unit_ctest, int_schemas";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req025_01 : EmbeddingsSchemaAndTypes;
+        }
+    }
+
+    verification def VerifyREQ025_02_EmbeddingsRequestValidation {
+        doc /* Leaf trace for POST /v1/embeddings routing and parameter validation. */
+        @VerificationTrace {
+            requirementId = "REQ-025-02";
+            parentRequirementId = "REQ-025";
+            subsystem = "http";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "include/herald/protocol/RequestHandler.hpp, src/herald/protocol/RequestHandler.cpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "model/tla/HeraldServer.tla";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+            testCategories = "unit, fuzz";
+            testTargets = "unit_ctest, fuzz_request";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req025_02 : EmbeddingsRequestValidation;
+        }
+    }
+
+    verification def VerifyREQ025_03_EmbeddingsResponseSerialisation {
+        doc /* Leaf trace for float and base64 embedding response serialisation. */
+        @VerificationTrace {
+            requirementId = "REQ-025-03";
+            parentRequirementId = "REQ-025";
+            subsystem = "serializer";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "include/herald/protocol/ResponseSerializer.hpp, src/herald/protocol/ResponseSerializer.cpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "model/tla/HeraldServer.tla";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+            testCategories = "unit, integration";
+            testTargets = "unit_ctest, int_schemas";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req025_03 : EmbeddingsResponseSerialisation;
+        }
+    }
+
+    verification def VerifyREQ025_04_EmbeddingsServerLifecycle {
+        doc /* Leaf trace for embedding authentication, admission, dispatch, and telemetry. */
+        @VerificationTrace {
+            requirementId = "REQ-025-04";
+            parentRequirementId = "REQ-025";
+            subsystem = "http";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "include/herald/server/InferenceServer.hpp, src/herald/server/InferenceServer.cpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "model/tla/HeraldServer.tla";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+            testCategories = "unit, system";
+            testTargets = "unit_ctest, sys_e2e";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req025_04 : EmbeddingsServerLifecycle;
+        }
+    }
+
+    verification def VerifyREQ025_05_Qwen3EmbeddingRunnerExecution {
+        doc /* Leaf trace for Qwen3 causal GQA execution, last-token pooling, truncation, and L2 normalisation. */
+        @VerificationTrace {
+            requirementId = "REQ-025-05";
+            parentRequirementId = "REQ-025";
+            subsystem = "runner";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "include/herald/runner/Qwen3EmbeddingRunner.hpp, src/herald/runner/Qwen3EmbeddingRunner.cpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "model/tla/HeraldServer.tla";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+            testCategories = "unit, performance";
+            testTargets = "unit_ctest, perf_budget";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req025_05 : Qwen3EmbeddingRunnerExecution;
+        }
+    }
+
+    verification def VerifyREQ025_06_EmbeddingsCliConfiguration {
+        doc /* Leaf trace for standalone and co-hosted embedding model CLI loading. */
+        @VerificationTrace {
+            requirementId = "REQ-025-06";
+            parentRequirementId = "REQ-025";
+            subsystem = "app";
+            status = "verified";
+            targetPhase = "Phase 1";
+            component = "src/herald/app/CommandLine.cpp, src/herald/app/main.cpp";
+            smtProof = "";
+            bmcProof = "";
+            tlaModel = "model/tla/HeraldServer.tla";
+            runtimeTest = "src/tests/HeraldServerTest.cpp";
+            testCategories = "smoke, system";
+            testTargets = "smoke_cli, sys_e2e";
+        }
+        subject server : InferenceServer;
+        objective {
+            verify req025_06 : EmbeddingsCliConfiguration;
+        }
+    }
 }

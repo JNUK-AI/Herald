@@ -351,4 +351,48 @@ package HeraldTypes {
         attribute verdict : String;
         attribute evidence : String;
     }
+
+    enum def EmbeddingEncodingFormat {
+        doc /* Output encoding format requested on POST /v1/embeddings (REQ-025). */
+        enum float_array;
+        enum base64;
+    }
+
+    attribute def EmbeddingUsage {
+        doc /* Token accounting record returned on POST /v1/embeddings responses (REQ-025). */
+        attribute prompt_tokens : Natural;
+        attribute total_tokens : Natural;
+    }
+
+    item def EmbeddingRequest {
+        doc /* Validated request payload accepted on POST /v1/embeddings (REQ-025). */
+        attribute model : String;
+        attribute encoding_format : EmbeddingEncodingFormat[0..1];
+        attribute dimensions : Positive[0..1];
+        attribute user : String[0..1];
+    }
+
+    item def EmbeddingDatum {
+        doc /* Single indexed embedding vector entry inside an EmbeddingResponse (REQ-025). */
+        attribute object : String = "embedding";
+        attribute index : Natural;
+    }
+
+    item def EmbeddingResponse {
+        doc /* OpenAI-compatible HTTP 200 POST /v1/embeddings response payload (REQ-025). */
+        attribute object : String = "list";
+        item data : EmbeddingDatum[1..*];
+        attribute model : String;
+        attribute usage : EmbeddingUsage;
+    }
+
+    attribute def EmbeddingsEndpointProfile {
+        doc /* OpenAI-compatible POST /v1/embeddings and Qwen3-Embedding GGUF support profile (REQ-025). */
+        attribute supports_embeddings_route : Boolean;
+        attribute supports_batch_and_token_inputs : Boolean;
+        attribute supports_mrl_dimensions : Boolean;
+        attribute supports_base64_encoding : Boolean;
+        attribute supports_qwen3_embedding_gguf : Boolean;
+        attribute supports_cohosted_models : Boolean;
+    }
 }

@@ -6,6 +6,9 @@
 #include "json/Serializer.hpp"
 #include "json/Value.hpp"
 
+#include <array>
+#include <bit>
+#include <cmath>
 #include <limits>
 #include <string>
 
@@ -195,6 +198,78 @@ namespace {
             "usage_invariant_violation");
     }
 
+    /// @brief Encodes raw bytes using standard RFC 4648 base64 (`REQ-025-03`).
+    /// @param[in] values Finite float values converted to little-endian IEEE-754 binary32 bytes.
+    /// @return Base64-encoded ASCII string.
+    /// @throws std::bad_alloc if output allocation fails.
+    [[nodiscard]] std::string encodeFloatsBase64(const std::vector<float>& values)
+    {
+        static constexpr std::string_view alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        std::vector<std::uint8_t> raw;
+        raw.reserve(values.size() * 4U);
+        for (const float v : values) {
+            const std::uint32_t bits = std::bit_cast<std::uint32_t>(v);
+            raw.push_back(static_cast<std::uint8_t>(bits & 0xFFU));
+            raw.push_back(static_cast<std::uint8_t>((bits >> 8U) & 0xFFU));
+            raw.push_back(static_cast<std::uint8_t>((bits >> 16U) & 0xFFU));
+            raw.push_back(static_cast<std::uint8_t>((bits >> 24U) & 0xFFU));
+        }
+        std::string out;
+        out.reserve(((raw.size() + 2U) / 3U) * 4U);
+        for (std::size_t i = 0; i < raw.size(); i += 3U) {
+            const std::uint32_t b0 = raw[i];
+            const std::uint32_t b1 = (i + 1U < raw.size()) ? raw[i + 1U] : 0U;
+            const std::uint32_t b2 = (i + 2U < raw.size()) ? raw[i + 2U] : 0U;
+            const std::uint32_t t  = (b0 << 16U) | (b1 << 8U) | b2;
+            out.push_back(alphabet[(t >> 18U) & 0x3FU]);
+            out.push_back(alphabet[(t >> 12U) & 0x3FU]);
+            out.push_back((i + 1U < raw.size()) ? alphabet[(t >> 6U) & 0x3FU] : '=');
+            out.push_back((i + 2U < raw.size()) ? alphabet[t & 0x3FU] : '=');
+        }
+        return out;
+    }
+
+    /// @brief Builds one `data[]` object inside an embedding list response (`REQ-025-03`).
+    /// @param[in] datum Indexed embedding vector entry.
+    /// @param[in] format Wire encoding format (`Float` or `Base64`).
+    /// @return JSON object or `500` `APIError` on empty/non-finite vector elements.
+    /// @throws std::bad_alloc if JSON allocation fails.
+    [[nodiscard]] std::expected<json::Value::Object, herald::types::APIError> buildEmbeddingDatumObject(
+        const herald::types::EmbeddingDatum& datum,
+        herald::types::EmbeddingEncodingFormat format)
+    {
+        if (datum.values.empty()) {
+            return std::unexpected(herald::types::makeApiError(
+                http::StatusCode::InternalServerError,
+                "Embedding vector must not be empty",
+                "server_error",
+                "invalid_embedding"));
+        }
+        for (const float v : datum.values) {
+            if (!std::isfinite(v)) {
+                return std::unexpected(herald::types::makeApiError(
+                    http::StatusCode::InternalServerError,
+                    "Embedding vector contains non-finite value",
+                    "server_error",
+                    "non_finite_embedding"));
+            }
+        }
+        json::Value::Object item;
+        item.emplace_back("object", json::Value("embedding"));
+        item.emplace_back("index", json::Value(static_cast<std::int64_t>(datum.index)));
+        if (format == herald::types::EmbeddingEncodingFormat::Base64) {
+            item.emplace_back("embedding", json::Value(encodeFloatsBase64(datum.values)));
+        } else {
+            json::Value::Array arr;
+            arr.reserve(datum.values.size());
+            for (const float v : datum.values) {
+                arr.emplace_back(static_cast<double>(v));
+            }
+            item.emplace_back("embedding", json::Value(std::move(arr)));
+        }
+        return item;
+    }
+
 } // namespace
 
 std::expected<std::string, herald::types::APIError> ResponseSerializer::serializeResponse(
@@ -315,6 +390,40 @@ std::expected<std::string, herald::types::APIError> ResponseSerializer::serializ
         herald::types::healthResponseSchema(),
         "health_schema_violation",
         "Health response failed Draft-07 schema validation: ");
+}
+
+std::expected<std::string, herald::types::APIError> ResponseSerializer::serializeEmbeddingResponse(
+    const herald::types::EmbeddingResponse& response) const
+{
+    // REQ-025-03 / REQ025_EmbedUsageInv: reject inconsistent token accounting or empty results.
+    if ((response.usage.totalTokens != response.usage.promptTokens) || response.data.empty()) {
+        return std::unexpected(makeUsageInvariantError());
+    }
+    json::Value::Array data;
+    data.reserve(response.data.size());
+    for (const herald::types::EmbeddingDatum& datum : response.data) {
+        std::expected<json::Value::Object, herald::types::APIError> item = buildEmbeddingDatumObject(datum, response.encodingFormat);
+        if (!item) {
+            return std::unexpected(item.error());
+        }
+        data.emplace_back(std::move(*item));
+    }
+    json::Value::Object usageObj;
+    usageObj.emplace_back("prompt_tokens", json::Value(static_cast<std::int64_t>(response.usage.promptTokens)));
+    usageObj.emplace_back("total_tokens", json::Value(static_cast<std::int64_t>(response.usage.totalTokens)));
+
+    json::Value::Object rootObj;
+    rootObj.emplace_back("object", json::Value(response.object));
+    rootObj.emplace_back("data", json::Value(std::move(data)));
+    rootObj.emplace_back("model", json::Value(response.model));
+    rootObj.emplace_back("usage", json::Value(std::move(usageObj)));
+
+    const json::Value root(std::move(rootObj));
+    return validateAndSerialize(
+        root,
+        herald::types::embeddingResponseSchema(),
+        "embedding_schema_violation",
+        "Embedding response failed Draft-07 schema validation: ");
 }
 
 } // namespace herald::protocol

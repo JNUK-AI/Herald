@@ -6,6 +6,7 @@
 #include "gguf/Reader.hpp"
 #include "herald/runner/ModelRunner.hpp"
 #include "herald/runner/Qwen35Runner.hpp"
+#include "herald/runner/Qwen3EmbeddingRunner.hpp"
 #include "herald/runner/Qwen4ExpRunner.hpp"
 #include "herald/server/InferenceServer.hpp"
 #include "herald/server/TcpServer.hpp"
@@ -50,6 +51,9 @@ struct CliOptions {
     std::optional<std::string> apiKey { }; ///< Optional Bearer API key (`RFC 6750`).
     std::optional<std::string> modelPath { }; ///< Optional GGUF v3 model path (`REQ-009`).
     std::optional<std::string> modelId { }; ///< Optional model ID advertised by `GET /v1/models` (`REQ-012-01`).
+    std::optional<std::string> embedModelPath { }; ///< Optional GGUF v3 embedding model path (`REQ-025-06`).
+    std::optional<std::string> embedModelId { }; ///< Optional embedding model ID advertised by `GET /v1/models` (`REQ-025-06`).
+    std::optional<BackendMode> embedBackendMode { }; ///< Optional compute backend override for embeddings (`REQ-025-06`).
     std::optional<std::string> corsOrigin { }; ///< Optional `Access-Control-Allow-Origin` value (`REQ-017-01`).
     BackendMode backendMode { BackendMode::Auto }; ///< Compute backend selection (`REQ-008`).
     compute::KernelProfile kernelProfile { compute::KernelProfile::Auto }; ///< Kernel hierarchy selection.
@@ -69,6 +73,7 @@ struct CliOptions {
     herald::types::PrefixCachePrecision prefixCachePrecision { herald::types::PrefixCachePrecision::F16 }; ///< Prefix cache precision.
     compute::KvCacheType kvCacheType { compute::KvCacheType::F16 }; ///< Active on-device KV cache format.
     std::size_t maxContextTokens { 2048 }; ///< Maximum KV cache context length (`[64, 262144]`).
+    bool maxContextExplicit { false }; ///< `true` when `--max-context` was explicitly passed on CLI (`REQ-025-06`).
     std::size_t defaultMaxTokens { 16384 }; ///< Default completion token cap when `max_tokens` is omitted (`0` = remaining context, `REQ-019-02`).
     bool kvGrow { true }; ///< Grow-on-demand KV cache allocation (`REQ-019-02`).
     bool kvStreaming { true }; ///< Stream overflow KV to pinned host (`REQ-019-02`).

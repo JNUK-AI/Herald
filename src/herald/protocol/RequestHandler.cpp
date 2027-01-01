@@ -1,4 +1,5 @@
 // REQ-001-01, REQ-004-02, REQ-007-01, REQ-010, REQ-016-06.
+#include "EmbeddingRequest.hpp"
 #include "RequestRouting.hpp"
 #include "StrictSchema.hpp"
 
@@ -757,6 +758,24 @@ std::expected<herald::types::ChatCompletionRequest, herald::types::APIError> Req
         return std::unexpected(makeParamError("Strict output cannot use active tools or stop sequences", "invalid_value", "response_format"));
     }
     return req;
+}
+
+std::expected<void, herald::types::APIError> RequestHandler::validateEmbeddingSchema(const json::Value& root) const
+{
+    const std::expected<void, json::ValidationError> res = json::validate(root, herald::types::embeddingRequestSchema());
+    if (!res) {
+        return std::unexpected(herald::types::makeApiError(
+            http::StatusCode::BadRequest,
+            res.error().path + ": " + res.error().detail,
+            "invalid_request_error",
+            "invalid_schema"));
+    }
+    return { };
+}
+
+std::expected<herald::types::EmbeddingRequest, herald::types::APIError> RequestHandler::validateEmbeddingParams(const json::Value& root) const
+{
+    return parseEmbeddingRequestBody(root);
 }
 
 } // namespace herald::protocol

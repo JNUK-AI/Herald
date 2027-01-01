@@ -23,6 +23,8 @@ validate_chunk = load_validator("chat_completion_chunk.schema.json")
 validate_error = load_validator("api_error.schema.json")
 validate_models = load_validator("models_list_response.schema.json")
 validate_health = load_validator("health_response.schema.json")
+validate_embed_request = load_validator("embedding_request.schema.json")
+validate_embed_response = load_validator("embedding_response.schema.json")
 
 
 def parse_and_verify_sse(raw_stream: str) -> list[dict]:
@@ -523,5 +525,80 @@ def test_reasoning_content_schemas_req016():
                     }
                 ],
                 "usage": {"prompt_tokens": 5, "completion_tokens": 8, "total_tokens": 13},
+            }
+        )
+
+
+def test_embedding_request_and_response_schemas_req025():
+    for valid_req in (
+        {"model": "qwen3-embedding-0.6b", "input": "hello"},
+        {"model": "qwen3-embedding-0.6b", "input": ["hello", "world"]},
+        {"model": "qwen3-embedding-0.6b", "input": [1, 2, 3]},
+        {"model": "qwen3-embedding-0.6b", "input": [[1, 2], [3, 4, 5]]},
+        {
+            "model": "qwen3-embedding-0.6b",
+            "input": "hello",
+            "encoding_format": "float",
+            "dimensions": 256,
+            "user": "caller-1",
+        },
+        {
+            "model": "qwen3-embedding-0.6b",
+            "input": "hello",
+            "encoding_format": "base64",
+            "dimensions": None,
+            "user": None,
+        },
+        {"model": "qwen3-embedding-0.6b", "input": "hello", "encoding_format": None},
+    ):
+        validate_embed_request(valid_req)
+
+    for bad_req in (
+        {"model": "m"},
+        {"input": "hello"},
+        {"model": "", "input": "hello"},
+        {"model": "m", "input": []},
+        {"model": "m", "input": ["a", 1]},
+        {"model": "m", "input": [-1, 2]},
+        {"model": "m", "input": [[]]},
+        {"model": "m", "input": "a", "encoding_format": "int8"},
+        {"model": "m", "input": "a", "dimensions": 0},
+        {"model": "m", "input": "a", "extra": True},
+    ):
+        with pytest.raises(fastjsonschema.JsonSchemaException):
+            validate_embed_request(bad_req)
+
+    validate_embed_response(
+        {
+            "object": "list",
+            "data": [{"object": "embedding", "index": 0, "embedding": [0.5, -0.5]}],
+            "model": "qwen3-embedding-0.6b",
+            "usage": {"prompt_tokens": 3, "total_tokens": 3},
+        }
+    )
+    validate_embed_response(
+        {
+            "object": "list",
+            "data": [{"object": "embedding", "index": 0, "embedding": "AAAA"}],
+            "model": "qwen3-embedding-0.6b",
+            "usage": {"prompt_tokens": 3, "total_tokens": 3},
+        }
+    )
+    with pytest.raises(fastjsonschema.JsonSchemaException):
+        validate_embed_response(
+            {
+                "object": "list",
+                "data": [],
+                "model": "qwen3-embedding-0.6b",
+                "usage": {"prompt_tokens": 0, "total_tokens": 0},
+            }
+        )
+    with pytest.raises(fastjsonschema.JsonSchemaException):
+        validate_embed_response(
+            {
+                "object": "embedding",
+                "data": [{"object": "embedding", "index": 0, "embedding": [0.1]}],
+                "model": "m",
+                "usage": {"prompt_tokens": 1, "total_tokens": 1},
             }
         )

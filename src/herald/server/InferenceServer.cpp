@@ -48,18 +48,41 @@ namespace {
         }
     }
 
-    /// @brief Handles `RequestState::ValidateAuth` and `GET /v1/models` (`REQ-004-02`, `REQ-012-02`).
+    /// @brief Builds the `/v1/models` list payload for active chat and embedding models (`REQ-012-02`, `REQ-025-04`).
+    /// @param[in] config Server runtime configuration.
+    /// @param[in] modelMeta Pair `{startedAt, hasEmbedRunner}`.
+    /// @return Populated `ModelsListResponse`.
+    /// @throws std::bad_alloc if copying model IDs fails.
+    [[nodiscard]] herald::types::ModelsListResponse buildModelsListResponse(
+        const ServerConfig& config,
+        std::pair<std::uint64_t, bool> modelMeta)
+    {
+        herald::types::ModelsListResponse listResp;
+        if (config.chatEnabled) {
+            listResp.data.push_back(herald::types::ModelInfo { .id = config.modelId, .object = "model", .created = modelMeta.first, .ownedBy = "herald" });
+        }
+        const bool addEmbed = modelMeta.second && !config.embedModelId.empty() && (!config.chatEnabled || (config.embedModelId != config.modelId));
+        if (addEmbed) {
+            listResp.data.push_back(herald::types::ModelInfo { .id = config.embedModelId, .object = "model", .created = modelMeta.first, .ownedBy = "herald" });
+        }
+        if (listResp.data.empty()) {
+            listResp.data.push_back(herald::types::ModelInfo { .id = config.modelId, .object = "model", .created = modelMeta.first, .ownedBy = "herald" });
+        }
+        return listResp;
+    }
+
+    /// @brief Handles `RequestState::ValidateAuth` and `GET /v1/models` (`REQ-004-02`, `REQ-012-02`, `REQ-025-04`).
     /// @param[in] handler Request HTTP/auth handler.
     /// @param[in] serializer JSON response serialiser.
     /// @param[in] config Server runtime configuration.
-    /// @param[in] startedAt Server startup epoch timestamp.
+    /// @param[in] modelMeta Pair `{startedAt, hasEmbedRunner}`.
     /// @param[in,out] ctx Active request context.
     /// @throws std::bad_alloc if formatting responses fails.
     void stepValidateAuth(
         const herald::protocol::RequestHandler& handler,
         const herald::protocol::ResponseSerializer& serializer,
         const ServerConfig& config,
-        std::uint64_t startedAt,
+        std::pair<std::uint64_t, bool> modelMeta,
         RequestContext& ctx)
     {
         const std::optional<std::string_view> expected       = config.bearerToken ? std::optional<std::string_view>(*config.bearerToken) : std::nullopt;
@@ -68,13 +91,23 @@ namespace {
             ctx.fail(std::move(authRes.error()), "ValidateAuth");
             return;
         }
-        if (ctx.route != herald::types::EndpointRoute::Models) {
+        if (ctx.route == herald::types::EndpointRoute::Embeddings) {
+            if (!modelMeta.second) {
+                ctx.fail(herald::types::makeApiError(http::StatusCode::NotFound, "No embedding model loaded; start server with --embed-model <path>", "invalid_request_error", "model_not_found"), "ValidateAuth");
+                return;
+            }
             ctx.state = herald::types::RequestState::ParseJSON;
             return;
         }
-        herald::types::ModelsListResponse listResp;
-        listResp.data.push_back(herald::types::ModelInfo { .id = config.modelId, .object = "model", .created = startedAt, .ownedBy = "herald" });
-        std::expected<std::string, herald::types::APIError> modelsJson = serializer.serializeModelsList(listResp);
+        if (ctx.route == herald::types::EndpointRoute::ChatCompletions) {
+            if (!config.chatEnabled) {
+                ctx.fail(herald::types::makeApiError(http::StatusCode::NotFound, "No chat completion model loaded", "invalid_request_error", "model_not_found"), "ValidateAuth");
+                return;
+            }
+            ctx.state = herald::types::RequestState::ParseJSON;
+            return;
+        }
+        std::expected<std::string, herald::types::APIError> modelsJson = serializer.serializeModelsList(buildModelsListResponse(config, modelMeta));
         if (!modelsJson) {
             ctx.fail(std::move(modelsJson.error()), "Serialize");
             return;
@@ -97,16 +130,62 @@ namespace {
         ctx.logDecodeUs         = usage.decodeUs;
     }
 
-    /// @brief Handles `RequestState::Generate` for both streaming and non-streaming requests (`REQ-003-02`, `REQ-005-02`).
+    /// @brief Releases any held chat or embedding runner slot (`REQ-014-01`, `REQ-025-04`).
+    /// @param[in,out] runner Chat model runner.
+    /// @param[in,out] embedRunner Optional embedding runner.
+    /// @param[in,out] ctx Request context tracking held slots.
+    /// @throws None (noexcept).
+    void releaseHeldSlots(
+        herald::runner::ModelRunner& runner,
+        herald::runner::EmbeddingRunner* embedRunner,
+        RequestContext& ctx) noexcept
+    {
+        if (ctx.slotHeld) {
+            runner.releaseSlot();
+            ctx.slotHeld = false;
+        }
+        if (ctx.embedSlotHeld && (embedRunner != nullptr)) {
+            embedRunner->releaseSlot();
+            ctx.embedSlotHeld = false;
+        }
+    }
+
+    /// @brief Handles `RequestState::Generate` for embedding requests (`REQ-025-04`).
+    /// @param[in,out] embedRunner Active embedding backend.
+    /// @param[in,out] ctx Active request context.
+    /// @throws std::bad_alloc if embedding allocation fails.
+    void stepGenerateEmbed(herald::runner::EmbeddingRunner* embedRunner, RequestContext& ctx)
+    {
+        if (embedRunner == nullptr) {
+            ctx.fail(herald::types::makeApiError(http::StatusCode::NotFound, "No embedding model loaded", "invalid_request_error", "model_not_found"), "Generate");
+            return;
+        }
+        std::expected<herald::runner::EmbeddingRunner::EmbeddingOutput, herald::types::APIError> res = embedRunner->embed(ctx.embedReq);
+        if (!res) {
+            ctx.fail(std::move(res.error()), "Generate");
+            return;
+        }
+        ctx.embedOut        = std::move(*res);
+        ctx.logPromptTokens = ctx.embedOut.usage.promptTokens;
+        ctx.state           = herald::types::RequestState::Serialize;
+    }
+
+    /// @brief Handles `RequestState::Generate` for both streaming and non-streaming requests (`REQ-003-02`, `REQ-005-02`, `REQ-025-04`).
     /// @param[in,out] runner Active model execution backend.
+    /// @param[in,out] embedRunner Optional embedding execution backend.
     /// @param[in] serializer JSON response/chunk serialiser.
     /// @param[in,out] ctx Active request context.
     /// @throws std::bad_alloc if formatting responses fails.
     void stepGenerate(
         herald::runner::ModelRunner& runner,
+        herald::runner::EmbeddingRunner* embedRunner,
         const herald::protocol::ResponseSerializer& serializer,
         RequestContext& ctx)
     {
+        if (ctx.route == herald::types::EndpointRoute::Embeddings) {
+            stepGenerateEmbed(embedRunner, ctx);
+            return;
+        }
         if (!ctx.chatReq.stream) {
             std::expected<herald::runner::ModelRunner::GenerationOutput, herald::types::APIError> res = runner.generate(ctx.chatReq);
             if (!res) {
@@ -189,12 +268,48 @@ namespace {
         return assistantMsg;
     }
 
-    /// @brief Handles `RequestState::Serialize` assembling non-streaming JSON responses (`REQ-002-02`, `REQ-005-02`, `REQ-016-03`).
+    /// @brief Handles `RequestState::Serialize` assembling embedding list responses (`REQ-025-03`, `REQ-025-04`).
     /// @param[in] serializer JSON response serialiser.
+    /// @param[in] config Server runtime configuration.
     /// @param[in,out] ctx Active request context.
     /// @throws std::bad_alloc if building JSON fails.
-    void stepSerialize(const herald::protocol::ResponseSerializer& serializer, RequestContext& ctx)
+    void stepSerializeEmbed(
+        const herald::protocol::ResponseSerializer& serializer,
+        const ServerConfig& config,
+        RequestContext& ctx)
     {
+        herald::types::EmbeddingResponse resp;
+        resp.model          = config.embedModelId.empty() ? ctx.embedReq.model : config.embedModelId;
+        resp.usage          = ctx.embedOut.usage;
+        resp.encodingFormat = ctx.embedReq.encodingFormat;
+        resp.data.reserve(ctx.embedOut.embeddings.size());
+        for (std::size_t i = 0; i < ctx.embedOut.embeddings.size(); ++i) {
+            resp.data.push_back(herald::types::EmbeddingDatum { .index = i, .values = std::move(ctx.embedOut.embeddings[i]) });
+        }
+        std::expected<std::string, herald::types::APIError> serialised = serializer.serializeEmbeddingResponse(resp);
+        if (!serialised) {
+            ctx.fail(std::move(serialised.error()), "Serialize");
+            return;
+        }
+        ctx.responseBody = std::move(*serialised);
+        ctx.finalStatus  = http::StatusCode::Ok;
+        ctx.state        = herald::types::RequestState::SendResponse;
+    }
+
+    /// @brief Handles `RequestState::Serialize` assembling non-streaming JSON responses (`REQ-002-02`, `REQ-005-02`, `REQ-016-03`, `REQ-025-04`).
+    /// @param[in] serializer JSON response serialiser.
+    /// @param[in] config Server runtime configuration.
+    /// @param[in,out] ctx Active request context.
+    /// @throws std::bad_alloc if building JSON fails.
+    void stepSerialize(
+        const herald::protocol::ResponseSerializer& serializer,
+        const ServerConfig& config,
+        RequestContext& ctx)
+    {
+        if (ctx.route == herald::types::EndpointRoute::Embeddings) {
+            stepSerializeEmbed(serializer, config, ctx);
+            return;
+        }
         herald::types::FinishReason finishReason = herald::types::FinishReason::Stop;
         herald::types::ChatMessage assistantMsg  = assembleAssistantMessage(ctx.genOut.events, finishReason);
         const herald::types::ChatCompletionResponse resp {
@@ -210,11 +325,15 @@ namespace {
         ctx.state        = herald::types::RequestState::SendResponse;
     }
 
-    /// @brief Handles `RequestState::SendResponse` and releases any held slot (`REQ-003-02`, `REQ-017-02`).
+    /// @brief Handles `RequestState::SendResponse` and releases any held slot (`REQ-003-02`, `REQ-017-02`, `REQ-025-04`).
     /// @param[in,out] runner Active model runner.
+    /// @param[in,out] embedRunner Optional embedding runner.
     /// @param[in,out] ctx Active request context.
     /// @throws std::bad_alloc if formatting HTTP responses fails.
-    void stepSendResponse(herald::runner::ModelRunner& runner, RequestContext& ctx)
+    void stepSendResponse(
+        herald::runner::ModelRunner& runner,
+        herald::runner::EmbeddingRunner* embedRunner,
+        RequestContext& ctx)
     {
         if (ctx.headersSent) {
             (void)ctx.writer.closeStream();
@@ -231,21 +350,20 @@ namespace {
                 ctx.keepAliveResp = useKeepAlive;
             }
         }
-        if (ctx.slotHeld) {
-            runner.releaseSlot();
-            ctx.slotHeld = false;
-        }
+        releaseHeldSlots(runner, embedRunner, ctx);
         ctx.state = herald::types::RequestState::Done;
     }
 
-    /// @brief Handles `RequestState::SendError` and releases any held slot (`REQ-004-01`).
+    /// @brief Handles `RequestState::SendError` and releases any held slot (`REQ-004-01`, `REQ-025-04`).
     /// @param[in] serializer Error envelope JSON serialiser.
     /// @param[in,out] runner Active model runner.
+    /// @param[in,out] embedRunner Optional embedding runner.
     /// @param[in,out] ctx Active request context.
     /// @throws std::bad_alloc if formatting HTTP responses fails.
     void stepSendError(
         const herald::protocol::ResponseSerializer& serializer,
         herald::runner::ModelRunner& runner,
+        herald::runner::EmbeddingRunner* embedRunner,
         RequestContext& ctx)
     {
         ctx.finalStatus                                                = ctx.currentError.httpStatus;
@@ -257,22 +375,19 @@ namespace {
             ctx.headersSent   = ctx.writer.headersCommitted();
             ctx.keepAliveResp = useKeepAlive;
         }
-        if (ctx.slotHeld) {
-            runner.releaseSlot();
-            ctx.slotHeld = false;
-        }
+        releaseHeldSlots(runner, embedRunner, ctx);
         ctx.state = herald::types::RequestState::Done;
     }
 
-    /// @brief Writes Prometheus HTTP status and route counters (`REQ-018-03`).
+    /// @brief Writes Prometheus HTTP status and route counters (`REQ-018-03`, `REQ-025-04`).
     /// @param[in,out] out Target output stream.
     /// @param[in] statusCounts Eight HTTP status counters.
-    /// @param[in] routeCounts Six route counters.
+    /// @param[in] routeCounts Seven route counters.
     /// @throws std::bad_alloc if stream buffering fails.
     void appendPrometheusHttpCounters(
         std::ostringstream& out,
         const std::array<std::uint64_t, 8>& statusCounts,
-        const std::array<std::uint64_t, 6>& routeCounts)
+        const std::array<std::uint64_t, 7>& routeCounts)
     {
         out << "# HELP herald_http_requests_total Completed HTTP requests by status code.\n"
             << "# TYPE herald_http_requests_total counter\n"
@@ -287,11 +402,12 @@ namespace {
             << "# HELP herald_http_route_requests_total Completed HTTP requests by matched route.\n"
             << "# TYPE herald_http_route_requests_total counter\n"
             << "herald_http_route_requests_total{route=\"chat_completions\"} " << routeCounts[0] << "\n"
-            << "herald_http_route_requests_total{route=\"models\"} " << routeCounts[1] << "\n"
-            << "herald_http_route_requests_total{route=\"health\"} " << routeCounts[2] << "\n"
-            << "herald_http_route_requests_total{route=\"metrics\"} " << routeCounts[3] << "\n"
-            << "herald_http_route_requests_total{route=\"options\"} " << routeCounts[4] << "\n"
-            << "herald_http_route_requests_total{route=\"unknown\"} " << routeCounts[5] << "\n";
+            << "herald_http_route_requests_total{route=\"embeddings\"} " << routeCounts[1] << "\n"
+            << "herald_http_route_requests_total{route=\"models\"} " << routeCounts[2] << "\n"
+            << "herald_http_route_requests_total{route=\"health\"} " << routeCounts[3] << "\n"
+            << "herald_http_route_requests_total{route=\"metrics\"} " << routeCounts[4] << "\n"
+            << "herald_http_route_requests_total{route=\"options\"} " << routeCounts[5] << "\n"
+            << "herald_http_route_requests_total{route=\"unknown\"} " << routeCounts[6] << "\n";
     }
 
     /// @brief Writes Prometheus prefix-cache and speculation counters (`REQ-018-03`).
@@ -380,14 +496,14 @@ namespace {
         }
     }
 
-    /// @brief Increments the matching HTTP route counter (`REQ-018-03`).
+    /// @brief Increments the matching HTTP route counter (`REQ-018-03`, `REQ-025-04`).
     /// @param[in] route Matched route label.
-    /// @param[in,out] c Array of six route counters.
+    /// @param[in,out] c Array of seven route counters.
     /// @throws None (noexcept).
-    void incrementRouteCounter(std::string_view route, const std::array<std::atomic<std::uint64_t>*, 6>& c) noexcept
+    void incrementRouteCounter(std::string_view route, const std::array<std::atomic<std::uint64_t>*, 7>& c) noexcept
     {
-        static constexpr std::array<std::string_view, 5> labels {
-            "chat_completions", "models", "health", "metrics", "options"
+        static constexpr std::array<std::string_view, 6> labels {
+            "chat_completions", "embeddings", "models", "health", "metrics", "options"
         };
         for (std::size_t i = 0; i < labels.size(); ++i) {
             if (labels[i] == route) {
@@ -395,17 +511,54 @@ namespace {
                 return;
             }
         }
-        c[5]->fetch_add(1, std::memory_order_relaxed);
+        c[6]->fetch_add(1, std::memory_order_relaxed);
     }
 
-    /// @brief Executes `ParseJSON`, `ValidateSchema`, `ValidateParams`, and `Dispatch` transitions (`REQ-004-02`).
+    /// @brief Executes schema and parameter validation states for chat or embedding requests (`REQ-004-02`, `REQ-025-04`).
     /// @param[in] handler Request handler.
-    /// @param[in,out] runner Model runner for admission slot acquisition.
+    /// @param[in,out] ctx Active request context.
+    /// @throws std::bad_alloc if validation allocates.
+    void stepSchemaOrParams(const herald::protocol::RequestHandler& handler, RequestContext& ctx)
+    {
+        const bool isEmbed = (ctx.route == herald::types::EndpointRoute::Embeddings);
+        if (ctx.state == herald::types::RequestState::ValidateSchema) {
+            std::expected<void, herald::types::APIError> res = isEmbed ? handler.validateEmbeddingSchema(ctx.jsonRoot) : handler.validateSchema(ctx.jsonRoot);
+            if (!res) {
+                ctx.fail(std::move(res.error()), "ValidateSchema");
+            } else {
+                ctx.state = herald::types::RequestState::ValidateParams;
+            }
+            return;
+        }
+        if (isEmbed) {
+            std::expected<herald::types::EmbeddingRequest, herald::types::APIError> res = handler.validateEmbeddingParams(ctx.jsonRoot);
+            if (!res) {
+                ctx.fail(std::move(res.error()), "ValidateParams");
+                return;
+            }
+            ctx.embedReq = std::move(*res);
+            ctx.state    = herald::types::RequestState::Dispatch;
+            return;
+        }
+        std::expected<herald::types::ChatCompletionRequest, herald::types::APIError> res = handler.validateParams(ctx.jsonRoot);
+        if (!res) {
+            ctx.fail(std::move(res.error()), "ValidateParams");
+            return;
+        }
+        ctx.chatReq = std::move(*res);
+        ctx.state   = herald::types::RequestState::Dispatch;
+    }
+
+    /// @brief Executes `ParseJSON`, `ValidateSchema`, `ValidateParams`, and `Dispatch` transitions (`REQ-004-02`, `REQ-025-04`).
+    /// @param[in] handler Request handler.
+    /// @param[in,out] runner Model runner for chat admission slot acquisition.
+    /// @param[in,out] embedRunner Optional embedding runner for embedding slot acquisition.
     /// @param[in,out] ctx Active request context.
     /// @throws std::bad_alloc if parsing or validation allocates.
     void stepValidationState(
         const herald::protocol::RequestHandler& handler,
         herald::runner::ModelRunner& runner,
+        herald::runner::EmbeddingRunner* embedRunner,
         RequestContext& ctx)
     {
         if (ctx.state == herald::types::RequestState::ParseJSON) {
@@ -418,23 +571,17 @@ namespace {
             ctx.state    = herald::types::RequestState::ValidateSchema;
             return;
         }
-        if (ctx.state == herald::types::RequestState::ValidateSchema) {
-            std::expected<void, herald::types::APIError> res = handler.validateSchema(ctx.jsonRoot);
-            if (!res) {
-                ctx.fail(std::move(res.error()), "ValidateSchema");
-            } else {
-                ctx.state = herald::types::RequestState::ValidateParams;
-            }
+        if ((ctx.state == herald::types::RequestState::ValidateSchema) || (ctx.state == herald::types::RequestState::ValidateParams)) {
+            stepSchemaOrParams(handler, ctx);
             return;
         }
-        if (ctx.state == herald::types::RequestState::ValidateParams) {
-            std::expected<herald::types::ChatCompletionRequest, herald::types::APIError> res = handler.validateParams(ctx.jsonRoot);
-            if (!res) {
-                ctx.fail(std::move(res.error()), "ValidateParams");
+        if (ctx.route == herald::types::EndpointRoute::Embeddings) {
+            if ((embedRunner == nullptr) || !embedRunner->tryAcquireSlot()) {
+                ctx.fail(herald::types::makeApiError(http::StatusCode::TooManyRequests, "Server capacity exhausted; retry later", "rate_limit_error", "rate_limit_exceeded"), "Dispatch");
                 return;
             }
-            ctx.chatReq = std::move(*res);
-            ctx.state   = herald::types::RequestState::Dispatch;
+            ctx.embedSlotHeld = true;
+            ctx.state         = herald::types::RequestState::Generate;
             return;
         }
         if (!runner.tryAcquireSlot()) {
@@ -470,11 +617,12 @@ namespace {
         }
     }
 
-    /// @brief Bundled immutable dependencies passed to `stepRequestState` (`REQ-001-01`).
+    /// @brief Bundled immutable dependencies passed to `stepRequestState` (`REQ-001-01`, `REQ-025-04`).
     struct StateMachineDeps {
         const herald::protocol::RequestHandler* handler { nullptr }; ///< Protocol validator.
         const herald::protocol::ResponseSerializer* serializer { nullptr }; ///< JSON serialiser.
-        herald::runner::ModelRunner* runner { nullptr }; ///< Model runner.
+        herald::runner::ModelRunner* runner { nullptr }; ///< Chat model runner.
+        herald::runner::EmbeddingRunner* embedRunner { nullptr }; ///< Optional embedding runner.
         const ServerConfig* config { nullptr }; ///< Server configuration.
         const std::function<std::string()>* metricsFn { nullptr }; ///< Prometheus metrics callback.
         std::uint64_t startedAt { 0 }; ///< Server start timestamp.
@@ -491,17 +639,17 @@ namespace {
         } else if (ctx.state == herald::types::RequestState::ParseHTTP) {
             stepParseHttp(*d.handler, *d.serializer, *d.metricsFn, ctx);
         } else if (ctx.state == herald::types::RequestState::ValidateAuth) {
-            stepValidateAuth(*d.handler, *d.serializer, *d.config, d.startedAt, ctx);
+            stepValidateAuth(*d.handler, *d.serializer, *d.config, { d.startedAt, d.embedRunner != nullptr }, ctx);
         } else if (ctx.state == herald::types::RequestState::Generate) {
-            stepGenerate(*d.runner, *d.serializer, ctx);
+            stepGenerate(*d.runner, d.embedRunner, *d.serializer, ctx);
         } else if (ctx.state == herald::types::RequestState::Serialize) {
-            stepSerialize(*d.serializer, ctx);
+            stepSerialize(*d.serializer, *d.config, ctx);
         } else if ((ctx.state == herald::types::RequestState::EncodeSSE) || (ctx.state == herald::types::RequestState::SendResponse)) {
-            stepSendResponse(*d.runner, ctx);
+            stepSendResponse(*d.runner, d.embedRunner, ctx);
         } else if (ctx.state == herald::types::RequestState::SendError) {
-            stepSendError(*d.serializer, *d.runner, ctx);
+            stepSendError(*d.serializer, *d.runner, d.embedRunner, ctx);
         } else if (ctx.state != herald::types::RequestState::Done) {
-            stepValidationState(*d.handler, *d.runner, ctx);
+            stepValidationState(*d.handler, *d.runner, d.embedRunner, ctx);
         } else {
             // Terminal Done state requires no further state-machine transitions.
         }
@@ -512,7 +660,7 @@ namespace {
 void InferenceServer::recordTelemetry(const TelemetryEvent& event) noexcept
 {
     incrementStatusCounter(event.status, { &m_status200, &m_status204, &m_status400, &m_status401, &m_status404, &m_status405, &m_status429, &m_status500 });
-    incrementRouteCounter(event.route, { &m_routeChat, &m_routeModels, &m_routeHealth, &m_routeMetrics, &m_routeOptions, &m_routeUnknown });
+    incrementRouteCounter(event.route, { &m_routeChat, &m_routeEmbeddings, &m_routeModels, &m_routeHealth, &m_routeMetrics, &m_routeOptions, &m_routeUnknown });
     this->m_requestDurationUsTotal.fetch_add(event.durationUs, std::memory_order_relaxed);
     m_requestDurationCount.fetch_add(1, std::memory_order_relaxed);
     if (event.ttftUs) {
@@ -544,8 +692,9 @@ std::string InferenceServer::renderPrometheusMetrics() const
         m_status429.load(std::memory_order_relaxed),
         m_status500.load(std::memory_order_relaxed),
     };
-    const std::array<std::uint64_t, 6> routes {
+    const std::array<std::uint64_t, 7> routes {
         m_routeChat.load(std::memory_order_relaxed),
+        m_routeEmbeddings.load(std::memory_order_relaxed),
         m_routeModels.load(std::memory_order_relaxed),
         m_routeHealth.load(std::memory_order_relaxed),
         m_routeMetrics.load(std::memory_order_relaxed),
@@ -573,8 +722,12 @@ std::string InferenceServer::renderPrometheusMetrics() const
     return out.str();
 }
 
-InferenceServer::InferenceServer(herald::runner::ModelRunner& modelRunner, ServerConfig config)
+InferenceServer::InferenceServer(
+    herald::runner::ModelRunner& modelRunner,
+    ServerConfig config,
+    herald::runner::EmbeddingRunner* embedRunner)
     : m_modelRunner(modelRunner)
+    , m_embeddingRunner(embedRunner)
     , m_config(std::move(config))
     , m_startedAt(nowEpochSeconds())
 {
@@ -612,12 +765,13 @@ HandledResponse InferenceServer::handleRawRequestWithSink(
     configureCors(m_config, ctx);
     const std::function<std::string()> metricsFn = [this]() { return renderPrometheusMetrics(); };
     const StateMachineDeps deps {
-        .handler    = &m_requestHandler,
-        .serializer = &m_serializer,
-        .runner     = &m_modelRunner,
-        .config     = &m_config,
-        .metricsFn  = &metricsFn,
-        .startedAt  = m_startedAt
+        .handler     = &m_requestHandler,
+        .serializer  = &m_serializer,
+        .runner      = &m_modelRunner,
+        .embedRunner = m_embeddingRunner,
+        .config      = &m_config,
+        .metricsFn   = &metricsFn,
+        .startedAt   = m_startedAt
     };
 
     // Exhaustive 13-state loop mirroring HandleChatCompletion (HeraldBehavior.sysml / HeraldServer.tla).

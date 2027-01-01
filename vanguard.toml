@@ -45,6 +45,7 @@ max_symbols_per_leaf = 10
 tla_dirs = ["model/tla"]
 cache = true
 workers = 0
+tla_workers = 2
 
 [hooks]
 module = "tools/vanguard_hooks.py"
@@ -63,6 +64,7 @@ extensions = [".h", ".hpp", ".cpp", ".cc", ".cl"]
 
 [format]
 style = "file"
+workers = 0
 forbid_using_namespace = true
 
 [[format.targets]]
@@ -82,6 +84,7 @@ doxyfile = "Doxyfile"
 doxygen_bin = "/usr/bin/doxygen"
 compiler = "/usr/bin/clang++"
 workers = 0
+cache = true
 project_roots = ["include"]
 
 [[doxygen.ast_profiles]]
@@ -252,13 +255,17 @@ sources = [
     "../victorios/userspace/libs/compute/kernels/x86_64/generic/qwen/qwen35/X8664Qwen35Kernels.cpp",
     "../victorios/userspace/libs/compute/kernels/amd/zen3/Zen3Kernels.cpp",
     "../victorios/userspace/libs/compute/kernels/amd/zen3/Zen3QuantKernels.cpp",
+    "../victorios/userspace/libs/compute/kernels/amd/zen3/Zen3GemmKernels.cpp",
     "../victorios/userspace/libs/compute/kernels/amd/zen3/qwen/qwen35/Zen3Qwen35Kernels.cpp",
     "src/herald/types/Types.cpp",
     "src/herald/types/Schemas.cpp",
     "src/herald/types/ToolCalling.cpp",
     "src/herald/protocol/RequestHandler.cpp",
     "src/herald/protocol/ResponseSerializer.cpp",
+    "src/herald/runner/EmbeddingRunner.cpp",
     "src/herald/runner/ModelRunner.cpp",
+    "src/herald/runner/Qwen3EmbeddingForward.cpp",
+    "src/herald/runner/Qwen3EmbeddingRunner.cpp",
     "src/herald/runner/DFlash2Drafter.cpp",
     "src/herald/runner/Qwen35Runner.cpp",
     "src/herald/runner/DFlash2Forward.cpp",
@@ -336,6 +343,9 @@ cpp_max_cyclomatic_complexity = 12
 cpp_standard = "c++23"
 use_clang_ast = true
 clang_workers = 0
+cache = true
+forbid_maybe_unused_call_discard = true
+enforce_clang_thread_safety = true
 extra_cpp23_features = ["compute-hal-buffer-free", "posix-signal-atomic"]
 enforce_namespace_matches_directory = true
 namespace_strip_prefix = "herald"

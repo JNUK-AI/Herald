@@ -47,7 +47,7 @@ STATES = (
 ERROR_STATUSES = {400, 401, 404, 405, 429, 500}
 VALID_STATUSES = {200} | ERROR_STATUSES
 HTTP_METHODS = ("GET", "POST", "OTHER")
-HTTP_PATHS = ("/v1/chat/completions", "/v1/models", "/health", "/other")
+HTTP_PATHS = ("/v1/chat/completions", "/v1/embeddings", "/v1/models", "/health", "/other")
 SSE_FRAME_KINDS = {"chunk", "final_chunk", "usage_chunk", "done"}
 
 
@@ -122,24 +122,24 @@ def initial_states() -> list[State]:
 
 def _succ_parse_http(s: State) -> list[State]:
     out = [replace(s, pc="SendError", http_status=400, error_valid=True)]
-    is_chat_post = s.http_path == "/v1/chat/completions" and s.http_method == "POST"
+    is_post_route = s.http_path in {"/v1/chat/completions", "/v1/embeddings"} and s.http_method == "POST"
     is_models_get = s.http_path == "/v1/models" and s.http_method == "GET"
-    if is_chat_post or is_models_get:
+    if is_post_route or is_models_get:
         out.append(replace(s, pc="ValidateAuth"))
     if s.http_path == "/health" and s.http_method == "GET":
         out.append(replace(s, pc="SendResponse", http_status=200, response_valid=True))
     if s.http_path == "/other":
         out.append(replace(s, pc="SendError", http_status=404, error_valid=True))
-    bad_chat = s.http_path == "/v1/chat/completions" and s.http_method != "POST"
+    bad_post = s.http_path in {"/v1/chat/completions", "/v1/embeddings"} and s.http_method != "POST"
     bad_get = s.http_path in {"/v1/models", "/health"} and s.http_method != "GET"
-    if bad_chat or bad_get:
+    if bad_post or bad_get:
         out.append(replace(s, pc="SendError", http_status=405, error_valid=True))
     return out
 
 
 def _succ_validate_auth(s: State) -> list[State]:
     out = [replace(s, pc="SendError", http_status=401, error_valid=True)]
-    if s.http_path == "/v1/chat/completions":
+    if s.http_path in {"/v1/chat/completions", "/v1/embeddings"}:
         out.append(replace(s, pc="ParseJSON"))
     if s.http_path == "/v1/models":
         out.append(replace(s, pc="SendResponse", http_status=200, response_valid=True))
@@ -150,6 +150,9 @@ def _succ_generate(s: State) -> list[State]:
     out: list[State] = []
     if not s.headers_sent and s.completion_tokens == 0:
         out.append(replace(s, pc="SendError", http_status=500, error_valid=True))
+    if s.http_path == "/v1/embeddings":
+        out.append(replace(s, pc="Serialize"))
+        return out
     if s.stream:
         out.append(replace(s, pc="EncodeSSE", headers_sent=True, http_status=200))
         return out
@@ -294,12 +297,19 @@ def _inv_terminal_clean(s: State) -> bool:
     return s.pc != "Done" or (s.response_closed and s.response_valid != s.error_valid)
 
 
+def _inv_embed_usage(s: State) -> bool:
+    if not (s.response_valid and s.http_path == "/v1/embeddings"):
+        return True
+    return s.total_tokens == s.prompt_tokens and s.completion_tokens == 0 and not s.headers_sent
+
+
 _INVARIANTS = (
     ("TypeOK", _type_ok),
     ("REQ002_ResponseSchemaInv", _inv_response_schema),
     ("REQ003_SSESyntaxInv", _sse_syntax_ok),
     ("REQ004_ErrorSchemaInv", _inv_error_schema),
     ("REQ005_UsageAccountingInv", _inv_usage_accounting),
+    ("REQ025_EmbedUsageInv", _inv_embed_usage),
     ("REQ006_FinishReasonInv", _inv_finish_reason),
     ("NoErrorAfterSSECommitInv", _inv_no_error_after_commit),
     ("TerminalCleanInv", _inv_terminal_clean),
@@ -457,7 +467,7 @@ def run_python_checker() -> int:
         return 1
     print(
         f"Python exhaustive model checker PASSED: {len(visited)} distinct states, "
-        f"{edge_count} transitions, 8/8 invariants, 3/3 temporal properties, "
+        f"{edge_count} transitions, 9/9 invariants, 3/3 temporal properties, "
         f"{len(reached_pcs)}/{len(STATES)} states reached, "
         f"{len(reached_statuses)}/{len(VALID_STATUSES)} HTTP statuses reached ({sorted(reached_statuses)})."
     )

@@ -232,4 +232,20 @@ package HeraldStandards {
         :>> version = "IQ1_M";
         :>> uri = "https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF";
     }
+
+    item OpenAIEmbeddingsSpec : NormativeSpecification {
+        doc /* OpenAI Embeddings REST API contract for vector generation over POST /v1/embeddings. */
+        :>> identifier = "OpenAI Embeddings API";
+        :>> title = "OpenAI Embeddings API Reference";
+        :>> version = "v1";
+        :>> uri = "https://platform.openai.com/docs/api-reference/embeddings";
+    }
+
+    item Qwen3Embedding_ModelSpec : NormativeSpecification {
+        doc /* Qwen3-Embedding-0.6B causal transformer last-token pooling embedding architecture in GGUF v3 format. */
+        :>> identifier = "Qwen3-Embedding-0.6B";
+        :>> title = "Qwen3-Embedding-0.6B Causal Transformer Last-Token Embedding Architecture";
+        :>> version = "Qwen3-Embedding-0.6B-Q8_0";
+        :>> uri = "https://huggingface.co/Qwen/Qwen3-Embedding-0.6B-GGUF";
+    }
 }

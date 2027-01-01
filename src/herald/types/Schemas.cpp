@@ -497,6 +497,101 @@ namespace {
             }
         })";
 
+    /// @brief Embedded Draft-07 schema text for `POST /v1/embeddings` requests (`REQ-025-01`).
+    inline constexpr std::string_view embeddingRequestSchemaJson = R"({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["model", "input"],
+            "properties": {
+                "model": { "type": "string", "minLength": 1 },
+                "input": {
+                    "anyOf": [
+                        { "type": "string" },
+                        {
+                            "type": "array",
+                            "minItems": 1,
+                            "items": { "type": "string" }
+                        },
+                        {
+                            "type": "array",
+                            "minItems": 1,
+                            "items": { "type": "integer", "minimum": 0 }
+                        },
+                        {
+                            "type": "array",
+                            "minItems": 1,
+                            "items": {
+                                "type": "array",
+                                "minItems": 1,
+                                "items": { "type": "integer", "minimum": 0 }
+                            }
+                        }
+                    ]
+                },
+                "encoding_format": {
+                    "anyOf": [
+                        { "type": "string", "enum": ["float", "base64"] },
+                        { "type": "null" }
+                    ]
+                },
+                "dimensions": {
+                    "anyOf": [
+                        { "type": "integer", "minimum": 1 },
+                        { "type": "null" }
+                    ]
+                },
+                "user": {
+                    "anyOf": [
+                        { "type": "string" },
+                        { "type": "null" }
+                    ]
+                }
+            }
+        })";
+
+    /// @brief Embedded Draft-07 schema text for `POST /v1/embeddings` responses (`REQ-025-01`).
+    inline constexpr std::string_view embeddingResponseSchemaJson = R"({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["object", "data", "model", "usage"],
+            "properties": {
+                "object": { "type": "string", "const": "list" },
+                "data": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["object", "index", "embedding"],
+                        "properties": {
+                            "object": { "type": "string", "const": "embedding" },
+                            "index": { "type": "integer", "minimum": 0 },
+                            "embedding": {
+                                "anyOf": [
+                                    {
+                                        "type": "array",
+                                        "minItems": 1,
+                                        "items": { "type": "number" }
+                                    },
+                                    { "type": "string", "minLength": 1 }
+                                ]
+                            }
+                        }
+                    }
+                },
+                "model": { "type": "string", "minLength": 1 },
+                "usage": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["prompt_tokens", "total_tokens"],
+                    "properties": {
+                        "prompt_tokens": { "type": "integer", "minimum": 0 },
+                        "total_tokens": { "type": "integer", "minimum": 0 }
+                    }
+                }
+            }
+        })";
+
 } // namespace
 
 /// @satisfies REQ-004-02
@@ -606,6 +701,24 @@ const json::Value& healthResponseSchema()
             }
         })",
         "health_response.schema.json");
+    return schema;
+}
+
+/// @satisfies REQ-025-01
+const json::Value& embeddingRequestSchema()
+{
+    static const json::Value schema = parseStaticSchema(
+        embeddingRequestSchemaJson,
+        "embedding_request.schema.json");
+    return schema;
+}
+
+/// @satisfies REQ-025-01
+const json::Value& embeddingResponseSchema()
+{
+    static const json::Value schema = parseStaticSchema(
+        embeddingResponseSchemaJson,
+        "embedding_response.schema.json");
     return schema;
 }
 

@@ -40,4 +40,16 @@ namespace herald::types {
 /// @throws std::bad_alloc or std::runtime_error only on first initialization failure.
 [[nodiscard]] const json::Value& healthResponseSchema();
 
+/// @brief Returns the parsed Draft-07 schema for `POST /v1/embeddings` requests (`REQ-025-01`).
+/// @details Mirrors `model/schemas/embedding_request.schema.json`.
+/// @return Const reference to the singleton parsed `json::Value` schema.
+/// @throws std::bad_alloc or std::runtime_error only on first initialization failure.
+[[nodiscard]] const json::Value& embeddingRequestSchema();
+
+/// @brief Returns the parsed Draft-07 schema for `POST /v1/embeddings` responses (`REQ-025-01`).
+/// @details Mirrors `model/schemas/embedding_response.schema.json`.
+/// @return Const reference to the singleton parsed `json::Value` schema.
+/// @throws std::bad_alloc or std::runtime_error only on first initialization failure.
+[[nodiscard]] const json::Value& embeddingResponseSchema();
+
 } // namespace herald::types

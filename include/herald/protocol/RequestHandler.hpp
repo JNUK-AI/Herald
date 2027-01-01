@@ -72,6 +72,20 @@ public:
     /// @return Typed `ChatCompletionRequest`, or `400` `APIError`.
     /// @throws std::bad_alloc if copying strings or vectors fails.
     [[nodiscard]] std::expected<herald::types::ChatCompletionRequest, herald::types::APIError> validateParams(const json::Value& root) const;
+
+    /// @brief Validates a parsed JSON value against `embeddingRequestSchema()` (`REQ-025-02`).
+    /// @param[in] root Parsed request JSON value.
+    /// @return Empty expected on conformance, or `400` `APIError`.
+    /// @throws std::bad_alloc if formatting error messages fails.
+    [[nodiscard]] std::expected<void, herald::types::APIError> validateEmbeddingSchema(const json::Value& root) const;
+
+    /// @brief Extracts and bounds-checks a typed `EmbeddingRequest` (`REQ-025-02`).
+    /// @details Accepts string, string array, token-ID array, or array of token-ID arrays,
+    ///          validating `encoding_format`, `dimensions`, and token ID bounds.
+    /// @param[in] root Schema-validated JSON request object.
+    /// @return Typed `EmbeddingRequest`, or `400` `APIError`.
+    /// @throws std::bad_alloc if copying strings or vectors fails.
+    [[nodiscard]] std::expected<herald::types::EmbeddingRequest, herald::types::APIError> validateEmbeddingParams(const json::Value& root) const;
 };
 
 } // namespace herald::protocol

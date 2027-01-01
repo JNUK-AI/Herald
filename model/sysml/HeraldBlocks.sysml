@@ -210,6 +210,14 @@ package HeraldBlocks {
             :>> supports_low_rank_path_selector = true;
             :>> preserves_exact_greedy_output = true;
         }
+        attribute embeddings_endpoint : EmbeddingsEndpointProfile {
+            :>> supports_embeddings_route = true;
+            :>> supports_batch_and_token_inputs = true;
+            :>> supports_mrl_dimensions = true;
+            :>> supports_base64_encoding = true;
+            :>> supports_qwen3_embedding_gguf = true;
+            :>> supports_cohosted_models = true;
+        }
         part dagSpec : ModuleDagSpec;
         part types : TypesModule;
         part protocol : ProtocolModule;
@@ -319,5 +327,12 @@ package HeraldBlocks {
         assert satisfy requirement req021_05 : DFlashCandidateSelection by dflash2_speculation;
         assert satisfy requirement req021_06 : DFlashProjection by dflash2_speculation;
         assert satisfy requirement req021 : DFlash2BlockSpeculativeRequirement by dflash2_speculation;
+        assert satisfy requirement req025 : EmbeddingsEndpointRequirement by embeddings_endpoint;
+        assert satisfy requirement req025_01 : EmbeddingsSchemaAndTypes by embeddings_endpoint;
+        assert satisfy requirement req025_02 : EmbeddingsRequestValidation by embeddings_endpoint;
+        assert satisfy requirement req025_03 : EmbeddingsResponseSerialisation by embeddings_endpoint;
+        assert satisfy requirement req025_04 : EmbeddingsServerLifecycle by embeddings_endpoint;
+        assert satisfy requirement req025_05 : Qwen3EmbeddingRunnerExecution by embeddings_endpoint;
+        assert satisfy requirement req025_06 : EmbeddingsCliConfiguration by embeddings_endpoint;
     }
 }

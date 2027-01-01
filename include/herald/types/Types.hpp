@@ -22,6 +22,9 @@ namespace herald::types {
 /// @brief Canonical route path accepted for chat completions (`REQ-001-01`, `HeraldRequirements.sysml`).
 inline constexpr std::string_view chatCompletionsPath { "/v1/chat/completions" };
 
+/// @brief Canonical route path accepted for embeddings (`REQ-025-01`, `OpenAI Embeddings API`).
+inline constexpr std::string_view embeddingsPath { "/v1/embeddings" };
+
 /// @brief Canonical route path listing available models (`REQ-012-01`, `OpenAI Chat Completions API`).
 inline constexpr std::string_view modelsPath { "/v1/models" };
 
@@ -35,6 +38,7 @@ inline constexpr std::string_view metricsPath { "/metrics" };
 /// @satisfies REQ-001-02
 enum class EndpointRoute : std::uint8_t {
     ChatCompletions, ///< `POST /v1/chat/completions` (authenticated when configured).
+    Embeddings, ///< `POST /v1/embeddings` (authenticated when configured, `REQ-025-01`).
     Models, ///< `GET /v1/models` (authenticated when configured).
     Health, ///< `GET /health` (unauthenticated liveness probe).
     Metrics, ///< `GET /metrics` (unauthenticated Prometheus text exposition, `REQ-018-01`).
@@ -331,6 +335,50 @@ struct APIError {
     std::optional<std::string> code { }; ///< Optional machine-readable error code.
     std::optional<std::string> param { }; ///< Optional offending request parameter name.
     http::StatusCode httpStatus { http::StatusCode::BadRequest }; ///< HTTP status (`400/401/404/405/429/500`).
+};
+
+/// @brief Output encoding format requested on `POST /v1/embeddings` (`REQ-025-01`).
+/// @satisfies REQ-025-01
+enum class EmbeddingEncodingFormat : std::uint8_t {
+    Float, ///< JSON array of IEEE-754 floating-point numbers.
+    Base64 ///< RFC 4648 base64 string of little-endian IEEE-754 binary32 values.
+};
+
+/// @brief Token accounting summary returned by `POST /v1/embeddings` (`REQ-025-01`).
+/// @details Satisfies `totalTokens == promptTokens` (`REQ025_EmbedUsageInv`).
+/// @satisfies REQ-025-01
+struct EmbeddingUsage {
+    std::uint64_t promptTokens { 0 }; ///< Total input tokens processed across all entries.
+    std::uint64_t totalTokens { 0 }; ///< Equal to `promptTokens` for embedding requests.
+};
+
+/// @brief Validated request payload accepted on `POST /v1/embeddings` (`REQ-025-01`).
+/// @details Exactly one of `textInputs` or `tokenInputs` is non-empty after validation.
+/// @satisfies REQ-025-01
+struct EmbeddingRequest {
+    std::string model; ///< Target embedding model identifier.
+    std::vector<std::string> textInputs; ///< Text strings to tokenise and embed.
+    std::vector<std::vector<std::uint32_t>> tokenInputs; ///< Pre-tokenised ID sequences to embed verbatim.
+    EmbeddingEncodingFormat encodingFormat { EmbeddingEncodingFormat::Float }; ///< Requested output encoding.
+    std::optional<std::size_t> dimensions { }; ///< Optional Matryoshka truncation width before L2 normalisation.
+    std::optional<std::string> user { }; ///< Optional opaque caller identifier.
+};
+
+/// @brief Single indexed embedding vector entry inside an `EmbeddingResponse` (`REQ-025-01`).
+/// @satisfies REQ-025-01
+struct EmbeddingDatum {
+    std::uint64_t index { 0 }; ///< Zero-based position matching the input list order.
+    std::vector<float> values; ///< L2-normalised embedding components.
+};
+
+/// @brief OpenAI-compatible HTTP `200` response payload for `POST /v1/embeddings` (`REQ-025-01`).
+/// @satisfies REQ-025-01
+struct EmbeddingResponse {
+    std::string object { "list" }; ///< Constant OpenAI list object tag.
+    std::vector<EmbeddingDatum> data; ///< Non-empty list of indexed embedding entries.
+    std::string model; ///< Embedding model identifier used to compute vectors.
+    EmbeddingUsage usage; ///< Token accounting summary (`totalTokens == promptTokens`).
+    EmbeddingEncodingFormat encodingFormat { EmbeddingEncodingFormat::Float }; ///< Wire encoding format.
 };
 
 /// @brief Constructs a validated `TokenUsage` satisfying `REQ-005-01` (`REQ005_UsageAccountingInv`).

@@ -1,0 +1,66 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://herald.local/schemas/embedding_response.schema.json",
+  "title": "EmbeddingResponse",
+  "description": "OpenAI-compatible HTTP 200 response payload for POST /v1/embeddings.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["object", "data", "model", "usage"],
+  "properties": {
+    "object": {
+      "type": "string",
+      "const": "list"
+    },
+    "data": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["object", "index", "embedding"],
+        "properties": {
+          "object": {
+            "type": "string",
+            "const": "embedding"
+          },
+          "index": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "embedding": {
+            "anyOf": [
+              {
+                "type": "array",
+                "minItems": 1,
+                "items": { "type": "number" }
+              },
+              {
+                "type": "string",
+                "minLength": 1
+              }
+            ]
+          }
+        }
+      }
+    },
+    "model": {
+      "type": "string",
+      "minLength": 1
+    },
+    "usage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["prompt_tokens", "total_tokens"],
+      "properties": {
+        "prompt_tokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "total_tokens": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    }
+  }
+}

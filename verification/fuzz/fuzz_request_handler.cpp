@@ -52,6 +52,9 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
             if (handler.validateSchema(*bodyJson)) {
                 (void)handler.validateParams(*bodyJson);
             }
+            if (handler.validateEmbeddingSchema(*bodyJson)) {
+                (void)handler.validateEmbeddingParams(*bodyJson);
+            }
         } else {
             (void)serializer.serializeError(bodyJson.error());
         }
@@ -62,6 +65,9 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     if (const auto directJson = handler.parseJson(input)) {
         if (handler.validateSchema(*directJson)) {
             (void)handler.validateParams(*directJson);
+        }
+        if (handler.validateEmbeddingSchema(*directJson)) {
+            (void)handler.validateEmbeddingParams(*directJson);
         }
     }
 

@@ -157,6 +157,7 @@ template <typename T>
 void printUsage()
 {
     std::cout << "Usage: herald [--host <ipv4>] [--port <port>] [--api-key <token>] [--model <gguf-path>] [--model-id <name>] "
+                 "[--embed-model <gguf-path>] [--embed-model-id <name>] [--embed-backend auto|opencl|cpu] "
                  "[--backend auto|opencl|cpu] [--kernel-profile auto|generic|x86_64/generic|amd/zen3|amd/gfx1200] "
                  "[--max-context <64..262144>] [--default-max-tokens <0..262144>] [--kv-grow|--no-kv-grow] [--kv-streaming|--no-kv-streaming] [--ple-io auto|ram|mmap|pread] [--enable-thinking] [--kv-cache-type f16|q8_0|q4_0|f32] [--prefix-cache-type f16|q8_0|q4_0|f32] "
                  "[--prefix-cache-slots <0..64>] [--no-prefix-cache] [--max-connections <n>] [--max-queued <0..64>] "
@@ -221,6 +222,47 @@ void printUsage()
     return false;
 }
 
+/// @brief Parses embedding and auxiliary model path flags (`REQ-023-01`, `REQ-025-06`).
+/// @param[in] arg Flag name.
+/// @param[in] val Next argument string.
+/// @param[in,out] opts Target options struct.
+/// @return `1` if consumed and valid, `0` if unrecognised, `-1` if invalid value.
+/// @throws std::bad_alloc if copying strings fails.
+/// @satisfies REQ-025-06
+[[nodiscard]] int parseModelPathFlag(std::string_view arg, std::string_view val, CliOptions& opts)
+{
+    if (arg == "--embed-model") {
+        if (val.empty()) {
+            return -1;
+        }
+        opts.embedModelPath = std::string(val);
+        return 1;
+    }
+    if (arg == "--embed-model-id") {
+        if (val.empty()) {
+            return -1;
+        }
+        opts.embedModelId = std::string(val);
+        return 1;
+    }
+    if (arg == "--moe-profile") {
+        opts.moeProfilePath = std::string(val);
+        return 1;
+    }
+    if (arg == "--moe-profile-out") {
+        opts.moeProfileOutPath = std::string(val);
+        return 1;
+    }
+    if (arg == "--dflash-model") {
+        if (val.empty()) {
+            return -1;
+        }
+        opts.dflashModelPath = std::string(val);
+        return 1;
+    }
+    return 0;
+}
+
 /// @brief Parses string/enum server and backend flags taking one value.
 /// @param[in] arg Flag name.
 /// @param[in] val Next argument string.
@@ -253,22 +295,7 @@ void printUsage()
         opts.corsOrigin = std::string(val);
         return 1;
     }
-    if (arg == "--moe-profile") {
-        opts.moeProfilePath = std::string(val);
-        return 1;
-    }
-    if (arg == "--moe-profile-out") {
-        opts.moeProfileOutPath = std::string(val);
-        return 1;
-    }
-    if (arg == "--dflash-model") {
-        if (val.empty()) {
-            return -1;
-        }
-        opts.dflashModelPath = std::string(val);
-        return 1;
-    }
-    return 0;
+    return parseModelPathFlag(arg, val, opts);
 }
 
 /// @brief Parses the `--kernel-profile` flag value.
@@ -297,7 +324,26 @@ void printUsage()
     return -1;
 }
 
-/// @brief Parses `--backend`, `--kernel-profile`, and `--split-mode` flags.
+/// @brief Parses a `BackendMode` string token (`REQ-023-03`).
+/// @param[in] val Raw backend mode string.
+/// @return Matching `BackendMode`, or `std::nullopt`.
+/// @throws None (noexcept).
+/// @satisfies REQ-023-03
+[[nodiscard]] std::optional<BackendMode> parseBackendModeToken(std::string_view val) noexcept
+{
+    if (val == "auto") {
+        return BackendMode::Auto;
+    }
+    if (val == "opencl") {
+        return BackendMode::OpenCL;
+    }
+    if (val == "cpu") {
+        return BackendMode::Cpu;
+    }
+    return std::nullopt;
+}
+
+/// @brief Parses `--backend`, `--embed-backend`, `--kernel-profile`, and `--split-mode` flags.
 /// @param[in] arg Flag name.
 /// @param[in] val Flag value.
 /// @param[in,out] opts Target options struct.
@@ -306,15 +352,15 @@ void printUsage()
 /// @satisfies REQ-023-03
 [[nodiscard]] int parseBackendOrProfileFlag(std::string_view arg, std::string_view val, CliOptions& opts)
 {
-    if (arg == "--backend") {
-        if (val == "auto") {
-            opts.backendMode = BackendMode::Auto;
-        } else if (val == "opencl") {
-            opts.backendMode = BackendMode::OpenCL;
-        } else if (val == "cpu") {
-            opts.backendMode = BackendMode::Cpu;
-        } else {
+    if ((arg == "--backend") || (arg == "--embed-backend")) {
+        const std::optional<BackendMode> mode = parseBackendModeToken(val);
+        if (!mode.has_value()) {
             return -1;
+        }
+        if (arg == "--backend") {
+            opts.backendMode = *mode;
+        } else {
+            opts.embedBackendMode = *mode;
         }
         return 1;
     }
@@ -445,7 +491,11 @@ template <typename Enum, typename Fn>
         return assignBounded<std::uint16_t>(val, 1, 65535, opts.port);
     }
     if (arg == "--max-context") {
-        return assignBounded<std::size_t>(val, 64, 262144, opts.maxContextTokens);
+        const int rc = assignBounded<std::size_t>(val, 64, 262144, opts.maxContextTokens);
+        if (rc == 1) {
+            opts.maxContextExplicit = true;
+        }
+        return rc;
     }
     if (arg == "--default-max-tokens") {
         return assignBounded<std::size_t>(val, 0, 262144, opts.defaultMaxTokens);

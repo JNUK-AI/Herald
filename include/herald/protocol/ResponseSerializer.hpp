@@ -48,6 +48,14 @@ public:
     /// @return Compact JSON string matching `model/schemas/health_response.schema.json`, or `500` `APIError`.
     /// @throws std::bad_alloc if JSON construction or serialization fails.
     [[nodiscard]] std::expected<std::string, herald::types::APIError> serializeHealth(const herald::types::HealthResponse& response) const;
+
+    /// @brief Serializes a `POST /v1/embeddings` response payload (`REQ-025-03`).
+    /// @details Enforces `totalTokens == promptTokens`, finite vector elements, float or RFC 4648
+    ///          base64 encoding, and validation against `embeddingResponseSchema()`.
+    /// @param[in] response Embedding response object to serialize.
+    /// @return Compact JSON string matching `model/schemas/embedding_response.schema.json`, or `500` `APIError`.
+    /// @throws std::bad_alloc if JSON construction or serialization fails.
+    [[nodiscard]] std::expected<std::string, herald::types::APIError> serializeEmbeddingResponse(const herald::types::EmbeddingResponse& response) const;
 };
 
 } // namespace herald::protocol

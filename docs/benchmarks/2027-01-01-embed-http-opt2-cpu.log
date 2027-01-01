@@ -1,0 +1,28 @@
+11.24 11.24 10.53 9/3300 812041
+== HTTP /v1/embeddings benchmark against 127.0.0.1:18195 (model=qwen3-embedding-0.6b, iters=3) ==
+-- Phase 1: batch-size sweep (encoding_format=float, c=1) --
+  batch= 1 (  64 tok): avg   223.09 ms (min   216.55, max   227.64) |   4.48 emb/s |   286.9 tok/s |   21805 B
+BENCH_JSON {"phase": "http_batch", "model": "qwen3-embedding-0.6b", "batch_size": 1, "prompt_tokens": 64, "iters": 3, "avg_ms": 223.08706333569717, "min_ms": 216.54711100563873, "max_ms": 227.64107800321653, "emb_s": 4.48255486018577, "tok_s": 286.8835110518893, "resp_bytes": 21805}
+  batch= 4 ( 256 tok): avg   623.10 ms (min   617.63, max   628.40) |   6.42 emb/s |   410.9 tok/s |   86949 B
+BENCH_JSON {"phase": "http_batch", "model": "qwen3-embedding-0.6b", "batch_size": 4, "prompt_tokens": 256, "iters": 3, "avg_ms": 623.0976860000131, "min_ms": 617.6349930028664, "max_ms": 628.3957889972953, "emb_s": 6.4195391667686525, "tok_s": 410.85050667319376, "resp_bytes": 86949}
+  batch=16 (1031 tok): avg  2605.91 ms (min  2534.20, max  2714.34) |   6.14 emb/s |   395.6 tok/s |  347746 B
+BENCH_JSON {"phase": "http_batch", "model": "qwen3-embedding-0.6b", "batch_size": 16, "prompt_tokens": 1031, "iters": 3, "avg_ms": 2605.9070439999537, "min_ms": 2534.204943003715, "max_ms": 2714.3442489978042, "emb_s": 6.139896676989943, "tok_s": 395.63959212353944, "resp_bytes": 347746}
+  batch=32 (2075 tok): avg  5608.38 ms (min  5508.48, max  5716.43) |   5.71 emb/s |   370.0 tok/s |  695175 B
+BENCH_JSON {"phase": "http_batch", "model": "qwen3-embedding-0.6b", "batch_size": 32, "prompt_tokens": 2075, "iters": 3, "avg_ms": 5608.378249332115, "min_ms": 5508.477859999402, "max_ms": 5716.429241998412, "emb_s": 5.705749251811035, "tok_s": 369.9821780471218, "resp_bytes": 695175}
+-- Phase 2: format & MRL sweep (batch=16) --
+  fmt=float  dim=1024: avg  2933.50 ms (min  2704.76, max  3331.97) |   5.45 emb/s |  347678 B
+BENCH_JSON {"phase": "http_format", "model": "qwen3-embedding-0.6b", "batch_size": 16, "encoding_format": "float", "dimensions": 1024, "prompt_tokens": 1060, "iters": 3, "avg_ms": 2933.4997773354794, "min_ms": 2704.756630999327, "max_ms": 3331.96851300454, "emb_s": 5.4542359687966036, "resp_bytes": 347678}
+  fmt=base64 dim=1024: avg  2479.43 ms (min  2399.83, max  2626.53) |   6.45 emb/s |   88306 B
+BENCH_JSON {"phase": "http_format", "model": "qwen3-embedding-0.6b", "batch_size": 16, "encoding_format": "base64", "dimensions": 1024, "prompt_tokens": 1060, "iters": 3, "avg_ms": 2479.4266743313833, "min_ms": 2399.829330002831, "max_ms": 2626.5262679953594, "emb_s": 6.453104730074203, "resp_bytes": 88306}
+  fmt=float  dim=256 : avg  2702.74 ms (min  2495.37, max  2978.47) |   5.92 emb/s |   86261 B
+BENCH_JSON {"phase": "http_format", "model": "qwen3-embedding-0.6b", "batch_size": 16, "encoding_format": "float", "dimensions": 256, "prompt_tokens": 1060, "iters": 3, "avg_ms": 2702.7434870008924, "min_ms": 2495.3731409987085, "max_ms": 2978.4659810029552, "emb_s": 5.919910667421291, "resp_bytes": 86261}
+-- Phase 3: concurrency sweep (batch_per_req=4) --
+  c= 1 ( 4 emb,  256 tok): wall 0.579 s |   6.91 agg emb/s |   442.0 agg tok/s | mean 576.6 ms (max 576.6)
+BENCH_JSON {"phase": "http_concurrency", "model": "qwen3-embedding-0.6b", "concurrency": 1, "batch_per_req": 4, "total_embeddings": 4, "total_tokens": 256, "wall_s": 0.5791678309979034, "aggregate_emb_s": 6.9064609356980675, "aggregate_tok_s": 442.0134998846763, "mean_ms": 576.6273440021905, "min_ms": 576.6273440021905, "max_ms": 576.6273440021905}
+  c= 2 ( 8 emb,  512 tok): wall 1.310 s |   6.11 agg emb/s |   390.9 agg tok/s | mean 973.3 ms (max 1307.4)
+BENCH_JSON {"phase": "http_concurrency", "model": "qwen3-embedding-0.6b", "concurrency": 2, "batch_per_req": 4, "total_embeddings": 8, "total_tokens": 512, "wall_s": 1.3096912539986079, "aggregate_emb_s": 6.108309859728592, "aggregate_tok_s": 390.93183102262986, "mean_ms": 973.2894359985949, "min_ms": 639.1517960000783, "max_ms": 1307.4270759971114}
+  c= 4 (16 emb, 1031 tok): wall 2.425 s |   6.60 agg emb/s |   425.2 agg tok/s | mean 1491.1 ms (max 2421.8)
+BENCH_JSON {"phase": "http_concurrency", "model": "qwen3-embedding-0.6b", "concurrency": 4, "batch_per_req": 4, "total_embeddings": 16, "total_tokens": 1031, "wall_s": 2.4248586489993613, "aggregate_emb_s": 6.598322754442836, "aggregate_tok_s": 425.17942248941023, "mean_ms": 1491.138903747924, "min_ms": 585.8051530012744, "max_ms": 2421.787162995315}
+  c= 8 (32 emb, 2075 tok): wall 5.259 s |   6.09 agg emb/s |   394.6 agg tok/s | mean 2962.9 ms (max 5255.7)
+BENCH_JSON {"phase": "http_concurrency", "model": "qwen3-embedding-0.6b", "concurrency": 8, "batch_per_req": 4, "total_embeddings": 32, "total_tokens": 2075, "wall_s": 5.258725229999982, "aggregate_emb_s": 6.085124930552819, "aggregate_tok_s": 394.5823197155344, "mean_ms": 2962.9400693766, "min_ms": 696.851994995086, "max_ms": 5255.737793006119}
+13.56 11.95 10.82 10/3356 813295

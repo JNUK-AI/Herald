@@ -95,6 +95,8 @@ private:
     switch (route) {
     case herald::types::EndpointRoute::ChatCompletions:
         return "chat_completions";
+    case herald::types::EndpointRoute::Embeddings:
+        return "embeddings";
     case herald::types::EndpointRoute::Models:
         return "models";
     case herald::types::EndpointRoute::Health:
@@ -127,12 +129,15 @@ struct RequestContext {
     herald::types::EndpointRoute route { herald::types::EndpointRoute::ChatCompletions }; ///< Matched route.
     json::Value jsonRoot; ///< Parsed request JSON body.
     herald::types::ChatCompletionRequest chatReq; ///< Validated chat completion request.
+    herald::types::EmbeddingRequest embedReq; ///< Validated embedding request (`REQ-025-04`).
     herald::runner::ModelRunner::GenerationOutput genOut; ///< Non-streaming or fallback generation output.
+    herald::runner::EmbeddingRunner::EmbeddingOutput embedOut; ///< Computed embedding output (`REQ-025-04`).
     herald::types::APIError currentError; ///< Active pre-commit error envelope.
     std::string responseBody; ///< Serialised non-streaming body.
     std::string responseContentType { "application/json" }; ///< Response MIME type.
     std::string wireBytes; ///< Buffered wire bytes when no sink is supplied.
-    bool slotHeld { false }; ///< `true` while holding a runner execution slot.
+    bool slotHeld { false }; ///< `true` while holding a chat runner execution slot.
+    bool embedSlotHeld { false }; ///< `true` while holding an embedding runner slot (`REQ-025-04`).
     bool headersSent { false }; ///< `true` once response headers are flushed.
     bool doneEmitted { false }; ///< `true` once SSE `[DONE]` is emitted.
     bool streamedIncrementally { false }; ///< `true` when tokens streamed live.

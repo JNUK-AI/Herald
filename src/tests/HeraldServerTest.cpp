@@ -7,8 +7,10 @@
 #include "compute/CpuBackend.hpp"
 #include "gguf/Quant.hpp"
 #include "gguf/Types.hpp"
+#include "herald/runner/EmbeddingRunner.hpp"
 #include "herald/runner/ModelRunner.hpp"
 #include "herald/runner/Qwen35Runner.hpp"
+#include "herald/runner/Qwen3EmbeddingRunner.hpp"
 #include "herald/runner/Qwen4ExpRunner.hpp"
 #include "herald/server/InferenceServer.hpp"
 #include "herald/server/TcpServer.hpp"
@@ -23,7 +25,9 @@
 
 #include <arpa/inet.h>
 #include <atomic>
+#include <bit>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -6426,6 +6430,423 @@ void testWave2PlacementAndReserves()
 /// @return `EXIT_SUCCESS` when all assertions pass.
 /// @throws None (aborts via `expect` on assertion failure).
 /// @satisfies REQ-007-02
+/// @brief Builds a raw HTTP/1.1 `POST /v1/embeddings` request string (`REQ-025-02`).
+std::string makeEmbedPostRequest(std::string_view body, std::string_view authHeader = "")
+{
+    std::string req;
+    req.append("POST /v1/embeddings HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n");
+    if (!authHeader.empty()) {
+        req.append("Authorization: ");
+        req.append(authHeader);
+        req.append("\r\n");
+    }
+    req.append("Content-Length: ");
+    req.append(std::to_string(body.size()));
+    req.append("\r\n\r\n");
+    req.append(body);
+    return req;
+}
+
+/// @brief Decodes RFC 4648 base64 into IEEE-754 little-endian floats (`REQ-025-03`).
+/// @satisfies REQ-025-03
+std::vector<float> decodeBase64Floats(std::string_view b64)
+{
+    auto val = [](char c) -> int {
+        if ((c >= 'A') && (c <= 'Z')) {
+            return c - 'A';
+        }
+        if ((c >= 'a') && (c <= 'z')) {
+            return 26 + (c - 'a');
+        }
+        if ((c >= '0') && (c <= '9')) {
+            return 52 + (c - '0');
+        }
+        if (c == '+') {
+            return 62;
+        }
+        if (c == '/') {
+            return 63;
+        }
+        return -1;
+    };
+    std::vector<std::uint8_t> raw;
+    for (std::size_t i = 0; i + 3 < b64.size(); i += 4) {
+        const int a           = val(b64[i]);
+        const int b           = val(b64[i + 1]);
+        const int c           = b64[i + 2] == '=' ? 0 : val(b64[i + 2]);
+        const int d           = b64[i + 3] == '=' ? 0 : val(b64[i + 3]);
+        const std::uint32_t t = (static_cast<std::uint32_t>(a) << 18U) | (static_cast<std::uint32_t>(b) << 12U) | (static_cast<std::uint32_t>(c) << 6U) | static_cast<std::uint32_t>(d);
+        raw.push_back(static_cast<std::uint8_t>((t >> 16U) & 0xFFU));
+        if (b64[i + 2] != '=') {
+            raw.push_back(static_cast<std::uint8_t>((t >> 8U) & 0xFFU));
+        }
+        if (b64[i + 3] != '=') {
+            raw.push_back(static_cast<std::uint8_t>(t & 0xFFU));
+        }
+    }
+    std::vector<float> out(raw.size() / 4U);
+    std::memcpy(out.data(), raw.data(), out.size() * sizeof(float));
+    return out;
+}
+
+/// @brief Computes L2 norm of a float vector (`REQ-025-03`, `REQ-025-05`).
+/// @satisfies REQ-025-03
+double vectorL2Norm(const std::vector<float>& vec) noexcept
+{
+    double sumSq = 0.0;
+    for (const float v : vec) {
+        sumSq += static_cast<double>(v) * static_cast<double>(v);
+    }
+    return std::sqrt(sumSq);
+}
+
+/// @brief Tests `/v1/embeddings` inputs, base64, MRL truncation, auth, and co-hosted routes (`REQ-025-01`..`REQ-025-04`).
+/// @satisfies REQ-025-04
+void testEmbeddingsEndpointContract()
+{
+    herald::runner::DeterministicModelRunner chatRunner(2, "hi");
+    herald::runner::DeterministicEmbeddingRunner embedRunner(8, 32, 64, 1);
+    herald::server::ServerConfig cfg;
+    cfg.bearerToken  = "secret";
+    cfg.modelId      = "chat-m";
+    cfg.embedModelId = "embed-m";
+    cfg.corsOrigin   = "*";
+    herald::server::InferenceServer server(chatRunner, cfg, &embedRunner);
+
+    // Float single string + MRL truncation.
+    const auto r1 = server.handleRawRequest(makeEmbedPostRequest(R"({"model":"embed-m","input":"hello","dimensions":4})", "Bearer secret"));
+    expect(r1.status == http::StatusCode::Ok && r1.finalState == herald::types::RequestState::Done, "embed 200 single string");
+    const auto j1 = json::parse(extractBody(r1.wireBytes));
+    expect(j1.has_value() && json::validate(*j1, herald::types::embeddingResponseSchema()).has_value(), "embed response schema valid");
+    const auto& emb1Arr = j1->find("data")->asArray()[0].find("embedding")->asArray();
+    expect(emb1Arr.size() == 4U, "embed dimensions truncation applied");
+    std::vector<float> emb1;
+    for (const auto& v : emb1Arr) {
+        emb1.push_back(static_cast<float>(v.asNumber()));
+    }
+    expect(std::abs(vectorL2Norm(emb1) - 1.0) < 1e-5, "embed unit L2 norm");
+
+    // Base64 encoding exact bit parity against float response.
+    const auto rb = server.handleRawRequest(makeEmbedPostRequest(R"({"model":"embed-m","input":"hello","dimensions":4,"encoding_format":"base64"})", "Bearer secret"));
+    expect(rb.status == http::StatusCode::Ok, "embed base64 200");
+    const auto jb      = json::parse(extractBody(rb.wireBytes));
+    const auto decoded = decodeBase64Floats(jb->find("data")->asArray()[0].find("embedding")->asString());
+    expect(decoded.size() == emb1.size(), "base64 decoded length matches");
+    for (std::size_t i = 0; i < emb1.size(); ++i) {
+        expect(std::abs(decoded[i] - emb1[i]) < 1e-6F, "base64 float parity");
+    }
+
+    // Batch strings, single token array, batch token arrays.
+    const auto rs = server.handleRawRequest(makeEmbedPostRequest(R"({"model":"embed-m","input":["a","b"]})", "Bearer secret"));
+    expect(rs.status == http::StatusCode::Ok && json::parse(extractBody(rs.wireBytes))->find("data")->asArray().size() == 2U, "embed string batch");
+    const auto rt = server.handleRawRequest(makeEmbedPostRequest(R"({"model":"embed-m","input":[1,2,3]})", "Bearer secret"));
+    expect(rt.status == http::StatusCode::Ok && static_cast<int>(json::parse(extractBody(rt.wireBytes))->find("usage")->find("prompt_tokens")->asNumber()) == 3, "embed token array");
+    const auto rtb = server.handleRawRequest(makeEmbedPostRequest(R"({"model":"embed-m","input":[[1,2],[3,4,5]]})", "Bearer secret"));
+    expect(rtb.status == http::StatusCode::Ok && static_cast<int>(json::parse(extractBody(rtb.wireBytes))->find("usage")->find("total_tokens")->asNumber()) == 5, "embed token batch");
+
+    // Co-hosted /v1/models, CORS OPTIONS, and Prometheus metrics route counter.
+    const auto rm = server.handleRawRequest("GET /v1/models HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret\r\n\r\n");
+    expect(rm.status == http::StatusCode::Ok && json::parse(extractBody(rm.wireBytes))->find("data")->asArray().size() == 2U, "co-hosted /v1/models lists both");
+    const auto ro = server.handleRawRequest("OPTIONS /v1/embeddings HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    expect(ro.status == http::StatusCode::NoContent, "OPTIONS /v1/embeddings returns 204");
+    const std::string metrics = server.renderPrometheusMetrics();
+    expect(metrics.find("route=\"embeddings\"") != std::string::npos, "metrics tracks embeddings route");
+
+    // Errors: 401, 405, 400 (schema, dimensions, mixed, bad token), 500, 404 (unconfigured).
+    expectApiError(server.handleRawRequest(makeEmbedPostRequest(R"({"model":"embed-m","input":"hi"})")), http::StatusCode::Unauthorized, "embed 401");
+    expectApiError(server.handleRawRequest("GET /v1/embeddings HTTP/1.1\r\nHost: localhost\r\n\r\n"), http::StatusCode::MethodNotAllowed, "embed 405");
+    expectApiError(server.handleRawRequest(makeEmbedPostRequest(R"({"model":"embed-m","input":[]})", "Bearer secret")), http::StatusCode::BadRequest, "embed empty array 400");
+    expectApiError(server.handleRawRequest(makeEmbedPostRequest(R"({"model":"embed-m","input":["a",1]})", "Bearer secret")), http::StatusCode::BadRequest, "embed mixed array 400");
+    expectApiError(server.handleRawRequest(makeEmbedPostRequest(R"({"model":"embed-m","input":"a","dimensions":99})", "Bearer secret")), http::StatusCode::BadRequest, "embed dimensions > hidden 400");
+    expectApiError(server.handleRawRequest(makeEmbedPostRequest(R"({"model":"embed-m","input":"a","dimensions":1e30})", "Bearer secret")), http::StatusCode::BadRequest, "embed huge dimensions 400");
+    expectApiError(server.handleRawRequest(makeEmbedPostRequest(R"({"model":"embed-m","input":[999]})", "Bearer secret")), http::StatusCode::BadRequest, "embed bad token id 400");
+    embedRunner.setSimulateFailure(true);
+    expectApiError(server.handleRawRequest(makeEmbedPostRequest(R"({"model":"embed-m","input":"a"})", "Bearer secret")), http::StatusCode::InternalServerError, "embed 500");
+
+    herald::server::InferenceServer noEmbed(chatRunner);
+    expectApiError(noEmbed.handleRawRequest(makeEmbedPostRequest(R"({"model":"m","input":"a"})")), http::StatusCode::NotFound, "embed 404 without runner");
+}
+
+/// @brief Deterministic Q8_0 tensor builder helper for synthetic Qwen3 embedding GGUF (`REQ-025-06`).
+/// @satisfies REQ-025-06
+struct SynthTensor {
+    std::string name; ///< Tensor name stored in the GGUF header.
+    std::vector<std::uint64_t> dims; ///< Tensor dimensions in GGML inner-first order.
+    gguf::TensorType type; ///< GGUF storage type (`Q8_0` or `F32`).
+    std::uint64_t offset; ///< Byte offset relative to the aligned tensor data section.
+    std::vector<std::byte> bytes; ///< Encoded tensor payload bytes.
+};
+
+/// @brief Appends a deterministic FP32 or Q8_0 tensor to a synthetic GGUF list (`REQ-025-06`).
+/// @satisfies REQ-025-06
+void pushSynthQ80OrF32(
+    std::vector<SynthTensor>& specs,
+    std::uint64_t& curOff,
+    std::string name,
+    std::vector<std::uint64_t> dims,
+    bool q80,
+    std::uint32_t& seed)
+{
+    std::uint64_t count = 1U;
+    for (const std::uint64_t d : dims) {
+        count *= d;
+    }
+    while ((curOff % 32U) != 0U) {
+        ++curOff;
+    }
+    auto nextFloat = [&](float scale) -> float {
+        seed = seed * 1664525U + 1013904223U;
+        return (static_cast<float>(static_cast<std::int16_t>(seed >> 16U)) / 32768.0F) * scale;
+    };
+    std::vector<std::byte> raw;
+    if (q80) {
+        const std::size_t blocks = static_cast<std::size_t>(count / gguf::q80BlockElements);
+        raw.resize(blocks * sizeof(gguf::BlockQ80));
+        for (std::size_t b = 0; b < blocks; ++b) {
+            float vals[gguf::q80BlockElements] { };
+            for (float& v : vals) {
+                v = nextFloat(0.25F);
+            }
+            gguf::BlockQ80 blk { };
+            gguf::quantizeQ80(std::span<const float, gguf::q80BlockElements>(vals, gguf::q80BlockElements), blk);
+            std::memcpy(raw.data() + b * sizeof(gguf::BlockQ80), &blk, sizeof(gguf::BlockQ80));
+        }
+    } else {
+        std::vector<float> vals(static_cast<std::size_t>(count));
+        for (float& v : vals) {
+            v = 1.0F + nextFloat(0.08F);
+        }
+        raw.resize(vals.size() * sizeof(float));
+        std::memcpy(raw.data(), vals.data(), raw.size());
+    }
+    const gguf::TensorType type = q80 ? gguf::TensorType::Q8_0 : gguf::TensorType::F32;
+    specs.push_back(SynthTensor { std::move(name), std::move(dims), type, curOff, std::move(raw) });
+    curOff += specs.back().bytes.size();
+}
+
+/// @brief Builds a synthetic Qwen3 embedding GGUF v3 buffer exercising `qDim != hiddenDim` (`REQ-025-06`).
+/// @param[in] normAsQ80 When `true`, encodes `blk.0.attn_norm.weight` as `Q8_0` to test load rejection.
+/// @param[in] addEos When `true`, sets `tokenizer.ggml.add_eos_token=true`.
+/// @satisfies REQ-025-06
+std::vector<std::byte> buildSyntheticQwen3EmbedGguf(bool normAsQ80 = false, bool addEos = true)
+{
+    constexpr std::uint32_t layers  = 2;
+    constexpr std::uint32_t hidden  = 32;
+    constexpr std::uint32_t ffn     = 64;
+    constexpr std::uint32_t qHeads  = 4;
+    constexpr std::uint32_t kvHeads = 2;
+    constexpr std::uint32_t headDim = 16; // qDim = 64 != hidden = 32
+    constexpr std::uint32_t qDim    = qHeads * headDim;
+    constexpr std::uint32_t kvDim   = kvHeads * headDim;
+    constexpr std::uint32_t vocab   = 10;
+
+    std::vector<SynthTensor> specs;
+    std::uint64_t curOff = 0U;
+    std::uint32_t seed   = 0x20270101U;
+    pushSynthQ80OrF32(specs, curOff, "token_embd.weight", { hidden, vocab }, true, seed);
+    pushSynthQ80OrF32(specs, curOff, "output_norm.weight", { hidden }, false, seed);
+    for (std::uint32_t l = 0; l < layers; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        pushSynthQ80OrF32(specs, curOff, p + "attn_norm.weight", { hidden }, normAsQ80 && (l == 0U), seed);
+        pushSynthQ80OrF32(specs, curOff, p + "attn_q.weight", { hidden, qDim }, true, seed);
+        pushSynthQ80OrF32(specs, curOff, p + "attn_k.weight", { hidden, kvDim }, true, seed);
+        pushSynthQ80OrF32(specs, curOff, p + "attn_v.weight", { hidden, kvDim }, true, seed);
+        pushSynthQ80OrF32(specs, curOff, p + "attn_q_norm.weight", { headDim }, false, seed);
+        pushSynthQ80OrF32(specs, curOff, p + "attn_k_norm.weight", { headDim }, false, seed);
+        pushSynthQ80OrF32(specs, curOff, p + "attn_output.weight", { qDim, hidden }, true, seed);
+        pushSynthQ80OrF32(specs, curOff, p + "ffn_norm.weight", { hidden }, false, seed);
+        pushSynthQ80OrF32(specs, curOff, p + "ffn_gate.weight", { hidden, ffn }, true, seed);
+        pushSynthQ80OrF32(specs, curOff, p + "ffn_up.weight", { hidden, ffn }, true, seed);
+        pushSynthQ80OrF32(specs, curOff, p + "ffn_down.weight", { ffn, hidden }, true, seed);
+    }
+
+    std::vector<std::byte> buf;
+    for (const char c : gguf::magicBytes) {
+        buf.push_back(static_cast<std::byte>(c));
+    }
+    appendLe<std::uint32_t>(buf, gguf::supportedVersion);
+    appendLe<std::uint64_t>(buf, specs.size());
+    appendLe<std::uint64_t>(buf, 15U);
+    auto kvU32 = [&](std::string_view k, std::uint32_t v) {
+        appendGgufStr(buf, k);
+        appendLe<std::uint32_t>(buf, 4U);
+        appendLe<std::uint32_t>(buf, v);
+    };
+    auto kvStr = [&](std::string_view k, std::string_view v) {
+        appendGgufStr(buf, k);
+        appendLe<std::uint32_t>(buf, 8U);
+        appendGgufStr(buf, v);
+    };
+    kvStr("general.architecture", "qwen3");
+    kvU32("qwen3.block_count", layers);
+    kvU32("qwen3.embedding_length", hidden);
+    kvU32("qwen3.feed_forward_length", ffn);
+    kvU32("qwen3.attention.head_count", qHeads);
+    kvU32("qwen3.attention.head_count_kv", kvHeads);
+    kvU32("qwen3.attention.key_length", headDim);
+    appendGgufStr(buf, "qwen3.rope.freq_base");
+    appendLe<std::uint32_t>(buf, 6U);
+    appendLe<float>(buf, 1000000.0F);
+    appendGgufStr(buf, "qwen3.attention.layer_norm_rms_epsilon");
+    appendLe<std::uint32_t>(buf, 6U);
+    appendLe<float>(buf, 1e-6F);
+    kvU32("qwen3.context_length", 64U);
+    kvU32("qwen3.pooling_type", 3U);
+    kvU32("tokenizer.ggml.eos_token_id", 9U);
+    appendGgufStr(buf, "tokenizer.ggml.add_eos_token");
+    appendLe<std::uint32_t>(buf, 7U);
+    appendLe<std::uint8_t>(buf, addEos ? 1U : 0U);
+    appendGgufStr(buf, "tokenizer.ggml.tokens");
+    appendLe<std::uint32_t>(buf, 9U);
+    appendLe<std::uint32_t>(buf, 8U);
+    appendLe<std::uint64_t>(buf, vocab);
+    const char* tokNames[vocab] = { "a", "b", "c", "d", "e", "f", "g", "h", "i", "<|endoftext|>" };
+    for (const char* t : tokNames) {
+        appendGgufStr(buf, t);
+    }
+    appendGgufStr(buf, "tokenizer.ggml.token_type");
+    appendLe<std::uint32_t>(buf, 9U);
+    appendLe<std::uint32_t>(buf, 5U); // INT32
+    appendLe<std::uint64_t>(buf, vocab);
+    for (std::uint32_t i = 0; i < vocab; ++i) {
+        appendLe<std::int32_t>(buf, (i == 9U) ? 3 : 1); // 3 = CONTROL, 1 = NORMAL
+    }
+    for (const SynthTensor& sp : specs) {
+        appendGgufStr(buf, sp.name);
+        appendLe<std::uint32_t>(buf, static_cast<std::uint32_t>(sp.dims.size()));
+        for (const std::uint64_t d : sp.dims) {
+            appendLe<std::uint64_t>(buf, d);
+        }
+        appendLe<std::uint32_t>(buf, static_cast<std::uint32_t>(sp.type));
+        appendLe<std::uint64_t>(buf, sp.offset);
+    }
+    while ((buf.size() % 32U) != 0U) {
+        buf.push_back(std::byte { 0 });
+    }
+    const std::size_t dataBase = buf.size();
+    buf.resize(dataBase + static_cast<std::size_t>(curOff), std::byte { 0 });
+    for (const SynthTensor& sp : specs) {
+        std::memcpy(buf.data() + dataBase + static_cast<std::size_t>(sp.offset), sp.bytes.data(), sp.bytes.size());
+    }
+    return buf;
+}
+
+/// @brief Tests `Qwen3EmbeddingRunner` synthetic GGUF batch isolation, MRL truncation, and long-sequence chunking (`REQ-025-05`).
+/// @satisfies REQ-025-05
+void testSyntheticQwen3EmbeddingRunner()
+{
+    const std::vector<std::byte> ggufBytes = buildSyntheticQwen3EmbedGguf();
+    auto cpu                               = std::make_shared<compute::CpuBackend>(compute::CpuOptions { .profile = compute::KernelProfile::Generic });
+    herald::runner::Qwen3EmbeddingOptions opts;
+    opts.maxBatchTokens = 4U; // Forces chunking on seq length 6.
+    auto loaded         = herald::runner::Qwen3EmbeddingRunner::loadFromBuffer(ggufBytes, cpu, opts);
+    expect(loaded.has_value(), "synthetic Qwen3 embedding GGUF loads");
+    auto& runner = **loaded;
+    expect(runner.embeddingDim() == 32U && runner.config().addEosToken, "Qwen3 embedding config parsed");
+
+    // Compare packed multi-sequence batch vs individual single-sequence runs (exact causal isolation!).
+    herald::types::EmbeddingRequest r1 { .model = "qwen3", .textInputs = { }, .tokenInputs = { { 1, 2, 3 } } };
+    herald::types::EmbeddingRequest r2 { .model = "qwen3", .textInputs = { }, .tokenInputs = { { 4 } } };
+    herald::types::EmbeddingRequest rb { .model = "qwen3", .textInputs = { }, .tokenInputs = { { 1, 2, 3 }, { 4 } } };
+    auto o1 = runner.embed(r1);
+    auto o2 = runner.embed(r2);
+    auto ob = runner.embed(rb);
+    expect(o1.has_value() && o2.has_value() && ob.has_value(), "synthetic embed calls succeed");
+    expect(ob->usage.promptTokens == 4U && ob->usage.totalTokens == 4U, "embed usage sums tokens");
+    expect(std::abs(vectorL2Norm(o1->embeddings[0]) - 1.0) < 1e-5, "synthetic single unit norm");
+    for (std::size_t i = 0; i < 32U; ++i) {
+        expect(std::abs(ob->embeddings[0][i] - o1->embeddings[0][i]) < 1e-5F, "packed batch isolates seq 0");
+        expect(std::abs(ob->embeddings[1][i] - o2->embeddings[0][i]) < 1e-5F, "packed batch isolates seq 1");
+    }
+
+    // MRL truncation preserves component ratio and unit L2 norm.
+    herald::types::EmbeddingRequest rm { .model = "qwen3", .textInputs = { }, .tokenInputs = { { 1, 2, 3 } }, .dimensions = 16U };
+    auto om = runner.embed(rm);
+    expect(om.has_value() && om->embeddings[0].size() == 16U, "synthetic MRL width");
+    expect(std::abs(vectorL2Norm(om->embeddings[0]) - 1.0) < 1e-5, "synthetic MRL unit norm");
+    expect(std::abs(om->embeddings[0][0] * o1->embeddings[0][1] - om->embeddings[0][1] * o1->embeddings[0][0]) < 1e-5F, "MRL ratio preserved");
+
+    // Long-sequence chunked path (len 6 > maxBatchTokens 4) matches unchunked execution.
+    auto cpuFull = std::make_shared<compute::CpuBackend>(compute::CpuOptions { .profile = compute::KernelProfile::Generic });
+    herald::runner::Qwen3EmbeddingOptions optsFull;
+    optsFull.maxBatchTokens = 16U;
+    auto loadedFull         = herald::runner::Qwen3EmbeddingRunner::loadFromBuffer(ggufBytes, cpuFull, optsFull);
+    expect(loadedFull.has_value(), "unchunked Qwen3 runner loads");
+    herald::types::EmbeddingRequest rl { .model = "qwen3", .textInputs = { }, .tokenInputs = { { 0, 1, 2, 3, 4, 5 } } };
+    auto oChunk = runner.embed(rl);
+    auto oFull  = (*loadedFull)->embed(rl);
+    expect(oChunk.has_value() && oFull.has_value(), "chunked and unchunked long-seq succeed");
+    for (std::size_t i = 0; i < 32U; ++i) {
+        expect(std::abs(oChunk->embeddings[0][i] - oFull->embeddings[0][i]) < 1e-4F, "chunked long-seq matches unchunked");
+    }
+
+    // String input appends EOS when add_eos_token=true, without duplicating trailing EOS.
+    herald::types::EmbeddingRequest rt { .model = "qwen3", .textInputs = { "ab" }, .tokenInputs = { } };
+    auto ot = runner.embed(rt);
+    expect(ot.has_value() && ot->usage.promptTokens == 3U, "add_eos_token appends EOS on string input");
+    herald::types::EmbeddingRequest rtDup { .model = "qwen3", .textInputs = { "<|endoftext|>" }, .tokenInputs = { } };
+    auto otDup = runner.embed(rtDup);
+    expect(otDup.has_value() && otDup->usage.promptTokens == 1U, "add_eos_token does not duplicate trailing EOS");
+
+    // Non-F32 per-layer norm tensor is rejected at load time.
+    const std::vector<std::byte> badNormGguf = buildSyntheticQwen3EmbedGguf(true, true);
+    auto cpuBadNorm                          = std::make_shared<compute::CpuBackend>(compute::CpuOptions { .profile = compute::KernelProfile::Generic });
+    auto loadedBadNorm                       = herald::runner::Qwen3EmbeddingRunner::loadFromBuffer(badNormGguf, cpuBadNorm);
+    expect(!loadedBadNorm.has_value(), "non-F32 layer norm tensor rejected at load");
+
+    // Empty string with add_eos_token=false returns 400 invalid_input_length.
+    const std::vector<std::byte> noEosGguf = buildSyntheticQwen3EmbedGguf(false, false);
+    auto cpuNoEos                          = std::make_shared<compute::CpuBackend>(compute::CpuOptions { .profile = compute::KernelProfile::Generic });
+    auto loadedNoEos                       = herald::runner::Qwen3EmbeddingRunner::loadFromBuffer(noEosGguf, cpuNoEos);
+    expect(loadedNoEos.has_value(), "no-EOS Qwen3 embedding GGUF loads");
+    herald::types::EmbeddingRequest rEmpty { .model = "qwen3", .textInputs = { "" }, .tokenInputs = { } };
+    auto oEmpty = (*loadedNoEos)->embed(rEmpty);
+    expect(!oEmpty.has_value() && oEmpty.error().httpStatus == http::StatusCode::BadRequest
+            && oEmpty.error().code.has_value() && (*oEmpty.error().code == "invalid_input_length"),
+        "empty string returns invalid_input_length");
+}
+
+/// @brief Optional live parity check against `/models/Qwen/Qwen3-Embedding-0.6B-GGUF/Qwen3-Embedding-0.6B-Q8_0.gguf` (`REQ-025-05`).
+/// @satisfies REQ-025-05
+void testLiveQwen3EmbeddingIfAvailable()
+{
+    constexpr std::string_view modelPath = "/models/Qwen/Qwen3-Embedding-0.6B-GGUF/Qwen3-Embedding-0.6B-Q8_0.gguf";
+    if (!std::filesystem::exists(modelPath)) {
+        return;
+    }
+    auto cpu    = std::make_shared<compute::CpuBackend>(compute::CpuOptions { });
+    auto loaded = herald::runner::Qwen3EmbeddingRunner::loadFromFile(modelPath, cpu);
+    expect(loaded.has_value(), "live Qwen3-Embedding-0.6B-Q8_0.gguf loads");
+    herald::types::EmbeddingRequest req;
+    req.model      = "qwen3-embedding-0.6b";
+    req.textInputs = {
+        "Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery:What is the capital of China?",
+        "Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery:Explain gravity",
+        "The capital of China is Beijing.",
+        "Gravity is a force that attracts two bodies towards each other. It gives weight to physical objects and is responsible for the movement of planets around the sun."
+    };
+    auto out = (*loaded)->embed(req);
+    expect(out.has_value() && out->embeddings.size() == 4U, "live Qwen3-Embedding-0.6B produces 4 vectors");
+    auto dot = [](const std::vector<float>& a, const std::vector<float>& b) {
+        double acc = 0.0;
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            acc += static_cast<double>(a[i]) * static_cast<double>(b[i]);
+        }
+        return acc;
+    };
+    const double s00 = dot(out->embeddings[0], out->embeddings[2]);
+    const double s01 = dot(out->embeddings[0], out->embeddings[3]);
+    const double s10 = dot(out->embeddings[1], out->embeddings[2]);
+    const double s11 = dot(out->embeddings[1], out->embeddings[3]);
+    expect(std::abs(s00 - 0.7646) < 0.02, "live cos(q0,d0) matches reference");
+    expect(std::abs(s01 - 0.1414) < 0.02, "live cos(q0,d1) matches reference");
+    expect(std::abs(s10 - 0.1355) < 0.02, "live cos(q1,d0) matches reference");
+    expect(std::abs(s11 - 0.6000) < 0.02, "live cos(q1,d1) matches reference");
+}
+
+/// @brief Runs all Herald server, runner, and embedding verification tests.
+/// @return Zero on success; aborts via `expect` on any failure.
+/// @satisfies REQ-025-04
 int main()
 {
     testNonStreamingSuccess();
@@ -6488,6 +6909,9 @@ int main()
     testWave2PrefillOptimisations();
     testHalfPrecisionHyperCombine();
     testWave2PlacementAndReserves();
+    testEmbeddingsEndpointContract();
+    testSyntheticQwen3EmbeddingRunner();
+    testLiveQwen3EmbeddingIfAvailable();
     testLiveQwen35PioneerIfAvailable();
     std::cout << "herald_tests PASSED\n";
     return EXIT_SUCCESS;

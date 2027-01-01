@@ -289,41 +289,96 @@ void installSignalHandler(int signum, void (*const handler)(int)) noexcept
     return qwenRunner.get();
 }
 
-/// @brief Runs the configured Herald inference server until signalled to stop (`REQ-001-01`).
+/// @brief Loads a Qwen3 embedding runner and logs its active configuration (`REQ-025-06`).
 /// @param[in] opts Parsed CLI options.
-/// @return Process exit code (`EXIT_SUCCESS` or `EXIT_FAILURE`).
-/// @throws std::bad_alloc if constructing server buffers fails.
-/// @satisfies REQ-023-04
-[[nodiscard]] int runServer(const CliOptions& opts)
+/// @param[in] embedPath Resolved embedding GGUF v3 path.
+/// @return Owning embedding runner, or `nullptr` on failure.
+/// @throws std::bad_alloc if formatting startup logs fails.
+/// @satisfies REQ-025-06
+[[nodiscard]] std::unique_ptr<herald::runner::Qwen3EmbeddingRunner> loadQwen3Embedding(
+    const CliOptions& opts,
+    const std::string& embedPath)
 {
-    installSignalHandler(SIGPIPE, SIG_IGN);
-    CliOptions resolvedOpts = opts;
-    if (opts.modelPath.has_value()) {
-        const std::expected<std::string, herald::types::APIError> resolved = herald::runner::resolveModelPath(*opts.modelPath);
+    CliOptions backendOpts                                  = opts;
+    backendOpts.backendMode                                 = opts.embedBackendMode.value_or(opts.backendMode);
+    std::vector<std::shared_ptr<compute::Backend>> backends = initialiseBackends(backendOpts, "qwen3");
+    if (backends.empty()) {
+        return nullptr;
+    }
+    herald::runner::Qwen3EmbeddingOptions embedOpts;
+    embedOpts.maxConcurrent  = 1U;
+    embedOpts.maxQueued      = opts.maxQueued;
+    embedOpts.queueTimeoutMs = opts.queueTimeoutMs;
+    if (opts.maxContextExplicit) {
+        embedOpts.maxContextTokens = opts.maxContextTokens;
+    }
+    std::expected<std::unique_ptr<herald::runner::Qwen3EmbeddingRunner>, herald::types::APIError> loaded = herald::runner::Qwen3EmbeddingRunner::loadFromFile(embedPath, backends.front(), embedOpts);
+    if (!loaded) {
+        std::cerr << "Failed to load Qwen3 embedding model: " << loaded.error().message << '\n';
+        return nullptr;
+    }
+    std::cout << "Loaded Qwen3 embedding GGUF v3 model (" << (*loaded)->config().numLayers << " layers, dim=" << (*loaded)->embeddingDim()
+              << ", ctx=" << (*loaded)->maxContextTokens() << ", add_eos=" << ((*loaded)->config().addEosToken ? "true" : "false") << ")\n";
+    return std::move(*loaded);
+}
+
+/// @brief Resolves standalone or co-hosted chat and embedding runners (`REQ-023-04`, `REQ-025-06`).
+/// @param[in,out] resolvedOpts Resolved CLI options.
+/// @param[out] embedModelPathOut Optional resolved embedding model path.
+/// @return `true` when paths resolved successfully.
+/// @throws std::bad_alloc if path allocation fails.
+/// @satisfies REQ-025-06
+[[nodiscard]] bool resolveStartupModelPaths(
+    CliOptions& resolvedOpts,
+    std::optional<std::string>& embedModelPathOut)
+{
+    if (resolvedOpts.modelPath.has_value()) {
+        const std::expected<std::string, herald::types::APIError> resolved = herald::runner::resolveModelPath(*resolvedOpts.modelPath);
         if (!resolved) {
             std::cerr << "Failed to resolve model path: " << resolved.error().message << '\n';
-            return EXIT_FAILURE;
+            return false;
         }
         resolvedOpts.modelPath = *resolved;
     }
-    herald::runner::DeterministicModelRunner deterministicRunner(4, "Hello from Herald.", resolvedOpts.maxQueued, resolvedOpts.queueTimeoutMs);
-    std::unique_ptr<herald::runner::Qwen35ModelRunner> qwenRunner;
-    std::unique_ptr<herald::runner::Qwen4ExpModelRunner> qwen4Runner;
-    herald::runner::ModelRunner* activeRunner = &deterministicRunner;
-    if (resolvedOpts.modelPath.has_value()) {
-        activeRunner = loadConfiguredRunner(resolvedOpts, qwenRunner, qwen4Runner);
-        if (activeRunner == nullptr) {
-            return EXIT_FAILURE;
+    if (resolvedOpts.embedModelPath.has_value()) {
+        const std::expected<std::string, herald::types::APIError> resolved = herald::runner::resolveModelPath(*resolvedOpts.embedModelPath);
+        if (!resolved) {
+            std::cerr << "Failed to resolve embedding model path: " << resolved.error().message << '\n';
+            return false;
         }
+        embedModelPathOut = *resolved;
     }
+    return true;
+}
+
+/// @brief Builds `ServerConfig` and runs the TCP accept loop until stopped (`REQ-001-01`, `REQ-025-06`).
+/// @param[in] resolvedOpts Resolved CLI options.
+/// @param[in,out] activeRunner Active chat model runner.
+/// @param[in,out] embedRunner Optional active embedding runner.
+/// @param[in] chatAndEmbed Flags and resolved embedding path `{chatEnabled, embedPath}`.
+/// @return Process exit code.
+/// @throws std::bad_alloc if constructing server buffers fails.
+/// @satisfies REQ-025-06
+[[nodiscard]] int serveConfiguredModels(
+    const CliOptions& resolvedOpts,
+    herald::runner::ModelRunner& activeRunner,
+    herald::runner::EmbeddingRunner* embedRunner,
+    std::pair<bool, const std::optional<std::string>*> chatAndEmbed)
+{
     herald::server::ServerConfig config;
     config.bearerToken = resolvedOpts.apiKey;
     config.corsOrigin  = resolvedOpts.corsOrigin;
     config.logRequests = resolvedOpts.logRequests;
     config.logErrors   = true;
+    config.chatEnabled = chatAndEmbed.first;
     config.modelId     = (resolvedOpts.modelId.has_value() && !resolvedOpts.modelId->empty()) ? *resolvedOpts.modelId
                                                                                               : (resolvedOpts.modelPath.has_value() ? std::filesystem::path(*resolvedOpts.modelPath).stem().string() : std::string("herald-deterministic"));
-    herald::server::InferenceServer server(*activeRunner, std::move(config));
+    if (chatAndEmbed.second->has_value()) {
+        config.embedModelId = (resolvedOpts.embedModelId.has_value() && !resolvedOpts.embedModelId->empty())
+            ? *resolvedOpts.embedModelId
+            : std::filesystem::path(**chatAndEmbed.second).stem().string();
+    }
+    herald::server::InferenceServer server(activeRunner, std::move(config), embedRunner);
     herald::server::TcpServerConfig tcpCfg { .host = resolvedOpts.host, .port = resolvedOpts.port, .maxConnections = resolvedOpts.maxConnections, .readTimeoutMs = resolvedOpts.readTimeoutMs, .maxKeepAliveRequests = resolvedOpts.maxKeepAliveRequests, .keepAliveTimeoutMs = resolvedOpts.keepAliveTimeoutMs };
     std::expected<std::unique_ptr<herald::server::TcpServer>, std::string> tcpServer = herald::server::TcpServer::bind(server, std::move(tcpCfg));
     if (!tcpServer.has_value()) {
@@ -333,11 +388,54 @@ void installSignalHandler(int signum, void (*const handler)(int)) noexcept
     gTcpServer.store(tcpServer->get(), std::memory_order_release);
     installSignalHandler(SIGINT, handleShutdownSignal);
     installSignalHandler(SIGTERM, handleShutdownSignal);
-    std::cout << "Herald listening on http://" << opts.host << ':' << tcpServer->get()->boundPort() << "/v1/chat/completions\n" // sec-allow
+    const std::string_view primaryRoute = chatAndEmbed.first ? "/v1/chat/completions" : "/v1/embeddings";
+    std::cout << "Herald listening on http://" << resolvedOpts.host << ':' << tcpServer->get()->boundPort() << primaryRoute << '\n' // sec-allow
               << std::flush;
     tcpServer->get()->serve();
     gTcpServer.store(nullptr, std::memory_order_release);
     return EXIT_SUCCESS;
+}
+
+/// @brief Runs the configured Herald inference server until signalled to stop (`REQ-001-01`, `REQ-025-06`).
+/// @param[in] opts Parsed CLI options.
+/// @return Process exit code (`EXIT_SUCCESS` or `EXIT_FAILURE`).
+/// @throws std::bad_alloc if constructing server buffers fails.
+/// @satisfies REQ-023-04
+[[nodiscard]] int runServer(const CliOptions& opts)
+{
+    installSignalHandler(SIGPIPE, SIG_IGN);
+    CliOptions resolvedOpts = opts;
+    std::optional<std::string> resolvedEmbedPath;
+    if (!resolveStartupModelPaths(resolvedOpts, resolvedEmbedPath)) {
+        return EXIT_FAILURE;
+    }
+    bool chatEnabled = true;
+    if (resolvedOpts.modelPath.has_value() && !resolvedEmbedPath.has_value() && (detectGgufArchitecture(*resolvedOpts.modelPath) == "qwen3")) {
+        resolvedEmbedPath = resolvedOpts.modelPath;
+        if (!resolvedOpts.embedModelId.has_value()) {
+            resolvedOpts.embedModelId = resolvedOpts.modelId;
+        }
+        resolvedOpts.modelPath.reset();
+        chatEnabled = false;
+    }
+    herald::runner::DeterministicModelRunner deterministicRunner(4, "Hello from Herald.", resolvedOpts.maxQueued, resolvedOpts.queueTimeoutMs);
+    std::unique_ptr<herald::runner::Qwen35ModelRunner> qwenRunner;
+    std::unique_ptr<herald::runner::Qwen4ExpModelRunner> qwen4Runner;
+    std::unique_ptr<herald::runner::Qwen3EmbeddingRunner> embedRunner;
+    herald::runner::ModelRunner* activeRunner = &deterministicRunner;
+    if (resolvedOpts.modelPath.has_value()) {
+        activeRunner = loadConfiguredRunner(resolvedOpts, qwenRunner, qwen4Runner);
+        if (activeRunner == nullptr) {
+            return EXIT_FAILURE;
+        }
+    }
+    if (resolvedEmbedPath.has_value()) {
+        embedRunner = loadQwen3Embedding(resolvedOpts, *resolvedEmbedPath);
+        if (!embedRunner) {
+            return EXIT_FAILURE;
+        }
+    }
+    return serveConfiguredModels(resolvedOpts, *activeRunner, embedRunner.get(), { chatEnabled, &resolvedEmbedPath });
 }
 
 } // namespace herald::app

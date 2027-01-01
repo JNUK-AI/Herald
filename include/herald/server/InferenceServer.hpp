@@ -2,6 +2,7 @@
 
 #include "herald/protocol/RequestHandler.hpp"
 #include "herald/protocol/ResponseSerializer.hpp"
+#include "herald/runner/EmbeddingRunner.hpp"
 #include "herald/runner/ModelRunner.hpp"
 #include "herald/types/Types.hpp"
 #include "http/Types.hpp"
@@ -23,6 +24,8 @@ struct ServerConfig {
 
     std::optional<std::string> bearerToken { }; ///< Optional expected `Authorization: Bearer` token.
     std::string modelId { "qwen3.5-4b-q4_k_m" }; ///< Default model identifier echoed in responses.
+    bool chatEnabled { true }; ///< Enables `POST /v1/chat/completions` when `true` (`REQ-025-04`).
+    std::string embedModelId { }; ///< Model identifier advertised for `POST /v1/embeddings` (`REQ-025-04`).
     std::optional<std::string> corsOrigin { }; ///< Optional `Access-Control-Allow-Origin` value enabling CORS (`REQ-017-02`).
     bool logRequests { false }; ///< Emits one structured JSON access log line per request to `std::clog` (`REQ-018-03`).
     bool logErrors { false }; ///< Emits structured JSON error diagnostics to `std::clog` on HTTP 4xx/5xx responses (`REQ-004-01`, `REQ-018-03`).
@@ -54,10 +57,14 @@ public:
     using FallibleWireSink = std::function<bool(std::string_view)>;
 
     /// @brief Constructs an `InferenceServer` bound to `modelRunner` and `config`.
-    /// @param[in,out] modelRunner Non-owning reference to the inference backend.
-    /// @param[in] config Optional Bearer auth token and model identifier.
+    /// @param[in,out] modelRunner Non-owning reference to the chat inference backend.
+    /// @param[in] config Optional Bearer auth token, model identifiers, and telemetry flags.
+    /// @param[in,out] embedRunner Optional non-owning embedding backend (`REQ-025-04`).
     /// @throws std::bad_alloc if copying `config` strings fails.
-    InferenceServer(herald::runner::ModelRunner& modelRunner, ServerConfig config = { });
+    InferenceServer(
+        herald::runner::ModelRunner& modelRunner,
+        ServerConfig config                          = { },
+        herald::runner::EmbeddingRunner* embedRunner = nullptr);
 
     /// @brief Processes one raw HTTP/1.1 request through all 13 states of `HandleChatCompletion`.
     /// @param[in] rawHttp Complete raw HTTP/1.1 request bytes.
@@ -85,9 +92,15 @@ public:
         const FallibleWireSink& sink,
         bool allowKeepAlive = false);
 
-    /// @brief Cancels and wakes any requests waiting in the runner's admission queue (`REQ-014-01`).
+    /// @brief Cancels and wakes any requests waiting in the runner admission queues (`REQ-014-01`, `REQ-025-04`).
     /// @throws None (noexcept).
-    void cancelPendingRequests() noexcept { this->m_modelRunner.cancelQueuedSlots(); }
+    void cancelPendingRequests() noexcept
+    {
+        this->m_modelRunner.cancelQueuedSlots();
+        if (m_embeddingRunner != nullptr) {
+            m_embeddingRunner->cancelQueuedSlots();
+        }
+    }
 
     /// @brief Renders all server and runner metrics in Prometheus text exposition format 0.0.4 (`REQ-018-03`).
     /// @return Formatted Prometheus metrics payload.
@@ -114,6 +127,7 @@ private:
     herald::protocol::RequestHandler m_requestHandler { }; ///< HTTP/auth/JSON/schema/params handler.
     herald::protocol::ResponseSerializer m_serializer { }; ///< Non-streaming, chunk, and error JSON serializer.
     herald::runner::ModelRunner& m_modelRunner; ///< Injected model execution backend.
+    herald::runner::EmbeddingRunner* m_embeddingRunner { nullptr }; ///< Optional injected embedding backend (`REQ-025-04`).
     ServerConfig m_config; ///< Server runtime configuration.
     std::uint64_t m_startedAt { 0 }; ///< Unix epoch seconds captured at startup for `/v1/models` and uptime (`REQ-012-02`, `REQ-018-03`).
     std::atomic<std::uint64_t> m_requestCounter { 0 }; ///< Monotonic atomic counter used for completion IDs.
@@ -129,6 +143,7 @@ private:
     std::atomic<std::uint64_t> m_status429 { 0 }; ///< Count of HTTP `429` responses.
     std::atomic<std::uint64_t> m_status500 { 0 }; ///< Count of HTTP `500` responses.
     std::atomic<std::uint64_t> m_routeChat { 0 }; ///< Count of `/v1/chat/completions` requests.
+    std::atomic<std::uint64_t> m_routeEmbeddings { 0 }; ///< Count of `/v1/embeddings` requests (`REQ-025-04`).
     std::atomic<std::uint64_t> m_routeModels { 0 }; ///< Count of `/v1/models` requests.
     std::atomic<std::uint64_t> m_routeHealth { 0 }; ///< Count of `/health` requests.
     std::atomic<std::uint64_t> m_routeMetrics { 0 }; ///< Count of `/metrics` requests.

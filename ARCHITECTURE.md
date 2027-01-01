@@ -88,6 +88,7 @@ Every requirement in `model/sysml/HeraldRequirements.sysml` carries clause-level
 | `REQ-018` (`OperationalTelemetryRequirement`) | `RFC9110_HTTPSemantics`, `RFC8259_JSON` | `GET /metrics` Prometheus exposition (0.0.4) and structured JSON access logs (`--log-requests`) |
 | `REQ-019` (`MultiArchitectureGGUFRequirement`) | `GGUF_v3_Spec`, `Qwen35_ModelSpec`, `Qwen4_35B_A3B_Model` | Multi-arch sharded GGUF v3 (`qwen35` + `qwen4exp`), HC, PLE, Sparse MoE, batched prefill, prefix cache, `BF16`/`IQ4_NL`/`IQ4_XS` |
 | `REQ-020` (`DraftlessSpeculativeDecodingRequirement`) | `SAM_Decoding_Spec`, `ISO_IEC_14882_2024_Cpp23`, `Qwen35_ModelSpec`, `Qwen4_35B_A3B_Model` | Draftless SAM/PLD, `ngram-simple`, `ngram-map-k` (`lib/speculative/`), bounded index memory, zero-refeed rollback, exact greedy equivalence |
+| `REQ-025` (`EmbeddingsEndpointRequirement`) | `OpenAIEmbeddingsSpec`, `Qwen3Embedding_ModelSpec`, `RFC9110_HTTPSemantics`, `JSONSchemaDraft07`, `GGUF_v3_Spec` | `POST /v1/embeddings`, float and base64 outputs, MRL `dimensions`, L2 normalisation, standalone or co-hosted `Qwen3-Embedding-0.6B-Q8_0.gguf` |
 
 ---
 

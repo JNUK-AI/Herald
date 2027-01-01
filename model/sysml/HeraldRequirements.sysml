@@ -1851,6 +1851,101 @@ package HeraldRequirements {
         subject dflash : DFlash2SpeculationProfile;
     }
 
+    requirement def <'REQ-025'> EmbeddingsEndpointRequirement {
+        doc /* The server shall serve OpenAI-compatible POST /v1/embeddings requests for GGUF embedding models. */
+        @NormativeRef {
+            spec_name = "OpenAI Embeddings API";
+            clause = "POST /v1/embeddings";
+            uri = "https://platform.openai.com/docs/api-reference/embeddings";
+        }
+        @NormativeRef {
+            spec_name = "Qwen3-Embedding-0.6B";
+            clause = "Last-token pooling and L2 normalisation";
+            uri = "https://huggingface.co/Qwen/Qwen3-Embedding-0.6B-GGUF";
+        }
+        @NormativeRef {
+            spec_name = "RFC 9110";
+            clause = "§9.3.3 POST";
+            uri = "https://www.rfc-editor.org/rfc/rfc9110#section-9.3.3";
+        }
+        @NormativeRef {
+            spec_name = "JSON Schema Draft-07";
+            clause = "draft-handrews-json-schema-01 (embedding_request.schema.json, embedding_response.schema.json)";
+            uri = "https://json-schema.org/draft-07/json-schema-release-notes";
+        }
+        @NormativeRef {
+            spec_name = "GGUF v3";
+            clause = "GGUF v3 metadata and Q8_0 tensor layout";
+            uri = "https://github.com/ggml-org/ggml/blob/master/docs/gguf.md";
+        }
+        subject embeddings : EmbeddingsEndpointProfile;
+    }
+
+    requirement def <'REQ-025-01'> EmbeddingsSchemaAndTypes :> EmbeddingsEndpointRequirement {
+        doc /* The types module shall define typed embedding contracts and Draft-07 JSON schemas. */
+        @NormativeRef {
+            spec_name = "JSON Schema Draft-07";
+            clause = "draft-handrews-json-schema-01 (embedding_request.schema.json, embedding_response.schema.json)";
+            uri = "https://json-schema.org/draft-07/json-schema-release-notes";
+        }
+        subject embeddings : EmbeddingsEndpointProfile;
+    }
+
+    requirement def <'REQ-025-02'> EmbeddingsRequestValidation :> EmbeddingsEndpointRequirement {
+        doc /* The request handler shall route POST /v1/embeddings and validate request inputs, dimensions, and encoding formats. */
+        @NormativeRef {
+            spec_name = "OpenAI Embeddings API";
+            clause = "POST /v1/embeddings request parameters";
+            uri = "https://platform.openai.com/docs/api-reference/embeddings/create";
+        }
+        subject embeddings : EmbeddingsEndpointProfile;
+    }
+
+    requirement def <'REQ-025-03'> EmbeddingsResponseSerialisation :> EmbeddingsEndpointRequirement {
+        doc /* The response serialiser shall emit schema-validated float or base64 embedding lists with exact usage counts. */
+        @NormativeRef {
+            spec_name = "OpenAI Embeddings API";
+            clause = "The embedding object and list response";
+            uri = "https://platform.openai.com/docs/api-reference/embeddings/object";
+        }
+        subject embeddings : EmbeddingsEndpointProfile;
+    }
+
+    requirement def <'REQ-025-04'> EmbeddingsServerLifecycle :> EmbeddingsEndpointRequirement {
+        doc /* The inference server shall authenticate, admit, execute, and meter embedding requests alongside chat completions. */
+        @NormativeRef {
+            spec_name = "RFC 9110";
+            clause = "§9.3.3 POST, §15.3.1 200 OK";
+            uri = "https://www.rfc-editor.org/rfc/rfc9110#section-9.3.3";
+        }
+        subject embeddings : EmbeddingsEndpointProfile;
+    }
+
+    requirement def <'REQ-025-05'> Qwen3EmbeddingRunnerExecution :> EmbeddingsEndpointRequirement {
+        doc /* The Qwen3 embedding runner shall execute causal GQA layers, last-token pooling, truncation, and L2 normalisation. */
+        @NormativeRef {
+            spec_name = "Qwen3-Embedding-0.6B";
+            clause = "Causal GQA, split-half RoPE, last-token pooling, MRL truncation, and L2 normalisation";
+            uri = "https://huggingface.co/Qwen/Qwen3-Embedding-0.6B-GGUF";
+        }
+        @NormativeRef {
+            spec_name = "GGUF v3";
+            clause = "qwen3.* metadata, tokenizer.ggml.add_eos_token, and Q8_0 weights";
+            uri = "https://github.com/ggml-org/ggml/blob/master/docs/gguf.md";
+        }
+        subject embeddings : EmbeddingsEndpointProfile;
+    }
+
+    requirement def <'REQ-025-06'> EmbeddingsCliConfiguration :> EmbeddingsEndpointRequirement {
+        doc /* The application startup shall load standalone or co-hosted Qwen3 embedding GGUF models. */
+        @NormativeRef {
+            spec_name = "GGUF v3";
+            clause = "general.architecture dispatch for qwen3 embedding models";
+            uri = "https://github.com/ggml-org/ggml/blob/master/docs/gguf.md";
+        }
+        subject embeddings : EmbeddingsEndpointProfile;
+    }
+
     dependency req001_standards from AcceptPostRequirement to OpenAIChatCompletionsSpec, RFC9110_HTTPSemantics, RFC9112_HTTP11, RFC8259_JSON;
     dependency req001_01_standards from AcceptPostRequestHandler to RFC9110_HTTPSemantics;
     dependency req001_02_standards from AcceptPostServerDispatch to OpenAIChatCompletionsSpec;
@@ -2017,4 +2112,11 @@ package HeraldRequirements {
     dependency req021_04_standards from DFlashWeightAccess to DFlash2_Spec;
     dependency req021_05_standards from DFlashCandidateSelection to DFlash2_Spec;
     dependency req021_06_standards from DFlashProjection to DFlash2_Spec;
+    dependency req025_standards from EmbeddingsEndpointRequirement to OpenAIEmbeddingsSpec, Qwen3Embedding_ModelSpec, RFC9110_HTTPSemantics, JSONSchemaDraft07, GGUF_v3_Spec;
+    dependency req025_01_standards from EmbeddingsSchemaAndTypes to JSONSchemaDraft07;
+    dependency req025_02_standards from EmbeddingsRequestValidation to OpenAIEmbeddingsSpec;
+    dependency req025_03_standards from EmbeddingsResponseSerialisation to OpenAIEmbeddingsSpec;
+    dependency req025_04_standards from EmbeddingsServerLifecycle to RFC9110_HTTPSemantics;
+    dependency req025_05_standards from Qwen3EmbeddingRunnerExecution to Qwen3Embedding_ModelSpec, GGUF_v3_Spec;
+    dependency req025_06_standards from EmbeddingsCliConfiguration to GGUF_v3_Spec;
 }

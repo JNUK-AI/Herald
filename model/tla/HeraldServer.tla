@@ -32,7 +32,7 @@ States == {
 ErrorStatuses == {400, 401, 404, 405, 429, 500}
 ValidStatuses == {200, 204} \cup ErrorStatuses
 HttpMethods == {"GET", "POST", "OPTIONS", "OTHER"}
-HttpPaths == {"/v1/chat/completions", "/v1/models", "/health", "/other"}
+HttpPaths == {"/v1/chat/completions", "/v1/embeddings", "/v1/models", "/health", "/other"}
 SSEFrameKinds == {"chunk", "final_chunk", "usage_chunk", "done"}
 
 VARIABLES
@@ -110,6 +110,7 @@ StartParse ==
 ParseHTTP_Accept ==
     /\ pc = "ParseHTTP"
     /\ \/ (http_path = "/v1/chat/completions" /\ http_method = "POST")
+       \/ (http_path = "/v1/embeddings" /\ http_method = "POST")
        \/ (http_path = "/v1/models" /\ http_method = "GET")
     /\ pc' = "ValidateAuth"
     /\ UNCHANGED <<http_method, http_path, stream, include_usage, prompt_tokens, cached_tokens, max_tokens,
@@ -152,7 +153,7 @@ ParseHTTP_NotFound ==
 
 ParseHTTP_MethodNotAllowed ==
     /\ pc = "ParseHTTP"
-    /\ \/ (http_path = "/v1/chat/completions" /\ http_method # "POST")
+    /\ \/ (http_path \in {"/v1/chat/completions", "/v1/embeddings"} /\ http_method # "POST")
        \/ (http_path \in {"/v1/models", "/health"} /\ http_method # "GET")
     /\ pc' = "SendError"
     /\ http_status' = 405
@@ -164,7 +165,7 @@ ParseHTTP_MethodNotAllowed ==
 
 ValidateAuth_Accept ==
     /\ pc = "ValidateAuth"
-    /\ http_path = "/v1/chat/completions"
+    /\ http_path \in {"/v1/chat/completions", "/v1/embeddings"}
     /\ pc' = "ParseJSON"
     /\ UNCHANGED <<http_method, http_path, stream, include_usage, prompt_tokens, cached_tokens, max_tokens,
                    completion_tokens, total_tokens, finish_reason, headers_sent,
@@ -279,6 +280,7 @@ Generate_PreCommitError ==
 
 Generate_NonStreamStep ==
     /\ pc = "Generate"
+    /\ http_path = "/v1/chat/completions"
     /\ ~stream
     /\ completion_tokens < max_tokens
     /\ completion_tokens' = completion_tokens + 1
@@ -290,6 +292,7 @@ Generate_NonStreamStep ==
 
 Generate_NonStreamFinish ==
     /\ pc = "Generate"
+    /\ http_path = "/v1/chat/completions"
     /\ ~stream
     /\ \E r \in FinishReasons :
         /\ (completion_tokens = max_tokens => r = "length")
@@ -300,8 +303,18 @@ Generate_NonStreamFinish ==
                    done_emitted, response_valid, error_valid, http_status,
                    response_closed, dispatched>>
 
+Generate_EmbedFinish ==
+    /\ pc = "Generate"
+    /\ http_path = "/v1/embeddings"
+    /\ pc' = "Serialize"
+    /\ UNCHANGED <<http_method, http_path, stream, include_usage, prompt_tokens, cached_tokens, max_tokens,
+                   completion_tokens, total_tokens, finish_reason, headers_sent, sse_frames,
+                   done_emitted, response_valid, error_valid, http_status,
+                   response_closed, dispatched>>
+
 Generate_StreamEmit ==
     /\ pc = "Generate"
+    /\ http_path = "/v1/chat/completions"
     /\ stream
     /\ pc' = "EncodeSSE"
     /\ headers_sent' = TRUE
@@ -391,6 +404,7 @@ Next ==
     \/ Generate_PreCommitError
     \/ Generate_NonStreamStep
     \/ Generate_NonStreamFinish
+    \/ Generate_EmbedFinish
     \/ Generate_StreamEmit
     \/ EncodeSSE_Continue
     \/ EncodeSSE_Finish
@@ -459,6 +473,10 @@ REQ005_UsageAccountingInv ==
     (response_valid /\ http_path = "/v1/chat/completions") =>
         (total_tokens = prompt_tokens + completion_tokens /\ cached_tokens \leq prompt_tokens)
 
+REQ025_EmbedUsageInv ==
+    (response_valid /\ http_path = "/v1/embeddings") =>
+        (total_tokens = prompt_tokens /\ completion_tokens = 0 /\ ~headers_sent)
+
 REQ006_FinishReasonInv ==
     (response_valid /\ http_path = "/v1/chat/completions") =>
         finish_reason \in FinishReasons
@@ -488,6 +506,6 @@ REQ003_StreamCommitLiveness ==
     [](headers_sent => <>(done_emitted /\ response_closed))
 
 REQ003_DispatchedStreamLiveness ==
-    []((pc = "Generate" /\ stream) => <>((done_emitted \/ error_valid) /\ response_closed))
+    []((pc = "Generate" /\ http_path = "/v1/chat/completions" /\ stream) => <>((done_emitted \/ error_valid) /\ response_closed))
 
 =============================================================================

@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <limits>
 #include <string>
 
 namespace herald::protocol {
@@ -58,6 +59,31 @@ namespace herald::protocol {
     return herald::types::makeApiError(http::StatusCode::MethodNotAllowed, std::move(message), "invalid_request_error", "method_not_allowed");
 }
 
+/// @brief Matches a known endpoint path to its allowed POST or GET route (`REQ-001-01`, `REQ-025-02`).
+/// @param[in] path Stripped request target path.
+/// @param[in] method Parsed HTTP method.
+/// @return Matched route, or `405` `APIError`.
+/// @throws std::bad_alloc if constructing error strings fails.
+/// @satisfies REQ-025-02
+[[nodiscard]] inline std::expected<herald::types::EndpointRoute, herald::types::APIError> matchKnownRoute(
+    std::string_view path,
+    http::Method method)
+{
+    if ((path == herald::types::chatCompletionsPath) || (path == herald::types::embeddingsPath)) {
+        if (method != http::Method::Post) {
+            return std::unexpected(makeMethodNotAllowed("Only HTTP POST is allowed on " + std::string(path)));
+        }
+        return (path == herald::types::chatCompletionsPath) ? herald::types::EndpointRoute::ChatCompletions : herald::types::EndpointRoute::Embeddings;
+    }
+    if (method != http::Method::Get) {
+        return std::unexpected(makeMethodNotAllowed("Only HTTP GET is allowed on " + std::string(path)));
+    }
+    if (path == herald::types::modelsPath) {
+        return herald::types::EndpointRoute::Models;
+    }
+    return (path == herald::types::healthPath) ? herald::types::EndpointRoute::Health : herald::types::EndpointRoute::Metrics;
+}
+
 /// @brief Maps a stripped HTTP path and method to its `EndpointRoute` (`REQ-001-01`, `REQ-012-01`).
 /// @param[in] path Request target with query string stripped.
 /// @param[in] method Parsed HTTP method.
@@ -70,7 +96,7 @@ namespace herald::protocol {
     http::Method method,
     bool corsEnabled)
 {
-    const bool isKnown = ((path == herald::types::chatCompletionsPath) || (path == herald::types::modelsPath) || (path == herald::types::healthPath) || (path == herald::types::metricsPath));
+    const bool isKnown = ((path == herald::types::chatCompletionsPath) || (path == herald::types::embeddingsPath) || (path == herald::types::modelsPath) || (path == herald::types::healthPath) || (path == herald::types::metricsPath));
     if (!isKnown) {
         // RFC 9110 §15.5.5: unknown request target path returns 404 Not Found.
         return std::unexpected(herald::types::makeApiError(
@@ -83,19 +109,7 @@ namespace herald::protocol {
         // RFC 9110 §9.3.7 / REQ-017-01: route CORS preflight unauthenticated on known paths.
         return herald::types::EndpointRoute::OptionsPreflight;
     }
-    if (path == herald::types::chatCompletionsPath) {
-        if (method != http::Method::Post) {
-            return std::unexpected(makeMethodNotAllowed("Only HTTP POST is allowed on /v1/chat/completions"));
-        }
-        return herald::types::EndpointRoute::ChatCompletions;
-    }
-    if (method != http::Method::Get) {
-        return std::unexpected(makeMethodNotAllowed("Only HTTP GET is allowed on " + std::string(path)));
-    }
-    if (path == herald::types::modelsPath) {
-        return herald::types::EndpointRoute::Models;
-    }
-    return path == herald::types::healthPath ? herald::types::EndpointRoute::Health : herald::types::EndpointRoute::Metrics;
+    return matchKnownRoute(path, method);
 }
 
 } // namespace herald::protocol

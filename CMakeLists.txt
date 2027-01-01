@@ -34,7 +34,10 @@ add_library(herald_core STATIC
     src/herald/types/ToolCalling.cpp
     src/herald/protocol/RequestHandler.cpp
     src/herald/protocol/ResponseSerializer.cpp
+    src/herald/runner/EmbeddingRunner.cpp
     src/herald/runner/ModelRunner.cpp
+    src/herald/runner/Qwen3EmbeddingForward.cpp
+    src/herald/runner/Qwen3EmbeddingRunner.cpp
     src/herald/runner/DFlash2Drafter.cpp
     src/herald/runner/Qwen35Runner.cpp
     src/herald/runner/DFlash2Forward.cpp
