@@ -76,7 +76,7 @@ python3 tools/install_hooks.py
 python3 tools/verify_all.py
 python3 tools/vanguard/vanguard.py sysml-verify . build
 
-# Quality gates & CTest (10/10 targets: herald_tests + 9 Vanguard gates)
+# Quality gates & CTest (11/11 targets: herald_tests + 10 Vanguard gates)
 python3 tools/vanguard/vanguard.py format .
 python3 tools/vanguard/vanguard.py dag .
 python3 tools/vanguard/vanguard.py ste100 .
@@ -92,7 +92,7 @@ cmake -S . -B build -G Ninja && cmake --build build && ctest --test-dir build --
 doxygen Doxyfile
 ```
 
-### Vanguard `6e66e35` Strict Adherence Rules
+### Vanguard `8501c54` Strict Adherence Rules
 
 - **Requirement Granularity (`[granularity]`):** Decompose `REQ-001`..`REQ-021` into atomic leaves (`REQ-XXX-NN`). Keep each leaf to one active `shall` sentence (`<= 25` words). Use leaf-only inline citations.
 - **Clean Code & MISRA C++:2023 (`[code_standards]`):** Follow `tools/vanguard/rules/CODING_STANDARDS.md` across all Herald C++23 files (`include/herald/<mod>/`, `src/herald/<mod>/`) and Python tools. Limit functions to `<= 50` lines, `<= 5` parameters, `<= 4` nesting levels, and `<= 12` cyclomatic complexity with zero `clean-allow` waivers.
